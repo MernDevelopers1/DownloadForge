@@ -1,0 +1,23 @@
+[package]
+name = "download-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "downloadforge-bridge"
+path = "src/main.rs"
+
+[dependencies]
+download-core = { path = "../download-core" }
+download-http = { path = "../download-http" }
+download-files = { path = "../download-files" }
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+bytes.workspace = true
+futures-util.workspace = true

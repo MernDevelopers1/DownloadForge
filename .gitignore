@@ -1,0 +1,12 @@
+# Rust build output
+/target/
+
+# Temporary and part files
+*.part
+*.tmp
+*.log
+*.bak
+
+# OS metadata
+.DS_Store
+Thumbs.db

@@ -1,0 +1,19 @@
+[package]
+name = "download-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+download-http = { path = "../download-http" }
+download-storage = { path = "../download-storage" }
+download-files = { path = "../download-files" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+tokio-util.workspace = true

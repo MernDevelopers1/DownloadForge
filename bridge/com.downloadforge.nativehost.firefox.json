@@ -1,0 +1,10 @@
+{
+  "name": "com.downloadforge.nativehost",
+  "description": "DownloadForge Browser Integration Bridge",
+  "path": "/run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM CLONE IN NATIVE/downloadforge/bridge/native-host.sh",
+  "type": "stdio",
+  "allowed_extensions": [
+    "downloadforge@native.local",
+    "awesome-downloader@morluto.local"
+  ]
+}
