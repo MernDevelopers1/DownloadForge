@@ -1,7 +1,8 @@
 /* Downloads require extension UI messages; page player metadata is bounded and sanitized. */
 if(typeof importScripts==='function') importScripts('hls.js','youtube-media.js');
 const api = globalThis.browser || chrome;
-const HOST = 'com.awesome.downloader';
+const HOST = 'com.downloadforge.nativehost';
+const COMPAT_HOST = 'com.awesome.downloader';
 const CACHE_KEY = 'mediaByTab';
 const SABR_KEY = 'sabrByTab';
 let serial = Promise.resolve();
@@ -75,13 +76,28 @@ async function discoverHls(tabId,url) {
 }
 function nativeSend(payload) {
   return new Promise((resolve, reject) => {
-    // Chrome callbacks retain useful runtime.lastError diagnostics.
-    if (!globalThis.browser) chrome.runtime.sendNativeMessage(HOST, payload, result => {
-      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-      else if (!result?.ok) reject(new Error(result?.error || 'The desktop app did not accept this download.'));
-      else resolve(result);
-    });
-    else browser.runtime.sendNativeMessage(HOST, payload).then(result => result?.ok ? resolve(result) : reject(new Error(result?.error || 'Desktop rejected download.')), reject);
+    const trySend = (targetHost) => {
+      if (!globalThis.browser) {
+        chrome.runtime.sendNativeMessage(targetHost, payload, result => {
+          if (chrome.runtime.lastError) {
+            if (targetHost === HOST) return trySend(COMPAT_HOST);
+            reject(new Error(chrome.runtime.lastError.message));
+          } else if (!result?.ok) {
+            reject(new Error(result?.error || 'DownloadForge rejected download.'));
+          } else {
+            resolve(result);
+          }
+        });
+      } else {
+        browser.runtime.sendNativeMessage(targetHost, payload)
+          .then(result => result?.ok ? resolve(result) : reject(new Error(result?.error || 'DownloadForge rejected download.')))
+          .catch(err => {
+            if (targetHost === HOST) return trySend(COMPAT_HOST);
+            reject(err);
+          });
+      }
+    };
+    trySend(HOST);
   });
 }
 async function enqueue(item, tabId) {
