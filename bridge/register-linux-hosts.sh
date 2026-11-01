@@ -9,13 +9,38 @@ if [[ ! -x "$HOST_SH" ]]; then
     chmod +x "$HOST_SH"
 fi
 
+# Chrome does NOT allow wildcards in allowed_origins (e.g. chrome-extension://*/ is rejected).
+# We detect the local unpacked extension ID directly from browser preferences and include known IDs.
+EXT_IDS=("enfndmailbgoackchcchkpnemhakhoci" "knldjmfmopnpolahpmmgbagdohdnhkik")
+
+# Dynamically discover any other unpacked IDs from Preferences
+for pref in "$HOME"/.config/google-chrome/*/Preferences "$HOME"/.config/chromium/*/Preferences "$HOME"/.config/BraveSoftware/Brave-Browser/*/Preferences "$HOME"/.config/microsoft-edge/*/Preferences; do
+    if [ -f "$pref" ]; then
+        FOUND_ID=$(grep -oE '"[a-p]{32}":\{[^}]*"path":"[^"]*(downloadforge|awesome)[^"]*"' "$pref" 2>/dev/null | cut -d'"' -f2 || true)
+        if [ -n "$FOUND_ID" ]; then
+            EXT_IDS+=("$FOUND_ID")
+        fi
+    fi
+done
+
+# Deduplicate IDs
+mapfile -t UNIQUE_IDS < <(printf "%s\n" "${EXT_IDS[@]}" | sort -u)
+
+ORIGINS_JSON=""
+for id in "${UNIQUE_IDS[@]}"; do
+    if [ -n "$ORIGINS_JSON" ]; then
+        ORIGINS_JSON="${ORIGINS_JSON},"
+    fi
+    ORIGINS_JSON="${ORIGINS_JSON}
+    \"chrome-extension://${id}/\""
+done
+
 CHROME_MANIFEST="{
   \"name\": \"com.downloadforge.nativehost\",
   \"description\": \"DownloadForge Browser Integration Bridge\",
   \"path\": \"$HOST_SH\",
   \"type\": \"stdio\",
-  \"allowed_origins\": [
-    \"chrome-extension://*/\"
+  \"allowed_origins\": [${ORIGINS_JSON}
   ]
 }"
 
@@ -24,8 +49,7 @@ CHROME_COMPAT_MANIFEST="{
   \"description\": \"DownloadForge Compatibility Bridge\",
   \"path\": \"$HOST_SH\",
   \"type\": \"stdio\",
-  \"allowed_origins\": [
-    \"chrome-extension://*/\"
+  \"allowed_origins\": [${ORIGINS_JSON}
   ]
 }"
 
