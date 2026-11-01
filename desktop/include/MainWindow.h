@@ -81,6 +81,11 @@ private:
     QLabel *m_statusEngineState{nullptr};
 
     std::map<QString, DownloadStatusDialog*> m_statusDialogs;
+
+    // In MERN / desktop terms: System Tray Icon (displays in the OS notification taskbar)
+    class QSystemTrayIcon *m_trayIcon{nullptr};
+    void setupSystemTray();
+    void playCompletionSound();
 };
 
 #endif // MAINWINDOW_H

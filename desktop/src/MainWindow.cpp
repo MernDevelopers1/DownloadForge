@@ -7,11 +7,14 @@
 #include <QDateTime>
 #include <QStandardPaths>
 #include <QDir>
+#include <QSystemTrayIcon>
+#include <QProcess>
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
     setWindowTitle(QString("DownloadForge %1 - Internet Download Manager").arg(df_version()));
+    setWindowIcon(QIcon("assets/branding/app-logo.png"));
     resize(1024, 620);
 
     qRegisterMetaType<quint64>("quint64");
@@ -77,6 +80,34 @@ void MainWindow::setupUi()
     statusBar()->addPermanentWidget(m_statusActiveCount, 1);
     statusBar()->addPermanentWidget(m_statusTotalSpeed, 1);
     statusBar()->addPermanentWidget(m_statusEngineState, 2);
+
+    setupSystemTray();
+}
+
+// In MERN terms: Initializing the System Tray Taskbar Icon (like electron.Tray)
+void MainWindow::setupSystemTray()
+{
+    m_trayIcon = new QSystemTrayIcon(QIcon("assets/branding/tray-idle.png"), this);
+    auto *trayMenu = new QMenu(this);
+    trayMenu->addAction("Show DownloadForge", this, &QMainWindow::showNormal);
+    trayMenu->addSeparator();
+    trayMenu->addAction("Exit", this, &QWidget::close);
+    m_trayIcon->setContextMenu(trayMenu);
+    m_trayIcon->setToolTip("DownloadForge - Idle");
+    m_trayIcon->show();
+}
+
+// In MERN / Web terms: Plays the completion audio chime (like `new Audio(...).play()`)
+void MainWindow::playCompletionSound()
+{
+    QString soundPath = "assets/sounds/download-complete.wav";
+    if (QFile::exists(soundPath)) {
+        #if defined(Q_OS_LINUX)
+        QProcess::startDetached("paplay", {soundPath});
+        #elif defined(Q_OS_WIN)
+        QProcess::startDetached("powershell", {"-c", QString("(New-Object Media.SoundPlayer '%1').PlaySync()").arg(soundPath)});
+        #endif
+    }
 }
 
 void MainWindow::createMenus()
@@ -194,6 +225,21 @@ void MainWindow::onProgressEvent(
         m_statusTotalSpeed->setText(QString::asprintf("Speed: %.2f MB/s", (double)speedBytesPerSec / (1024.0 * 1024.0)));
     } else {
         m_statusTotalSpeed->setText("Speed: 0 KB/s");
+    }
+
+    // Dynamic System Tray Icon states & Audio Chime
+    if (m_trayIcon) {
+        if (status == 2 /* downloading */) {
+            m_trayIcon->setIcon(QIcon("assets/branding/tray-downloading.png"));
+            m_trayIcon->setToolTip(QString("DownloadForge: Downloading (%.1f%%)").arg(percent));
+        } else if (status == 3 /* paused */) {
+            m_trayIcon->setIcon(QIcon("assets/branding/tray-paused.png"));
+            m_trayIcon->setToolTip("DownloadForge: Paused");
+        } else if (status == 5 /* complete */) {
+            m_trayIcon->setIcon(QIcon("assets/branding/tray-idle.png"));
+            m_trayIcon->setToolTip("DownloadForge: Idle");
+            playCompletionSound();
+        }
     }
 }
 
