@@ -63,34 +63,21 @@ graph TD
 ### Tier 1: Core Brand Identity & Application Icons
 
 #### `GFX-001` — Master Application Logo & Primary Icon
-- **Status:** `[?] USER REVIEW` *(Generated & saved to `downloadforge/assets/branding/app-logo.png`)*
-- **Target File:** `downloadforge/assets/branding/app-logo.png` (and `app-logo.svg`)
+- **Status:** `[x] APPROVED` *(Generated & saved to `downloadforge/assets/branding/app-logo.png`)*
+- **Target File:** `downloadforge/assets/branding/app-logo.png`
 - **Dimensions:** 1024x1024 px (Square 1:1)
-- **Format:** High-resolution PNG with transparent background + scalable SVG
-- **Description:** An iconic, high-tech emblem combining a downward sonic speed arrow with a futuristic anvil/forge geometry, surrounded by subtle cyan electrical energy arcs and molten amber core highlights. Sleek, powerful, and unmistakably distinct.
-- **Generation Prompt:**
-  ```text
-  Minimalist modern app icon for a high-speed download accelerator named DownloadForge, featuring a sleek geometric downward arrow fused into a high-tech glowing anvil, obsidian dark background, neon electric cyan (#00E5FF) speed streaks and molten amber-orange (#FF9100) energy core, premium 3D isometric bevel, crisp edges, vector-like clarity, translucent glassmorphism accents, no text, clean transparent background, 8k render.
-  ```
-- **Review Notes:** Successfully generated! Ready for user inspection and approval before advancing to GFX-002.
 
 ---
 
 #### `GFX-002` — Horizontal Brand Wordmark & Banner
-- **Status:** `[ ] PENDING`
-- **Target File:** `downloadforge/assets/branding/wordmark-banner.png`
-- **Dimensions:** 1200x300 px (4:1)
-- **Format:** PNG with transparent background
-- **Description:** The full "DownloadForge" wordmark with the GFX-001 emblem on the left, rendered in modern geometric sans-serif typography (e.g. Outfit/Inter aesthetic) with cyan-to-amber gradient on "Forge".
-- **Generation Prompt:**
-  ```text
-  High-tech modern horizontal logotype for "DownloadForge", geometric bold typography, "Download" in crisp metallic white, "Forge" in electric cyan to molten amber gradient with glowing forge hammer accent, dark minimalist aesthetic, transparent background.
-  ```
+- **Status:** `[x] APPROVED` *(Generated & saved to `downloadforge/assets/branding/wordmark-banner.png`)*
+- **Target File:** `downloadforge/assets/branding/wordmark-banner.png` (and `.jpg`)
+- **Dimensions:** 16:9 widescreen master render
 
 ---
 
 #### `GFX-003` — Browser Extension Toolbar Icons (Multi-Resolution Pack)
-- **Status:** `[ ] PENDING`
+- **Status:** `[x] APPROVED` *(Generated & deployed to `downloadforge/assets/extension-icons/` and extensions)*
 - **Target Files:**
   - `downloadforge/assets/extension-icons/icon-16.png` (16x16)
   - `downloadforge/assets/extension-icons/icon-32.png` (32x32)
