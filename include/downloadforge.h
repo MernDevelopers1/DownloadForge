@@ -1,0 +1,192 @@
+/**
+ * @file downloadforge.h
+ * @brief Canonical C/C++ Interface Header for DownloadForge Native Engine
+ *
+ * Provides a stable C-ABI boundary connecting native desktop interfaces
+ * (C++ / Qt / Win32 / GTK) to the high-performance Rust download engine.
+ */
+
+#ifndef DOWNLOADFORGE_H
+#define DOWNLOADFORGE_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Dynamic library export/import macros */
+#if defined(_WIN32) || defined(__CYGWIN__)
+  #if defined(DOWNLOADFORGE_EXPORTS)
+    #define DF_API __declspec(dllexport)
+  #else
+    #define DF_API __declspec(dllimport)
+  #endif
+#else
+  #if defined(__GNUC__) && __GNUC__ >= 4
+    #define DF_API __attribute__((visibility("default")))
+  #else
+    #define DF_API
+  #endif
+#endif
+
+/* --- Status & Error Codes --- */
+#define DF_OK                  0
+#define DF_ERR_NULL_PTR       -1
+#define DF_ERR_INVALID_UTF8   -2
+#define DF_ERR_ENGINE         -3
+#define DF_ERR_NOT_FOUND      -4
+#define DF_ERR_PANIC          -5
+
+/* --- Download Job State Codes --- */
+typedef enum df_download_status {
+    DF_STATUS_QUEUED       = 0,
+    DF_STATUS_PROBING      = 1,
+    DF_STATUS_DOWNLOADING  = 2,
+    DF_STATUS_PAUSED       = 3,
+    DF_STATUS_ASSEMBLING   = 4,
+    DF_STATUS_COMPLETE     = 5,
+    DF_STATUS_ERROR        = 6,
+    DF_STATUS_CANCELLED    = 7
+} df_download_status_t;
+
+/* --- Opaque Engine Handle --- */
+typedef void* df_engine_handle_t;
+
+/* --- Segment Visualization Data --- */
+typedef struct df_segment_info {
+    uint32_t index;       /**< 0-based index of the segment */
+    uint64_t start;       /**< Absolute starting byte offset (inclusive) */
+    uint64_t end;         /**< Absolute ending byte offset (inclusive) */
+    uint64_t downloaded;  /**< Number of bytes downloaded in this chunk */
+    int32_t done;         /**< 1 if finished, 0 if still downloading */
+} df_segment_info_t;
+
+/* --- Live Progress Event Data --- */
+typedef struct df_progress_data {
+    const char* job_id;                 /**< UUID of the download job */
+    uint64_t total_bytes;               /**< Total file size in bytes (0 if unknown) */
+    uint64_t downloaded_bytes;          /**< Total bytes downloaded across all segments */
+    uint64_t speed_bytes_per_sec;       /**< Current transfer rate in bytes per second */
+    double percent;                     /**< Download completion percentage (0.0 - 100.0) */
+    int32_t status;                     /**< df_download_status_t code */
+    uint32_t active_connections;        /**< Number of active parallel TCP connections */
+    uint32_t segment_count;             /**< Number of segment items in the segments array */
+    const df_segment_info_t* segments;  /**< Real-time segment visualizer data */
+} df_progress_data_t;
+
+/**
+ * @brief Progress callback invoked when download progress or segment state changes.
+ * @param data Real-time progress and per-connection segment information.
+ * @param user_data User-supplied context pointer passed to df_set_progress_callback.
+ */
+typedef void (*df_progress_callback_t)(const df_progress_data_t* data, void* user_data);
+
+/* --- Remote URL Probe Data --- */
+typedef struct df_probe_result {
+    int32_t success;             /**< 1 if probe succeeded, 0 on network/HTTP error */
+    uint64_t total_bytes;        /**< Content-Length in bytes (0 if unspecified) */
+    int32_t ranges_supported;    /**< 1 if server supports HTTP 206 Range requests */
+    char* validator;             /**< ETag or Last-Modified validator string (free with df_probe_result_free) */
+    char* error_message;         /**< Error description if probe failed (free with df_probe_result_free) */
+} df_probe_result_t;
+
+/* --- Core API Functions --- */
+
+/**
+ * @brief Returns the DownloadForge core library version string.
+ */
+DF_API const char* df_version(void);
+
+/**
+ * @brief Frees a string previously allocated by DownloadForge FFI.
+ */
+DF_API void df_string_free(char* s);
+
+/**
+ * @brief Initializes a new DownloadForge engine instance and background async runtime.
+ * @param parts_dir Directory path used for storing active chunk .part files.
+ * @return An opaque engine handle pointer, or NULL on initialization error.
+ */
+DF_API df_engine_handle_t df_engine_create(const char* parts_dir);
+
+/**
+ * @brief Destroys an engine instance, terminates worker pools, and releases all resources.
+ * @param handle Opaque handle returned by df_engine_create.
+ */
+DF_API void df_engine_destroy(df_engine_handle_t handle);
+
+/**
+ * @brief Registers a global callback for download progress and segment visualizer updates.
+ * @param handle Engine handle.
+ * @param callback Function pointer to receive progress events.
+ * @param user_data Custom pointer forwarded to the callback.
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_set_progress_callback(
+    df_engine_handle_t handle,
+    df_progress_callback_t callback,
+    void* user_data
+);
+
+/**
+ * @brief Probes a remote URL for Range support, Content-Length, and validators.
+ * @param handle Engine handle.
+ * @param url Remote target URL to probe.
+ * @param out_result Output struct populated with probe findings. Must be freed with df_probe_result_free.
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_probe_url(
+    df_engine_handle_t handle,
+    const char* url,
+    df_probe_result_t* out_result
+);
+
+/**
+ * @brief Frees allocated strings within a df_probe_result_t.
+ */
+DF_API void df_probe_result_free(df_probe_result_t* result);
+
+/**
+ * @brief Adds a new download job to the engine queue.
+ * @param handle Engine handle.
+ * @param url HTTP/HTTPS download URL.
+ * @param filename Target filename (or NULL to auto-detect from server headers/URL).
+ * @param destination_dir Destination directory on disk.
+ * @param connections Number of parallel connections (1 - 32, typically 8).
+ * @param out_job_id Buffer to receive the generated UUID job identifier.
+ * @param out_job_id_size Size of out_job_id buffer in bytes (at least 37 bytes).
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_add(
+    df_engine_handle_t handle,
+    const char* url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
+ * @brief Starts or resumes a download job asynchronously.
+ * @param handle Engine handle.
+ * @param job_id UUID of the job to start.
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_start(df_engine_handle_t handle, const char* job_id);
+
+/**
+ * @brief Pauses an active download job.
+ * @param handle Engine handle.
+ * @param job_id UUID of the job to pause.
+ * @return DF_OK on success, or DF_ERR_NOT_FOUND if job is not active.
+ */
+DF_API int32_t df_download_pause(df_engine_handle_t handle, const char* job_id);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DOWNLOADFORGE_H */

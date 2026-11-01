@@ -1,0 +1,22 @@
+[package]
+name = "download-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "download_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+download-core = { path = "../download-core" }
+download-http = { path = "../download-http" }
+download-files = { path = "../download-files" }
+download-storage = { path = "../download-storage" }
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+libc = "0.2"

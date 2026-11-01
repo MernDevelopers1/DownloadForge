@@ -10,3 +10,8 @@
 # OS metadata
 .DS_Store
 Thumbs.db
+
+# Native test binaries and build outputs
+/tests/test_c_abi
+/build/
+desktop/build/

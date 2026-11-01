@@ -6,6 +6,7 @@ members = [
     "crates/download-storage",
     "crates/download-files",
     "crates/download-bridge",
+    "crates/download-ffi",
 ]
 
 [workspace.package]

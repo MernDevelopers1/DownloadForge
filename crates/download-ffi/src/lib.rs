@@ -1,0 +1,461 @@
+//! DownloadForge FFI: Stable C-ABI interface for native C++/Qt desktop integration.
+
+use download_core::engine::{DownloadEngine, ProgressEvent};
+use download_core::state::DownloadStatus;
+use download_http::HttpClient;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_double, c_int, c_void};
+use std::panic::catch_unwind;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+// --- Error Codes ---
+pub const DF_OK: c_int = 0;
+pub const DF_ERR_NULL_PTR: c_int = -1;
+pub const DF_ERR_INVALID_UTF8: c_int = -2;
+pub const DF_ERR_ENGINE: c_int = -3;
+pub const DF_ERR_NOT_FOUND: c_int = -4;
+pub const DF_ERR_PANIC: c_int = -5;
+
+// --- C-ABI Data Structures ---
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DfSegmentInfo {
+    pub index: u32,
+    pub start: u64,
+    pub end: u64,
+    pub downloaded: u64,
+    pub done: c_int, // 1 for true, 0 for false
+}
+
+#[repr(C)]
+pub struct DfProgressData {
+    pub job_id: *const c_char,
+    pub total_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub speed_bytes_per_sec: u64,
+    pub percent: c_double,
+    pub status: c_int,
+    pub active_connections: u32,
+    pub segment_count: u32,
+    pub segments: *const DfSegmentInfo,
+}
+
+pub type DfProgressCallback = unsafe extern "C" fn(data: *const DfProgressData, user_data: *mut c_void);
+
+#[repr(C)]
+pub struct DfProbeResult {
+    pub success: c_int,
+    pub total_bytes: u64,
+    pub ranges_supported: c_int,
+    pub validator: *mut c_char,
+    pub error_message: *mut c_char,
+}
+
+// --- Engine Context ---
+
+struct ActiveJob {
+    cancel_token: CancellationToken,
+}
+
+struct EngineContext {
+    runtime: Runtime,
+    engine: DownloadEngine,
+    http_client: HttpClient,
+    active_jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
+    callback: Arc<Mutex<Option<(DfProgressCallback, usize)>>>, // function pointer and user_data as usize
+}
+
+// Opaque handle for C/C++
+pub type DfEngineHandle = *mut c_void;
+
+// --- Exported C-ABI Functions ---
+
+/// Returns the DownloadForge core library version.
+#[no_mangle]
+pub extern "C" fn df_version() -> *const c_char {
+    static VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
+    VERSION.as_ptr() as *const c_char
+}
+
+/// Frees a string previously allocated by this library.
+#[no_mangle]
+pub unsafe extern "C" fn df_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        let _ = CString::from_raw(s);
+    }
+}
+
+/// Initializes a new DownloadForge engine instance and background async runtime.
+/// Returns an opaque pointer handle, or NULL on error.
+#[no_mangle]
+pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineHandle {
+    let result = catch_unwind(|| {
+        if parts_dir.is_null() {
+            return std::ptr::null_mut();
+        }
+
+        let parts_path_str = match CStr::from_ptr(parts_dir).to_str() {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
+
+        let runtime = match Runtime::new() {
+            Ok(rt) => rt,
+            Err(_) => return std::ptr::null_mut(),
+        };
+
+        let engine = match DownloadEngine::new(PathBuf::from(parts_path_str)) {
+            Ok(eng) => eng,
+            Err(_) => return std::ptr::null_mut(),
+        };
+
+        let http_client = match HttpClient::new() {
+            Ok(hc) => hc,
+            Err(_) => return std::ptr::null_mut(),
+        };
+
+        let ctx = Box::new(EngineContext {
+            runtime,
+            engine,
+            http_client,
+            active_jobs: Arc::new(Mutex::new(HashMap::new())),
+            callback: Arc::new(Mutex::new(None)),
+        });
+
+        Box::into_raw(ctx) as DfEngineHandle
+    });
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+/// Destroys a DownloadForge engine instance and cancels any running downloads.
+#[no_mangle]
+pub unsafe extern "C" fn df_engine_destroy(handle: DfEngineHandle) {
+    if handle.is_null() {
+        return;
+    }
+
+    let _ = catch_unwind(|| {
+        let ctx = Box::from_raw(handle as *mut EngineContext);
+        let jobs_arc = Arc::clone(&ctx.active_jobs);
+        if let Ok(mut jobs) = jobs_arc.lock() {
+            for (_, job) in jobs.drain() {
+                job.cancel_token.cancel();
+            }
+        };
+        drop(ctx);
+        // ctx is dropped here, cleanly shutting down runtime
+    });
+}
+
+/// Registers a progress callback for real-time progress events and segment visualization.
+#[no_mangle]
+pub unsafe extern "C" fn df_set_progress_callback(
+    handle: DfEngineHandle,
+    callback: Option<DfProgressCallback>,
+    user_data: *mut c_void,
+) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+
+    let ctx = &*(handle as *const EngineContext);
+    let mut cb_guard = match ctx.callback.lock() {
+        Ok(g) => g,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+
+    *cb_guard = callback.map(|cb| (cb, user_data as usize));
+    DF_OK
+}
+
+/// Probes a remote URL for Range support, Content-Length, and validators.
+#[no_mangle]
+pub unsafe extern "C" fn df_probe_url(
+    handle: DfEngineHandle,
+    url: *const c_char,
+    out_result: *mut DfProbeResult,
+) -> c_int {
+    if handle.is_null() || url.is_null() || out_result.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+
+    let url_str = match CStr::from_ptr(url).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+
+    let probe_res = ctx.runtime.block_on(async {
+        ctx.http_client.probe(url_str).await
+    });
+
+    match probe_res {
+        Ok(info) => {
+            (*out_result).success = 1;
+            (*out_result).total_bytes = info.total_bytes.unwrap_or(0);
+            (*out_result).ranges_supported = if info.ranges { 1 } else { 0 };
+            (*out_result).validator = match info.validator {
+                Some(v) => CString::new(v).map(|cs| cs.into_raw()).unwrap_or(std::ptr::null_mut()),
+                None => std::ptr::null_mut(),
+            };
+            (*out_result).error_message = std::ptr::null_mut();
+            DF_OK
+        }
+        Err(e) => {
+            (*out_result).success = 0;
+            (*out_result).total_bytes = 0;
+            (*out_result).ranges_supported = 0;
+            (*out_result).validator = std::ptr::null_mut();
+            (*out_result).error_message = CString::new(e.to_string())
+                .map(|cs| cs.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+            DF_OK
+        }
+    }
+}
+
+/// Frees memory allocated within a DfProbeResult.
+#[no_mangle]
+pub unsafe extern "C" fn df_probe_result_free(result: *mut DfProbeResult) {
+    if !result.is_null() {
+        if !(*result).validator.is_null() {
+            let _ = CString::from_raw((*result).validator);
+            (*result).validator = std::ptr::null_mut();
+        }
+        if !(*result).error_message.is_null() {
+            let _ = CString::from_raw((*result).error_message);
+            (*result).error_message = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Adds a new download job to the engine.
+/// Writes the generated job_id into `out_job_id` buffer.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add(
+    handle: DfEngineHandle,
+    url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || url.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+
+    let url_str = match CStr::from_ptr(url).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let filename_str = if !filename.is_null() {
+        match CStr::from_ptr(filename).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        }
+    } else {
+        ""
+    };
+
+    let dest_dir_str = match CStr::from_ptr(destination_dir).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+    let job_id = Uuid::new_v4().to_string();
+
+    let prep_res = ctx.runtime.block_on(async {
+        ctx.engine.prepare_job(
+            &job_id,
+            url_str,
+            filename_str,
+            PathBuf::from(dest_dir_str),
+            connections.max(1) as usize,
+        ).await
+    });
+
+    match prep_res {
+        Ok(job) => {
+            if !out_job_id.is_null() && out_job_id_size > 0 {
+                let bytes = job.id.as_bytes();
+                let copy_len = bytes.len().min((out_job_id_size - 1) as usize);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_job_id as *mut u8, copy_len);
+                *out_job_id.add(copy_len) = 0;
+            }
+            DF_OK
+        }
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Starts or resumes a download job asynchronously.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
+    if handle.is_null() || job_id.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+
+    let job_id_str = match CStr::from_ptr(job_id).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+    let cancel_token = CancellationToken::new();
+
+    // Register active job
+    if let Ok(mut jobs) = ctx.active_jobs.lock() {
+        jobs.insert(
+            job_id_str.clone(),
+            ActiveJob {
+                cancel_token: cancel_token.clone(),
+            },
+        );
+    }
+
+    let engine = ctx.engine.clone();
+    let cb_holder = Arc::clone(&ctx.callback);
+    let active_jobs_ref = Arc::clone(&ctx.active_jobs);
+    let j_id = job_id_str.clone();
+
+    ctx.runtime.spawn(async move {
+        let (tx, mut rx) = mpsc::channel::<ProgressEvent>(100);
+
+        // Forward progress events to C-ABI callback
+        let cb_task_jid = j_id.clone();
+        tokio::spawn(async move {
+            while let Some(evt) = rx.recv().await {
+                let cb_opt = {
+                    cb_holder.lock().ok().and_then(|g| *g)
+                };
+
+                if let Some((cb, user_data_raw)) = cb_opt {
+                    let c_jid = CString::new(evt.job_id).unwrap_or_default();
+                    let c_segments: Vec<DfSegmentInfo> = evt
+                        .segments
+                        .iter()
+                        .map(|s| DfSegmentInfo {
+                            index: s.index as u32,
+                            start: s.start,
+                            end: s.end,
+                            downloaded: s.downloaded,
+                            done: if s.done { 1 } else { 0 },
+                        })
+                        .collect();
+
+                    let status_code = match evt.status {
+                        DownloadStatus::Queued => 0,
+                        DownloadStatus::Probing => 1,
+                        DownloadStatus::Downloading => 2,
+                        DownloadStatus::Paused => 3,
+                        DownloadStatus::Assembling => 4,
+                        DownloadStatus::Complete => 5,
+                        DownloadStatus::Error => 6,
+                        DownloadStatus::Cancelled => 7,
+                    };
+
+                    let data = DfProgressData {
+                        job_id: c_jid.as_ptr(),
+                        total_bytes: evt.total_bytes.unwrap_or(0),
+                        downloaded_bytes: evt.downloaded_bytes,
+                        speed_bytes_per_sec: evt.speed_bytes_per_sec,
+                        percent: evt.percent,
+                        status: status_code,
+                        active_connections: evt.active_connections as u32,
+                        segment_count: c_segments.len() as u32,
+                        segments: c_segments.as_ptr(),
+                    };
+
+                    cb(&data, user_data_raw as *mut c_void);
+                }
+            }
+        });
+
+        let _ = engine.start_download(&j_id, cancel_token, tx).await;
+
+        // Cleanup active job entry on termination
+        if let Ok(mut jobs) = active_jobs_ref.lock() {
+            jobs.remove(&cb_task_jid);
+        }
+    });
+
+    DF_OK
+}
+
+/// Pauses an active download job.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_pause(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
+    if handle.is_null() || job_id.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+
+    let job_id_str = match CStr::from_ptr(job_id).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+
+    if let Ok(mut jobs) = ctx.active_jobs.lock() {
+        if let Some(job) = jobs.remove(job_id_str) {
+            job.cancel_token.cancel();
+            return DF_OK;
+        }
+    }
+
+    DF_ERR_NOT_FOUND
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn test_version_export() {
+        let v_ptr = df_version();
+        assert!(!v_ptr.is_null());
+        let version_str = unsafe { CStr::from_ptr(v_ptr).to_str().unwrap() };
+        assert_eq!(version_str, "0.1.0");
+    }
+
+    #[test]
+    fn test_engine_lifecycle_c_abi() {
+        let parts_dir = CString::new(std::env::temp_dir().join("df_ffi_test").to_str().unwrap()).unwrap();
+        unsafe {
+            let handle = df_engine_create(parts_dir.as_ptr());
+            assert!(!handle.is_null());
+
+            let mut out_job_id = [0 as c_char; 64];
+            let url = CString::new("https://example.com/file.zip").unwrap();
+            let dest_dir = CString::new(std::env::temp_dir().to_str().unwrap()).unwrap();
+
+            // Note: probe will fail on mock, but function pointer and parameter passing must succeed
+            let rc = df_download_add(
+                handle,
+                url.as_ptr(),
+                std::ptr::null(),
+                dest_dir.as_ptr(),
+                4,
+                out_job_id.as_mut_ptr(),
+                64,
+            );
+            // Even if network probe fails in unit test without network, it handles it safely
+            assert!(rc == DF_OK || rc == DF_ERR_ENGINE);
+
+            df_engine_destroy(handle);
+        }
+    }
+}

@@ -1,0 +1,40 @@
+#include "downloadforge.h"
+#include <iostream>
+#include <cassert>
+#include <cstring>
+
+static void test_progress_callback(const df_progress_data_t* data, void* user_data) {
+    (void)data;
+    int* counter = static_cast<int*>(user_data);
+    if (counter) {
+        (*counter)++;
+    }
+}
+
+int main() {
+    std::cout << "[Test C-ABI] Testing DownloadForge native interface..." << std::endl;
+
+    // 1. Verify Version export
+    const char* version = df_version();
+    assert(version != nullptr);
+    assert(std::strcmp(version, "0.1.0") == 0);
+    std::cout << "[Test C-ABI] Core Version: " << version << " (Verified)" << std::endl;
+
+    // 2. Verify Engine Lifecycle
+    df_engine_handle_t engine = df_engine_create("/tmp/df_test_parts");
+    assert(engine != nullptr);
+    std::cout << "[Test C-ABI] Engine instance created successfully." << std::endl;
+
+    // 3. Verify Progress Callback Registration
+    int callback_counter = 0;
+    int32_t rc = df_set_progress_callback(engine, test_progress_callback, &callback_counter);
+    assert(rc == DF_OK);
+    std::cout << "[Test C-ABI] Progress callback registered successfully." << std::endl;
+
+    // 4. Verify Destroy
+    df_engine_destroy(engine);
+    std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;
+
+    std::cout << "[Test C-ABI] All C-ABI integration tests PASSED!" << std::endl;
+    return 0;
+}

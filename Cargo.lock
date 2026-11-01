@@ -140,6 +140,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "download-ffi"
+version = "0.1.0"
+dependencies = [
+ "download-core",
+ "download-files",
+ "download-http",
+ "download-storage",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "download-files"
 version = "0.1.0"
 dependencies = [
