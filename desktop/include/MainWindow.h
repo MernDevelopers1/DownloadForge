@@ -66,6 +66,7 @@ private slots:
     // Browser Extension Native Messaging IPC slots
     void onNewIpcConnection();
     void onIpcReadyRead();
+    void bringToFront();
 
 private:
     void setupUi();

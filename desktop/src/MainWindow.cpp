@@ -100,11 +100,19 @@ void MainWindow::setupSystemTray()
 {
     m_trayIcon = new QSystemTrayIcon(QIcon("assets/branding/tray-idle.png"), this);
     auto *trayMenu = new QMenu(this);
-    trayMenu->addAction("Show DownloadForge", this, &QMainWindow::showNormal);
+    trayMenu->addAction("Show DownloadForge", this, &MainWindow::bringToFront);
     trayMenu->addSeparator();
     trayMenu->addAction("Exit", this, &QWidget::close);
     m_trayIcon->setContextMenu(trayMenu);
     m_trayIcon->setToolTip("DownloadForge - Idle");
+
+    connect(m_trayIcon, &QSystemTrayIcon::messageClicked, this, &MainWindow::bringToFront);
+    connect(m_trayIcon, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+            bringToFront();
+        }
+    });
+
     m_trayIcon->show();
 }
 
@@ -464,7 +472,17 @@ void MainWindow::onIpcReadyRead()
         QString audioUrl = obj["audio_url"].toString();
 
         handleIncomingDownload(url, filename, category, audioUrl);
+    } else if (action == "show_window" || action == "focus" || action == "open") {
+        bringToFront();
     }
+}
+
+void MainWindow::bringToFront()
+{
+    setWindowState((windowState() & ~Qt::WindowMinimized) | Qt::WindowActive);
+    showNormal();
+    raise();
+    activateWindow();
 }
 
 void MainWindow::handleIncomingDownload(
@@ -521,9 +539,6 @@ void MainWindow::handleIncomingDownload(
 
         df_download_start(m_engineHandle, jobIdBuf);
 
-        // Bring DownloadForge window to the front
-        showNormal();
-        raise();
-        activateWindow();
+        bringToFront();
     }
 }

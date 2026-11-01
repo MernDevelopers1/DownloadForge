@@ -36,16 +36,59 @@ fn get_parts_dir() -> PathBuf {
     }
 }
 
-/// Dispatches a desktop notification using notify-send (Linux)
+/// Dispatches an interactive desktop notification using notify-send with click-to-open action.
+/// When the user clicks the notification or action button, it brings DownloadForge to the front.
 fn send_desktop_notification(title: &str, message: &str) {
-    let _ = Command::new("notify-send")
-        .arg("-a")
-        .arg("DownloadForge")
-        .arg("-i")
-        .arg("downloadforge")
-        .arg(title)
-        .arg(message)
-        .spawn();
+    let title_owned = title.to_string();
+    let msg_owned = message.to_string();
+
+    tokio::spawn(async move {
+        let mut cmd = tokio::process::Command::new("notify-send");
+        cmd.arg("-a")
+            .arg("DownloadForge")
+            .arg("-i")
+            .arg("downloadforge")
+            .arg("-A")
+            .arg("open=Open DownloadForge")
+            .arg(&title_owned)
+            .arg(&msg_owned)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+
+        if let Ok(child) = cmd.spawn() {
+            if let Ok(output) = child.wait_with_output().await {
+                let action = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if action == "open" || action == "default" || !action.is_empty() {
+                    eprintln!("[DownloadForge Bridge] Notification clicked ({}), focusing DownloadForge...", action);
+                    let socket_path = "/tmp/downloadforge.sock";
+                    let mut sent = false;
+                    if let Ok(mut stream) = tokio::net::UnixStream::connect(socket_path).await {
+                        let req = serde_json::json!({ "action": "show_window" });
+                        if let Ok(bytes) = serde_json::to_vec(&req) {
+                            if stream.write_all(&bytes).await.is_ok() {
+                                let _ = stream.shutdown().await;
+                                sent = true;
+                            }
+                        }
+                    }
+                    if !sent {
+                        // If GUI is not running, spawn it
+                        let _ = std::process::Command::new("downloadforge").spawn();
+                    }
+                }
+            }
+        } else {
+            // Fallback to standard spawn
+            let _ = Command::new("notify-send")
+                .arg("-a")
+                .arg("DownloadForge")
+                .arg("-i")
+                .arg("downloadforge")
+                .arg(&title_owned)
+                .arg(&msg_owned)
+                .spawn();
+        }
+    });
 }
 
 #[tokio::main]

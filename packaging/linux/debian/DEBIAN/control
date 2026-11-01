@@ -13,4 +13,4 @@ Description: High-performance native multi-connection download accelerator and v
  throttling, SQLite state persistence, and native browser messaging integration
  with Chrome, Brave, Edge, and Firefox.
 Homepage: https://github.com/downloadforge/downloadforge
-Installed-Size: 13236
+Installed-Size: 13320
