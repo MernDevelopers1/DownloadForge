@@ -47,6 +47,7 @@ set(SOURCES
     src/AddDownloadDialog.cpp
     src/DownloadStatusDialog.cpp
     src/SchedulerDialog.cpp
+    src/SiteManagerDialog.cpp
 )
 
 set(HEADERS
@@ -58,6 +59,7 @@ set(HEADERS
     include/AddDownloadDialog.h
     include/DownloadStatusDialog.h
     include/SchedulerDialog.h
+    include/SiteManagerDialog.h
 )
 
 # Desktop executable

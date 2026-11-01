@@ -44,7 +44,25 @@ int main() {
     assert(rc == DF_OK);
     std::cout << "[Test C-ABI] Schedule and post-power action configured." << std::endl;
 
-    // 5. Verify Destroy (like app.close() or server.close())
+    // 5. Verify Site Manager Credential Vault
+    rc = df_site_credential_save(engine, "files.secured-server.org", "engineer", "pass456", "{\"Cookie\":\"id=99\"}");
+    assert(rc == DF_OK);
+    std::cout << "[Test C-ABI] Saved site credential for 'files.secured-server.org'." << std::endl;
+
+    df_site_credential_t cred;
+    std::memset(&cred, 0, sizeof(cred));
+    rc = df_site_credential_get(engine, "files.secured-server.org", &cred);
+    assert(rc == DF_OK);
+    assert(std::strcmp(cred.username, "engineer") == 0);
+    assert(std::strcmp(cred.password, "pass456") == 0);
+    std::cout << "[Test C-ABI] Verified credential retrieval: user=" << cred.username << std::endl;
+    df_site_credential_free(&cred);
+
+    rc = df_site_credential_delete(engine, "files.secured-server.org");
+    assert(rc == DF_OK);
+    std::cout << "[Test C-ABI] Deleted site credential successfully." << std::endl;
+
+    // 6. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;
 

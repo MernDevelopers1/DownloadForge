@@ -41,6 +41,7 @@ private slots:
     void onDeleteCompleted();
     void onOptions();
     void onScheduler();
+    void onSiteManager();
     void onStartQueue();
     void onStopQueue();
 

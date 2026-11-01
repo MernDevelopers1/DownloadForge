@@ -136,6 +136,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -169,12 +170,14 @@ dependencies = [
 name = "download-http"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "reqwest",
  "serde",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

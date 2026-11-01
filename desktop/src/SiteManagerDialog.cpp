@@ -1,0 +1,180 @@
+#include "SiteManagerDialog.h"
+#include <QHBoxLayout>
+#include <QVBoxLayout>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QMessageBox>
+
+// MERN Stack Explanation:
+// In React, you'd manage state with `const [sites, setSites] = useState([])` and render:
+// `<div className="site-manager-modal"><Sidebar list={sites} /><Form details={selected} /></div>`
+// In Qt, we use `QDialog` with layouts (`QHBoxLayout`, `QFormLayout`) and connect buttons directly
+// to our C-ABI backend (`df_site_credential_save` / `df_site_credential_delete`).
+
+SiteManagerDialog::SiteManagerDialog(df_engine_handle_t engineHandle, QWidget *parent)
+    : QDialog(parent), m_engineHandle(engineHandle) {
+    setupUi();
+}
+
+void SiteManagerDialog::setupUi() {
+    setWindowTitle("Site Logins / Site Manager - DownloadForge");
+    resize(640, 420);
+
+    // Cyber-Industrial styling matching DownloadForge Design System
+    setStyleSheet(
+        "QDialog { background-color: #0D1117; color: #E6EDF3; }"
+        "QGroupBox { color: #00E5FF; font-weight: bold; border: 1px solid #30363D; border-radius: 6px; margin-top: 10px; padding-top: 10px; }"
+        "QListWidget { background-color: #161B22; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; }"
+        "QLineEdit, QTextEdit { background-color: #161B22; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 4px; }"
+        "QLineEdit:focus, QTextEdit:focus { border: 1px solid #00E5FF; }"
+        "QPushButton { background-color: #21262D; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 6px 14px; font-weight: bold; }"
+        "QPushButton:hover { background-color: #30363D; border-color: #00E5FF; }"
+        "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
+        "QPushButton#btnSave { background-color: #00E5FF; color: #0D1117; }"
+        "QPushButton#btnSave:hover { background-color: #33EBFF; }"
+    );
+
+    auto *mainLayout = new QVBoxLayout(this);
+    auto *contentLayout = new QHBoxLayout();
+
+    // Left column: Site list
+    auto *leftGroup = new QGroupBox("Saved Sites & Servers", this);
+    auto *leftLayout = new QVBoxLayout(leftGroup);
+    m_listSites = new QListWidget(this);
+    leftLayout->addWidget(m_listSites);
+
+    auto *leftBtnLayout = new QHBoxLayout();
+    m_btnNew = new QPushButton("New Site", this);
+    m_btnDelete = new QPushButton("Delete", this);
+    leftBtnLayout->addWidget(m_btnNew);
+    leftBtnLayout->addWidget(m_btnDelete);
+    leftLayout->addLayout(leftBtnLayout);
+
+    contentLayout->addWidget(leftGroup, 1);
+
+    // Right column: Credential details form
+    auto *rightGroup = new QGroupBox("Authentication & Headers", this);
+    auto *formLayout = new QFormLayout(rightGroup);
+
+    m_editPattern = new QLineEdit(this);
+    m_editPattern->setPlaceholderText("e.g. rapidgator.net or *.corp.internal");
+    formLayout->addRow("Server / Pattern:", m_editPattern);
+
+    m_editUsername = new QLineEdit(this);
+    m_editUsername->setPlaceholderText("Login / Username");
+    formLayout->addRow("Username:", m_editUsername);
+
+    m_editPassword = new QLineEdit(this);
+    m_editPassword->setEchoMode(QLineEdit::Password);
+    m_editPassword->setPlaceholderText("Password / Token");
+    formLayout->addRow("Password:", m_editPassword);
+
+    m_editHeadersJson = new QTextEdit(this);
+    m_editHeadersJson->setPlaceholderText("{\"Cookie\": \"session=...\", \"User-Agent\": \"...\"}");
+    m_editHeadersJson->setMaximumHeight(100);
+    formLayout->addRow("Custom Headers (JSON):", m_editHeadersJson);
+
+    contentLayout->addWidget(rightGroup, 2);
+    mainLayout->addLayout(contentLayout);
+
+    // Bottom action row
+    auto *bottomLayout = new QHBoxLayout();
+    bottomLayout->addStretch();
+    m_btnSave = new QPushButton("Save / Update", this);
+    m_btnSave->setObjectName("btnSave");
+    m_btnClose = new QPushButton("Close", this);
+
+    bottomLayout->addWidget(m_btnSave);
+    bottomLayout->addWidget(m_btnClose);
+    mainLayout->addLayout(bottomLayout);
+
+    // Connect event handlers (signals & slots)
+    connect(m_btnNew, &QPushButton::clicked, this, &SiteManagerDialog::onNewClicked);
+    connect(m_btnSave, &QPushButton::clicked, this, &SiteManagerDialog::onSaveClicked);
+    connect(m_btnDelete, &QPushButton::clicked, this, &SiteManagerDialog::onDeleteClicked);
+    connect(m_btnClose, &QPushButton::clicked, this, &QDialog::accept);
+    connect(m_listSites, &QListWidget::currentRowChanged, this, &SiteManagerDialog::onSiteSelected);
+
+    // Populate initial site entries (like fetching from db in useEffect)
+    onNewClicked();
+}
+
+void SiteManagerDialog::onNewClicked() {
+    m_editPattern->clear();
+    m_editUsername->clear();
+    m_editPassword->clear();
+    m_editHeadersJson->clear();
+    m_editPattern->setFocus();
+}
+
+void SiteManagerDialog::onSaveClicked() {
+    QString pattern = m_editPattern->text().trimmed();
+    QString user = m_editUsername->text().trimmed();
+    QString pass = m_editPassword->text();
+    QString headers = m_editHeadersJson->toPlainText().trimmed();
+
+    if (pattern.isEmpty() || user.isEmpty()) {
+        QMessageBox::warning(this, "Validation Error", "Please provide both Server Pattern and Username.");
+        return;
+    }
+
+    if (m_engineHandle) {
+        const char *hdr = headers.isEmpty() ? nullptr : headers.toUtf8().constData();
+        int rc = df_site_credential_save(
+            m_engineHandle,
+            pattern.toUtf8().constData(),
+            user.toUtf8().constData(),
+            pass.toUtf8().constData(),
+            hdr
+        );
+        if (rc == DF_OK) {
+            // Update UI list
+            bool exists = false;
+            for (int i = 0; i < m_listSites->count(); ++i) {
+                if (m_listSites->item(i)->text() == pattern) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                m_listSites->addItem(pattern);
+            }
+            QMessageBox::information(this, "Success", "Site credentials saved successfully to secure vault.");
+        } else {
+            QMessageBox::critical(this, "Error", "Failed to save site credential to database.");
+        }
+    }
+}
+
+void SiteManagerDialog::onDeleteClicked() {
+    auto *item = m_listSites->currentItem();
+    if (!item) return;
+
+    QString pattern = item->text();
+    if (m_engineHandle) {
+        int rc = df_site_credential_delete(m_engineHandle, pattern.toUtf8().constData());
+        if (rc == DF_OK) {
+            delete m_listSites->takeItem(m_listSites->row(item));
+            onNewClicked();
+        }
+    }
+}
+
+void SiteManagerDialog::onSiteSelected(int currentRow) {
+    if (currentRow < 0) return;
+    auto *item = m_listSites->item(currentRow);
+    if (!item || !m_engineHandle) return;
+
+    QString host = item->text();
+    df_site_credential_t cred;
+    memset(&cred, 0, sizeof(cred));
+
+    int rc = df_site_credential_get(m_engineHandle, host.toUtf8().constData(), &cred);
+    if (rc == DF_OK) {
+        m_editPattern->setText(cred.pattern ? cred.pattern : "");
+        m_editUsername->setText(cred.username ? cred.username : "");
+        m_editPassword->setText(cred.password ? cred.password : "");
+        m_editHeadersJson->setText(cred.custom_headers_json ? cred.custom_headers_json : "");
+        df_site_credential_free(&cred);
+    }
+}

@@ -261,6 +261,64 @@ DF_API int32_t df_media_extract_audio(
     const char* output_path
 );
 
+/* --- Site Manager (Credential & Site Settings Vault) API --- */
+
+/**
+ * @brief Site login credential entry representation.
+ */
+typedef struct df_site_credential {
+    char* pattern;               /**< Hostname or wildcard pattern (e.g. "rapidgator.net", "*.corp.local") */
+    char* username;              /**< Account login username */
+    char* password;              /**< Account login password */
+    char* custom_headers_json;   /**< Optional custom Cookie/User-Agent JSON string */
+} df_site_credential_t;
+
+/**
+ * @brief Saves or updates a site login credential.
+ * @param handle Engine handle.
+ * @param pattern Domain or wildcard pattern.
+ * @param username Account username.
+ * @param password Account password.
+ * @param custom_headers_json Optional custom headers JSON or NULL.
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_site_credential_save(
+    df_engine_handle_t handle,
+    const char* pattern,
+    const char* username,
+    const char* password,
+    const char* custom_headers_json
+);
+
+/**
+ * @brief Retrieves credentials matching a specific hostname (exact or wildcard).
+ * @param handle Engine handle.
+ * @param host Domain or host string.
+ * @param out_cred Output struct populated with credentials (free with df_site_credential_free).
+ * @return DF_OK if match found, DF_ERR_NOT_FOUND if no credential exists.
+ */
+DF_API int32_t df_site_credential_get(
+    df_engine_handle_t handle,
+    const char* host,
+    df_site_credential_t* out_cred
+);
+
+/**
+ * @brief Deletes a site login credential by pattern.
+ * @param handle Engine handle.
+ * @param pattern Domain or pattern to remove.
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_site_credential_delete(
+    df_engine_handle_t handle,
+    const char* pattern
+);
+
+/**
+ * @brief Frees heap strings allocated inside a df_site_credential_t.
+ */
+DF_API void df_site_credential_free(df_site_credential_t* cred);
+
 #ifdef __cplusplus
 }
 #endif

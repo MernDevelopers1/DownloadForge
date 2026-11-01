@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "AddDownloadDialog.h"
 #include "SchedulerDialog.h"
+#include "SiteManagerDialog.h"
 #include <QMenuBar>
 #include <QMenu>
 #include <QMessageBox>
@@ -128,6 +129,7 @@ void MainWindow::createMenus()
     auto *downloadsMenu = menuBar->addMenu("&Downloads");
     downloadsMenu->addAction("&Options...", this, &MainWindow::onOptions);
     downloadsMenu->addAction("&Scheduler...", this, &MainWindow::onScheduler);
+    downloadsMenu->addAction("Site &Logins / Manager...", this, &MainWindow::onSiteManager);
     downloadsMenu->addSeparator();
     downloadsMenu->addAction("Start &Queue", this, &MainWindow::onStartQueue);
     downloadsMenu->addAction("Stop Q&ueue", this, &MainWindow::onStopQueue);
@@ -351,6 +353,13 @@ void MainWindow::onScheduler()
 {
     // In React terms: `<SchedulerDialog isOpen={true} />`
     SchedulerDialog dlg(m_engineHandle, this);
+    dlg.exec();
+}
+
+void MainWindow::onSiteManager()
+{
+    // In React terms: `<SiteManagerDialog isOpen={true} />`
+    SiteManagerDialog dlg(m_engineHandle, this);
     dlg.exec();
 }
 

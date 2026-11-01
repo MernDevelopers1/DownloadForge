@@ -5,6 +5,7 @@ use download_core::muxer::{extract_audio_to_mp3, mux_video_and_audio};
 use download_core::scheduler::{PowerAction, QueueScheduler};
 use download_core::state::DownloadStatus;
 use download_http::HttpClient;
+use download_storage::{SiteCredential, Storage};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_void};
@@ -71,6 +72,7 @@ struct EngineContext {
     engine: DownloadEngine,
     http_client: HttpClient,
     scheduler: QueueScheduler,
+    storage: Arc<Mutex<Storage>>,
     active_jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
     callback: Arc<Mutex<Option<(DfProgressCallback, usize)>>>, // function pointer and user_data as usize
 }
@@ -114,7 +116,17 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             Err(_) => return std::ptr::null_mut(),
         };
 
-        let engine = match DownloadEngine::new(PathBuf::from(parts_path_str)) {
+        let parts_path = PathBuf::from(parts_path_str);
+        let db_path = parts_path.join("downloads.db");
+        let storage = match Storage::open(&db_path) {
+            Ok(s) => Arc::new(Mutex::new(s)),
+            Err(_) => match Storage::open(":memory:") {
+                Ok(s) => Arc::new(Mutex::new(s)),
+                Err(_) => return std::ptr::null_mut(),
+            },
+        };
+
+        let engine = match DownloadEngine::new(&parts_path) {
             Ok(eng) => eng,
             Err(_) => return std::ptr::null_mut(),
         };
@@ -129,6 +141,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             engine,
             http_client,
             scheduler: QueueScheduler::new(),
+            storage,
             active_jobs: Arc::new(Mutex::new(HashMap::new())),
             callback: Arc::new(Mutex::new(None)),
         });
@@ -593,6 +606,151 @@ pub unsafe extern "C" fn df_media_extract_audio(
     }
 }
 
+// --- Site Credential C-ABI Types & Functions ---
+
+#[repr(C)]
+pub struct DfSiteCredential {
+    pub pattern: *mut c_char,
+    pub username: *mut c_char,
+    pub password: *mut c_char,
+    pub custom_headers_json: *mut c_char,
+}
+
+/// Saves or updates a site login credential in SQLite.
+#[no_mangle]
+pub unsafe extern "C" fn df_site_credential_save(
+    handle: DfEngineHandle,
+    pattern: *const c_char,
+    username: *const c_char,
+    password: *const c_char,
+    custom_headers_json: *const c_char,
+) -> c_int {
+    if handle.is_null() || pattern.is_null() || username.is_null() || password.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+
+    let pat_str = match CStr::from_ptr(pattern).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let user_str = match CStr::from_ptr(username).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let pass_str = match CStr::from_ptr(password).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let headers_json_opt = if !custom_headers_json.is_null() {
+        match CStr::from_ptr(custom_headers_json).to_str() {
+            Ok(s) => Some(s.to_string()),
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        }
+    } else {
+        None
+    };
+
+    let cred = SiteCredential {
+        pattern: pat_str.to_string(),
+        username: user_str.to_string(),
+        password: pass_str.to_string(),
+        custom_headers_json: headers_json_opt,
+    };
+
+    let storage = ctx.storage.lock().unwrap();
+    match storage.save_site_credential(&cred) {
+        Ok(()) => DF_OK,
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Retrieves credentials matching a specific hostname (exact or wildcard).
+#[no_mangle]
+pub unsafe extern "C" fn df_site_credential_get(
+    handle: DfEngineHandle,
+    host: *const c_char,
+    out_cred: *mut DfSiteCredential,
+) -> c_int {
+    if handle.is_null() || host.is_null() || out_cred.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+
+    let host_str = match CStr::from_ptr(host).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let storage = ctx.storage.lock().unwrap();
+    match storage.find_credential_for_host(host_str) {
+        Ok(Some(cred)) => {
+            let pat = CString::new(cred.pattern).unwrap_or_default().into_raw();
+            let user = CString::new(cred.username).unwrap_or_default().into_raw();
+            let pass = CString::new(cred.password).unwrap_or_default().into_raw();
+            let headers = cred
+                .custom_headers_json
+                .map(|h| CString::new(h).unwrap_or_default().into_raw())
+                .unwrap_or(std::ptr::null_mut());
+
+            (*out_cred).pattern = pat;
+            (*out_cred).username = user;
+            (*out_cred).password = pass;
+            (*out_cred).custom_headers_json = headers;
+            DF_OK
+        }
+        Ok(None) => DF_ERR_NOT_FOUND,
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Deletes a site login credential by pattern.
+#[no_mangle]
+pub unsafe extern "C" fn df_site_credential_delete(
+    handle: DfEngineHandle,
+    pattern: *const c_char,
+) -> c_int {
+    if handle.is_null() || pattern.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+
+    let pat_str = match CStr::from_ptr(pattern).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let storage = ctx.storage.lock().unwrap();
+    match storage.delete_site_credential(pat_str) {
+        Ok(true) => DF_OK,
+        Ok(false) => DF_ERR_NOT_FOUND,
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Frees strings allocated inside a DfSiteCredential.
+#[no_mangle]
+pub unsafe extern "C" fn df_site_credential_free(cred: *mut DfSiteCredential) {
+    if !cred.is_null() {
+        if !(*cred).pattern.is_null() {
+            let _ = CString::from_raw((*cred).pattern);
+            (*cred).pattern = std::ptr::null_mut();
+        }
+        if !(*cred).username.is_null() {
+            let _ = CString::from_raw((*cred).username);
+            (*cred).username = std::ptr::null_mut();
+        }
+        if !(*cred).password.is_null() {
+            let _ = CString::from_raw((*cred).password);
+            (*cred).password = std::ptr::null_mut();
+        }
+        if !(*cred).custom_headers_json.is_null() {
+            let _ = CString::from_raw((*cred).custom_headers_json);
+            (*cred).custom_headers_json = std::ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +817,56 @@ mod tests {
             // Stop queue
             let rc = df_queue_stop(handle, q_name.as_ptr());
             assert_eq!(rc, DF_OK);
+
+            df_engine_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn test_site_manager_c_abi() {
+        let parts_dir = CString::new(std::env::temp_dir().join("df_ffi_site_test").to_str().unwrap()).unwrap();
+        unsafe {
+            let handle = df_engine_create(parts_dir.as_ptr());
+            assert!(!handle.is_null());
+
+            let pattern = CString::new("members.premiumfiles.com").unwrap();
+            let username = CString::new("poweruser").unwrap();
+            let password = CString::new("hunter2").unwrap();
+            let headers = CString::new(r#"{"Cookie":"sess=abc"}"#).unwrap();
+
+            // 1. Save credential
+            let rc = df_site_credential_save(
+                handle,
+                pattern.as_ptr(),
+                username.as_ptr(),
+                password.as_ptr(),
+                headers.as_ptr(),
+            );
+            assert_eq!(rc, DF_OK);
+
+            // 2. Get credential
+            let host = CString::new("members.premiumfiles.com").unwrap();
+            let mut out_cred = DfSiteCredential {
+                pattern: std::ptr::null_mut(),
+                username: std::ptr::null_mut(),
+                password: std::ptr::null_mut(),
+                custom_headers_json: std::ptr::null_mut(),
+            };
+            let rc_get = df_site_credential_get(handle, host.as_ptr(), &mut out_cred);
+            assert_eq!(rc_get, DF_OK);
+            assert!(!out_cred.username.is_null());
+            let fetched_user = CStr::from_ptr(out_cred.username).to_str().unwrap();
+            assert_eq!(fetched_user, "poweruser");
+
+            df_site_credential_free(&mut out_cred);
+
+            // 3. Delete credential
+            let rc_del = df_site_credential_delete(handle, pattern.as_ptr());
+            assert_eq!(rc_del, DF_OK);
+
+            // 4. Verify not found
+            let rc_not_found = df_site_credential_get(handle, host.as_ptr(), &mut out_cred);
+            assert_eq!(rc_not_found, DF_ERR_NOT_FOUND);
 
             df_engine_destroy(handle);
         }

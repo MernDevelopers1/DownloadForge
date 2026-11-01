@@ -4,7 +4,7 @@ use crate::dynamic_chunker::DynamicChunker;
 use crate::segment::Segment;
 use crate::state::DownloadStatus;
 use download_files::{FileManager, resolve_unique_path, sanitize_filename};
-use download_http::{HttpClient, HttpError};
+use download_http::{HttpClient, HttpError, RequestAuth};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -49,6 +49,7 @@ pub struct DownloadJob {
     pub status: DownloadStatus,
     pub validator: Option<String>,
     pub chunker: DynamicChunker,
+    pub auth: Option<RequestAuth>,
 }
 
 #[derive(Clone)]
@@ -86,7 +87,20 @@ impl DownloadEngine {
         directory: PathBuf,
         connections: usize,
     ) -> Result<DownloadJob, EngineError> {
-        let probe = self.http_client.probe(url).await?;
+        self.prepare_job_with_auth(id, url, filename, directory, connections, None).await
+    }
+
+    /// Prepares a new download job with optional authentication credentials.
+    pub async fn prepare_job_with_auth(
+        &self,
+        id: &str,
+        url: &str,
+        filename: &str,
+        directory: PathBuf,
+        connections: usize,
+        auth: Option<RequestAuth>,
+    ) -> Result<DownloadJob, EngineError> {
+        let probe = self.http_client.probe_with_auth(url, auth.as_ref()).await?;
         let clean_filename = sanitize_filename(filename);
 
         let chunker = if probe.ranges && probe.total_bytes.is_some() {
@@ -104,6 +118,7 @@ impl DownloadEngine {
             status: DownloadStatus::Queued,
             validator: probe.validator,
             chunker,
+            auth,
         };
 
         self.jobs.write().await.push(job.clone());
@@ -147,6 +162,7 @@ impl DownloadEngine {
             let j_url = job.url.clone();
             let j_val = job.validator.clone();
             let j_total = job.total_bytes;
+            let j_auth = job.auth.clone();
             let workers_counter = Arc::clone(&active_workers);
 
             let handle = tokio::spawn(async move {
@@ -163,11 +179,12 @@ impl DownloadEngine {
                     let part_file_res = fm.open_part_append(&j_id, seg_idx).await;
                     if let Ok(mut part_file) = part_file_res {
                         let range_res = http
-                            .fetch_range(
+                            .fetch_range_with_auth(
                                 &j_url,
                                 seg.current_offset(),
                                 if seg.end == u64::MAX { None } else { Some(seg.end) },
                                 j_val.as_deref(),
+                                j_auth.as_ref(),
                             )
                             .await;
 
