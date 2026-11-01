@@ -1,0 +1,82 @@
+cmake_minimum_required(VERSION 3.16)
+project(DownloadForgeDesktop VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Enable Qt-specific CMake automatic generators
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+set(CMAKE_AUTOUIC ON)
+
+# Find Qt 6 (Widgets) or fallback to Qt 5
+find_package(Qt6 COMPONENTS Widgets Core Gui QUIET)
+if (Qt6_FOUND)
+    message(STATUS "Found Qt6: ${Qt6_VERSION}")
+    set(QT_LIBRARIES Qt6::Widgets Qt6::Core Qt6::Gui)
+else()
+    find_package(Qt5 COMPONENTS Widgets Core Gui QUIET)
+    if (Qt5_FOUND)
+        message(STATUS "Found Qt5: ${Qt5_VERSION}")
+        set(QT_LIBRARIES Qt5::Widgets Qt5::Core Qt5::Gui)
+    else()
+        message(FATAL_ERROR 
+            "Neither Qt6 nor Qt5 development libraries were found.\n"
+            "Please install Qt6 dev packages on Ubuntu/Debian:\n"
+            "  sudo apt install -y qt6-base-dev qt6-tools-dev\n"
+            "Or on Arch/Fedora:\n"
+            "  sudo pacman -S qt6-base / sudo dnf install qt6-qtbase-devel"
+        )
+    endif()
+endif()
+
+# Include directories
+include_directories(
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+)
+
+# Source files
+set(SOURCES
+    src/main.cpp
+    src/MainWindow.cpp
+    src/ToolbarView.cpp
+    src/CategoryTreeView.cpp
+    src/DownloadsTableView.cpp
+    src/SegmentVisualizerWidget.cpp
+    src/AddDownloadDialog.cpp
+    src/DownloadStatusDialog.cpp
+)
+
+set(HEADERS
+    include/MainWindow.h
+    include/ToolbarView.h
+    include/CategoryTreeView.h
+    include/DownloadsTableView.h
+    include/SegmentVisualizerWidget.h
+    include/AddDownloadDialog.h
+    include/DownloadStatusDialog.h
+)
+
+# Desktop executable
+add_executable(downloadforge-desktop
+    ${SOURCES}
+    ${HEADERS}
+)
+
+# Link Rust C-ABI engine library
+set(DOWNLOADFORGE_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../target/debug")
+target_link_directories(downloadforge-desktop PRIVATE ${DOWNLOADFORGE_LIB_DIR})
+target_link_libraries(downloadforge-desktop PRIVATE
+    ${QT_LIBRARIES}
+    download_ffi
+    pthread
+    dl
+    m
+)
+
+# Configure runtime RPATH so the executable locates libdownload_ffi.so
+set_target_properties(downloadforge-desktop PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "$ORIGIN/../../target/debug:$ORIGIN/../lib"
+)

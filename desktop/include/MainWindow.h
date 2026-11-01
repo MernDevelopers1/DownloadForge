@@ -1,0 +1,86 @@
+#ifndef MAINWINDOW_H
+#define MAINWINDOW_H
+
+#include <QMainWindow>
+#include <QSplitter>
+#include <QStatusBar>
+#include <QLabel>
+#include <map>
+#include <memory>
+#include "downloadforge.h"
+#include "ToolbarView.h"
+#include "CategoryTreeView.h"
+#include "DownloadsTableView.h"
+#include "DownloadStatusDialog.h"
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+
+public:
+    explicit MainWindow(QWidget *parent = nullptr);
+    ~MainWindow() override;
+
+signals:
+    void progressReceived(
+        QString jobId,
+        quint64 totalBytes,
+        quint64 downloadedBytes,
+        quint64 speedBytesPerSec,
+        double percent,
+        int status,
+        quint32 activeConnections,
+        std::vector<VisualizerSegment> segments
+    );
+
+private slots:
+    void onAddUrl();
+    void onResumeSelected();
+    void onStopSelected();
+    void onStopAll();
+    void onDeleteSelected();
+    void onDeleteCompleted();
+    void onOptions();
+    void onScheduler();
+    void onStartQueue();
+    void onStopQueue();
+
+    void onCategorySelected(const QString& category);
+    void onDownloadDoubleClicked(const QString& jobId);
+
+    void onProgressEvent(
+        QString jobId,
+        quint64 totalBytes,
+        quint64 downloadedBytes,
+        quint64 speedBytesPerSec,
+        double percent,
+        int status,
+        quint32 activeConnections,
+        std::vector<VisualizerSegment> segments
+    );
+
+    void onPauseJob(const QString& jobId);
+    void onResumeJob(const QString& jobId);
+    void onCancelJob(const QString& jobId);
+
+private:
+    void setupUi();
+    void setupEngine();
+    void createMenus();
+
+    static void ffiProgressCallback(const df_progress_data_t* data, void* userData);
+
+    df_engine_handle_t m_engineHandle{nullptr};
+
+    ToolbarView *m_toolbar{nullptr};
+    QSplitter *m_splitter{nullptr};
+    CategoryTreeView *m_categoryTree{nullptr};
+    DownloadsTableView *m_downloadsTable{nullptr};
+
+    QLabel *m_statusActiveCount{nullptr};
+    QLabel *m_statusTotalSpeed{nullptr};
+    QLabel *m_statusEngineState{nullptr};
+
+    std::map<QString, DownloadStatusDialog*> m_statusDialogs;
+};
+
+#endif // MAINWINDOW_H

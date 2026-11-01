@@ -1,0 +1,348 @@
+#include "MainWindow.h"
+#include "AddDownloadDialog.h"
+#include <QMenuBar>
+#include <QMenu>
+#include <QMessageBox>
+#include <QDateTime>
+#include <QStandardPaths>
+#include <QDir>
+
+MainWindow::MainWindow(QWidget *parent)
+    : QMainWindow(parent)
+{
+    setWindowTitle(QString("DownloadForge %1 - Internet Download Manager").arg(df_version()));
+    resize(1024, 620);
+
+    qRegisterMetaType<quint64>("quint64");
+    qRegisterMetaType<quint32>("quint32");
+    qRegisterMetaType<std::vector<VisualizerSegment>>("std::vector<VisualizerSegment>");
+
+    connect(this, &MainWindow::progressReceived, this, &MainWindow::onProgressEvent, Qt::QueuedConnection);
+
+    setupUi();
+    setupEngine();
+}
+
+MainWindow::~MainWindow()
+{
+    if (m_engineHandle) {
+        df_engine_destroy(m_engineHandle);
+        m_engineHandle = nullptr;
+    }
+}
+
+void MainWindow::setupUi()
+{
+    createMenus();
+
+    // Toolbar
+    m_toolbar = new ToolbarView(this);
+    addToolBar(Qt::TopToolBarArea, m_toolbar);
+
+    connect(m_toolbar, &ToolbarView::addUrlRequested, this, &MainWindow::onAddUrl);
+    connect(m_toolbar, &ToolbarView::resumeRequested, this, &MainWindow::onResumeSelected);
+    connect(m_toolbar, &ToolbarView::stopRequested, this, &MainWindow::onStopSelected);
+    connect(m_toolbar, &ToolbarView::stopAllRequested, this, &MainWindow::onStopAll);
+    connect(m_toolbar, &ToolbarView::deleteRequested, this, &MainWindow::onDeleteSelected);
+    connect(m_toolbar, &ToolbarView::deleteCompletedRequested, this, &MainWindow::onDeleteCompleted);
+    connect(m_toolbar, &ToolbarView::optionsRequested, this, &MainWindow::onOptions);
+    connect(m_toolbar, &ToolbarView::schedulerRequested, this, &MainWindow::onScheduler);
+    connect(m_toolbar, &ToolbarView::startQueueRequested, this, &MainWindow::onStartQueue);
+    connect(m_toolbar, &ToolbarView::stopQueueRequested, this, &MainWindow::onStopQueue);
+
+    // Splitter with Categories and Downloads Table
+    m_splitter = new QSplitter(Qt::Horizontal, this);
+
+    m_categoryTree = new CategoryTreeView(m_splitter);
+    m_categoryTree->setMinimumWidth(180);
+    connect(m_categoryTree, &CategoryTreeView::categorySelected, this, &MainWindow::onCategorySelected);
+
+    m_downloadsTable = new DownloadsTableView(m_splitter);
+    connect(m_downloadsTable, &DownloadsTableView::downloadDoubleClicked, this, &MainWindow::onDownloadDoubleClicked);
+
+    m_splitter->addWidget(m_categoryTree);
+    m_splitter->addWidget(m_downloadsTable);
+    m_splitter->setStretchFactor(0, 0);
+    m_splitter->setStretchFactor(1, 1);
+    m_splitter->setSizes({210, 814});
+
+    setCentralWidget(m_splitter);
+
+    // Status Bar
+    m_statusActiveCount = new QLabel("Active: 0", this);
+    m_statusTotalSpeed = new QLabel("Speed: 0 KB/s", this);
+    m_statusEngineState = new QLabel("Engine: Ready (Rust C-ABI)", this);
+
+    statusBar()->addPermanentWidget(m_statusActiveCount, 1);
+    statusBar()->addPermanentWidget(m_statusTotalSpeed, 1);
+    statusBar()->addPermanentWidget(m_statusEngineState, 2);
+}
+
+void MainWindow::createMenus()
+{
+    auto *menuBar = this->menuBar();
+
+    auto *tasksMenu = menuBar->addMenu("&Tasks");
+    tasksMenu->addAction("&Add new download...", this, &MainWindow::onAddUrl, QKeySequence::New);
+    tasksMenu->addSeparator();
+    tasksMenu->addAction("&Exit", this, &QWidget::close, QKeySequence::Quit);
+
+    auto *fileMenu = menuBar->addMenu("&File");
+    fileMenu->addAction("&Stop download", this, &MainWindow::onStopSelected);
+    fileMenu->addAction("&Resume download", this, &MainWindow::onResumeSelected);
+    fileMenu->addSeparator();
+    fileMenu->addAction("&Delete selected", this, &MainWindow::onDeleteSelected);
+
+    auto *downloadsMenu = menuBar->addMenu("&Downloads");
+    downloadsMenu->addAction("&Options...", this, &MainWindow::onOptions);
+    downloadsMenu->addAction("&Scheduler...", this, &MainWindow::onScheduler);
+    downloadsMenu->addSeparator();
+    downloadsMenu->addAction("Start &Queue", this, &MainWindow::onStartQueue);
+    downloadsMenu->addAction("Stop Q&ueue", this, &MainWindow::onStopQueue);
+
+    auto *helpMenu = menuBar->addMenu("&Help");
+    helpMenu->addAction("&About DownloadForge...", [this]() {
+        QMessageBox::about(
+            this,
+            "About DownloadForge",
+            QString("<h2>DownloadForge %1</h2>"
+                    "<p>Native High-Speed Internet Download Manager Clone.</p>"
+                    "<p>Built with <b>Rust Tokio Engine</b> + <b>Native C++ Qt Interface</b>.</p>"
+                    "<p>Features dynamic byte range re-splitting, WebExtension integration, and lossless media muxing.</p>")
+            .arg(df_version())
+        );
+    });
+}
+
+void MainWindow::setupEngine()
+{
+    QString partsDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/downloadforge/parts";
+    QDir().mkpath(partsDir);
+
+    m_engineHandle = df_engine_create(partsDir.toUtf8().constData());
+    if (m_engineHandle) {
+        df_set_progress_callback(m_engineHandle, MainWindow::ffiProgressCallback, this);
+        m_statusEngineState->setText("Engine: Connected (Tokio Runtime)");
+    } else {
+        m_statusEngineState->setText("Engine: Initialization Failed");
+    }
+}
+
+void MainWindow::ffiProgressCallback(const df_progress_data_t* data, void* userData)
+{
+    if (!data || !userData) return;
+    auto *self = static_cast<MainWindow*>(userData);
+
+    std::vector<VisualizerSegment> segs;
+    if (data->segments && data->segment_count > 0) {
+        segs.reserve(data->segment_count);
+        for (uint32_t i = 0; i < data->segment_count; ++i) {
+            const auto& s = data->segments[i];
+            segs.push_back({s.index, s.start, s.end, s.downloaded, s.done != 0});
+        }
+    }
+
+    emit self->progressReceived(
+        QString::fromUtf8(data->job_id ? data->job_id : ""),
+        data->total_bytes,
+        data->downloaded_bytes,
+        data->speed_bytes_per_sec,
+        data->percent,
+        data->status,
+        data->active_connections,
+        segs
+    );
+}
+
+void MainWindow::onProgressEvent(
+    QString jobId,
+    quint64 totalBytes,
+    quint64 downloadedBytes,
+    quint64 speedBytesPerSec,
+    double percent,
+    int status,
+    quint32 activeConnections,
+    std::vector<VisualizerSegment> segments)
+{
+    TableDownloadEntry entry;
+    entry.jobId = jobId;
+    entry.totalBytes = totalBytes;
+    entry.downloadedBytes = downloadedBytes;
+    entry.speedBytesPerSec = speedBytesPerSec;
+    entry.percent = percent;
+    entry.status = status;
+    entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
+
+    // Update status dialog if active
+    auto it = m_statusDialogs.find(jobId);
+    if (it != m_statusDialogs.end() && it->second) {
+        it->second->updateProgress(
+            totalBytes,
+            downloadedBytes,
+            speedBytesPerSec,
+            percent,
+            status,
+            activeConnections,
+            segments
+        );
+    }
+
+    m_downloadsTable->upsertDownload(entry);
+
+    if (speedBytesPerSec > 0) {
+        m_statusTotalSpeed->setText(QString::asprintf("Speed: %.2f MB/s", (double)speedBytesPerSec / (1024.0 * 1024.0)));
+    } else {
+        m_statusTotalSpeed->setText("Speed: 0 KB/s");
+    }
+}
+
+void MainWindow::onAddUrl()
+{
+    AddDownloadDialog dlg(this);
+    if (dlg.exec() == QDialog::Accepted) {
+        QString url = dlg.url();
+        QString filename = dlg.filename();
+        QString destDir = dlg.destinationDir();
+        uint32_t conn = dlg.connections();
+
+        if (url.isEmpty()) {
+            QMessageBox::warning(this, "Invalid URL", "Please specify a valid download address.");
+            return;
+        }
+
+        char jobIdBuf[64] = {0};
+        int32_t rc = df_download_add(
+            m_engineHandle,
+            url.toUtf8().constData(),
+            filename.isEmpty() ? nullptr : filename.toUtf8().constData(),
+            destDir.toUtf8().constData(),
+            conn,
+            jobIdBuf,
+            sizeof(jobIdBuf)
+        );
+
+        if (rc == DF_OK) {
+            QString jobId = QString::fromUtf8(jobIdBuf);
+
+            TableDownloadEntry entry;
+            entry.jobId = jobId;
+            entry.filename = filename.isEmpty() ? "Detecting..." : filename;
+            entry.category = dlg.category();
+            entry.status = 0; // DF_STATUS_QUEUED
+            entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
+            entry.description = url;
+            m_downloadsTable->upsertDownload(entry);
+
+            if (dlg.startImmediately()) {
+                df_download_start(m_engineHandle, jobIdBuf);
+
+                // Show Download Status Dialog with Connection Visualizer
+                auto *statusDlg = new DownloadStatusDialog(jobId, entry.filename, this);
+                connect(statusDlg, &DownloadStatusDialog::pauseRequested, this, &MainWindow::onPauseJob);
+                connect(statusDlg, &DownloadStatusDialog::resumeRequested, this, &MainWindow::onResumeJob);
+                connect(statusDlg, &DownloadStatusDialog::cancelRequested, this, &MainWindow::onCancelJob);
+                m_statusDialogs[jobId] = statusDlg;
+                statusDlg->show();
+            }
+        } else {
+            QMessageBox::critical(this, "Engine Error", QString("Failed to add download (error code: %1)").arg(rc));
+        }
+    }
+}
+
+void MainWindow::onResumeSelected()
+{
+    QString jobId = m_downloadsTable->selectedJobId();
+    if (!jobId.isEmpty()) {
+        onResumeJob(jobId);
+    }
+}
+
+void MainWindow::onStopSelected()
+{
+    QString jobId = m_downloadsTable->selectedJobId();
+    if (!jobId.isEmpty()) {
+        onPauseJob(jobId);
+    }
+}
+
+void MainWindow::onStopAll()
+{
+    // Iterate through active dialogs and stop
+    for (const auto& pair : m_statusDialogs) {
+        onPauseJob(pair.first);
+    }
+}
+
+void MainWindow::onDeleteSelected()
+{
+    QString jobId = m_downloadsTable->selectedJobId();
+    if (!jobId.isEmpty()) {
+        onPauseJob(jobId);
+        m_downloadsTable->removeDownload(jobId);
+        auto it = m_statusDialogs.find(jobId);
+        if (it != m_statusDialogs.end()) {
+            it->second->deleteLater();
+            m_statusDialogs.erase(it);
+        }
+    }
+}
+
+void MainWindow::onDeleteCompleted()
+{
+    m_downloadsTable->filterByCategory("all");
+}
+
+void MainWindow::onOptions()
+{
+    QMessageBox::information(this, "Options", "Default connections: 8\nChunk directory: ~/.cache/downloadforge/parts");
+}
+
+void MainWindow::onScheduler()
+{
+    QMessageBox::information(this, "Scheduler", "Queue scheduler: Active\nDownload queues: Main, Synchronization");
+}
+
+void MainWindow::onStartQueue()
+{
+    m_statusEngineState->setText("Engine: Queue Active");
+}
+
+void MainWindow::onStopQueue()
+{
+    m_statusEngineState->setText("Engine: Queue Paused");
+}
+
+void MainWindow::onCategorySelected(const QString& category)
+{
+    m_downloadsTable->filterByCategory(category);
+}
+
+void MainWindow::onDownloadDoubleClicked(const QString& jobId)
+{
+    auto it = m_statusDialogs.find(jobId);
+    if (it != m_statusDialogs.end() && it->second) {
+        it->second->show();
+        it->second->raise();
+        it->second->activateWindow();
+    }
+}
+
+void MainWindow::onPauseJob(const QString& jobId)
+{
+    if (m_engineHandle) {
+        df_download_pause(m_engineHandle, jobId.toUtf8().constData());
+    }
+}
+
+void MainWindow::onResumeJob(const QString& jobId)
+{
+    if (m_engineHandle) {
+        df_download_start(m_engineHandle, jobId.toUtf8().constData());
+    }
+}
+
+void MainWindow::onCancelJob(const QString& jobId)
+{
+    onPauseJob(jobId);
+}
