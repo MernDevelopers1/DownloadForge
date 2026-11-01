@@ -15,3 +15,4 @@ Thumbs.db
 /tests/test_c_abi
 /build/
 desktop/build/
+packaging/dist/

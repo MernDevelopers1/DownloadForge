@@ -1,0 +1,20 @@
+#!/bin/sh
+# AppRun: Main entrypoint for the standalone DownloadForge AppImage
+# Mental Model (MERN developer):
+# Like a self-contained container launcher (similar to a Docker entrypoint script)
+# that sets up dynamic library paths (LD_LIBRARY_PATH) before executing the binary.
+
+SELF=$(readlink -f "$0")
+HERE=${SELF%/*}
+
+# Set up runtime library search path to prioritize bundled libraries
+export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH:-}"
+export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export PATH="${HERE}/usr/bin:${PATH}"
+
+# If an argument is provided, pass through, else launch default app
+if [ -x "${HERE}/usr/bin/downloadforge-desktop" ]; then
+    exec "${HERE}/usr/bin/downloadforge-desktop" "$@"
+else
+    exec "${HERE}/usr/bin/downloadforge-bridge" "$@"
+fi

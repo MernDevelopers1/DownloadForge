@@ -1,0 +1,24 @@
+[Desktop Entry]
+# Version of the Desktop Entry Specification
+Version=1.4
+Type=Application
+Name=DownloadForge
+GenericName=Internet Download Manager
+Comment=High-performance native multi-connection download accelerator and video stream grabber
+Exec=downloadforge %U
+Icon=downloadforge
+Terminal=false
+Categories=Network;FileTransfer;P2P;Qt;
+MimeType=x-scheme-handler/downloadforge;x-scheme-handler/http;x-scheme-handler/https;
+Keywords=download;manager;accelerator;idm;video;grabber;hls;sabr;
+StartupNotify=true
+StartupWMClass=downloadforge
+Actions=NewDownload;QueueScheduler;
+
+[Desktop Action NewDownload]
+Name=Add New Download...
+Exec=downloadforge --add-url
+
+[Desktop Action QueueScheduler]
+Name=Queue Scheduler...
+Exec=downloadforge --scheduler

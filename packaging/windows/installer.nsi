@@ -1,0 +1,126 @@
+; ==============================================================================
+; DownloadForge Windows NSIS Installer Script
+; Mental Model for MERN Developers:
+; In Node/React, when distributing an Electron or Tauri app to Windows, tools like
+; `electron-builder` or `nsis` generate an `.exe` setup wizard that:
+; 1. Unpacks files to `%ProgramFiles%\DownloadForge`
+; 2. Creates desktop and start menu shortcuts
+; 3. Writes registry keys so Chrome, Edge, and Firefox can talk to the native host!
+; ==============================================================================
+
+!define PRODUCT_NAME "DownloadForge"
+!define PRODUCT_VERSION "0.1.0"
+!define PRODUCT_PUBLISHER "DownloadForge Native Team"
+!define PRODUCT_WEB_SITE "https://github.com/downloadforge/downloadforge"
+!define PRODUCT_DIR_REGKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\downloadforge.exe"
+!define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
+!define PRODUCT_UNINST_ROOT_KEY "HKLM"
+
+SetCompressor /SOLID lzma
+
+; MUI 1.67 compatible
+!include "MUI.nsh"
+
+; MUI Settings
+!define MUI_ABORTWARNING
+!define MUI_ICON "..\..\assets\branding\app-logo.ico"
+!define MUI_UNICON "..\..\assets\branding\app-logo.ico"
+
+; Welcome page
+!insertmacro MUI_PAGE_WELCOME
+; Directory page
+!insertmacro MUI_PAGE_DIRECTORY
+; Instfiles page
+!insertmacro MUI_PAGE_INSTFILES
+; Finish page
+!define MUI_FINISHPAGE_RUN "$INSTDIR\downloadforge.exe"
+!insertmacro MUI_PAGE_FINISH
+
+; Uninstaller pages
+!insertmacro MUI_UNPAGE_INSTFILES
+
+; Language files
+!insertmacro MUI_LANGUAGE "English"
+
+Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
+OutFile "..\dist\DownloadForge-Setup-${PRODUCT_VERSION}-x64.exe"
+InstallDir "$PROGRAMFILES64\DownloadForge"
+InstallDirRegKey HKLM "${PRODUCT_DIR_REGKEY}" ""
+ShowInstDetails show
+ShowUnInstDetails show
+
+Section "MainSection" SEC01
+  SetOutPath "$INSTDIR"
+  SetOverwrite ifnewer
+
+  ; Core Binaries and Libraries
+  File "..\..\target\release\downloadforge-bridge.exe"
+  File "..\..\target\release\download_ffi.dll"
+  File /nonfatal "..\..\desktop\build\Release\downloadforge.exe"
+  
+  ; Fallback launcher if desktop is separate
+  File /oname=downloadforge.exe "..\..\target\release\downloadforge-bridge.exe"
+
+  ; Assets
+  SetOutPath "$INSTDIR\assets"
+  File /r "..\..\assets\*.*"
+
+  ; Shortcuts
+  SetOutPath "$INSTDIR"
+  CreateDirectory "$SMPROGRAMS\DownloadForge"
+  CreateShortCut "$SMPROGRAMS\DownloadForge\DownloadForge.lnk" "$INSTDIR\downloadforge.exe" "" "$INSTDIR\assets\branding\app-logo.ico"
+  CreateShortCut "$DESKTOP\DownloadForge.lnk" "$INSTDIR\downloadforge.exe" "" "$INSTDIR\assets\branding\app-logo.ico"
+
+  ; Register Windows Native Messaging for Chrome, Chromium, Brave, and Edge
+  ; Equivalent to Windows Registry Keys required by Chrome Native Messaging API
+  WriteRegStr HKCU "Software\Google\Chrome\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
+  WriteRegStr HKCU "Software\Chromium\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
+  WriteRegStr HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
+  WriteRegStr HKCU "Software\Mozilla\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.firefox.json"
+
+  ; Generate Host Manifests with correct absolute path
+  FileOpen $0 "$INSTDIR\com.downloadforge.nativehost.json" w
+  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_origins":["chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/","chrome-extension://*"]}'
+  FileClose $0
+
+  FileOpen $0 "$INSTDIR\com.downloadforge.nativehost.firefox.json" w
+  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_extensions":["downloadforge@native.idm","awesome-downloader@example.com"]}'
+  FileClose $0
+
+SectionEnd
+
+Section -Post
+  WriteUninstaller "$INSTDIR\uninst.exe"
+  WriteRegStr HKLM "${PRODUCT_DIR_REGKEY}" "" "$INSTDIR\downloadforge.exe"
+  WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "DisplayName" "$(^Name)"
+  WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "UninstallString" "$INSTDIR\uninst.exe"
+  WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "DisplayIcon" "$INSTDIR\downloadforge.exe"
+  WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
+  WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "URLInfoAbout" "${PRODUCT_WEB_SITE}"
+  WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
+SectionEnd
+
+Function un.onUninstSuccess
+  HideWindow
+  MessageBox MB_ICONINFORMATION|MB_OK "$(^Name) was successfully removed from your computer."
+FunctionEnd
+
+Section Uninstall
+  ; Remove Registry Keys
+  DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.downloadforge.nativehost"
+  DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\com.downloadforge.nativehost"
+  DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.downloadforge.nativehost"
+  DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.downloadforge.nativehost"
+
+  Delete "$SMPROGRAMS\DownloadForge\DownloadForge.lnk"
+  RMDir "$SMPROGRAMS\DownloadForge"
+  Delete "$DESKTOP\DownloadForge.lnk"
+
+  RMDir /r "$INSTDIR\assets"
+  Delete "$INSTDIR\*.*"
+  RMDir "$INSTDIR"
+
+  DeleteRegKey ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}"
+  DeleteRegKey HKLM "${PRODUCT_DIR_REGKEY}"
+  SetAutoClose true
+SectionEnd

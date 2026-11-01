@@ -1,0 +1,63 @@
+#!/bin/sh
+set -e
+
+# DownloadForge Debian post-installation script
+# Analogous to 'npm run postinstall' in package.json:
+# Configures system dynamic linker and registers native messaging manifests across browsers.
+
+# 1. Update shared library cache
+if [ -x /sbin/ldconfig ]; then
+    /sbin/ldconfig
+fi
+
+# 2. Register native messaging manifests in standard system-wide directories
+CHROME_NATIVE_DIR="/etc/opt/chrome/native-messaging-hosts"
+CHROMIUM_NATIVE_DIR="/etc/chromium/native-messaging-hosts"
+EDGE_NATIVE_DIR="/etc/opt/edge/native-messaging-hosts"
+FIREFOX_NATIVE_DIR="/usr/lib/mozilla/native-messaging-hosts"
+
+mkdir -p "$CHROME_NATIVE_DIR" "$CHROMIUM_NATIVE_DIR" "$EDGE_NATIVE_DIR" "$FIREFOX_NATIVE_DIR" 2>/dev/null || true
+
+# Chrome / Chromium / Edge manifest
+cat << 'EOF' > "$CHROME_NATIVE_DIR/com.downloadforge.nativehost.json" 2>/dev/null || true
+{
+  "name": "com.downloadforge.nativehost",
+  "description": "DownloadForge Native Messaging Host",
+  "path": "/usr/bin/downloadforge-bridge",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/",
+    "chrome-extension://*",
+    "chrome-extension://downloadforge-local-extension-id/"
+  ]
+}
+EOF
+
+# Copy for Chromium & Edge
+cp -f "$CHROME_NATIVE_DIR/com.downloadforge.nativehost.json" "$CHROMIUM_NATIVE_DIR/com.downloadforge.nativehost.json" 2>/dev/null || true
+cp -f "$CHROME_NATIVE_DIR/com.downloadforge.nativehost.json" "$EDGE_NATIVE_DIR/com.downloadforge.nativehost.json" 2>/dev/null || true
+
+# Firefox manifest
+cat << 'EOF' > "$FIREFOX_NATIVE_DIR/com.downloadforge.nativehost.json" 2>/dev/null || true
+{
+  "name": "com.downloadforge.nativehost",
+  "description": "DownloadForge Native Messaging Host",
+  "path": "/usr/bin/downloadforge-bridge",
+  "type": "stdio",
+  "allowed_extensions": [
+    "downloadforge@native.idm",
+    "awesome-downloader@example.com"
+  ]
+}
+EOF
+
+# 3. Update desktop database and icon cache
+if [ -x /usr/bin/update-desktop-database ]; then
+    /usr/bin/update-desktop-database -q /usr/share/applications || true
+fi
+
+if [ -x /usr/bin/gtk-update-icon-cache ]; then
+    /usr/bin/gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+
+exit 0
