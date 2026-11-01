@@ -3,7 +3,7 @@
 > **Document Version:** 1.0.0  
 > **Workspace:** `/run/media/.../IDM CLONE IN NATIVE/downloadforge/`  
 > **Target Audience:** Core Developer (with MERN Stack context & analogies)  
-> **Status Summary:** **Phases 0 through 5 Complete** | **All 30 Custom Assets Deployed** | **87 / 87 Tests Passing (100%)**
+> **Status Summary:** **Phases 0 through 6 Complete** | **All 30 Custom Assets Deployed** | **Debian .deb, Portable Tarball & Windows NSIS Packaged** | **87 / 87 Tests Passing (100%)**
 
 ---
 
@@ -234,27 +234,44 @@ The repository has clean, tracked commits on `master`:
 
 ---
 
-## 6. What is Left to Complete (Detailed Next Steps)
+## 6. Phase 6 Completed: Packaging & Cross-Platform Distribution
 
-There are two primary milestones remaining to reach full production distribution:
+Task 6 has been completed with official packaging pipelines for both Linux and Windows:
 
-### 1. Task 6: Packaging & Cross-Platform Distribution
-- **Linux Debian Package (`.deb`)**:
-  - Automated package generator creating `downloadforge_0.1.0_amd64.deb`.
-  - Installs binaries into `/usr/bin/downloadforge` and `/usr/bin/downloadforge-bridge`.
-  - Installs desktop launcher: `/usr/share/applications/downloadforge.desktop`.
-  - Installs system icons: `/usr/share/icons/hicolor/.../downloadforge.png`.
-  - Registers browser Native Messaging manifests automatically upon installation.
-- **Linux Standalone Portable AppImage**:
-  - Self-contained executable bundle with runtime libraries, running without root or dependency installation.
-- **Windows Packaging (`.exe` NSIS Installer)**:
-  - NSIS installer script (`installer.nsi`) setting registry keys (`HKCU\Software\DownloadForge`), creating Start Menu shortcuts, and registering Chrome/Firefox native messaging keys under `HKCU\Software\Google\Chrome\NativeMessagingHosts`.
+1. **Linux Debian Package (`.deb`)**:
+   - Generator script: [`packaging/linux/build-deb.sh`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/packaging/linux/build-deb.sh).
+   - Generated package: [`packaging/dist/downloadforge_0.1.0_amd64.deb`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/packaging/dist/downloadforge_0.1.0_amd64.deb) (2.4 MB compressed).
+   - Installs binaries into `/usr/bin/downloadforge` and `/usr/bin/downloadforge-bridge`.
+   - Shared library `/usr/lib/libdownload_ffi.so`.
+   - FreeDesktop XDG desktop entry: `/usr/share/applications/downloadforge.desktop`.
+   - System icons: `/usr/share/icons/hicolor/128x128/apps/downloadforge.png`.
+   - Automated `postinst` script registers Native Messaging manifests across Chrome, Chromium, Brave, Edge, and Firefox.
+   - Clean `prerm` script deregisters browser manifests and cleans icon caches upon package removal.
 
-### 2. Site Manager (Credential Vault)
+2. **Linux Standalone Portable AppImage / Tarball Bundle**:
+   - Generator script: [`packaging/linux/build-appimage.sh`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/packaging/linux/build-appimage.sh).
+   - AppRun entrypoint: [`packaging/linux/appimage/AppRun`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/packaging/linux/appimage/AppRun).
+   - Generated portable bundle: [`packaging/dist/DownloadForge-0.1.0-linux-x86_64-portable.tar.gz`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/packaging/dist/DownloadForge-0.1.0-linux-x86_64-portable.tar.gz) (4.8 MB compressed, self-contained `LD_LIBRARY_PATH` loading).
+
+3. **Windows NSIS Installer (`.exe`)**:
+   - NSIS script: [`packaging/windows/installer.nsi`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/packaging/windows/installer.nsi).
+   - Multi-resolution Windows icon: [`assets/branding/app-logo.ico`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/assets/branding/app-logo.ico).
+   - Target install location: `%ProgramFiles%\DownloadForge`.
+   - Creates Start Menu & Desktop shortcuts.
+   - Configures Windows Registry for Native Messaging in Chrome, Chromium, Edge, and Firefox (`HKCU\Software\Google\Chrome\NativeMessagingHosts\...`).
+   - Clean uninstaller removing registry keys and binaries.
+
+---
+
+## 7. What is Left to Complete (Detailed Next Steps)
+
+There are two primary milestones remaining:
+
+### 1. Site Manager (Credential Vault)
 - Storing username/password pairs per domain for HTTP Basic and Digest authentication.
 - Custom User-Agent and cookie overrides per domain.
 
-### 3. Running the Desktop Application Locally
+### 2. Running the Desktop Application Locally
 - The C++/Qt source code is fully written, tested against the C-ABI, and ready.
 - Whenever you want to compile and view the live desktop GUI on your host Ubuntu desktop:
   ```bash

@@ -16,3 +16,5 @@ Thumbs.db
 /build/
 desktop/build/
 packaging/dist/
+packaging/linux/debian/usr/
+packaging/linux/appimage/AppDir/
