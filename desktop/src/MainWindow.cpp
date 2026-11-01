@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 #include "AddDownloadDialog.h"
+#include "SchedulerDialog.h"
 #include <QMenuBar>
 #include <QMenu>
 #include <QMessageBox>
@@ -298,19 +299,33 @@ void MainWindow::onOptions()
     QMessageBox::information(this, "Options", "Default connections: 8\nChunk directory: ~/.cache/downloadforge/parts");
 }
 
+// In React terms: When the user clicks the "Scheduler" toolbar icon (onClick handler)
+// Open the Scheduler Modal dialog
 void MainWindow::onScheduler()
 {
-    QMessageBox::information(this, "Scheduler", "Queue scheduler: Active\nDownload queues: Main, Synchronization");
+    // In React terms: `<SchedulerDialog isOpen={true} />`
+    SchedulerDialog dlg(m_engineHandle, this);
+    dlg.exec();
 }
 
+// In React terms: "Start Queue" toolbar button
+// Triggers the queue worker in the Rust backend
 void MainWindow::onStartQueue()
 {
-    m_statusEngineState->setText("Engine: Queue Active");
+    if (m_engineHandle) {
+        df_queue_start(m_engineHandle, "Main download queue");
+        m_statusEngineState->setText("Engine: Main Queue Active");
+    }
 }
 
+// In React terms: "Stop Queue" toolbar button
+// Pauses the queue worker
 void MainWindow::onStopQueue()
 {
-    m_statusEngineState->setText("Engine: Queue Paused");
+    if (m_engineHandle) {
+        df_queue_stop(m_engineHandle, "Main download queue");
+        m_statusEngineState->setText("Engine: Main Queue Paused");
+    }
 }
 
 void MainWindow::onCategorySelected(const QString& category)

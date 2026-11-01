@@ -46,6 +46,7 @@ set(SOURCES
     src/SegmentVisualizerWidget.cpp
     src/AddDownloadDialog.cpp
     src/DownloadStatusDialog.cpp
+    src/SchedulerDialog.cpp
 )
 
 set(HEADERS
@@ -56,6 +57,7 @@ set(HEADERS
     include/SegmentVisualizerWidget.h
     include/AddDownloadDialog.h
     include/DownloadStatusDialog.h
+    include/SchedulerDialog.h
 )
 
 # Desktop executable

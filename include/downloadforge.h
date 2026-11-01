@@ -185,6 +185,82 @@ DF_API int32_t df_download_start(df_engine_handle_t handle, const char* job_id);
  */
 DF_API int32_t df_download_pause(df_engine_handle_t handle, const char* job_id);
 
+/* --- Queue Scheduler API --- */
+
+/**
+ * @brief Power actions executable on queue completion.
+ */
+typedef enum df_power_action {
+    DF_POWER_NONE     = 0,
+    DF_POWER_SHUTDOWN = 1,
+    DF_POWER_SLEEP    = 2,
+    DF_POWER_EXIT_APP = 3
+} df_power_action_t;
+
+/**
+ * @brief Creates or updates a named queue with a concurrency limit.
+ */
+DF_API int32_t df_queue_create(
+    df_engine_handle_t handle,
+    const char* name,
+    uint32_t max_simultaneous
+);
+
+/**
+ * @brief Assigns a download job to a specific named queue.
+ */
+DF_API int32_t df_queue_add_job(
+    df_engine_handle_t handle,
+    const char* queue_name,
+    const char* job_id
+);
+
+/**
+ * @brief Starts processing downloads in a named queue.
+ */
+DF_API int32_t df_queue_start(
+    df_engine_handle_t handle,
+    const char* queue_name
+);
+
+/**
+ * @brief Pauses a named download queue.
+ */
+DF_API int32_t df_queue_stop(
+    df_engine_handle_t handle,
+    const char* queue_name
+);
+
+/**
+ * @brief Configures schedule triggers and post-completion power actions for a queue.
+ */
+DF_API int32_t df_queue_configure_schedule(
+    df_engine_handle_t handle,
+    const char* queue_name,
+    uint64_t start_at_sec,
+    uint64_t stop_at_sec,
+    int32_t power_action
+);
+
+/* --- Media Muxing & Extraction API --- */
+
+/**
+ * @brief Losslessly muxes separate video and audio streams using system FFmpeg.
+ */
+DF_API int32_t df_media_mux(
+    const char* video_path,
+    const char* audio_path,
+    const char* output_path
+);
+
+/**
+ * @brief Extracts audio track from video and encodes to high-quality MP3.
+ */
+DF_API int32_t df_media_extract_audio(
+    const char* input_path,
+    const char* output_path
+);
+
 #ifdef __cplusplus
 }
 #endif

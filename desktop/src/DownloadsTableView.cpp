@@ -80,25 +80,35 @@ void DownloadsTableView::onCellDoubleClicked(int row, int column)
 {
     Q_UNUSED(column);
     if (row >= 0 && row < rowCount()) {
+        // In React terms: get the data payload stored on this table row (like row.original.jobId)
         auto *item = this->item(row, ColFileName);
         if (item) {
+            // In Node.js/React terms: emit an event just like EventEmitter.emit("downloadDoubleClicked", jobId)
+            // or calling an onClick(jobId) prop!
             emit downloadDoubleClicked(item->data(Qt::UserRole).toString());
         }
     }
 }
 
+// In React terms: this function is like a React re-render!
+// Whenever state changes (m_entries array), we clear and re-render the rows.
 void DownloadsTableView::refreshTable()
 {
+    // Step 1: Clear all current HTML/table rows (reset row count to 0)
     setRowCount(0);
 
+    // Step 2: Loop over every download entry (like `m_entries.forEach(entry => ...)` or `m_entries.map(...)`)
     for (const auto& entry : m_entries) {
-        // Filter evaluation
+        // Filter Logic: exactly like JavaScript `m_entries.filter(entry => ...)`
+        // If the user selected "unfinished", skip any item whose status is complete (status == 5)
         if (m_activeFilter == "unfinished" && entry.status == 5 /* DF_STATUS_COMPLETE */) {
             continue;
         }
+        // If the user selected "finished", skip any item that is not yet completed
         if (m_activeFilter == "finished" && entry.status != 5) {
             continue;
         }
+        // If the user clicked a specific category (e.g. "Music", "Video"), filter out non-matching categories
         if (m_activeFilter != "all" && m_activeFilter != "unfinished" && m_activeFilter != "finished" &&
             !m_activeFilter.startsWith("queue_") && m_activeFilter != "queues") {
             if (entry.category.toLower() != m_activeFilter.toLower()) {
@@ -106,32 +116,46 @@ void DownloadsTableView::refreshTable()
             }
         }
 
+        // Step 3: Add a new blank row at the bottom of the table (like adding a new <tr>)
         int row = rowCount();
         insertRow(row);
 
+        // Step 4: Populate each column cell (like adding <td> items in React)
+        // ColFileName: File Name cell
         auto *itemFileName = new QTableWidgetItem(entry.filename);
+        // Store hidden metadata on this cell (like `data-job-id={entry.jobId}` in HTML/React)
         itemFileName->setData(Qt::UserRole, entry.jobId);
         setItem(row, ColFileName, itemFileName);
 
+        // ColSize: Human readable file size (e.g. "45.2 MB")
         setItem(row, ColSize, new QTableWidgetItem(formatBytes(entry.totalBytes)));
+        // ColStatus: Status string (e.g. "Downloading (42.5%)")
         setItem(row, ColStatus, new QTableWidgetItem(formatStatus(entry.status, entry.percent)));
+        // ColTimeLeft: Remaining countdown (e.g. "02:15")
         setItem(row, ColTimeLeft, new QTableWidgetItem(calculateTimeLeft(entry.totalBytes, entry.downloadedBytes, entry.speedBytesPerSec)));
+        // ColTransferRate: Download speed (e.g. "3.4 MB/s")
         setItem(row, ColTransferRate, new QTableWidgetItem(formatSpeed(entry.speedBytesPerSec)));
+        // ColLastTryDate: Timestamp (e.g. "2026-11-01 13:00")
         setItem(row, ColLastTryDate, new QTableWidgetItem(entry.lastTryDate));
+        // ColDescription: URL or user note
         setItem(row, ColDescription, new QTableWidgetItem(entry.description));
     }
 }
 
+// In JavaScript/MERN terms: Helper function to convert raw byte numbers into "KB", "MB", "GB"
+// e.g. formatBytes(1048576) -> "1.00 MB"
 QString DownloadsTableView::formatBytes(uint64_t bytes) const
 {
     if (bytes == 0) return "Unknown";
     const char* units[] = {"B", "KB", "MB", "GB", "TB"};
     int idx = 0;
     double d = static_cast<double>(bytes);
+    // While number is >= 1024, divide by 1024 and move to next unit (KB -> MB -> GB)
     while (d >= 1024.0 && idx < 4) {
         d /= 1024.0;
         idx++;
     }
+    // Return formatted string with 2 decimal places (like `d.toFixed(2) + " " + units[idx]`)
     return QString::asprintf("%.2f %s", d, units[idx]);
 }
 

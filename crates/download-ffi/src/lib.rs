@@ -1,13 +1,15 @@
 //! DownloadForge FFI: Stable C-ABI interface for native C++/Qt desktop integration.
 
 use download_core::engine::{DownloadEngine, ProgressEvent};
+use download_core::muxer::{extract_audio_to_mp3, mux_video_and_audio};
+use download_core::scheduler::{PowerAction, QueueScheduler};
 use download_core::state::DownloadStatus;
 use download_http::HttpClient;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_void};
 use std::panic::catch_unwind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -68,6 +70,7 @@ struct EngineContext {
     runtime: Runtime,
     engine: DownloadEngine,
     http_client: HttpClient,
+    scheduler: QueueScheduler,
     active_jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
     callback: Arc<Mutex<Option<(DfProgressCallback, usize)>>>, // function pointer and user_data as usize
 }
@@ -125,6 +128,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             runtime,
             engine,
             http_client,
+            scheduler: QueueScheduler::new(),
             active_jobs: Arc::new(Mutex::new(HashMap::new())),
             callback: Arc::new(Mutex::new(None)),
         });
@@ -418,6 +422,177 @@ pub unsafe extern "C" fn df_download_pause(handle: DfEngineHandle, job_id: *cons
     DF_ERR_NOT_FOUND
 }
 
+/// Creates or updates a named queue with a concurrency limit.
+#[no_mangle]
+pub unsafe extern "C" fn df_queue_create(
+    handle: DfEngineHandle,
+    name: *const c_char,
+    max_simultaneous: u32,
+) -> c_int {
+    if handle.is_null() || name.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let name_str = match CStr::from_ptr(name).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    ctx.scheduler.create_or_update_queue(name_str, max_simultaneous as usize);
+    DF_OK
+}
+
+/// Assigns a download job to a specific named queue.
+#[no_mangle]
+pub unsafe extern "C" fn df_queue_add_job(
+    handle: DfEngineHandle,
+    queue_name: *const c_char,
+    job_id: *const c_char,
+) -> c_int {
+    if handle.is_null() || queue_name.is_null() || job_id.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let job_id_str = match CStr::from_ptr(job_id).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    if ctx.scheduler.add_to_queue(queue_name_str, job_id_str) {
+        DF_OK
+    } else {
+        DF_ERR_NOT_FOUND
+    }
+}
+
+/// Starts processing downloads in a named queue.
+#[no_mangle]
+pub unsafe extern "C" fn df_queue_start(
+    handle: DfEngineHandle,
+    queue_name: *const c_char,
+) -> c_int {
+    if handle.is_null() || queue_name.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let jobs_to_start = ctx.scheduler.start_queue(queue_name_str);
+    for job in jobs_to_start {
+        let job_c = CString::new(job).unwrap();
+        df_download_start(handle, job_c.as_ptr());
+    }
+    DF_OK
+}
+
+/// Pauses a named download queue.
+#[no_mangle]
+pub unsafe extern "C" fn df_queue_stop(
+    handle: DfEngineHandle,
+    queue_name: *const c_char,
+) -> c_int {
+    if handle.is_null() || queue_name.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    ctx.scheduler.stop_queue(queue_name_str);
+    DF_OK
+}
+
+/// Configures schedule triggers and post-completion power actions for a queue.
+#[no_mangle]
+pub unsafe extern "C" fn df_queue_configure_schedule(
+    handle: DfEngineHandle,
+    queue_name: *const c_char,
+    start_at_sec: u64,
+    stop_at_sec: u64,
+    power_action: c_int,
+) -> c_int {
+    if handle.is_null() || queue_name.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let action = match power_action {
+        1 => PowerAction::Shutdown,
+        2 => PowerAction::Sleep,
+        3 => PowerAction::ExitApp,
+        _ => PowerAction::None,
+    };
+    let start_opt = if start_at_sec > 0 { Some(start_at_sec) } else { None };
+    let stop_opt = if stop_at_sec > 0 { Some(stop_at_sec) } else { None };
+
+    let ctx = &*(handle as *const EngineContext);
+    if ctx.scheduler.configure_schedule(queue_name_str, start_opt, stop_opt, action) {
+        DF_OK
+    } else {
+        DF_ERR_NOT_FOUND
+    }
+}
+
+/// Losslessly muxes separate video and audio streams using system FFmpeg.
+#[no_mangle]
+pub unsafe extern "C" fn df_media_mux(
+    video_path: *const c_char,
+    audio_path: *const c_char,
+    output_path: *const c_char,
+) -> c_int {
+    if video_path.is_null() || audio_path.is_null() || output_path.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let v_str = match CStr::from_ptr(video_path).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let a_str = match CStr::from_ptr(audio_path).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let o_str = match CStr::from_ptr(output_path).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    match mux_video_and_audio(Path::new(v_str), Path::new(a_str), Path::new(o_str)) {
+        Ok(()) => DF_OK,
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Extracts audio track from video and encodes to high-quality MP3.
+#[no_mangle]
+pub unsafe extern "C" fn df_media_extract_audio(
+    input_path: *const c_char,
+    output_path: *const c_char,
+) -> c_int {
+    if input_path.is_null() || output_path.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let in_str = match CStr::from_ptr(input_path).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let out_str = match CStr::from_ptr(output_path).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    match extract_audio_to_mp3(Path::new(in_str), Path::new(out_str)) {
+        Ok(()) => DF_OK,
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +629,36 @@ mod tests {
             );
             // Even if network probe fails in unit test without network, it handles it safely
             assert!(rc == DF_OK || rc == DF_ERR_ENGINE);
+
+            df_engine_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn test_queue_scheduler_c_abi() {
+        let parts_dir = CString::new(std::env::temp_dir().join("df_ffi_q_test").to_str().unwrap()).unwrap();
+        unsafe {
+            let handle = df_engine_create(parts_dir.as_ptr());
+            assert!(!handle.is_null());
+
+            let q_name = CString::new("Night Batch").unwrap();
+            let job_id = CString::new("job-uuid-1234").unwrap();
+
+            // Create queue
+            let rc = df_queue_create(handle, q_name.as_ptr(), 2);
+            assert_eq!(rc, DF_OK);
+
+            // Add job to queue
+            let rc = df_queue_add_job(handle, q_name.as_ptr(), job_id.as_ptr());
+            assert_eq!(rc, DF_OK);
+
+            // Configure schedule with shutdown
+            let rc = df_queue_configure_schedule(handle, q_name.as_ptr(), 3600, 7200, 1 /* DF_POWER_SHUTDOWN */);
+            assert_eq!(rc, DF_OK);
+
+            // Stop queue
+            let rc = df_queue_stop(handle, q_name.as_ptr());
+            assert_eq!(rc, DF_OK);
 
             df_engine_destroy(handle);
         }
