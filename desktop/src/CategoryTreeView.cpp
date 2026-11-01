@@ -1,6 +1,20 @@
 #include "CategoryTreeView.h"
 #include <QHeaderView>
 #include <QStyle>
+#include <QFile>
+#include <QCoreApplication>
+
+// In MERN terms: Helper function to load an image asset (like `require('../assets/categories/cat-all.png')`)
+static QIcon loadCustomCategoryIcon(const QString& filename, QStyle::StandardPixmap fallback, QStyle* style) {
+    QString fullPath = QString("%1/../assets/categories/%2").arg(QCoreApplication::applicationDirPath(), filename);
+    if (!QFile::exists(fullPath)) {
+        fullPath = QString("assets/categories/%1").arg(filename);
+    }
+    if (QFile::exists(fullPath)) {
+        return QIcon(fullPath);
+    }
+    return style->standardIcon(fallback);
+}
 
 CategoryTreeView::CategoryTreeView(QWidget *parent)
     : QTreeWidget(parent)
@@ -20,38 +34,39 @@ void CategoryTreeView::populateTree()
 
     // 1. All Downloads (Root)
     auto *allDownloads = new QTreeWidgetItem(this, QStringList("All Downloads"));
-    allDownloads->setIcon(0, st->standardIcon(QStyle::SP_DirHomeIcon));
+    allDownloads->setIcon(0, loadCustomCategoryIcon("cat-all.png", QStyle::SP_DirHomeIcon, st));
     allDownloads->setData(0, Qt::UserRole, "all");
 
     // Sub-categories
     struct CatDef {
         const char* name;
         const char* key;
+        const char* assetFile;
         QStyle::StandardPixmap icon;
     } categories[] = {
-        {"Compressed", "compressed", QStyle::SP_DriveCDIcon},
-        {"Documents", "documents", QStyle::SP_FileIcon},
-        {"Music", "music", QStyle::SP_MediaVolume},
-        {"Programs", "programs", QStyle::SP_DesktopIcon},
-        {"Video", "video", QStyle::SP_MediaPlay},
-        {"Other", "other", QStyle::SP_FileIcon}
+        {"Compressed", "compressed", "cat-compressed.png", QStyle::SP_DriveCDIcon},
+        {"Documents", "documents", "cat-documents.png", QStyle::SP_FileIcon},
+        {"Music", "music", "cat-music.png", QStyle::SP_MediaVolume},
+        {"Programs", "programs", "cat-programs.png", QStyle::SP_DesktopIcon},
+        {"Video", "video", "cat-video.png", QStyle::SP_MediaPlay},
+        {"Other", "other", "cat-documents.png", QStyle::SP_FileIcon}
     };
 
     for (const auto& cat : categories) {
         auto *item = new QTreeWidgetItem(allDownloads, QStringList(cat.name));
-        item->setIcon(0, st->standardIcon(cat.icon));
+        item->setIcon(0, loadCustomCategoryIcon(cat.assetFile, cat.icon, st));
         item->setData(0, Qt::UserRole, cat.key);
     }
     allDownloads->setExpanded(true);
 
     // 2. Unfinished
     auto *unfinished = new QTreeWidgetItem(this, QStringList("Unfinished"));
-    unfinished->setIcon(0, st->standardIcon(QStyle::SP_BrowserReload));
+    unfinished->setIcon(0, loadCustomCategoryIcon("cat-unfinished.png", QStyle::SP_BrowserReload, st));
     unfinished->setData(0, Qt::UserRole, "unfinished");
 
     // 3. Finished
     auto *finished = new QTreeWidgetItem(this, QStringList("Finished"));
-    finished->setIcon(0, st->standardIcon(QStyle::SP_DialogApplyButton));
+    finished->setIcon(0, loadCustomCategoryIcon("cat-finished.png", QStyle::SP_DialogApplyButton, st));
     finished->setData(0, Qt::UserRole, "finished");
 
     // 4. Queues
