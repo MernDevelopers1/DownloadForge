@@ -10,15 +10,15 @@ set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
 # Find Qt 6 (Widgets) or fallback to Qt 5
-find_package(Qt6 COMPONENTS Widgets Core Gui QUIET)
+find_package(Qt6 COMPONENTS Widgets Core Gui Network QUIET)
 if (Qt6_FOUND)
     message(STATUS "Found Qt6: ${Qt6_VERSION}")
-    set(QT_LIBRARIES Qt6::Widgets Qt6::Core Qt6::Gui)
+    set(QT_LIBRARIES Qt6::Widgets Qt6::Core Qt6::Gui Qt6::Network)
 else()
-    find_package(Qt5 COMPONENTS Widgets Core Gui QUIET)
+    find_package(Qt5 COMPONENTS Widgets Core Gui Network QUIET)
     if (Qt5_FOUND)
         message(STATUS "Found Qt5: ${Qt5_VERSION}")
-        set(QT_LIBRARIES Qt5::Widgets Qt5::Core Qt5::Gui)
+        set(QT_LIBRARIES Qt5::Widgets Qt5::Core Qt5::Gui Qt5::Network)
     else()
         message(FATAL_ERROR 
             "Neither Qt6 nor Qt5 development libraries were found.\n"

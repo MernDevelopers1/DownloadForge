@@ -63,10 +63,22 @@ private slots:
     void onResumeJob(const QString& jobId);
     void onCancelJob(const QString& jobId);
 
+    // Browser Extension Native Messaging IPC slots
+    void onNewIpcConnection();
+    void onIpcReadyRead();
+
 private:
     void setupUi();
     void setupEngine();
+    void setupIpcServer();
     void createMenus();
+
+    void handleIncomingDownload(
+        const QString& url,
+        const QString& filename,
+        const QString& category,
+        const QString& audioUrl
+    );
 
     static void ffiProgressCallback(const df_progress_data_t* data, void* userData);
 
@@ -85,6 +97,7 @@ private:
 
     // In MERN / desktop terms: System Tray Icon (displays in the OS notification taskbar)
     class QSystemTrayIcon *m_trayIcon{nullptr};
+    class QLocalServer *m_localServer{nullptr};
     void setupSystemTray();
     void playCompletionSound();
 };

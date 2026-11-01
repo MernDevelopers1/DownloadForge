@@ -13,7 +13,7 @@ use protocol::{validate_url, NativeRequest, NativeResponse};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use tokio::io::{stdin, stdout};
+use tokio::io::{stdin, stdout, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -119,9 +119,38 @@ async fn main() {
 
                             let connections = 8; // Default 8 high-performance connections
 
-                            // If this is a paired video + audio stream (YouTube adaptive format)
-                            if let Some(audio_stream_url) = audio_url {
-                                eprintln!("[DownloadForge Bridge] Handling adaptive video + separate audio stream...");
+                            // Check if the DownloadForge desktop GUI is running via local IPC socket
+                            let socket_path = "/tmp/downloadforge.sock";
+                            let mut forwarded_to_gui = false;
+
+                            if std::path::Path::new(socket_path).exists() {
+                                if let Ok(mut stream) = tokio::net::UnixStream::connect(socket_path).await {
+                                    let ipc_msg = serde_json::json!({
+                                        "action": "download",
+                                        "url": url,
+                                        "filename": clean_name,
+                                        "audio_url": audio_url,
+                                        "category": "Video"
+                                    });
+                                    if let Ok(payload) = serde_json::to_vec(&ipc_msg) {
+                                        if stream.write_all(&payload).await.is_ok() {
+                                            let _ = stream.shutdown().await;
+                                            eprintln!("[DownloadForge Bridge] Successfully forwarded job to running GUI window via IPC");
+                                            forwarded_to_gui = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if forwarded_to_gui {
+                                send_desktop_notification(
+                                    "DownloadForge",
+                                    &format!("Sent to DownloadForge:\n{}", clean_name),
+                                );
+                                NativeResponse::success_download(job_id, clean_name)
+                            } else if let Some(audio_stream_url) = audio_url {
+                                // Fallback: paired video + audio stream downloaded via bridge process
+                                eprintln!("[DownloadForge Bridge] Handling adaptive video + separate audio stream in bridge...");
                                 send_desktop_notification(
                                     "DownloadForge",
                                     &format!("Starting video download: {}\nFormat: {}", clean_name, youtube_format.unwrap_or_else(|| "Adaptive".to_string())),
@@ -167,7 +196,7 @@ async fn main() {
 
                                 NativeResponse::success_download(job_id, clean_name)
                             } else {
-                                // Standard single-stream download
+                                // Fallback: Standard single-stream download via bridge process
                                 match engine
                                     .prepare_job(&job_id, &url, &clean_name, download_dir.clone(), connections)
                                     .await

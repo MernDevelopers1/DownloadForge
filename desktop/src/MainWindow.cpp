@@ -10,6 +10,11 @@
 #include <QDir>
 #include <QSystemTrayIcon>
 #include <QProcess>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QFile>
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -26,10 +31,15 @@ MainWindow::MainWindow(QWidget *parent)
 
     setupUi();
     setupEngine();
+    setupIpcServer();
 }
 
 MainWindow::~MainWindow()
 {
+    if (m_localServer) {
+        m_localServer->close();
+        QFile::remove("/tmp/downloadforge.sock");
+    }
     if (m_engineHandle) {
         df_engine_destroy(m_engineHandle);
         m_engineHandle = nullptr;
@@ -415,4 +425,105 @@ void MainWindow::onResumeJob(const QString& jobId)
 void MainWindow::onCancelJob(const QString& jobId)
 {
     onPauseJob(jobId);
+}
+
+void MainWindow::setupIpcServer()
+{
+    m_localServer = new QLocalServer(this);
+    const QString socketPath = "/tmp/downloadforge.sock";
+    QFile::remove(socketPath); // Remove any stale socket file from previous sessions
+    if (m_localServer->listen(socketPath)) {
+        connect(m_localServer, &QLocalServer::newConnection, this, &MainWindow::onNewIpcConnection);
+    }
+}
+
+void MainWindow::onNewIpcConnection()
+{
+    while (m_localServer && m_localServer->hasPendingConnections()) {
+        QLocalSocket *clientSocket = m_localServer->nextPendingConnection();
+        connect(clientSocket, &QLocalSocket::readyRead, this, &MainWindow::onIpcReadyRead);
+        connect(clientSocket, &QLocalSocket::disconnected, clientSocket, &QLocalSocket::deleteLater);
+    }
+}
+
+void MainWindow::onIpcReadyRead()
+{
+    auto *socket = qobject_cast<QLocalSocket*>(sender());
+    if (!socket) return;
+
+    QByteArray data = socket->readAll();
+    QJsonDocument doc = QJsonDocument::fromJson(data);
+    if (!doc.isObject()) return;
+
+    QJsonObject obj = doc.object();
+    QString action = obj["action"].toString();
+    if (action == "download") {
+        QString url = obj["url"].toString();
+        QString filename = obj["filename"].toString();
+        QString category = obj["category"].toString("Video");
+        QString audioUrl = obj["audio_url"].toString();
+
+        handleIncomingDownload(url, filename, category, audioUrl);
+    }
+}
+
+void MainWindow::handleIncomingDownload(
+    const QString& url,
+    const QString& filename,
+    const QString& category,
+    const QString& audioUrl)
+{
+    if (!m_engineHandle || url.isEmpty()) return;
+
+    QString destDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (destDir.isEmpty()) {
+        destDir = QDir::homePath() + "/Downloads";
+    }
+
+    char jobIdBuf[64] = {0};
+    int32_t rc = DF_ERR_ENGINE;
+
+    if (!audioUrl.isEmpty()) {
+        rc = df_download_add_adaptive(
+            m_engineHandle,
+            url.toUtf8().constData(),
+            audioUrl.toUtf8().constData(),
+            filename.isEmpty() ? nullptr : filename.toUtf8().constData(),
+            destDir.toUtf8().constData(),
+            8,
+            jobIdBuf,
+            sizeof(jobIdBuf)
+        );
+    } else {
+        rc = df_download_add(
+            m_engineHandle,
+            url.toUtf8().constData(),
+            filename.isEmpty() ? nullptr : filename.toUtf8().constData(),
+            destDir.toUtf8().constData(),
+            8,
+            jobIdBuf,
+            sizeof(jobIdBuf)
+        );
+    }
+
+    if (rc == DF_OK) {
+        QString jobId = QString::fromUtf8(jobIdBuf);
+
+        TableDownloadEntry entry;
+        entry.jobId = jobId;
+        entry.filename = filename.isEmpty() ? "Media Download" : filename;
+        entry.category = category.isEmpty() ? "Video" : category;
+        entry.status = 2; // DF_STATUS_DOWNLOADING
+        entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
+        entry.description = url;
+
+        m_downloadsTable->upsertDownload(entry);
+
+        df_download_start(m_engineHandle, jobIdBuf);
+
+        // Bring DownloadForge window to the front
+        showNormal();
+        raise();
+        activateWindow();
+    }
 }

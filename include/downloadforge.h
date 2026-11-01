@@ -170,6 +170,22 @@ DF_API int32_t df_download_add(
 );
 
 /**
+ * @brief Adds an adaptive video + separate audio stream download job.
+ * Downloads both streams concurrently and losslessly muxes them on completion.
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_add_adaptive(
+    df_engine_handle_t handle,
+    const char* video_url,
+    const char* audio_url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
  * @brief Starts or resumes a download job asynchronously.
  * @param handle Engine handle.
  * @param job_id UUID of the job to start.

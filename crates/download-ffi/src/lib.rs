@@ -67,6 +67,13 @@ struct ActiveJob {
     cancel_token: CancellationToken,
 }
 
+#[derive(Clone)]
+struct AdaptiveJobInfo {
+    video_job_id: String,
+    audio_job_id: String,
+    final_output_path: PathBuf,
+}
+
 struct EngineContext {
     runtime: Runtime,
     engine: DownloadEngine,
@@ -74,6 +81,7 @@ struct EngineContext {
     scheduler: QueueScheduler,
     storage: Arc<Mutex<Storage>>,
     active_jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
+    adaptive_jobs: Arc<Mutex<HashMap<String, AdaptiveJobInfo>>>,
     callback: Arc<Mutex<Option<(DfProgressCallback, usize)>>>, // function pointer and user_data as usize
 }
 
@@ -143,6 +151,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             scheduler: QueueScheduler::new(),
             storage,
             active_jobs: Arc::new(Mutex::new(HashMap::new())),
+            adaptive_jobs: Arc::new(Mutex::new(HashMap::new())),
             callback: Arc::new(Mutex::new(None)),
         });
 
@@ -317,6 +326,81 @@ pub unsafe extern "C" fn df_download_add(
     }
 }
 
+/// Adds an adaptive video + audio download job to the engine.
+/// Writes the generated job_id into `out_job_id` buffer.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_adaptive(
+    handle: DfEngineHandle,
+    video_url: *const c_char,
+    audio_url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || video_url.is_null() || audio_url.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+
+    let v_url_str = match CStr::from_ptr(video_url).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let a_url_str = match CStr::from_ptr(audio_url).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let filename_str = if !filename.is_null() {
+        match CStr::from_ptr(filename).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        }
+    } else {
+        "video.mp4"
+    };
+    let dest_dir_str = match CStr::from_ptr(destination_dir).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+    let job_id = Uuid::new_v4().to_string();
+    let v_job_id = format!("{}-v", job_id);
+    let a_job_id = format!("{}-a", job_id);
+
+    let clean_name = download_files::sanitize_filename(filename_str);
+    let dest_dir = PathBuf::from(dest_dir_str);
+    let final_output = dest_dir.join(&clean_name);
+    let vid_temp_name = format!("{}.video.part", clean_name);
+    let aud_temp_name = format!("{}.audio.part", clean_name);
+
+    let (v_prep, a_prep) = ctx.runtime.block_on(async {
+        let v_res = ctx.engine.prepare_job(&v_job_id, v_url_str, &vid_temp_name, dest_dir.clone(), connections.max(1) as usize).await;
+        let a_res = ctx.engine.prepare_job(&a_job_id, a_url_str, &aud_temp_name, dest_dir.clone(), connections.max(1) as usize).await;
+        (v_res, a_res)
+    });
+
+    if v_prep.is_ok() && a_prep.is_ok() {
+        if let Ok(mut map) = ctx.adaptive_jobs.lock() {
+            map.insert(job_id.clone(), AdaptiveJobInfo {
+                video_job_id: v_job_id,
+                audio_job_id: a_job_id,
+                final_output_path: final_output,
+            });
+        }
+        if !out_job_id.is_null() && out_job_id_size > 0 {
+            let bytes = job_id.as_bytes();
+            let copy_len = bytes.len().min((out_job_id_size - 1) as usize);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_job_id as *mut u8, copy_len);
+            *out_job_id.add(copy_len) = 0;
+        }
+        DF_OK
+    } else {
+        DF_ERR_ENGINE
+    }
+}
+
 /// Starts or resumes a download job asynchronously.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
@@ -340,6 +424,109 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
                 cancel_token: cancel_token.clone(),
             },
         );
+    }
+
+    // Check if this is an adaptive video + audio job
+    let maybe_adaptive = {
+        ctx.adaptive_jobs.lock().ok().and_then(|m| m.get(&job_id_str).cloned())
+    };
+
+    if let Some(adaptive_info) = maybe_adaptive {
+        let engine = ctx.engine.clone();
+        let cb_holder = Arc::clone(&ctx.callback);
+        let active_jobs_ref = Arc::clone(&ctx.active_jobs);
+        let j_id = job_id_str.clone();
+
+        ctx.runtime.spawn(async move {
+            let (v_tx, mut v_rx) = mpsc::channel::<ProgressEvent>(100);
+            let (a_tx, mut a_rx) = mpsc::channel::<ProgressEvent>(100);
+
+            let cb_task_jid = j_id.clone();
+            let cb_holder_clone = Arc::clone(&cb_holder);
+            tokio::spawn(async move {
+                while let Some(evt) = v_rx.recv().await {
+                    let cb_opt = cb_holder_clone.lock().ok().and_then(|g| *g);
+                    if let Some((cb, user_data_raw)) = cb_opt {
+                        let c_jid = CString::new(cb_task_jid.clone()).unwrap_or_default();
+                        let c_segments: Vec<DfSegmentInfo> = evt.segments.iter().map(|s| DfSegmentInfo {
+                            index: s.index as u32,
+                            start: s.start,
+                            end: s.end,
+                            downloaded: s.downloaded,
+                            done: if s.done { 1 } else { 0 },
+                        }).collect();
+
+                        let data = DfProgressData {
+                            job_id: c_jid.as_ptr(),
+                            total_bytes: evt.total_bytes.unwrap_or(0),
+                            downloaded_bytes: evt.downloaded_bytes,
+                            speed_bytes_per_sec: evt.speed_bytes_per_sec,
+                            percent: evt.percent,
+                            status: 2, // Downloading
+                            active_connections: evt.active_connections as u32,
+                            segment_count: c_segments.len() as u32,
+                            segments: c_segments.as_ptr(),
+                        };
+                        cb(&data, user_data_raw as *mut c_void);
+                    }
+                }
+            });
+
+            tokio::spawn(async move { while let Some(_) = a_rx.recv().await {} });
+
+            let v_down = engine.start_download(&adaptive_info.video_job_id, cancel_token.clone(), v_tx);
+            let a_down = engine.start_download(&adaptive_info.audio_job_id, cancel_token.clone(), a_tx);
+
+            let (v_res, a_res) = tokio::join!(v_down, a_down);
+            if let (Ok(v_path), Ok(a_path)) = (v_res, a_res) {
+                // Fire assembling status (status 4)
+                let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
+                if let Some((cb, user_data_raw)) = cb_opt {
+                    let c_jid = CString::new(j_id.clone()).unwrap_or_default();
+                    let data = DfProgressData {
+                        job_id: c_jid.as_ptr(),
+                        total_bytes: 0,
+                        downloaded_bytes: 0,
+                        speed_bytes_per_sec: 0,
+                        percent: 99.0,
+                        status: 4, // Assembling
+                        active_connections: 0,
+                        segment_count: 0,
+                        segments: std::ptr::null(),
+                    };
+                    cb(&data, user_data_raw as *mut c_void);
+                }
+
+                if let Ok(()) = mux_video_and_audio(&v_path, &a_path, &adaptive_info.final_output_path) {
+                    let _ = std::fs::remove_file(v_path);
+                    let _ = std::fs::remove_file(a_path);
+
+                    // Fire Complete status (status 5)
+                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
+                    if let Some((cb, user_data_raw)) = cb_opt {
+                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
+                        let data = DfProgressData {
+                            job_id: c_jid.as_ptr(),
+                            total_bytes: 0,
+                            downloaded_bytes: 0,
+                            speed_bytes_per_sec: 0,
+                            percent: 100.0,
+                            status: 5, // Complete
+                            active_connections: 0,
+                            segment_count: 0,
+                            segments: std::ptr::null(),
+                        };
+                        cb(&data, user_data_raw as *mut c_void);
+                    }
+                }
+            }
+
+            if let Ok(mut jobs) = active_jobs_ref.lock() {
+                jobs.remove(&j_id);
+            }
+        });
+
+        return DF_OK;
     }
 
     let engine = ctx.engine.clone();
