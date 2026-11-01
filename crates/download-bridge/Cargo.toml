@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 download-core = { path = "../download-core" }
 download-http = { path = "../download-http" }
+download-storage = { path = "../download-storage" }
 download-files = { path = "../download-files" }
 tokio.workspace = true
 tokio-util.workspace = true

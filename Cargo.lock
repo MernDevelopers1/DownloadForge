@@ -111,6 +111,7 @@ dependencies = [
  "download-core",
  "download-files",
  "download-http",
+ "download-storage",
  "futures-util",
  "serde",
  "serde_json",

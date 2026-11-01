@@ -17,6 +17,12 @@ pub enum NativeRequest {
         start_now: Option<bool>,
         #[serde(rename = "outputFormat", default)]
         output_format: Option<String>,
+        #[serde(rename = "audioUrl", default)]
+        audio_url: Option<String>,
+        #[serde(rename = "youtubeFormat", default)]
+        youtube_format: Option<String>,
+        #[serde(default)]
+        sabr: Option<serde_json::Value>,
     },
     Formats {
         url: String,

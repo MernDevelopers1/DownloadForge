@@ -4,11 +4,14 @@
 pub mod framing;
 pub mod protocol;
 
-use download_core::DownloadEngine;
+use download_core::engine::DownloadEngine;
+use download_core::muxer::mux_video_and_audio;
 use download_files::sanitize_filename;
+use download_storage::Storage;
 use framing::{read_frame, write_frame};
 use protocol::{validate_url, NativeRequest, NativeResponse};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use tokio::io::{stdin, stdout};
 use tokio::sync::mpsc;
@@ -33,6 +36,18 @@ fn get_parts_dir() -> PathBuf {
     }
 }
 
+/// Dispatches a desktop notification using notify-send (Linux)
+fn send_desktop_notification(title: &str, message: &str) {
+    let _ = Command::new("notify-send")
+        .arg("-a")
+        .arg("DownloadForge")
+        .arg("-i")
+        .arg("downloadforge")
+        .arg(title)
+        .arg(message)
+        .spawn();
+}
+
 #[tokio::main]
 async fn main() {
     // Crucial rule: All diagnostic logging MUST go to stderr to protect stdout framing
@@ -40,6 +55,12 @@ async fn main() {
 
     let parts_dir = get_parts_dir();
     let download_dir = get_default_download_dir();
+
+    // Ensure storage db exists in ~/.downloadforge/
+    let db_dir = parts_dir.parent().unwrap_or(&parts_dir);
+    let _ = std::fs::create_dir_all(db_dir);
+    let db_path = db_dir.join("downloads.db");
+    let _storage = Storage::open(&db_path).ok();
 
     let engine = match DownloadEngine::new(&parts_dir) {
         Ok(e) => Arc::new(e),
@@ -70,48 +91,122 @@ async fn main() {
                         request_headers: _,
                         start_now,
                         output_format: _,
+                        audio_url,
+                        youtube_format,
+                        sabr,
                     }) => {
                         eprintln!("[DownloadForge Bridge] Received download request for: {}", url);
-                        if let Err(e) = validate_url(&url) {
+                        
+                        // Check if URL is an adaptive SABR streaming URL
+                        let is_sabr = sabr.is_some() || url.contains("googlevideo.com/videoplayback");
+                        let is_page_url = url.contains("youtube.com/watch") || url.contains("youtube.com/shorts");
+
+                        if is_page_url && !is_sabr {
+                            // If the browser sent the page URL instead of stream URL
+                            NativeResponse::error("Please wait a moment for the video stream to load, then select a format.")
+                        } else if let Err(e) = validate_url(&url) {
                             NativeResponse::error(e)
                         } else {
                             let job_id = Uuid::new_v4().to_string();
                             let clean_name = match filename {
-                                Some(name) if !name.is_empty() => sanitize_filename(&name),
+                                Some(ref name) if !name.is_empty() => sanitize_filename(name),
                                 _ => {
-                                    // Extract from URL path
                                     let derived = url.split('?').next().unwrap_or(&url);
-                                    let candidate = derived.rsplit('/').next().unwrap_or("download");
+                                    let candidate = derived.rsplit('/').next().unwrap_or("video.mp4");
                                     sanitize_filename(candidate)
                                 }
                             };
 
                             let connections = 8; // Default 8 high-performance connections
-                            match engine
-                                .prepare_job(&job_id, &url, &clean_name, download_dir.clone(), connections)
-                                .await
-                            {
-                                Ok(job) => {
-                                    if start_now.unwrap_or(true) {
-                                        let eng = Arc::clone(&engine);
-                                        let j_id = job.id.clone();
-                                        tokio::spawn(async move {
-                                            let cancel = CancellationToken::new();
-                                            let (tx, mut rx) = mpsc::channel(100);
-                                            tokio::spawn(async move {
-                                                while let Some(_evt) = rx.recv().await {}
-                                            });
-                                            let _ = eng.start_download(&j_id, cancel, tx).await;
-                                        });
+
+                            // If this is a paired video + audio stream (YouTube adaptive format)
+                            if let Some(audio_stream_url) = audio_url {
+                                eprintln!("[DownloadForge Bridge] Handling adaptive video + separate audio stream...");
+                                send_desktop_notification(
+                                    "DownloadForge",
+                                    &format!("Starting video download: {}\nFormat: {}", clean_name, youtube_format.unwrap_or_else(|| "Adaptive".to_string())),
+                                );
+
+                                let eng = Arc::clone(&engine);
+                                let dl_dir = download_dir.clone();
+                                let target_final = dl_dir.join(&clean_name);
+                                let vid_temp_name = format!("{}.video.part", clean_name);
+                                let aud_temp_name = format!("{}.audio.part", clean_name);
+                                let v_job_id = format!("{}-v", job_id);
+                                let a_job_id = format!("{}-a", job_id);
+                                let completed_name = clean_name.clone();
+
+                                tokio::spawn(async move {
+                                    // 1. Download video track
+                                    let v_job_res = eng.prepare_job(&v_job_id, &url, &vid_temp_name, dl_dir.clone(), connections).await;
+                                    let a_job_res = eng.prepare_job(&a_job_id, &audio_stream_url, &aud_temp_name, dl_dir.clone(), connections).await;
+
+                                    if let (Ok(_v_job), Ok(_a_job)) = (v_job_res, a_job_res) {
+                                        let (v_tx, mut v_rx) = mpsc::channel(100);
+                                        let (a_tx, mut a_rx) = mpsc::channel(100);
+                                        tokio::spawn(async move { while let Some(_) = v_rx.recv().await {} });
+                                        tokio::spawn(async move { while let Some(_) = a_rx.recv().await {} });
+
+                                        let v_down = eng.start_download(&v_job_id, CancellationToken::new(), v_tx);
+                                        let a_down = eng.start_download(&a_job_id, CancellationToken::new(), a_tx);
+
+                                        let (v_res, a_res) = tokio::join!(v_down, a_down);
+                                        if let (Ok(v_path), Ok(a_path)) = (v_res, a_res) {
+                                            eprintln!("[DownloadForge Bridge] Muxing video and audio with FFmpeg...");
+                                            if let Ok(()) = mux_video_and_audio(&v_path, &a_path, &target_final) {
+                                                let _ = std::fs::remove_file(v_path);
+                                                let _ = std::fs::remove_file(a_path);
+                                                send_desktop_notification(
+                                                    "DownloadForge Complete",
+                                                    &format!("Finished downloading: {}", completed_name),
+                                                );
+                                            }
+                                        }
                                     }
-                                    NativeResponse::success_download(job.id, job.filename)
+                                });
+
+                                NativeResponse::success_download(job_id, clean_name)
+                            } else {
+                                // Standard single-stream download
+                                match engine
+                                    .prepare_job(&job_id, &url, &clean_name, download_dir.clone(), connections)
+                                    .await
+                                {
+                                    Ok(job) => {
+                                        send_desktop_notification(
+                                            "DownloadForge",
+                                            &format!("Downloading: {}", job.filename),
+                                        );
+
+                                        if start_now.unwrap_or(true) {
+                                            let eng = Arc::clone(&engine);
+                                            let j_id = job.id.clone();
+                                            let finish_name = job.filename.clone();
+                                            tokio::spawn(async move {
+                                                let cancel = CancellationToken::new();
+                                                let (tx, mut rx) = mpsc::channel(100);
+                                                tokio::spawn(async move {
+                                                    while let Some(_evt) = rx.recv().await {}
+                                                });
+                                                if let Ok(_) = eng.start_download(&j_id, cancel, tx).await {
+                                                    send_desktop_notification(
+                                                        "DownloadForge Complete",
+                                                        &format!("Download complete: {}", finish_name),
+                                                    );
+                                                }
+                                            });
+                                        }
+                                        NativeResponse::success_download(job.id, job.filename)
+                                    }
+                                    Err(err) => {
+                                        eprintln!("[DownloadForge Bridge] Prepare job error: {}", err);
+                                        NativeResponse::error(format!("Failed to prepare job: {}", err))
+                                    }
                                 }
-                                Err(err) => NativeResponse::error(format!("Failed to prepare job: {}", err)),
                             }
                         }
                     }
                     Ok(NativeRequest::Formats { url: _ }) => {
-                        // Formats placeholder: handled by SABR / HLS parser in later phase
                         NativeResponse::success_ping()
                     }
                     Err(parse_err) => {
