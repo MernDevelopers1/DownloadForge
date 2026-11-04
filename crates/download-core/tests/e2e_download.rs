@@ -84,7 +84,13 @@ async fn test_e2e_multi_connection_download() {
 
     // 4. Prepare job with 4 initial connections
     let job = engine
-        .prepare_job("job_e2e_001", &server_url, "downloaded.bin", dest_dir.clone(), 4)
+        .prepare_job(
+            "job_e2e_001",
+            &server_url,
+            "downloaded.bin",
+            dest_dir.clone(),
+            4,
+        )
         .await
         .unwrap();
 

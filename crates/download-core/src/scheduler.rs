@@ -214,7 +214,11 @@ impl QueueScheduler {
 
     /// Marks a job as completed and pulls the next job in line.
     /// Returns `(next_jobs_to_start, optional_power_action)`.
-    pub fn on_job_completed(&self, queue_name: &str, job_id: &str) -> (Vec<String>, Option<PowerAction>) {
+    pub fn on_job_completed(
+        &self,
+        queue_name: &str,
+        job_id: &str,
+    ) -> (Vec<String>, Option<PowerAction>) {
         let mut map = self.queues.lock().unwrap();
         if let Some(q) = map.get_mut(queue_name) {
             let action = q.on_job_completed(job_id);

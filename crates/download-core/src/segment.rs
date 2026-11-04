@@ -59,7 +59,13 @@ impl Segment {
 
     /// Check if this segment can be dynamically split.
     pub fn can_split(&self, min_split_bytes: u64) -> bool {
-        !self.done && self.remaining_bytes() >= min_split_bytes * 2
+        // An open-ended segment (unknown size) has no meaningful midpoint.
+        self.end != u64::MAX && !self.done && self.remaining_bytes() >= min_split_bytes * 2
+    }
+
+    /// Whether this segment's byte range is unbounded (unknown total size).
+    pub fn is_open_ended(&self) -> bool {
+        self.end == u64::MAX
     }
 
     /// Dynamically split this segment in half to spawn a new segment for an idle connection.

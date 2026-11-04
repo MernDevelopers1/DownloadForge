@@ -13,6 +13,8 @@ pub enum FileError {
     Collision(String),
     #[error("Invalid filename: {0}")]
     InvalidFilename(String),
+    #[error("Integrity check failed: {0}")]
+    Integrity(String),
 }
 
 /// Sanitizes a filename, stripping directory traversal and illegal characters.
@@ -126,11 +128,17 @@ impl FileManager {
     }
 
     pub fn part_path(&self, job_id: &str, index: usize) -> PathBuf {
-        self.parts_directory.join(job_id).join(format!("{}.part", index))
+        self.parts_directory
+            .join(job_id)
+            .join(format!("{}.part", index))
     }
 
     /// Opens or creates a part file in append mode.
-    pub async fn open_part_append(&self, job_id: &str, index: usize) -> Result<fs::File, FileError> {
+    pub async fn open_part_append(
+        &self,
+        job_id: &str,
+        index: usize,
+    ) -> Result<fs::File, FileError> {
         self.ensure_job_dir(job_id).await?;
         let path = self.part_path(job_id, index);
         let file = OpenOptions::new()
@@ -179,6 +187,78 @@ impl FileManager {
 
         dest_file.sync_all().await?;
         Ok(total_written)
+    }
+
+    /// Current on-disk length of a part file (0 if it does not exist).
+    pub async fn part_len(&self, job_id: &str, index: usize) -> Result<u64, FileError> {
+        match fs::metadata(self.part_path(job_id, index)).await {
+            Ok(m) => Ok(m.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Truncates a part file to `len` bytes (used to discard unverified data before a retry).
+    pub async fn truncate_part(
+        &self,
+        job_id: &str,
+        index: usize,
+        len: u64,
+    ) -> Result<(), FileError> {
+        self.ensure_job_dir(job_id).await?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.part_path(job_id, index))
+            .await?;
+        file.set_len(len).await?;
+        Ok(())
+    }
+
+    /// Assembles parts after verifying that each part file holds exactly the expected number of
+    /// bytes. Writes to a temporary sibling and renames it into place only after the total length
+    /// matches, so a corrupt or partial file is never visible under the final name.
+    pub async fn assemble_parts_checked(
+        &self,
+        job_id: &str,
+        parts: &[(usize, u64)],
+        destination: &Path,
+    ) -> Result<u64, FileError> {
+        for &(idx, expected) in parts {
+            let actual = self.part_len(job_id, idx).await?;
+            if actual != expected {
+                return Err(FileError::Integrity(format!(
+                    "part {} has {} bytes, expected {}",
+                    idx, actual, expected
+                )));
+            }
+        }
+        let expected_total: u64 = parts.iter().map(|&(_, len)| len).sum();
+        let tmp = destination.with_file_name(format!(
+            ".{}.dfassemble",
+            destination
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download")
+        ));
+        let indices: Vec<usize> = parts.iter().map(|&(i, _)| i).collect();
+        let written = match self.assemble_parts(job_id, &indices, &tmp).await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp).await;
+                return Err(e);
+            }
+        };
+        if written != expected_total {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(FileError::Integrity(format!(
+                "assembled {} bytes, expected {}",
+                written, expected_total
+            )));
+        }
+        fs::rename(&tmp, destination).await?;
+        Ok(written)
     }
 
     /// Cleans up temporary part files after successful assembly.
@@ -254,8 +334,46 @@ mod tests {
         assert_eq!(contents, "Hello DownloadForge!");
 
         fm.cleanup_job_parts(job_id).await.unwrap();
-        assert!(!fs::try_exists(fm.job_parts_dir(job_id)).await.unwrap_or(false));
+        assert!(!fs::try_exists(fm.job_parts_dir(job_id))
+            .await
+            .unwrap_or(false));
 
+        let _ = fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_checked_assembly_rejects_wrong_lengths() {
+        let temp_dir = std::env::temp_dir().join(format!("df_checked_{}", std::process::id()));
+        let fm = FileManager::new(&temp_dir);
+        let job = "checked";
+        for (idx, data) in [(0usize, &b"abcd"[..]), (1, &b"efgh!"[..])] {
+            // part 1 deliberately overruns its 4-byte segment
+            let mut f = fm.open_part_append(job, idx).await.unwrap();
+            f.write_all(data).await.unwrap();
+            f.flush().await.unwrap();
+        }
+        let dest = temp_dir.join("out.bin");
+
+        let err = fm
+            .assemble_parts_checked(job, &[(0, 4), (1, 4)], &dest)
+            .await;
+        assert!(matches!(err, Err(FileError::Integrity(_))));
+        assert!(!fs::try_exists(&dest).await.unwrap());
+
+        fm.truncate_part(job, 1, 4).await.unwrap();
+        assert_eq!(
+            fm.assemble_parts_checked(job, &[(0, 4), (1, 4)], &dest)
+                .await
+                .unwrap(),
+            8
+        );
+        assert_eq!(fs::read(&dest).await.unwrap(), b"abcdefgh");
+
+        // Missing part is an error, not silently skipped.
+        let missing = fm
+            .assemble_parts_checked(job, &[(0, 4), (7, 3)], &temp_dir.join("x"))
+            .await;
+        assert!(matches!(missing, Err(FileError::Integrity(_))));
         let _ = fs::remove_dir_all(&temp_dir).await;
     }
 }
