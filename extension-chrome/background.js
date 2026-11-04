@@ -57,6 +57,7 @@ function httpUrl(value) {
 }
 function unsupported(url, mime = '') { return /\.mpd(?:[?#]|$)/i.test(url) || /dash\+xml/i.test(mime); }
 function isFragment(url) { return /\.(m4s|ts|aac)(?:[?#]|$)/i.test(url) || /\/init[^/]*\.mp4(?:[?#]|$)/i.test(url); }
+function isIgnoredAsset(url) { return /tiktok_web_login_static/i.test(url) || /\/obj\/tiktok_web_login_static\//i.test(url) || /login.*static.*\.mp4/i.test(url); }
 const hlsSeen=new Map(); let hlsActive=0;
 async function discoverHls(tabId,url) {
   if(tabId<0 || hlsActive>=8)return;
@@ -118,9 +119,34 @@ async function enqueue(item, tabId) {
   }
   const url = httpUrl(sabr?.serverAbrStreamingUrl||item.url);
   if (!url) throw new Error('Only direct HTTP and HTTPS links are supported.');
-  if (unsupported(url, item.mime) || item.unsupported) throw new Error(item.reason || 'DASH streams are unsupported.');
-  const requestHeaders=requestContext.get(tabId)?.get(url);
-  return nativeSend({action: 'download', url, youtubeFormat:item.youtubeFormat, sabr, startNow:item.startNow===true, audioUrl:httpUrl(item.audioUrl)||undefined, outputFormat:item.outputFormat, filename: item.filename, referer: httpUrl(requestHeaders?.referer || item.referer) || undefined,requestHeaders});
+  let requestHeaders = requestContext.get(tabId)?.get(url);
+  if (!requestHeaders && tabId >= 0) {
+    const tabContext = requestContext.get(tabId);
+    if (tabContext && tabContext.size > 0) {
+      for (const [, headers] of tabContext) {
+        if (headers && (headers.cookie || headers['user-agent'])) {
+          requestHeaders = { ...headers };
+          break;
+        }
+      }
+    }
+  }
+  let tabUrl = '';
+  if (tabId >= 0 && typeof api.tabs?.get === 'function') {
+    try {
+      const tab = await api.tabs.get(tabId);
+      tabUrl = tab?.url || '';
+    } catch {}
+  }
+  const effectiveReferer = httpUrl(requestHeaders?.referer || item.referer || tabUrl) || undefined;
+  if (effectiveReferer) {
+    if (!requestHeaders) requestHeaders = {};
+    if (!requestHeaders.referer) requestHeaders.referer = effectiveReferer;
+    if (!requestHeaders.origin) {
+      try { requestHeaders.origin = new URL(effectiveReferer).origin; } catch {}
+    }
+  }
+  return nativeSend({action: 'download', url, youtubeFormat:item.youtubeFormat, sabr, startNow:item.startNow===true, audioUrl:httpUrl(item.audioUrl)||undefined, outputFormat:item.outputFormat, filename: item.filename, referer: effectiveReferer, requestHeaders});
 }
 function updateSession(key,change) {
   const next = serial.then(async () => {
@@ -142,7 +168,7 @@ async function remember(tabId, items) {
     const prior = map[tabId] || [];
     for (const item of items.slice(0, 100)) {
       const url = httpUrl(item.url);
-      if (!url || isFragment(url)) continue;
+      if (!url || isFragment(url) || isIgnoredAsset(url)) continue;
       const value={url, mime: String(item.mime || '').slice(0, 100), title: String(item.title || '').slice(0, 180), quality:String(item.quality||'').slice(0,40),bitrate:Number(item.bitrate)||0,format:String(item.format||'').slice(0,20),separateAudio:!!item.separateAudio,reason:String(item.reason||'').slice(0,180),unsupported: unsupported(url, item.mime)||!!item.unsupported};
       value.audioUrl=httpUrl(item.audioUrl)||undefined;
       value.codecs=String(item.codecs||'').slice(0,200);
@@ -169,7 +195,7 @@ api.webRequest.onHeadersReceived.addListener(details => {
     youtubeObserved.set(details.tabId,urls.slice(0,100));
     if(youtubeObserved.size>50)youtubeObserved.delete(youtubeObserved.keys().next().value);
   }
-  if (details.type === 'media' || /^(video|audio)\//i.test(mime) || unsupported(details.url, mime)) {
+  if ((details.type === 'media' || /^(video|audio)\//i.test(mime) || unsupported(details.url, mime)) && !isIgnoredAsset(details.url)) {
     remember(details.tabId, [{url: details.url, mime}]).catch(() => {});
   }
   if(/\.m3u8(?:[?#]|$)/i.test(details.url)||/mpegurl/i.test(mime))discoverHls(details.tabId,details.url);

@@ -2,15 +2,51 @@
   function assetKey(value) {
     try {
       const u=new URL(value);
-      if (!/(^|\.)twimg\.com$/.test(u.hostname)) return '';
-      return /\/(?:amplify_video|ext_tw_video|tweet_video)(?:_thumb)?\/(\d+)/.exec(u.pathname)?.[1] || '';
+      if (/(^|\.)twimg\.com$/.test(u.hostname)) {
+        return /\/(?:amplify_video|ext_tw_video|tweet_video)(?:_thumb)?\/(\d+)/.exec(u.pathname)?.[1] || '';
+      }
+      if (/(^|\.)(cdninstagram\.com|fbcdn\.net)$/.test(u.hostname)) {
+        return /\/(\d{10,}_\d+)/.exec(u.pathname)?.[1] || /\/([a-zA-Z0-9_-]{10,}\.mp4)/.exec(u.pathname)?.[1] || '';
+      }
+      if (/(^|\.)(tiktok\.com|tiktokcdn\.com|byteoversea\.com)$/.test(u.hostname)) {
+        return /\/([a-zA-Z0-9_-]{12,})(?:\/|\.mp4|\?|$)/.exec(u.pathname)?.[1] || '';
+      }
+      return '';
     } catch { return ''; }
   }
+
+  function cleanUrl(u) {
+    try {
+      const p = new URL(u);
+      return p.origin + p.pathname;
+    } catch {
+      return u || '';
+    }
+  }
+
   function mediaChoices(items,context={}) {
-    const wanted=assetKey(context.url)||assetKey(context.poster);
     if(items.some(i=>i.provider==='youtube'))return items.filter(i=>i.provider==='youtube');
     let list=items.filter(i=>!i.unsupported && !/\.(m4s|ts|aac)(?:[?#]|$)/i.test(i.url)&&!/^https:\/\/(?:www\.)?youtube\.com\/s\//.test(i.url));
-    if(wanted) list=list.filter(i=>assetKey(i.url)===wanted);
+
+    const wanted=assetKey(context.url)||assetKey(context.poster);
+    const targetClean = context.url ? cleanUrl(context.url) : '';
+
+    // When clicking the grabber on a specific video element, scope choices to THIS video
+    // instead of dumping all previous videos accumulated during infinite scrolling.
+    if (wanted || targetClean) {
+      const targetMaster = list.find(i => (context.url && i.url === context.url) || (targetClean && cleanUrl(i.url) === targetClean))?.masterUrl;
+      const scoped = list.filter(i => {
+        if (wanted && assetKey(i.url) === wanted) return true;
+        if (context.url && i.url === context.url) return true;
+        if (targetClean && cleanUrl(i.url) === targetClean) return true;
+        if (targetMaster && i.masterUrl === targetMaster) return true;
+        return false;
+      });
+      if (scoped.length > 0) {
+        list = scoped;
+      }
+    }
+
     const richAssets=new Set(list.filter(i=>i.masterUrl).map(i=>assetKey(i.url)).filter(Boolean));
     const audioUrls=new Set(list.map(i=>i.audioUrl).filter(Boolean));
     list=list.filter(i=>!audioUrls.has(i.url) && (!richAssets.has(assetKey(i.url))||i.masterUrl));

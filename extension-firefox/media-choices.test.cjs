@@ -12,3 +12,20 @@ test('choices keep only the matching tweet and deduplicate paired audio',()=>{
   assert.equal(choices.filter(i=>i.format==='MP3').length,1);
   assert.equal(choices.filter(i=>i.audioState==='Video + audio').length,2);
 });
+
+test('choices scope to the clicked video on infinite-scroll platforms like Instagram', () => {
+  const reel1 = 'https://instagram.fna.fbcdn.net/v/t50.2886-16/1111111111_1111_n.mp4?token=abc';
+  const reel2 = 'https://instagram.fna.fbcdn.net/v/t50.2886-16/2222222222_2222_n.mp4?token=def';
+  const reel3 = 'https://instagram.fna.fbcdn.net/v/t50.2886-16/3333333333_3333_n.mp4?token=ghi';
+
+  const items = [
+    { url: reel1, format: 'MP4', title: 'Instagram' },
+    { url: reel2, format: 'MP4', title: 'Instagram' },
+    { url: reel3, format: 'MP4', title: 'Instagram' },
+  ];
+
+  // User clicked download button on Reel 2 specifically:
+  const choices = mediaChoices(items, { url: reel2 });
+  assert.equal(choices.length, 1);
+  assert.equal(choices[0].url, reel2);
+});

@@ -35,6 +35,8 @@
     if(!connected())return;
     for (const video of document.querySelectorAll('video')) {
       if (seen.has(video)) continue;
+      const initialSrc = video.currentSrc || video.src || '';
+      if (/tiktok_web_login_static/i.test(initialSrc)) continue;
       seen.add(video);
       const host = document.createElement('div');
       host.style.cssText = 'position:fixed;z-index:2147483647;display:none;pointer-events:auto';
@@ -46,7 +48,7 @@
       resizeObserver.observe(video);
       document.documentElement.appendChild(host);
       const report = () => {
-        const urls = [video.currentSrc, video.src, ...Array.from(video.querySelectorAll('source'), source => source.src)].map(direct).filter(Boolean);
+        const urls = [video.currentSrc, video.src, ...Array.from(video.querySelectorAll('source'), source => source.src)].map(direct).filter(Boolean).filter(u => !/tiktok_web_login_static/i.test(u));
         if (urls.length) send({action:'remember', items: urls.map(url => ({url, title:document.title}))}).catch(() => {});
       };
       video.addEventListener('loadedmetadata', report, {signal:listeners.signal});
@@ -74,7 +76,7 @@
             hint.textContent='Choose a format to download';
             const candidates=result?.items||[];
             const youtube=/(^|\.)youtube\.com$/.test(location.hostname);
-            if(!youtube&&url&&!candidates.some(item=>item.url===url)) candidates.unshift({url,title:document.title});
+            if(!youtube&&url&&!/tiktok_web_login_static/i.test(url)&&!candidates.some(item=>item.url===url)) candidates.unshift({url,title:document.title});
             if (!candidates.length) { hint.textContent=result.notice || (youtube?'Play the video briefly, then reopen this menu. No complete video with audio has been captured yet.':'No direct media links detected. Play the video and try again.'); return; }
             const choices=globalThis.mediaChoices(candidates,{url,poster:video.poster});
             if(!choices.length){hint.textContent='No complete formats detected for this video yet. Play it briefly, then try again.';return;}
@@ -88,7 +90,7 @@
                 event.preventDefault();event.stopPropagation();row.disabled=true;
                 hint.textContent='Opening download options…';
                 try{
-                  const response=await send({action:'download',item:{...item,startNow:false}});
+                  const response=await send({action:'download',item:{...item,referer:location.href,startNow:false}});
                   globalThis.awesomeMenuResult(response,{
                     accepted:()=>{chooser.remove();position();},
                     rejected:message=>{hint.textContent=friendlyError(message);}
@@ -120,7 +122,7 @@
       const parent=fullscreen && fullscreen !== record.video && fullscreen.contains(record.video) ? fullscreen : document.documentElement;
       if(record.host.parentNode !== parent) parent.appendChild(record.host);
       const rect = record.video.getBoundingClientRect();
-      const visible = !scrolling && !record.dismissed && rect.width > 100 && rect.height > 60 && rect.top >= 0 && rect.top < innerHeight-30 && rect.right > 0 && rect.left < innerWidth;
+      const visible = !scrolling && !record.dismissed && !/tiktok_web_login_static/i.test(record.video.currentSrc || record.video.src || '') && rect.width > 100 && rect.height > 60 && rect.top >= 0 && rect.top < innerHeight-30 && rect.right > 0 && rect.left < innerWidth;
       record.host.style.display = visible ? 'block' : 'none';
       if(!visible)continue;
       const width = record.host.offsetWidth || 180, height = record.host.offsetHeight || 27;
