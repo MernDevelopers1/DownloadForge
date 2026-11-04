@@ -8,6 +8,7 @@
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false);
 
     app.setApplicationName("DownloadForge");
     app.setApplicationVersion(df_version());

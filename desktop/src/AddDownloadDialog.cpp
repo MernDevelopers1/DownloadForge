@@ -36,9 +36,28 @@ void AddDownloadDialog::setupUi()
 
     // Save To directory
     formLayout->addWidget(new QLabel("Save To:"), 2, 0);
-    m_editSaveTo = new QLineEdit();
-    QString defaultDownloads = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
-    m_editSaveTo->setText(defaultDownloads.isEmpty() ? "/tmp" : defaultDownloads);
+    QString defaultDownloads;
+    QStringList candidates = {
+        "/run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM CLONE IN NATIVE/Downloads",
+        "/tmp/downloadforge/downloads",
+        QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),
+        QDir::tempPath()
+    };
+    for (const QString& cand : candidates) {
+        if (cand.isEmpty()) continue;
+        QDir().mkpath(cand);
+        QString testFile = cand + "/.df_write_test";
+        QFile f(testFile);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write("1");
+            f.close();
+            f.remove();
+            defaultDownloads = cand;
+            break;
+        }
+    }
+    if (defaultDownloads.isEmpty()) defaultDownloads = "/tmp/downloadforge/downloads";
+    m_editSaveTo->setText(defaultDownloads);
     formLayout->addWidget(m_editSaveTo, 2, 1);
 
     m_btnBrowse = new QPushButton("Browse...");

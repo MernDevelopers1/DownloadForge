@@ -40,7 +40,7 @@ private slots:
 private:
     void setupUi();
     QString formatBytes(uint64_t bytes) const;
-    QString formatSpeed(uint64_t bytesPerSec) const;
+    QString formatSpeed(uint64_t bytesPerSec, int status = 2) const;
 
     QString m_jobId;
     QString m_filename;

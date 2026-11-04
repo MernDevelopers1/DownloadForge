@@ -14,17 +14,19 @@ void DownloadsTableView::setupColumns()
 {
     setColumnCount(ColCount);
     QStringList headers;
-    headers << "File Name" << "Size" << "Status" << "Time Left" << "Transfer Rate" << "Last Try Date" << "Description";
+    headers << "File Name" << "Size" << "Downloaded" << "Status" << "Time Left" << "Transfer Rate" << "Last Try Date" << "Description";
     setHorizontalHeaderLabels(headers);
 
     horizontalHeader()->setStretchLastSection(true);
     horizontalHeader()->setSectionResizeMode(ColFileName, QHeaderView::Interactive);
     horizontalHeader()->resizeSection(ColFileName, 220);
     horizontalHeader()->resizeSection(ColSize, 90);
-    horizontalHeader()->resizeSection(ColStatus, 110);
+    horizontalHeader()->resizeSection(ColDownloaded, 95);
+    horizontalHeader()->resizeSection(ColStatus, 115);
     horizontalHeader()->resizeSection(ColTimeLeft, 90);
-    horizontalHeader()->resizeSection(ColTransferRate, 100);
+    horizontalHeader()->resizeSection(ColTransferRate, 105);
     horizontalHeader()->resizeSection(ColLastTryDate, 140);
+
 
     setSelectionBehavior(QAbstractItemView::SelectRows);
     setSelectionMode(QAbstractItemView::SingleSelection);
@@ -41,12 +43,52 @@ void DownloadsTableView::upsertDownload(const TableDownloadEntry& entry)
     });
 
     if (it != m_entries.end()) {
-        *it = entry;
+        if (!entry.filename.isEmpty()) it->filename = entry.filename;
+        if (!entry.category.isEmpty()) it->category = entry.category;
+        if (!entry.description.isEmpty()) it->description = entry.description;
+        if (!entry.errorMessage.isEmpty()) {
+            if (it->errorMessage.isEmpty() || !entry.errorMessage.startsWith("Download process terminated")) {
+                it->errorMessage = entry.errorMessage;
+            }
+        }
+        if (entry.totalBytes > 0) it->totalBytes = entry.totalBytes;
+        if (entry.downloadedBytes > 0) {
+            it->downloadedBytes = entry.downloadedBytes;
+        } else if (entry.status == 5 && it->totalBytes > 0) {
+            it->downloadedBytes = it->totalBytes;
+        } else if (entry.status != 6 && entry.status != 7 && entry.status != 5 && entry.status != 4) {
+            it->downloadedBytes = entry.downloadedBytes;
+        }
+        // If download ended (error, complete, cancelled, paused), immediately zero the transfer rate
+        if (entry.status == 6 || entry.status == 5 || entry.status == 7 || entry.status == 3) {
+            it->speedBytesPerSec = 0;
+        } else if (entry.speedBytesPerSec > 0 || entry.status != 2) {
+            it->speedBytesPerSec = entry.speedBytesPerSec;
+        }
+        if (entry.percent > 0.0 || (entry.status != 6 && entry.status != 7)) {
+            it->percent = entry.percent;
+        }
+        it->status = entry.status;
+        if (!entry.lastTryDate.isEmpty()) it->lastTryDate = entry.lastTryDate;
+
+        updateRowInPlace(*it);
+        return;
     } else {
         m_entries.push_back(entry);
     }
 
     refreshTable();
+}
+
+int DownloadsTableView::activeDownloadCount() const
+{
+    int count = 0;
+    for (const auto& e : m_entries) {
+        if (e.status == 1 || e.status == 2 || e.status == 4) {
+            count++;
+        }
+    }
+    return count;
 }
 
 void DownloadsTableView::removeDownload(const QString& jobId)
@@ -80,35 +122,24 @@ void DownloadsTableView::onCellDoubleClicked(int row, int column)
 {
     Q_UNUSED(column);
     if (row >= 0 && row < rowCount()) {
-        // In React terms: get the data payload stored on this table row (like row.original.jobId)
         auto *item = this->item(row, ColFileName);
         if (item) {
-            // In Node.js/React terms: emit an event just like EventEmitter.emit("downloadDoubleClicked", jobId)
-            // or calling an onClick(jobId) prop!
             emit downloadDoubleClicked(item->data(Qt::UserRole).toString());
         }
     }
 }
 
-// In React terms: this function is like a React re-render!
-// Whenever state changes (m_entries array), we clear and re-render the rows.
 void DownloadsTableView::refreshTable()
 {
-    // Step 1: Clear all current HTML/table rows (reset row count to 0)
     setRowCount(0);
 
-    // Step 2: Loop over every download entry (like `m_entries.forEach(entry => ...)` or `m_entries.map(...)`)
     for (const auto& entry : m_entries) {
-        // Filter Logic: exactly like JavaScript `m_entries.filter(entry => ...)`
-        // If the user selected "unfinished", skip any item whose status is complete (status == 5)
         if (m_activeFilter == "unfinished" && entry.status == 5 /* DF_STATUS_COMPLETE */) {
             continue;
         }
-        // If the user selected "finished", skip any item that is not yet completed
         if (m_activeFilter == "finished" && entry.status != 5) {
             continue;
         }
-        // If the user clicked a specific category (e.g. "Music", "Video"), filter out non-matching categories
         if (m_activeFilter != "all" && m_activeFilter != "unfinished" && m_activeFilter != "finished" &&
             !m_activeFilter.startsWith("queue_") && m_activeFilter != "queues") {
             if (entry.category.toLower() != m_activeFilter.toLower()) {
@@ -116,51 +147,78 @@ void DownloadsTableView::refreshTable()
             }
         }
 
-        // Step 3: Add a new blank row at the bottom of the table (like adding a new <tr>)
         int row = rowCount();
         insertRow(row);
 
-        // Step 4: Populate each column cell (like adding <td> items in React)
-        // ColFileName: File Name cell
         auto *itemFileName = new QTableWidgetItem(entry.filename);
-        // Store hidden metadata on this cell (like `data-job-id={entry.jobId}` in HTML/React)
         itemFileName->setData(Qt::UserRole, entry.jobId);
+        if (entry.status == 6 /* DF_STATUS_ERROR */ && !entry.errorMessage.isEmpty()) {
+            itemFileName->setToolTip(QString("%1\nError: %2").arg(entry.filename, entry.errorMessage));
+        }
         setItem(row, ColFileName, itemFileName);
 
-        // ColSize: Human readable file size (e.g. "45.2 MB")
         setItem(row, ColSize, new QTableWidgetItem(formatBytes(entry.totalBytes)));
-        // ColStatus: Status string (e.g. "Downloading (42.5%)")
-        setItem(row, ColStatus, new QTableWidgetItem(formatStatus(entry.status, entry.percent)));
-        // ColTimeLeft: Remaining countdown (e.g. "02:15")
-        setItem(row, ColTimeLeft, new QTableWidgetItem(calculateTimeLeft(entry.totalBytes, entry.downloadedBytes, entry.speedBytesPerSec)));
-        // ColTransferRate: Download speed (e.g. "3.4 MB/s")
-        setItem(row, ColTransferRate, new QTableWidgetItem(formatSpeed(entry.speedBytesPerSec)));
-        // ColLastTryDate: Timestamp (e.g. "2026-11-01 13:00")
+        setItem(row, ColDownloaded, new QTableWidgetItem(formatDownloaded(entry.downloadedBytes)));
+
+        auto *itemStatus = new QTableWidgetItem(formatStatus(entry.status, entry.percent));
+
+        if (entry.status == 6) {
+            itemStatus->setForeground(QBrush(QColor("#FF5252"))); // Red
+            if (!entry.errorMessage.isEmpty()) {
+                itemStatus->setToolTip(QString("Failure reason: %1").arg(entry.errorMessage));
+            }
+        } else if (entry.status == 5) {
+            itemStatus->setForeground(QBrush(QColor("#4CAF50"))); // Green
+        } else if (entry.status == 2) {
+            itemStatus->setForeground(QBrush(QColor("#00E5FF"))); // Cyan
+        }
+        setItem(row, ColStatus, itemStatus);
+
+        setItem(row, ColTimeLeft, new QTableWidgetItem(calculateTimeLeft(entry.totalBytes, entry.downloadedBytes, entry.speedBytesPerSec, entry.status)));
+        setItem(row, ColTransferRate, new QTableWidgetItem(formatSpeed(entry.speedBytesPerSec, entry.status)));
         setItem(row, ColLastTryDate, new QTableWidgetItem(entry.lastTryDate));
-        // ColDescription: URL or user note
-        setItem(row, ColDescription, new QTableWidgetItem(entry.description));
+
+        QString descText = entry.description;
+        if (entry.status == 6 && !entry.errorMessage.isEmpty()) {
+            descText = QString("Error: %1").arg(entry.errorMessage);
+        }
+        auto *itemDescription = new QTableWidgetItem(descText);
+        if (entry.status == 6) {
+            itemDescription->setForeground(QBrush(QColor("#FF8A65")));
+            if (!entry.errorMessage.isEmpty()) {
+                itemDescription->setToolTip(entry.errorMessage);
+            }
+        }
+        setItem(row, ColDescription, itemDescription);
     }
 }
 
-// In JavaScript/MERN terms: Helper function to convert raw byte numbers into "KB", "MB", "GB"
-// e.g. formatBytes(1048576) -> "1.00 MB"
 QString DownloadsTableView::formatBytes(uint64_t bytes) const
 {
     if (bytes == 0) return "Unknown";
     const char* units[] = {"B", "KB", "MB", "GB", "TB"};
     int idx = 0;
     double d = static_cast<double>(bytes);
-    // While number is >= 1024, divide by 1024 and move to next unit (KB -> MB -> GB)
     while (d >= 1024.0 && idx < 4) {
         d /= 1024.0;
         idx++;
     }
-    // Return formatted string with 2 decimal places (like `d.toFixed(2) + " " + units[idx]`)
     return QString::asprintf("%.2f %s", d, units[idx]);
 }
 
-QString DownloadsTableView::formatSpeed(uint64_t bytesPerSec) const
+QString DownloadsTableView::formatDownloaded(uint64_t bytes) const
 {
+    if (bytes == 0) return "0.00 B";
+    return formatBytes(bytes);
+}
+
+QString DownloadsTableView::formatSpeed(uint64_t bytesPerSec, int status) const
+
+{
+    if (status == 2 /* Downloading */ || status == 1 /* Connecting */ || status == 4 /* Assembling */) {
+        if (bytesPerSec == 0) return "0.00 KB/s";
+        return formatBytes(bytesPerSec) + "/s";
+    }
     if (bytesPerSec == 0) return "-";
     return formatBytes(bytesPerSec) + "/s";
 }
@@ -180,10 +238,19 @@ QString DownloadsTableView::formatStatus(int status, double percent) const
     }
 }
 
-QString DownloadsTableView::calculateTimeLeft(uint64_t total, uint64_t downloaded, uint64_t speed) const
+QString DownloadsTableView::calculateTimeLeft(uint64_t total, uint64_t downloaded, uint64_t speed, int status) const
 {
-    if (total == 0 || speed == 0 || downloaded >= total) {
+    if (status == 5 /* complete */) {
+        return "00:00";
+    }
+    if (status != 2 /* downloading */) {
         return "-";
+    }
+    if (total == 0 || downloaded >= total) {
+        return "-";
+    }
+    if (speed == 0) {
+        return "Calculating...";
     }
     uint64_t remainingBytes = total - downloaded;
     uint64_t seconds = remainingBytes / speed;
@@ -192,3 +259,77 @@ QString DownloadsTableView::calculateTimeLeft(uint64_t total, uint64_t downloade
     }
     return QString::asprintf("%02llu:%02llu", (unsigned long long)(seconds / 60), (unsigned long long)(seconds % 60));
 }
+
+void DownloadsTableView::updateRowInPlace(const TableDownloadEntry& entry)
+{
+    for (int r = 0; r < rowCount(); ++r) {
+        auto *itemFile = item(r, ColFileName);
+        if (itemFile && itemFile->data(Qt::UserRole).toString() == entry.jobId) {
+            // ColSize
+            auto *itemSize = item(r, ColSize);
+            if (itemSize) {
+                QString szStr = formatBytes(entry.totalBytes);
+                if (itemSize->text() != szStr) itemSize->setText(szStr);
+            }
+
+            // ColDownloaded
+            auto *itemDl = item(r, ColDownloaded);
+            if (itemDl) {
+                QString dlStr = formatDownloaded(entry.downloadedBytes);
+                if (itemDl->text() != dlStr) itemDl->setText(dlStr);
+            }
+
+            // ColStatus
+
+            auto *itemStatus = item(r, ColStatus);
+            if (itemStatus) {
+                QString stStr = formatStatus(entry.status, entry.percent);
+                if (itemStatus->text() != stStr) itemStatus->setText(stStr);
+                if (entry.status == 6) {
+                    itemStatus->setForeground(QBrush(QColor("#FF5252")));
+                } else if (entry.status == 5) {
+                    itemStatus->setForeground(QBrush(QColor("#4CAF50")));
+                } else if (entry.status == 2) {
+                    itemStatus->setForeground(QBrush(QColor("#00E5FF")));
+                }
+            }
+
+            // ColTimeLeft
+            auto *itemTime = item(r, ColTimeLeft);
+            if (itemTime) {
+                QString tlStr = calculateTimeLeft(entry.totalBytes, entry.downloadedBytes, entry.speedBytesPerSec, entry.status);
+                if (itemTime->text() != tlStr) itemTime->setText(tlStr);
+            }
+
+            // ColTransferRate
+            auto *itemSpeed = item(r, ColTransferRate);
+            if (itemSpeed) {
+                QString spStr = formatSpeed(entry.speedBytesPerSec, entry.status);
+                if (itemSpeed->text() != spStr) itemSpeed->setText(spStr);
+            }
+
+            // ColLastTryDate
+            auto *itemDate = item(r, ColLastTryDate);
+            if (itemDate && !entry.lastTryDate.isEmpty() && itemDate->text() != entry.lastTryDate) {
+                itemDate->setText(entry.lastTryDate);
+            }
+
+            // ColDescription
+            auto *itemDesc = item(r, ColDescription);
+            if (itemDesc) {
+                QString descText = entry.description;
+                if (entry.status == 6 && !entry.errorMessage.isEmpty()) {
+                    descText = QString("Error: %1").arg(entry.errorMessage);
+                }
+                if (!descText.isEmpty() && itemDesc->text() != descText) {
+                    itemDesc->setText(descText);
+                }
+            }
+            return;
+        }
+    }
+
+    // Fallback: row not currently visible in filtered table, trigger refresh
+    refreshTable();
+}
+

@@ -112,7 +112,7 @@ void DownloadStatusDialog::updateProgress(
 {
     m_lblFileSize->setText(formatBytes(totalBytes));
     m_lblDownloaded->setText(QString("%1 (%2%)").arg(formatBytes(downloadedBytes)).arg(percent, 0, 'f', 1));
-    m_lblTransferRate->setText(formatSpeed(speedBytesPerSec));
+    m_lblTransferRate->setText(formatSpeed(speedBytesPerSec, status));
     m_lblConnections->setText(QString("%1 parallel connections").arg(activeConnections));
 
     switch (status) {
@@ -130,6 +130,8 @@ void DownloadStatusDialog::updateProgress(
         m_lblTimeLeft->setText(QString("%1 min %2 sec").arg(rem / 60).arg(rem % 60));
     } else if (downloadedBytes >= totalBytes && totalBytes > 0) {
         m_lblTimeLeft->setText("00:00");
+    } else if (status == 2) {
+        m_lblTimeLeft->setText("Calculating...");
     }
 
     m_progressBar->setValue(static_cast<int>(percent * 10.0));
@@ -155,8 +157,13 @@ QString DownloadStatusDialog::formatBytes(uint64_t bytes) const
     return QString::asprintf("%.2f %s", d, units[idx]);
 }
 
-QString DownloadStatusDialog::formatSpeed(uint64_t bytesPerSec) const
+QString DownloadStatusDialog::formatSpeed(uint64_t bytesPerSec, int status) const
 {
-    if (bytesPerSec == 0) return "0 KB/s";
+    if (status == 2 /* downloading */ || status == 1 /* connecting */ || status == 4 /* assembling */) {
+        if (bytesPerSec == 0) return "0.00 KB/s";
+        return formatBytes(bytesPerSec) + "/s";
+    }
+    if (bytesPerSec == 0) return "-";
     return formatBytes(bytesPerSec) + "/s";
 }
+

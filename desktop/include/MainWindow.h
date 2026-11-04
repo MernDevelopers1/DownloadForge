@@ -5,6 +5,10 @@
 #include <QSplitter>
 #include <QStatusBar>
 #include <QLabel>
+#include <QCloseEvent>
+#include <QProcess>
+#include <QJsonObject>
+#include <QJsonDocument>
 #include <map>
 #include <memory>
 #include "downloadforge.h"
@@ -19,6 +23,10 @@ class MainWindow : public QMainWindow {
 public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override;
+    void quitApplication();
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
 
 signals:
     void progressReceived(
@@ -78,8 +86,34 @@ private:
         const QString& url,
         const QString& filename,
         const QString& category,
+        const QString& audioUrl = QString(),
+        const QJsonObject& headers = QJsonObject(),
+        const QString& explicitJobId = QString()
+    );
+
+    void startStreamJob(
+        const QString& jobId,
+        const QString& url,
+        const QString& filename,
+        const QJsonObject& sabr,
+        const QJsonObject& headers,
         const QString& audioUrl
     );
+
+    void updateStatusBarCounts();
+
+    struct StreamJob {
+        QString jobId;
+        QString filename;
+        QString outputPath;
+        QString configPath;
+        QString videoPath;
+        QString audioPath;
+        QProcess *process{nullptr};
+        quint64 totalBytes{0};
+        quint64 downloadedBytes{0};
+    };
+    std::map<QString, StreamJob> m_streamJobs;
 
     static void ffiProgressCallback(const df_progress_data_t* data, void* userData);
 
@@ -99,6 +133,7 @@ private:
     // In MERN / desktop terms: System Tray Icon (displays in the OS notification taskbar)
     class QSystemTrayIcon *m_trayIcon{nullptr};
     class QLocalServer *m_localServer{nullptr};
+    bool m_isQuitting{false};
     void setupSystemTray();
     void playCompletionSound();
 };
