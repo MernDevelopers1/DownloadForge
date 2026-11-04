@@ -41,7 +41,7 @@
         return;
       }
 
-      const matchesShortcode = !shortcode || node.code === shortcode || node.shortcode === shortcode;
+      const matchesShortcode = shortcode ? (node.code === shortcode || node.shortcode === shortcode) : false;
 
       if (Array.isArray(node.video_versions) && node.video_versions.length > 0 && matchesShortcode) {
         const sorted = [...node.video_versions].sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0));
@@ -100,14 +100,13 @@
     } catch {}
   }
 
-  function queryInstagramPage(shortcode, url) {
+  function queryInstagramPage(shortcode, url, requestId) {
     if (typeof window.dispatchEvent !== 'function' || typeof CustomEvent === 'undefined') return Promise.resolve(null);
     return new Promise(resolve => {
-      const requestId = 'df_' + Math.random().toString(36).slice(2);
       const timer = setTimeout(() => {
         if (typeof window.removeEventListener === 'function') window.removeEventListener('df-response-instagram-media', onResponse);
         resolve(null);
-      }, 150);
+      }, 180);
       function onResponse(e) {
         if (e.detail?.requestId === requestId) {
           clearTimeout(timer);
@@ -122,15 +121,38 @@
     });
   }
 
+  function findReelCard(video) {
+    if (!video) return null;
+    let el = video.parentElement;
+    let best = video.parentElement;
+    while (el && el !== document.body && el !== document.documentElement) {
+      if (el.tagName && el.tagName.toLowerCase() === 'article') {
+        return el;
+      }
+      if (typeof el.querySelectorAll === 'function') {
+        const vids = el.querySelectorAll('video');
+        if (vids.length > 1) {
+          return best;
+        }
+        if (el.querySelector?.('svg[aria-label="Like"], svg[aria-label="Comment"], svg[aria-label="Share"], a[href*="/audio/"]')) {
+          best = el;
+        }
+      }
+      best = el;
+      el = el.parentElement;
+    }
+    return best;
+  }
+
   async function inspectInstagram(video) {
     if (!/(^|\.)instagram\.com$/.test(location.hostname)) return null;
 
     ensureInstagramPage();
 
-    const container = (typeof video.closest === 'function' ? video.closest('article, [role="dialog"], [role="presentation"], section, main') : null) || video.parentElement;
+    const container = findReelCard(video);
 
-    const linkEl = container?.querySelector?.('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]') || (typeof document.querySelector === 'function' ? document.querySelector(`a[href*="${location.pathname}"]`) : null);
-    const permalink = linkEl?.getAttribute?.('href') || location.pathname || '';
+    const linkEl = container?.querySelector?.('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]');
+    const permalink = linkEl?.getAttribute?.('href') || (/\/(?:reels?|p)\/[\w-]+/.test(location.pathname) ? location.pathname : '');
     const shortcodeMatch = permalink.match(/\/(?:reels?|p)\/([a-zA-Z0-9_-]+)/);
     const shortcode = shortcodeMatch ? shortcodeMatch[1] : '';
 
@@ -157,7 +179,20 @@
 
     let directItems = [];
     const videoDirectSrc = direct(video.currentSrc || video.src || '');
-    const pageRecord = await queryInstagramPage(shortcode, videoDirectSrc);
+    const reqId = 'df_' + Math.random().toString(36).slice(2);
+    try {
+      if (typeof video.setAttribute === 'function') video.setAttribute('data-df-active', reqId);
+    } catch {}
+
+    let pageRecord = null;
+    try {
+      pageRecord = await queryInstagramPage(shortcode, videoDirectSrc, reqId);
+    } finally {
+      try {
+        if (typeof video.removeAttribute === 'function') video.removeAttribute('data-df-active');
+      } catch {}
+    }
+
     if (pageRecord) {
       if (pageRecord.user && !username) username = pageRecord.user;
       if (pageRecord.caption && !caption) caption = pageRecord.caption;
@@ -184,13 +219,13 @@
       }
     }
 
-    if (directItems.length === 0) {
+    if (shortcode && directItems.length === 0) {
       try {
         const scripts = typeof document.querySelectorAll === 'function' ? document.querySelectorAll('script[type="application/json"]') : [];
         for (const script of scripts) {
           const text = script.textContent;
           if (!text || (!text.includes('video_versions') && !text.includes('video_dash_manifest'))) continue;
-          if (shortcode && !text.includes(shortcode)) continue;
+          if (!text.includes(shortcode)) continue;
           try {
             const json = JSON.parse(text);
             const extracted = findInstagramMediaNodes(json, shortcode);
