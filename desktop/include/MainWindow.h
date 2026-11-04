@@ -111,6 +111,7 @@ private:
         QProcess *process{nullptr};
         quint64 totalBytes{0};
         quint64 downloadedBytes{0};
+        bool stoppedByUser{false};
     };
     std::map<QString, StreamJob> m_streamJobs;
 

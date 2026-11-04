@@ -46,7 +46,9 @@ void DownloadsTableView::upsertDownload(const TableDownloadEntry& entry)
         if (!entry.filename.isEmpty()) it->filename = entry.filename;
         if (!entry.category.isEmpty()) it->category = entry.category;
         if (!entry.description.isEmpty()) it->description = entry.description;
-        if (!entry.errorMessage.isEmpty()) {
+        if (entry.status == 3 || entry.status == 2 || entry.status == 5) {
+            it->errorMessage = "";
+        } else if (!entry.errorMessage.isEmpty()) {
             if (it->errorMessage.isEmpty() || !entry.errorMessage.startsWith("Download process terminated")) {
                 it->errorMessage = entry.errorMessage;
             }
@@ -56,7 +58,7 @@ void DownloadsTableView::upsertDownload(const TableDownloadEntry& entry)
             it->downloadedBytes = entry.downloadedBytes;
         } else if (entry.status == 5 && it->totalBytes > 0) {
             it->downloadedBytes = it->totalBytes;
-        } else if (entry.status != 6 && entry.status != 7 && entry.status != 5 && entry.status != 4) {
+        } else if (entry.status != 6 && entry.status != 7 && entry.status != 5 && entry.status != 4 && entry.status != 3) {
             it->downloadedBytes = entry.downloadedBytes;
         }
         // If download ended (error, complete, cancelled, paused), immediately zero the transfer rate
@@ -171,6 +173,8 @@ void DownloadsTableView::refreshTable()
             itemStatus->setForeground(QBrush(QColor("#4CAF50"))); // Green
         } else if (entry.status == 2) {
             itemStatus->setForeground(QBrush(QColor("#00E5FF"))); // Cyan
+        } else if (entry.status == 3) {
+            itemStatus->setForeground(QBrush(QColor("#FFB74D"))); // Amber/Orange
         }
         setItem(row, ColStatus, itemStatus);
 
@@ -229,7 +233,7 @@ QString DownloadsTableView::formatStatus(int status, double percent) const
         case 0: return "Queued";
         case 1: return "Connecting...";
         case 2: return QString::asprintf("Downloading (%.1f%%)", percent);
-        case 3: return "Paused";
+        case 3: return percent > 0.0 ? QString::asprintf("Paused (%.1f%%)", percent) : "Paused";
         case 4: return "Assembling...";
         case 5: return "Complete";
         case 6: return "Error";
@@ -291,6 +295,8 @@ void DownloadsTableView::updateRowInPlace(const TableDownloadEntry& entry)
                     itemStatus->setForeground(QBrush(QColor("#4CAF50")));
                 } else if (entry.status == 2) {
                     itemStatus->setForeground(QBrush(QColor("#00E5FF")));
+                } else if (entry.status == 3) {
+                    itemStatus->setForeground(QBrush(QColor("#FFB74D")));
                 }
             }
 

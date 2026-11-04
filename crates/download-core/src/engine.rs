@@ -78,6 +78,12 @@ impl DownloadEngine {
         self.jobs.read().await.len()
     }
 
+    /// Retrieves a cloned snapshot of a download job if it exists.
+    pub async fn get_job(&self, job_id: &str) -> Option<DownloadJob> {
+        let jobs_guard = self.jobs.read().await;
+        jobs_guard.iter().find(|j| j.id == job_id).cloned()
+    }
+
     /// Prepares a new download job by probing the URL for Range support and Content-Length.
     pub async fn prepare_job(
         &self,
@@ -153,6 +159,10 @@ impl DownloadEngine {
         let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         for initial_seg in initial_segments {
+            if initial_seg.done || initial_seg.remaining_bytes() == 0 {
+                continue;
+            }
+
             let http = self.http_client.clone();
             let fm = self.file_manager.clone();
             let chunker = Arc::clone(&shared_chunker);
@@ -171,6 +181,9 @@ impl DownloadEngine {
                 while let Some(seg) = current_segment.take() {
                     if token.is_cancelled() {
                         break;
+                    }
+                    if seg.done || seg.remaining_bytes() == 0 {
+                        continue;
                     }
 
                     workers_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -192,9 +205,11 @@ impl DownloadEngine {
                         if let Ok(resp) = range_res {
                             let mut stream = resp.bytes_stream();
                             let start_time = Instant::now();
+                            let mut completed_fully = true;
 
                             while let Some(chunk_res) = stream.next().await {
                                 if token.is_cancelled() {
+                                    completed_fully = false;
                                     break;
                                 }
 
@@ -225,11 +240,14 @@ impl DownloadEngine {
                                     };
                                     let _ = progress_chan.try_send(evt);
                                 } else {
+                                    completed_fully = false;
                                     break;
                                 }
                             }
                             let _ = part_file.flush().await;
-                            seg_succeeded = true;
+                            if completed_fully && !token.is_cancelled() {
+                                seg_succeeded = true;
+                            }
                         } else if let Err(e) = range_res {
                             eprintln!("[DownloadForge Engine] Range request failed for segment {}: {}", seg_idx, e);
                         }
@@ -259,6 +277,35 @@ impl DownloadEngine {
         }
 
         if cancel_token.is_cancelled() {
+            let updated_chunker = { shared_chunker.lock().await.clone() };
+            let total_dl = updated_chunker.total_downloaded();
+            let percent = match job.total_bytes {
+                Some(tot) if tot > 0 => (total_dl as f64 / tot as f64) * 100.0,
+                _ => 0.0,
+            };
+
+            // Save chunker and Paused status back to self.jobs for seamless resumption
+            {
+                let mut jobs_guard = self.jobs.write().await;
+                if let Some(j) = jobs_guard.iter_mut().find(|j| j.id == job_id) {
+                    j.chunker = updated_chunker.clone();
+                    j.status = DownloadStatus::Paused;
+                }
+            }
+
+            // Emit explicit Paused progress event with accurate downloaded bytes
+            let paused_evt = ProgressEvent {
+                job_id: job.id.clone(),
+                total_bytes: job.total_bytes,
+                downloaded_bytes: total_dl,
+                speed_bytes_per_sec: 0,
+                percent,
+                status: DownloadStatus::Paused,
+                active_connections: 0,
+                segments: updated_chunker.segments,
+            };
+            let _ = progress_tx.send(paused_evt).await;
+
             return Err(EngineError::Cancelled);
         }
 
@@ -275,6 +322,13 @@ impl DownloadEngine {
                 .assemble_parts(&job.id, &ordered_indices, &dest_path)
                 .await?;
             self.file_manager.cleanup_job_parts(&job.id).await?;
+
+            {
+                let mut jobs_guard = self.jobs.write().await;
+                if let Some(j) = jobs_guard.iter_mut().find(|j| j.id == job_id) {
+                    j.status = DownloadStatus::Complete;
+                }
+            }
 
             let final_bytes = job.total_bytes.unwrap_or(total_dl);
             let final_evt = ProgressEvent {

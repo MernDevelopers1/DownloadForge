@@ -139,7 +139,13 @@ void DownloadStatusDialog::updateProgress(
     // Update connection visualizer segments
     m_visualizer->updateSegments(totalBytes, segments);
 
-    if (status == 5 /* complete */) {
+    if (status == 3 /* paused */) {
+        m_btnPauseResume->setText("Resume");
+        m_isPaused = true;
+    } else if (status == 2 /* downloading */) {
+        m_btnPauseResume->setText("Pause");
+        m_isPaused = false;
+    } else if (status == 5 /* complete */) {
         m_btnPauseResume->setEnabled(false);
     }
 }

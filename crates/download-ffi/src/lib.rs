@@ -731,10 +731,27 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
                 }
             });
 
-            let res = sabr_downloader.execute(&j_id, cancel_token, tx).await;
+            let res = sabr_downloader.execute(&j_id, cancel_token.clone(), tx).await;
             let _ = progress_collector.await;
             if let Err(e) = res {
-                if !matches!(e, download_sabr::SabrStreamError::Cancelled) {
+                if matches!(e, download_sabr::SabrStreamError::Cancelled) || cancel_token.is_cancelled() {
+                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
+                    if let Some((cb, user_data_raw)) = cb_opt {
+                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
+                        let data = DfProgressData {
+                            job_id: c_jid.as_ptr(),
+                            total_bytes: 0,
+                            downloaded_bytes: 0,
+                            speed_bytes_per_sec: 0,
+                            percent: 0.0,
+                            status: 3, // Paused
+                            active_connections: 0,
+                            segment_count: 0,
+                            segments: std::ptr::null(),
+                        };
+                        cb(&data, user_data_raw as *mut c_void);
+                    }
+                } else {
                     eprintln!("[download-ffi] SABR download error: {:?}", e);
                     let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
                     if let Some((cb, user_data_raw)) = cb_opt {
@@ -780,7 +797,7 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
 
             let cb_task_jid = j_id.clone();
             let cb_holder_clone = Arc::clone(&cb_holder);
-            tokio::spawn(async move {
+            let v_fwd = tokio::spawn(async move {
                 while let Some(evt) = v_rx.recv().await {
                     let cb_opt = cb_holder_clone.lock().ok().and_then(|g| *g);
                     if let Some((cb, user_data_raw)) = cb_opt {
@@ -793,13 +810,24 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
                             done: if s.done { 1 } else { 0 },
                         }).collect();
 
+                        let status_code = match evt.status {
+                            DownloadStatus::Queued => 0,
+                            DownloadStatus::Probing => 1,
+                            DownloadStatus::Downloading => 2,
+                            DownloadStatus::Paused => 3,
+                            DownloadStatus::Assembling => 4,
+                            DownloadStatus::Complete => 5,
+                            DownloadStatus::Error => 6,
+                            DownloadStatus::Cancelled => 7,
+                        };
+
                         let data = DfProgressData {
                             job_id: c_jid.as_ptr(),
                             total_bytes: evt.total_bytes.unwrap_or(0),
                             downloaded_bytes: evt.downloaded_bytes,
                             speed_bytes_per_sec: evt.speed_bytes_per_sec,
                             percent: evt.percent,
-                            status: 2, // Downloading
+                            status: status_code,
                             active_connections: evt.active_connections as u32,
                             segment_count: c_segments.len() as u32,
                             segments: c_segments.as_ptr(),
@@ -809,13 +837,16 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
                 }
             });
 
-            tokio::spawn(async move { while let Some(_) = a_rx.recv().await {} });
+            let a_fwd = tokio::spawn(async move { while let Some(_) = a_rx.recv().await {} });
 
             let v_down = engine.start_download(&adaptive_info.video_job_id, cancel_token.clone(), v_tx);
             let a_down = engine.start_download(&adaptive_info.audio_job_id, cancel_token.clone(), a_tx);
 
             let (v_res, a_res) = tokio::join!(v_down, a_down);
-            if let (Ok(v_path), Ok(a_path)) = (v_res, a_res) {
+            let _ = v_fwd.await;
+            let _ = a_fwd.await;
+
+            if let (Ok(ref v_path), Ok(ref a_path)) = (&v_res, &a_res) {
                 // Fire assembling status (status 4)
                 let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
                 if let Some((cb, user_data_raw)) = cb_opt {
@@ -877,21 +908,29 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
                     }
                 }
             } else {
-                let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
-                if let Some((cb, user_data_raw)) = cb_opt {
-                    let c_jid = CString::new(j_id.clone()).unwrap_or_default();
-                    let data = DfProgressData {
-                        job_id: c_jid.as_ptr(),
-                        total_bytes: 0,
-                        downloaded_bytes: 0,
-                        speed_bytes_per_sec: 0,
-                        percent: 0.0,
-                        status: 6, // Error
-                        active_connections: 0,
-                        segment_count: 0,
-                        segments: std::ptr::null(),
-                    };
-                    cb(&data, user_data_raw as *mut c_void);
+                if cancel_token.is_cancelled()
+                    || matches!(&v_res, Err(download_core::EngineError::Cancelled))
+                    || matches!(&a_res, Err(download_core::EngineError::Cancelled))
+                {
+                    // User paused the download: v_fwd has already forwarded the Paused event (status 3).
+                    // Do NOT treat cancellation as a download error!
+                } else {
+                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
+                    if let Some((cb, user_data_raw)) = cb_opt {
+                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
+                        let data = DfProgressData {
+                            job_id: c_jid.as_ptr(),
+                            total_bytes: 0,
+                            downloaded_bytes: 0,
+                            speed_bytes_per_sec: 0,
+                            percent: 0.0,
+                            status: 6, // Error
+                            active_connections: 0,
+                            segment_count: 0,
+                            segments: std::ptr::null(),
+                        };
+                        cb(&data, user_data_raw as *mut c_void);
+                    }
                 }
             }
 
@@ -914,7 +953,7 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
         // Forward progress events to C-ABI callback
         let cb_task_jid = j_id.clone();
         let cb_holder_task = Arc::clone(&cb_holder);
-        tokio::spawn(async move {
+        let progress_forwarder = tokio::spawn(async move {
             while let Some(evt) = rx.recv().await {
                 let cb_opt = {
                     cb_holder_task.lock().ok().and_then(|g| *g)
@@ -962,8 +1001,16 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
             }
         });
 
-        let dl_res = engine.start_download(&j_id, cancel_token, tx).await;
+        let dl_res = engine.start_download(&j_id, cancel_token.clone(), tx).await;
+        let _ = progress_forwarder.await;
+
         if let Err(err) = dl_res {
+            if matches!(err, download_core::EngineError::Cancelled) || cancel_token.is_cancelled() {
+                // Normal user-initiated pause: progress forwarder already dispatched Paused (status 3)
+                // Do NOT emit DF_STATUS_ERROR
+                return;
+            }
+
             eprintln!("[DownloadForge FFI] Download job {} failed: {}", j_id, err);
             let cb_opt = {
                 cb_holder.lock().ok().and_then(|g| *g)
@@ -1008,14 +1055,36 @@ pub unsafe extern "C" fn df_download_pause(handle: DfEngineHandle, job_id: *cons
 
     let ctx = &*(handle as *const EngineContext);
 
+    let mut found = false;
+
     if let Ok(mut jobs) = ctx.active_jobs.lock() {
         if let Some(job) = jobs.remove(job_id_str) {
             job.cancel_token.cancel();
-            return DF_OK;
+            found = true;
         }
     }
 
-    DF_ERR_NOT_FOUND
+    // Also cancel child jobs if this is an adaptive job
+    if let Ok(adaptive_map) = ctx.adaptive_jobs.lock() {
+        if let Some(info) = adaptive_map.get(job_id_str) {
+            if let Ok(mut jobs) = ctx.active_jobs.lock() {
+                if let Some(j) = jobs.remove(&info.video_job_id) {
+                    j.cancel_token.cancel();
+                    found = true;
+                }
+                if let Some(j) = jobs.remove(&info.audio_job_id) {
+                    j.cancel_token.cancel();
+                    found = true;
+                }
+            }
+        }
+    }
+
+    if found {
+        DF_OK
+    } else {
+        DF_ERR_NOT_FOUND
+    }
 }
 
 /// Creates or updates a named queue with a concurrency limit.

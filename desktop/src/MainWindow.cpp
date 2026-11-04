@@ -254,6 +254,14 @@ void MainWindow::onProgressEvent(
     if (status == 6 /* DF_STATUS_ERROR */) {
         entry.errorMessage = "Connection closed or remote server rejected byte range request";
         m_statusEngineState->setText("Engine: Download Error");
+    } else if (status == 3 /* DF_STATUS_PAUSED */) {
+        entry.errorMessage = "";
+        m_statusEngineState->setText("Engine: Paused");
+    } else if (status == 2 /* DF_STATUS_DOWNLOADING */) {
+        entry.errorMessage = "";
+    } else if (status == 5 /* DF_STATUS_COMPLETE */) {
+        entry.errorMessage = "";
+        m_statusEngineState->setText("Engine: Complete");
     }
 
     // Update status dialog if active
@@ -459,6 +467,7 @@ void MainWindow::onPauseJob(const QString& jobId)
 {
     auto it = m_streamJobs.find(jobId);
     if (it != m_streamJobs.end() && it->second.process) {
+        it->second.stoppedByUser = true;
         it->second.process->kill();
     }
     if (m_engineHandle) {
@@ -851,7 +860,19 @@ void MainWindow::startStreamJob(
         e.category = "Video";
         e.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
 
-        if (exitCode == 0 && fi.exists() && fi.size() > 0) {
+        bool userStopped = false;
+        auto itStream = m_streamJobs.find(jobId);
+        if (itStream != m_streamJobs.end()) {
+            userStopped = itStream->second.stoppedByUser;
+        }
+
+        if (userStopped) {
+            e.status = 3; // Paused
+            e.speedBytesPerSec = 0;
+            e.errorMessage = "";
+            m_downloadsTable->upsertDownload(e);
+            statusBar()->showMessage(QString("Download paused: %1").arg(cleanName), 3000);
+        } else if (exitCode == 0 && fi.exists() && fi.size() > 0) {
             e.status = 5; // Complete
             e.percent = 100.0;
             e.totalBytes = fi.size();

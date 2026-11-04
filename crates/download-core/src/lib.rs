@@ -8,7 +8,7 @@ pub mod segment;
 pub mod state;
 
 pub use dynamic_chunker::DynamicChunker;
-pub use engine::DownloadEngine;
+pub use engine::{DownloadEngine, EngineError, ProgressEvent};
 pub use muxer::{extract_audio_to_mp3, find_ffmpeg, mux_video_and_audio, MuxerError};
 pub use scheduler::{NamedQueue, PowerAction, QueueScheduler};
 pub use segment::Segment;
