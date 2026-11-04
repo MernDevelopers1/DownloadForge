@@ -88,6 +88,7 @@ private:
         const QString& category,
         const QString& audioUrl = QString(),
         const QJsonObject& headers = QJsonObject(),
+        const QJsonObject& sabr = QJsonObject(),
         const QString& explicitJobId = QString()
     );
 
@@ -95,9 +96,7 @@ private:
         const QString& jobId,
         const QString& url,
         const QString& filename,
-        const QJsonObject& sabr,
-        const QJsonObject& headers,
-        const QString& audioUrl
+        const QJsonObject& headers = QJsonObject()
     );
 
     void updateStatusBarCounts();

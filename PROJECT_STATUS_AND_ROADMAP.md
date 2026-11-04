@@ -84,11 +84,18 @@ flowchart TD
 
 ---
 
-### ✅ Phase 2: High-Performance Engine Core (Dynamic Segmentation)
+### ✅ Phase 2: High-Performance Engine Core & Native SABR Engine (Zero Node Dependencies)
 - **Dynamic Chunk Re-splitting (`crates/download-core/src/dynamic_chunker.rs`)**:
   - **IDM's Core Acceleration Secret**: While basic download tools statically split a file once, DownloadForge dynamically inspects active worker threads at runtime. When a fast connection finishes early, it splits the remaining byte span of the slowest thread in half:
     $$\text{NewStart} = \text{CurrentStart} + \left\lfloor \frac{\text{Remaining}}{2} \right\rfloor$$
   - Ensures all 8, 16, or 32 connections remain 100% saturated until the very last byte.
+- **Pure Native Rust YouTube SABR Protocol Engine (`crates/download-sabr/`)**:
+  - Replaces all temporary Node.js bridge scripts with a 100% native Rust implementation.
+  - **Google Universal Media Packet (UMP) Parser**: Zero-copy parser handling UMP frames, VarInt 1-5 byte length headers, and payload dispatching.
+  - **Protobuf Wire Serialization (`prost`)**: Full protobuf definition of Google Video streaming messages (`VideoPlaybackAbrRequest`, `FormatId`, `ClientAbrState`, `StreamerContext`, `MediaHeader`, `FormatInitializationMetadata`, etc.) with zero protoc compiler binaries.
+  - **Streaming & Lossless Muxing Pipeline**: Handles streaming HTTP POST chunks, formats, video/audio track splitting, and automated FFmpeg lossless muxing.
+  - **C-ABI Export Boundary (`df_download_add_sabr`)**: Direct C-ABI bridge function connecting desktop Qt UI to the native Rust SABR downloader.
+  - **Zero Node.js Runtime Dependencies**: The temporary bridge `node_modules/`, `sabr-runner.mjs`, and `sabr.mjs` have been permanently eliminated.
 - **HTTP Transport Layer (`crates/download-http/`)**:
   - Probe request evaluating `Accept-Ranges: bytes`, `Content-Length`, `ETag`, and `Last-Modified`.
   - HTTP `If-Range` validation preventing corrupted byte assembly if a remote server changes the file.

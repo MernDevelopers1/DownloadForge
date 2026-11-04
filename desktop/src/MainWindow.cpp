@@ -523,12 +523,12 @@ void MainWindow::onIpcReadyRead()
                 jobId = QUuid::createUuid().toString(QUuid::WithoutBraces);
             }
 
-            bool useBridgeRunner = !sabr.isEmpty() || url.contains(".m3u8");
+            bool useHls = url.contains(".m3u8", Qt::CaseInsensitive);
 
-            if (useBridgeRunner) {
-                startStreamJob(jobId, url, filename, sabr, headers, audioUrl);
+            if (useHls) {
+                startStreamJob(jobId, url, filename, headers);
             } else {
-                handleIncomingDownload(url, filename, category, audioUrl, headers, jobId);
+                handleIncomingDownload(url, filename, category, audioUrl, headers, sabr, jobId);
             }
         } else if (action == "progress") {
             QString jobId = obj["job_id"].toString();
@@ -584,16 +584,22 @@ void MainWindow::handleIncomingDownload(
     const QString& category,
     const QString& audioUrl,
     const QJsonObject& headers,
+    const QJsonObject& sabr,
     const QString& explicitJobId)
 {
-    if (!m_engineHandle || url.isEmpty()) return;
+    if (!m_engineHandle || (url.isEmpty() && sabr.isEmpty())) return;
 
     QString cleanName = filename.trimmed();
     if (cleanName.isEmpty()) {
-        QString pathPart = QUrl(url).path();
-        cleanName = QFileInfo(pathPart).fileName();
-        if (cleanName.isEmpty()) {
-            cleanName = "video.mp4";
+        if (!sabr.isEmpty()) {
+            cleanName = sabr["videoId"].toString();
+            if (cleanName.isEmpty()) cleanName = "youtube_video";
+        } else {
+            QString pathPart = QUrl(url).path();
+            cleanName = QFileInfo(pathPart).fileName();
+            if (cleanName.isEmpty()) {
+                cleanName = "video";
+            }
         }
     }
     if (cleanName.endsWith(".m3u8", Qt::CaseInsensitive)) {
@@ -632,7 +638,18 @@ void MainWindow::handleIncomingDownload(
     char jobIdBuf[64] = {0};
     int32_t rc = DF_ERR_ENGINE;
 
-    if (!audioUrl.isEmpty()) {
+    if (!sabr.isEmpty()) {
+        QByteArray sabrBytes = QJsonDocument(sabr).toJson(QJsonDocument::Compact);
+        rc = df_download_add_sabr(
+            m_engineHandle,
+            sabrBytes.constData(),
+            cleanName.toUtf8().constData(),
+            destDir.toUtf8().constData(),
+            headersJsonPtr,
+            jobIdBuf,
+            sizeof(jobIdBuf)
+        );
+    } else if (!audioUrl.isEmpty()) {
         rc = df_download_add_adaptive_with_headers(
             m_engineHandle,
             url.toUtf8().constData(),
@@ -725,13 +742,15 @@ void MainWindow::startStreamJob(
     const QString& jobId,
     const QString& url,
     const QString& filename,
-    const QJsonObject& sabr,
-    const QJsonObject& headers,
-    const QString& audioUrl)
+    const QJsonObject& headers)
 {
     QString cleanName = filename.trimmed();
     if (cleanName.isEmpty()) {
-        cleanName = "video.mp4";
+        QString pathPart = QUrl(url).path();
+        cleanName = QFileInfo(pathPart).fileName();
+        if (cleanName.isEmpty()) {
+            cleanName = "video.mp4";
+        }
     }
     if (cleanName.endsWith(".m3u8", Qt::CaseInsensitive)) {
         cleanName = cleanName.left(cleanName.length() - 5) + ".mp4";
@@ -764,52 +783,14 @@ void MainWindow::startStreamJob(
     if (destDir.isEmpty()) destDir = "/tmp/downloadforge/downloads";
     QDir().mkpath(destDir);
 
-    QString partsDir = "/tmp/downloadforge/parts";
-    QDir().mkpath(partsDir);
-
-    QString configPath = partsDir + "/" + jobId + ".sabr.json";
-    QString videoPath = partsDir + "/" + jobId + ".video.mp4";
-    QString audioPath = partsDir + "/" + jobId + ".audio.mp4";
     QString outputPath = destDir + "/" + cleanName;
-
-    // Build the runner config object
-    QJsonObject cfg;
-    if (!sabr.isEmpty()) {
-        cfg["session"] = sabr;
-    }
-    cfg["url"] = url;
-    cfg["videoUrl"] = url;
-    if (!audioUrl.isEmpty()) {
-        cfg["audioUrl"] = audioUrl;
-    }
-    if (!headers.isEmpty()) {
-        cfg["headers"] = headers;
-    }
-    cfg["videoPath"] = videoPath;
-    cfg["audioPath"] = audioPath;
-    cfg["outputPath"] = outputPath;
-
-    QFile cfgFile(configPath);
-    if (!cfgFile.open(QIODevice::WriteOnly)) {
-        TableDownloadEntry entry;
-        entry.jobId = jobId;
-        entry.filename = cleanName;
-        entry.category = "Video";
-        entry.status = 6;
-        entry.errorMessage = "Failed to write download config file: " + cfgFile.errorString();
-        entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
-        m_downloadsTable->upsertDownload(entry);
-        return;
-    }
-    cfgFile.write(QJsonDocument(cfg).toJson());
-    cfgFile.close();
 
     // Insert entry into table
     TableDownloadEntry entry;
     entry.jobId = jobId;
     entry.filename = cleanName;
     entry.category = "Video";
-    entry.status = 2; // Downloading
+    entry.status = 2; // Downloading / Connecting
     entry.percent = 0.0;
     entry.totalBytes = 0;
     entry.downloadedBytes = 0;
@@ -820,188 +801,79 @@ void MainWindow::startStreamJob(
 
     bringToFront();
 
-    // Locate sabr-runner.mjs
-    QStringList runnerCandidates = {
-        "/run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM CLONE IN NATIVE/downloadforge/bridge/sabr-runner.mjs",
-        QCoreApplication::applicationDirPath() + "/../bridge/sabr-runner.mjs",
-        "/usr/share/downloadforge/bridge/sabr-runner.mjs",
-        "/tmp/downloadforge/sabr-runner.mjs"
-    };
-    QString runnerScript;
-    for (const QString& rc : runnerCandidates) {
-        if (QFile::exists(rc)) {
-            runnerScript = rc;
-            break;
-        }
-    }
-
-    if (runnerScript.isEmpty()) {
-        entry.status = 6;
-        entry.errorMessage = "Missing stream runner script (sabr-runner.mjs not found)";
-        m_downloadsTable->upsertDownload(entry);
-        return;
-    }
-
     auto *proc = new QProcess(this);
-    proc->setWorkingDirectory(QFileInfo(runnerScript).absolutePath());
-
     StreamJob job;
     job.jobId = jobId;
     job.filename = cleanName;
     job.outputPath = outputPath;
-    job.configPath = configPath;
-    job.videoPath = videoPath;
-    job.audioPath = audioPath;
     job.process = proc;
     m_streamJobs[jobId] = job;
 
     if (m_statusEngineState) {
-        m_statusEngineState->setText("Engine: Active Transfer");
+        m_statusEngineState->setText("Engine: Active HLS Stream");
     }
     updateStatusBarCounts();
 
-    connect(proc, &QProcess::readyReadStandardOutput, this, [this, jobId, cleanName, outputPath, proc]() {
-        while (proc->canReadLine()) {
-            QByteArray line = proc->readLine().trimmed();
-            if (line.isEmpty()) continue;
-            QJsonDocument doc = QJsonDocument::fromJson(line);
-            if (!doc.isObject()) continue;
-            QJsonObject obj = doc.object();
-            QString type = obj["type"].toString();
+    QStringList args = {"-y"};
+    if (!headers.isEmpty()) {
+        QString headerArg;
+        for (auto it = headers.begin(); it != headers.end(); ++it) {
+            headerArg += QString("%1: %2\r\n").arg(it.key(), it.value().toString());
+        }
+        if (!headerArg.isEmpty()) {
+            args << "-headers" << headerArg;
+        }
+    }
+    args << "-i" << url << "-c" << "copy" << "-bsf:a" << "aac_adtstoasc" << outputPath;
 
+    connect(proc, &QProcess::readyReadStandardError, this, [this, jobId, cleanName, outputPath, proc]() {
+        proc->readAllStandardError();
+        QFileInfo fi(outputPath);
+        if (fi.exists() && fi.size() > 0) {
             TableDownloadEntry e;
             e.jobId = jobId;
             e.filename = cleanName;
             e.category = "Video";
+            e.downloadedBytes = fi.size();
+            e.status = 2; // Downloading
+            e.percent = 50.0;
             e.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
-
-            if (type == "progress") {
-                quint64 dl = obj["downloaded"].toVariant().toULongLong();
-                quint64 tot = obj["total"].toVariant().toULongLong();
-                quint64 spd = obj["speed"].toVariant().toULongLong();
-                double pct = obj["percent"].toDouble();
-
-                e.downloadedBytes = dl;
-                e.totalBytes = tot;
-                e.speedBytesPerSec = spd;
-                e.percent = pct;
-                e.status = 2; // Downloading
-
-                m_downloadsTable->upsertDownload(e);
-                updateStatusBarCounts();
-
-                if (m_statusTotalSpeed) {
-                    QString spdStr;
-                    if (spd > 1024 * 1024) spdStr = QString("%1 MB/s").arg(spd / (1024.0 * 1024.0), 0, 'f', 2);
-                    else if (spd > 1024) spdStr = QString("%1 KB/s").arg(spd / 1024.0, 0, 'f', 1);
-                    else if (spd > 0) spdStr = QString("%1 B/s").arg(spd);
-                    else spdStr = "0.00 KB/s";
-                    m_statusTotalSpeed->setText(QString("Speed: %1").arg(spdStr));
-                }
-            } else if (type == "assembling") {
-                e.status = 4; // Assembling
-                e.percent = 99.0;
-                m_downloadsTable->upsertDownload(e);
-                updateStatusBarCounts();
-                if (m_statusTotalSpeed) {
-                    m_statusTotalSpeed->setText("Status: Assembling & Muxing File...");
-                }
-            } else if (type == "complete") {
-                quint64 tot = obj["total"].toVariant().toULongLong();
-                if (tot == 0) {
-                    QFileInfo fi(outputPath);
-                    if (fi.exists()) tot = fi.size();
-                }
-                e.downloadedBytes = tot;
-                e.totalBytes = tot;
-                e.speedBytesPerSec = 0;
-                e.percent = 100.0;
-                e.status = 5; // Complete
-
-                m_downloadsTable->upsertDownload(e);
-                playCompletionSound();
-                if (m_trayIcon) {
-                    m_trayIcon->showMessage("Download Complete", cleanName, QSystemTrayIcon::Information, 4000);
-                }
-                if (m_statusTotalSpeed) {
-                    m_statusTotalSpeed->setText("Speed: 0 KB/s");
-                }
-                if (m_statusEngineState) {
-                    m_statusEngineState->setText("Engine: Idle");
-                }
-                updateStatusBarCounts();
-            } else if (type == "error") {
-                e.status = 6; // Error
-                e.errorMessage = obj["error"].toString();
-                m_downloadsTable->upsertDownload(e);
-                statusBar()->showMessage(QString("Download error: %1 — %2").arg(e.filename, e.errorMessage), 10000);
-                if (m_statusTotalSpeed) {
-                    m_statusTotalSpeed->setText("Speed: 0 KB/s");
-                }
-                if (m_statusEngineState) {
-                    m_statusEngineState->setText("Engine: Idle");
-                }
-                updateStatusBarCounts();
-            }
-        }
-    });
-
-    connect(proc, &QProcess::readyReadStandardError, this, [proc]() {
-        QByteArray err = proc->readAllStandardError();
-        if (!err.trimmed().isEmpty()) {
-            qWarning("[StreamRunner Stderr] %s", err.constData());
+            m_downloadsTable->upsertDownload(e);
         }
     });
 
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, jobId, cleanName, configPath, outputPath, proc](int exitCode, QProcess::ExitStatus) {
-        QByteArray remaining = proc->readAllStandardOutput();
-        if (!remaining.isEmpty()) {
-            QByteArrayList lines = remaining.split('\n');
-            for (const QByteArray& line : lines) {
-                if (line.trimmed().isEmpty()) continue;
-                QJsonDocument doc = QJsonDocument::fromJson(line.trimmed());
-                if (doc.isObject() && doc.object()["type"] == "complete") {
-                    TableDownloadEntry e;
-                    e.jobId = jobId;
-                    e.filename = cleanName;
-                    e.category = "Video";
-                    e.status = 5;
-                    e.percent = 100.0;
-                    QFileInfo fi(outputPath);
-                    if (fi.exists()) {
-                        e.totalBytes = fi.size();
-                        e.downloadedBytes = fi.size();
-                    }
-                    m_downloadsTable->upsertDownload(e);
-                    playCompletionSound();
-                }
+            this, [this, jobId, cleanName, outputPath, proc](int exitCode, QProcess::ExitStatus) {
+        QFileInfo fi(outputPath);
+        TableDownloadEntry e;
+        e.jobId = jobId;
+        e.filename = cleanName;
+        e.category = "Video";
+        e.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
+
+        if (exitCode == 0 && fi.exists() && fi.size() > 0) {
+            e.status = 5; // Complete
+            e.percent = 100.0;
+            e.totalBytes = fi.size();
+            e.downloadedBytes = fi.size();
+            e.speedBytesPerSec = 0;
+            m_downloadsTable->upsertDownload(e);
+            playCompletionSound();
+            if (m_trayIcon) {
+                m_trayIcon->showMessage("Download Complete", cleanName, QSystemTrayIcon::Information, 4000);
             }
+        } else {
+            e.status = 6; // Error
+            e.errorMessage = QString("HLS stream extraction failed (FFmpeg exit code %1)").arg(exitCode);
+            m_downloadsTable->upsertDownload(e);
+            statusBar()->showMessage(QString("HLS stream failed: %1 (code %2)").arg(cleanName).arg(exitCode), 10000);
         }
-        QString videoPath, audioPath;
+
         auto it = m_streamJobs.find(jobId);
         if (it != m_streamJobs.end()) {
-            videoPath = it->second.videoPath;
-            audioPath = it->second.audioPath;
             m_streamJobs.erase(it);
         }
         proc->deleteLater();
-        QFile::remove(configPath);
-
-        QFileInfo fi(outputPath);
-        if (exitCode != 0 && (!fi.exists() || fi.size() == 0)) {
-            TableDownloadEntry e;
-            e.jobId = jobId;
-            e.filename = cleanName;
-            e.category = "Video";
-            e.status = 6;
-            e.errorMessage = QString("Download process terminated unexpectedly (exit code %1)").arg(exitCode);
-            uint64_t partialBytes = 0;
-            if (!videoPath.isEmpty() && QFile::exists(videoPath)) partialBytes += QFileInfo(videoPath).size();
-            if (!audioPath.isEmpty() && QFile::exists(audioPath)) partialBytes += QFileInfo(audioPath).size();
-            e.downloadedBytes = partialBytes;
-            m_downloadsTable->upsertDownload(e);
-        }
 
         if (m_statusTotalSpeed) {
             m_statusTotalSpeed->setText("Speed: 0 KB/s");
@@ -1012,5 +884,5 @@ void MainWindow::startStreamJob(
         updateStatusBarCounts();
     });
 
-    proc->start("node", QStringList() << runnerScript << configPath);
+    proc->start("ffmpeg", args);
 }
