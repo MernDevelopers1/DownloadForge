@@ -8,6 +8,7 @@ members = [
     "crates/download-bridge",
     "crates/download-ffi",
     "crates/download-sabr",
+    "crates/download-testkit",
 ]
 
 [workspace.package]
