@@ -82,6 +82,7 @@ struct EngineContext {
     storage: Arc<Mutex<Storage>>,
     active_jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
     adaptive_jobs: Arc<Mutex<HashMap<String, AdaptiveJobInfo>>>,
+    sabr_jobs: Arc<Mutex<HashMap<String, Arc<download_sabr::SabrDownloader>>>>,
     callback: Arc<Mutex<Option<(DfProgressCallback, usize)>>>, // function pointer and user_data as usize
 }
 
@@ -152,6 +153,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             storage,
             active_jobs: Arc::new(Mutex::new(HashMap::new())),
             adaptive_jobs: Arc::new(Mutex::new(HashMap::new())),
+            sabr_jobs: Arc::new(Mutex::new(HashMap::new())),
             callback: Arc::new(Mutex::new(None)),
         });
 
@@ -576,6 +578,81 @@ pub unsafe extern "C" fn df_download_add_adaptive(
     )
 }
 
+/// Adds a native YouTube SABR streaming download job to the engine.
+/// Decodes protobuf wire packets, fetches UMP chunks in native Rust, and muxes video+audio losslessly.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_sabr(
+    handle: DfEngineHandle,
+    sabr_json: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    headers_json: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || sabr_json.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+
+    let sabr_json_str = match CStr::from_ptr(sabr_json).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let session = match download_sabr::NormalizedSabrSession::parse_from_json(sabr_json_str) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[download-ffi] Failed to parse SABR session JSON: {:?}", e);
+            return DF_ERR_ENGINE;
+        }
+    };
+
+    let fname = if !filename.is_null() {
+        CStr::from_ptr(filename).to_str().unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+
+    let dest_dir_str = match CStr::from_ptr(destination_dir).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let dest_dir = PathBuf::from(dest_dir_str);
+
+    let headers: HashMap<String, String> = if !headers_json.is_null() {
+        if let Ok(s) = CStr::from_ptr(headers_json).to_str() {
+            serde_json::from_str(s).unwrap_or_default()
+        } else {
+            HashMap::new()
+        }
+    } else {
+        HashMap::new()
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+    let job_id = Uuid::new_v4().to_string();
+
+    let downloader = Arc::new(download_sabr::SabrDownloader::new(
+        session,
+        dest_dir,
+        fname,
+        headers,
+    ));
+
+    if let Ok(mut map) = ctx.sabr_jobs.lock() {
+        map.insert(job_id.clone(), downloader);
+    }
+
+    if !out_job_id.is_null() && out_job_id_size > 0 {
+        let bytes = job_id.as_bytes();
+        let copy_len = bytes.len().min((out_job_id_size - 1) as usize);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_job_id as *mut u8, copy_len);
+        *out_job_id.add(copy_len) = 0;
+    }
+
+    DF_OK
+}
+
 /// Starts or resumes a download job asynchronously.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
@@ -599,6 +676,91 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
                 cancel_token: cancel_token.clone(),
             },
         );
+    }
+
+    // Check if this is a YouTube SABR streaming job
+    let maybe_sabr = {
+        ctx.sabr_jobs.lock().ok().and_then(|m| m.get(&job_id_str).cloned())
+    };
+
+    if let Some(sabr_downloader) = maybe_sabr {
+        let cb_holder = Arc::clone(&ctx.callback);
+        let active_jobs_ref = Arc::clone(&ctx.active_jobs);
+        let j_id = job_id_str.clone();
+
+        ctx.runtime.spawn(async move {
+            let (tx, mut rx) = mpsc::channel::<ProgressEvent>(100);
+            let cb_task_jid = j_id.clone();
+            let cb_holder_clone = Arc::clone(&cb_holder);
+
+            let progress_collector = tokio::spawn(async move {
+                while let Some(evt) = rx.recv().await {
+                    let cb_opt = cb_holder_clone.lock().ok().and_then(|g| *g);
+                    if let Some((cb, user_data_raw)) = cb_opt {
+                        let c_jid = CString::new(cb_task_jid.clone()).unwrap_or_default();
+                        let c_segments: Vec<DfSegmentInfo> = evt.segments.iter().map(|s| DfSegmentInfo {
+                            index: s.index as u32,
+                            start: s.start,
+                            end: s.end,
+                            downloaded: s.downloaded,
+                            done: if s.done { 1 } else { 0 },
+                        }).collect();
+
+                        let status_int = match evt.status {
+                            DownloadStatus::Queued | DownloadStatus::Probing => 1,
+                            DownloadStatus::Downloading => 2,
+                            DownloadStatus::Paused | DownloadStatus::Cancelled => 3,
+                            DownloadStatus::Assembling => 4,
+                            DownloadStatus::Complete => 5,
+                            DownloadStatus::Error => 6,
+                        };
+
+                        let data = DfProgressData {
+                            job_id: c_jid.as_ptr(),
+                            total_bytes: evt.total_bytes.unwrap_or(0),
+                            downloaded_bytes: evt.downloaded_bytes,
+                            speed_bytes_per_sec: evt.speed_bytes_per_sec,
+                            percent: evt.percent,
+                            status: status_int,
+                            active_connections: evt.active_connections as u32,
+                            segment_count: c_segments.len() as u32,
+                            segments: c_segments.as_ptr(),
+                        };
+                        cb(&data, user_data_raw as *mut c_void);
+                    }
+                }
+            });
+
+            let res = sabr_downloader.execute(&j_id, cancel_token, tx).await;
+            let _ = progress_collector.await;
+            if let Err(e) = res {
+                if !matches!(e, download_sabr::SabrStreamError::Cancelled) {
+                    eprintln!("[download-ffi] SABR download error: {:?}", e);
+                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
+                    if let Some((cb, user_data_raw)) = cb_opt {
+                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
+                        let data = DfProgressData {
+                            job_id: c_jid.as_ptr(),
+                            total_bytes: 0,
+                            downloaded_bytes: 0,
+                            speed_bytes_per_sec: 0,
+                            percent: 0.0,
+                            status: 6, // Error
+                            active_connections: 0,
+                            segment_count: 0,
+                            segments: std::ptr::null(),
+                        };
+                        cb(&data, user_data_raw as *mut c_void);
+                    }
+                }
+            }
+
+            if let Ok(mut jobs) = active_jobs_ref.lock() {
+                jobs.remove(&j_id);
+            }
+        });
+
+        return DF_OK;
     }
 
     // Check if this is an adaptive video + audio job

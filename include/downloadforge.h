@@ -218,6 +218,28 @@ DF_API int32_t df_download_add_adaptive_with_headers(
 );
 
 /**
+ * @brief Adds a native YouTube SABR streaming download job to the engine queue.
+ * Decodes the Protobuf binary streaming session and fetches UMP media chunks natively in Rust.
+ * @param handle Engine handle.
+ * @param sabr_json JSON string containing the SABR session object (videoId, serverAbrStreamingUrl, ustreamerConfig, etc.).
+ * @param filename Target filename (or NULL to auto-detect).
+ * @param destination_dir Destination directory on disk.
+ * @param headers_json JSON string of custom HTTP headers (Cookie, Referer, User-Agent), or NULL.
+ * @param out_job_id Buffer to receive the generated UUID job identifier.
+ * @param out_job_id_size Size of out_job_id buffer in bytes (at least 37 bytes).
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_add_sabr(
+    df_engine_handle_t handle,
+    const char* sabr_json,
+    const char* filename,
+    const char* destination_dir,
+    const char* headers_json,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
  * @brief Starts or resumes a download job asynchronously.
  * @param handle Engine handle.
  * @param job_id UUID of the job to start.

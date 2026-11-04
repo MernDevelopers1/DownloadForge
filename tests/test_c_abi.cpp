@@ -62,7 +62,15 @@ int main() {
     assert(rc == DF_OK);
     std::cout << "[Test C-ABI] Deleted site credential successfully." << std::endl;
 
-    // 6. Verify Destroy (like app.close() or server.close())
+    // 6. Verify SABR download job registration via C-ABI
+    const char* dummy_sabr = "{\"videoId\":\"dQw4w9WgXcQ\",\"serverAbrStreamingUrl\":\"https://rr1---sn.googlevideo.com/videoplayback\",\"ustreamerConfig\":\"CAEQABgB\"}";
+    char sabr_job_id[64] = {0};
+    rc = df_download_add_sabr(engine, dummy_sabr, "test_yt.mp4", "/tmp", "{}", sabr_job_id, sizeof(sabr_job_id));
+    assert(rc == DF_OK);
+    assert(std::strlen(sabr_job_id) > 0);
+    std::cout << "[Test C-ABI] SABR download job registered via C-ABI: " << sabr_job_id << std::endl;
+
+    // 7. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;
 

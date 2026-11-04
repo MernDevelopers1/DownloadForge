@@ -1,0 +1,24 @@
+[package]
+name = "download-sabr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure native Rust implementation of Google Video YouTube SABR streaming protocol"
+
+[dependencies]
+download-core = { path = "../download-core" }
+download-files = { path = "../download-files" }
+download-http = { path = "../download-http" }
+tokio.workspace = true
+reqwest.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+tokio-util.workspace = true
+base64.workspace = true
+url.workspace = true
+tracing.workspace = true
+uuid.workspace = true
