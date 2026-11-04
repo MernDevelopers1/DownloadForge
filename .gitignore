@@ -6,6 +6,21 @@
 *.tmp
 *.log
 *.bak
+*.sabr.json
+*.video.mp4
+*.audio.mp4
+*.video.part
+*.audio.part
+
+# Node.js dependencies and temporary bridge scripts
+# (Scheduled for permanent removal upon Phase 2 completion of crates/download-sabr)
+node_modules/
+bridge/node_modules/
+bridge/sabr-runner.mjs
+bridge/sabr.mjs
+
+# Knowledge graph generated artifacts
+graphify-out/
 
 # OS metadata
 .DS_Store
@@ -18,3 +33,4 @@ desktop/build/
 packaging/dist/
 packaging/linux/debian/usr/
 packaging/linux/appimage/AppDir/
+.agents
