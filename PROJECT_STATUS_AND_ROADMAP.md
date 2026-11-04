@@ -332,3 +332,11 @@ The immediate objective is stabilizing the current production build (real-time s
 - **Advanced Column Customization**: Drag-and-drop column reordering, custom visibility toggles, and persistent column widths saved to SQLite/QSettings.
 - **Global Speed Limiter Toggle**: Floating speed limiter slider in status bar to dynamically throttle global bandwidth between 50 KB/s and Unlimited.
 
+
+---
+
+## Related documents
+- [Documentation Index](../DOCS/INDEX.md): the map of every project document
+- [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md): the active phase-by-phase plan
+- [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md): verified status and known bugs
+- ⚠️ Several claims above are not reflected in the code; see Gap Report §6. The roadmap in §9 has been superseded by the Master Implementation Plan.
