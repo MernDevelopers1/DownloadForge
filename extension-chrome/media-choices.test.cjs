@@ -74,8 +74,8 @@ test('classifyMetaMedia identifies audio and video streams from efg and path pat
 });
 
 test('auto-pairs separate Meta/Instagram DASH video and audio streams and formats title and filename', () => {
-  const videoUrl = 'https://instagram.flhe7-1.fna.fbcdn.net/o1/v/t2/f2/m367/AQNGZa9L3swaU8jWgZK.mp4?bytestart=0&byteend=1000';
-  const audioUrl = 'https://instagram.flhe3-1.fna.fbcdn.net/o1/v/t2/f2/m366/AQOVZhVGAEVwRXhsz00Z.mp4?bytestart=0&byteend=200';
+  const videoUrl = 'https://instagram.flhe3-2.fna.fbcdn.net/o1/v/t2/f2/m367/AQNODkgU7vBQe0f7pi8E5U21rYlf0wX8o.mp4?bytestart=0&byteend=1000';
+  const audioUrl = 'https://instagram.flhe7-2.fna.fbcdn.net/o1/v/t2/m78/AQMms7iMuyeXx6d7MMu3AHCUoSiWrF2axR26.mp4?bytestart=0&byteend=200';
 
   const items = [
     { url: videoUrl, title: 'Instagram', mime: 'video/mp4' },
@@ -89,22 +89,17 @@ test('auto-pairs separate Meta/Instagram DASH video and audio streams and format
 
   const choices = mediaChoices(items, context);
 
-  // Video choice should be paired with audioUrl and labeled Video + audio
-  assert.equal(choices.length, 2); // 1 video+audio + 1 audio-only MP3
-  const videoChoice = choices.find(c => c.format === 'MP4');
-  assert.ok(videoChoice);
+  // Exactly 1 complete video choice is presented, with audioUrl paired and clean filename
+  assert.equal(choices.length, 1);
+  const videoChoice = choices[0];
+  assert.equal(videoChoice.format, 'MP4');
   assert.equal(videoChoice.audioState, 'Video + audio');
-  assert.equal(videoChoice.audioUrl.includes('m366'), true);
+  assert.equal(videoChoice.audioUrl.includes('m78'), true);
   assert.equal(videoChoice.audioUrl.includes('bytestart'), false);
   assert.equal(videoChoice.url.includes('m367'), true);
   assert.equal(videoChoice.url.includes('bytestart'), false);
   assert.equal(videoChoice.title, 'darainqularooba: Karam Hussain(AS)ka ha...');
   assert.equal(videoChoice.filename, 'darainqularooba Karam Hussain(AS)ka ha....mp4');
-
-  const audioChoice = choices.find(c => c.format === 'MP3');
-  assert.ok(audioChoice);
-  assert.equal(audioChoice.audioState, 'Audio only');
-  assert.equal(audioChoice.url.includes('m366'), true);
 });
 
 test('scopes strictly to targetUrls to prevent infinite-scrolling feed clutter', () => {

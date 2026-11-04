@@ -143,7 +143,7 @@
       const resources = window.performance.getEntriesByType('resource');
       for (let i = resources.length - 1; i >= 0 && recentUrls.length < 10; i--) {
         const name = resources[i].name;
-        if (/(cdninstagram\.com|fbcdn\.net)/.test(name) && (/\.mp4(?:[?#]|$)/.test(name) || /\/m36\d\//.test(name))) {
+        if (/(cdninstagram\.com|fbcdn\.net)/.test(name) && (/\.mp4(?:[?#]|$)/i.test(name) || /\/m(?:[0-9]{2,3})\//i.test(name) || /bytestart=/i.test(name) || /efg=/i.test(name))) {
           recentUrls.push(name);
         }
       }

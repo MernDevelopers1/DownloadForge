@@ -25,17 +25,10 @@
         } catch {}
       }
 
-      if (/_audio(?:_dashinit|\.)|\/audio(?:_|\/)/i.test(u.pathname)) {
+      if (/_audio(?:_dashinit|\.)|\/audio(?:_|\/)|\/m(?:[0-9]{2}|366)\//i.test(u.pathname)) {
         return { type: 'audio', codecs: 'mp4a.40.2' };
       }
-      if (/_video(?:_dashinit|\.)|\/video(?:_|\/)/i.test(u.pathname)) {
-        return { type: 'video', codecs: 'avc1' };
-      }
-
-      if (/\/m366\//i.test(u.pathname)) {
-        return { type: 'audio', codecs: 'mp4a.40.2' };
-      }
-      if (/\/m367\/|\/m368\/|\/m369\//i.test(u.pathname)) {
+      if (/_video(?:_dashinit|\.)|\/video(?:_|\/)|\/m(?:36[7-9]|[4-9]\d{2})\//i.test(u.pathname)) {
         return { type: 'video', codecs: 'avc1' };
       }
     } catch {}
@@ -149,16 +142,31 @@
       }
     }
 
-    // On infinite-scrolling platforms (e.g. Instagram Reels), if multiple video items still exist,
-    // prevent dumping 50+ historical videos by picking the most recent video candidate.
+    // On infinite-scrolling platforms (e.g. Instagram Reels), if multiple video items exist,
+    // prevent dumping historical videos and separate audio tracks by scoping strictly to the single active video.
     const isInstagramSite = context.site === 'instagram' || (typeof location !== 'undefined' && /(^|\.)instagram\.com$/.test(location?.hostname || ''));
-    if (isInstagramSite && list.length > 1) {
+    if (isInstagramSite && list.length > 0) {
       const metaAudioUrls = new Set(metaAudios.map(a => a.url));
-      const videoItems = list.filter(i => !metaAudioUrls.has(i.url));
-      if (videoItems.length > 1) {
-        // Pick the most recent video (last in list or first if script direct)
-        const chosenVideo = videoItems[videoItems.length - 1];
-        list = [chosenVideo, ...metaAudios.filter(a => a.url === chosenVideo.audioUrl)];
+      let videoItems = list.filter(i => !metaAudioUrls.has(i.url));
+
+      // If targetUrls matched any video, filter to only those matched
+      if (Array.isArray(context.targetUrls) && context.targetUrls.length > 0) {
+        const targetCleanSet = new Set(context.targetUrls.map(stripByteRanges).map(cleanUrl));
+        const matched = videoItems.filter(i => targetCleanSet.has(cleanUrl(i.url)));
+        if (matched.length > 0) {
+          videoItems = matched;
+        }
+      }
+
+      // Instagram Reels are individual videos. Always narrow down to the single active video!
+      const chosenVideo = videoItems.length > 0 ? videoItems[videoItems.length - 1] : list[0];
+      if (chosenVideo) {
+        // Ensure it has an audio track paired if available
+        if (!chosenVideo.audioUrl && metaAudios.length > 0) {
+          chosenVideo.audioUrl = metaAudios[metaAudios.length - 1].url;
+          chosenVideo.audioState = 'Video + audio';
+        }
+        list = [chosenVideo];
       }
     }
 
@@ -184,7 +192,9 @@
       const audioState=item.audioUrl||/mp4a|ac-3|ec-3|opus/i.test(item.codecs||'')?'Video + audio':item.codecs?'Video only (silent)':'Audio not verified';
       const video={...item,format,outputFormat,audioState,asset:assetKey(item.url)};
       const variants=[video];
-      if(item.audioUrl)variants.push({...item,url:item.audioUrl,audioUrl:undefined,format:'MP3',outputFormat:'mp3',quality:'',bitrate:0,audioState:'Audio only',asset:assetKey(item.url)});
+      if(item.audioUrl && !isInstagramSite) {
+        variants.push({...item,url:item.audioUrl,audioUrl:undefined,format:'MP3',outputFormat:'mp3',quality:'',bitrate:0,audioState:'Audio only',asset:assetKey(item.url)});
+      }
       for(const choice of variants){const key=choice.url+'|'+(choice.outputFormat||'');if(!seen.has(key)){seen.add(key);choices.push(choice);}}
     }
     return choices;
