@@ -234,3 +234,42 @@ async fn progress_events_are_throttled_and_speed_is_sane() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// P0-F4: a browser-originated job (public_only) may not reach loopback/private addresses.
+#[tokio::test]
+async fn browser_jobs_cannot_reach_local_network() {
+    let srv = MockServer::start(fixture(1024), Faults::default()).await;
+    let dir = scratch("ssrf");
+    let engine = DownloadEngine::new(dir.join("parts")).unwrap();
+    let auth = download_http::RequestAuth {
+        public_only: true,
+        ..Default::default()
+    };
+    let err = engine
+        .prepare_job_with_auth("ssrf", &srv.url, "f.bin", dir.join("out"), 4, Some(auth))
+        .await
+        .expect_err("loopback must be blocked for browser jobs");
+    assert_eq!(err.code(), "POLICY_BLOCKED");
+    for url in [
+        "http://localhost:1/x",
+        "http://169.254.169.254/latest",
+        "http://[::1]/x",
+        "http://192.168.1.1/",
+    ] {
+        let auth = download_http::RequestAuth {
+            public_only: true,
+            ..Default::default()
+        };
+        let err = engine
+            .prepare_job_with_auth("ssrf2", url, "f.bin", dir.join("out"), 1, Some(auth))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "POLICY_BLOCKED", "{url}");
+    }
+    // Manual (non-browser) jobs may still use the LAN.
+    assert!(engine
+        .prepare_job("lan", &srv.url, "f.bin", dir.join("out"), 4)
+        .await
+        .is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}

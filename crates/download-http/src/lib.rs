@@ -19,6 +19,8 @@ use std::str::FromStr;
 use std::time::Duration;
 use thiserror::Error;
 
+pub mod policy;
+
 /// Time allowed to establish a TCP + TLS connection.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Total time allowed for a metadata probe (headers only; bodies are never read).
@@ -69,6 +71,8 @@ pub enum HttpError {
     Stalled(Duration),
     #[error("Connection closed before the requested range was complete")]
     UnexpectedEof,
+    #[error("Blocked by network policy: {0}")]
+    Blocked(String),
 }
 
 impl HttpError {
@@ -106,6 +110,7 @@ impl HttpError {
             HttpError::ContentEncoding(_) => "CONTENT_ENCODING".into(),
             HttpError::Stalled(_) => "NET_STALLED".into(),
             HttpError::UnexpectedEof => "NET_EOF".into(),
+            HttpError::Blocked(_) => "POLICY_BLOCKED".into(),
         }
     }
 }
@@ -158,6 +163,9 @@ pub struct RequestAuth {
     pub username: Option<String>,
     pub password: Option<String>,
     pub custom_headers: HashMap<String, String>,
+    /// The request originates from a web page (browser integration): refuse loopback, private
+    /// and link-local destinations, including via redirects and DNS answers (SSRF protection).
+    pub public_only: bool,
 }
 
 impl RequestAuth {
@@ -166,6 +174,7 @@ impl RequestAuth {
             username: username.map(|s| s.to_string()),
             password: password.map(|s| s.to_string()),
             custom_headers: HashMap::new(),
+            public_only: false,
         }
     }
 
@@ -179,18 +188,51 @@ impl RequestAuth {
 #[derive(Clone)]
 pub struct HttpClient {
     client: Client,
+    /// Same settings, but restricted to public destinations (see [`policy`]).
+    public_client: Client,
 }
 
 impl HttpClient {
     pub fn new() -> Result<Self, HttpError> {
-        let client = Client::builder()
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            // No total timeout: a segment may legitimately stream for hours. Stalls are
-            // detected by the engine's read-idle timeout instead.
-            .connect_timeout(CONNECT_TIMEOUT)
-            .pool_max_idle_per_host(32)
+        let builder = || {
+            Client::builder()
+                .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                // No total timeout: a segment may legitimately stream for hours. Stalls are
+                // detected by the engine's read-idle timeout instead.
+                .connect_timeout(CONNECT_TIMEOUT)
+                .pool_max_idle_per_host(32)
+        };
+        let client = builder().build()?;
+        let public_client = builder()
+            .dns_resolver(std::sync::Arc::new(policy::PublicOnlyResolver))
+            .redirect(policy::public_redirect_policy())
             .build()?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            public_client,
+        })
+    }
+
+    /// Picks the client for a request and enforces the destination policy on its URL.
+    fn client_for(&self, url: &str, auth: Option<&RequestAuth>) -> Result<&Client, HttpError> {
+        if auth.is_some_and(|a| a.public_only) {
+            let parsed = reqwest::Url::parse(url)?;
+            policy::check_url(&parsed).map_err(|e| HttpError::Blocked(e.to_string()))?;
+            Ok(&self.public_client)
+        } else {
+            Ok(&self.client)
+        }
+    }
+
+    /// Converts transport errors, surfacing policy blocks (raised inside DNS/redirect handling).
+    pub fn net_error(e: reqwest::Error) -> HttpError {
+        // Error messages end up in logs and the UI; signed CDN URLs carry credentials in the query.
+        let e = e.without_url();
+        if policy::is_blocked(&e) {
+            HttpError::Blocked(e.to_string())
+        } else {
+            HttpError::Network(e)
+        }
     }
 
     /// Attaches Basic Auth and custom headers to an outgoing request builder.
@@ -244,21 +286,26 @@ impl HttpClient {
             .send()
         };
 
-        let head_res = send(self.client.head(url)).await;
+        let client = self.client_for(url, auth)?;
+        let head_res = match send(client.head(url)).await {
+            // A policy block will not change on the GET fallbacks; report it directly.
+            Err(e) if policy::is_blocked(&e) => return Err(Self::net_error(e)),
+            other => other,
+        };
         let response = match head_res {
             Ok(res) if res.status().is_success() && res.headers().contains_key(CONTENT_LENGTH) => {
                 res
             }
             _ => {
                 // Fallback 1: GET range 0-0 for media streams (YouTube, CDNs that block HEAD)
-                match send(self.client.get(url).header(RANGE, "bytes=0-0")).await {
+                match send(client.get(url).header(RANGE, "bytes=0-0")).await {
                     Ok(res) if ok(res.status()) => res,
                     _ => {
                         // Fallback 2: GET range 0- (open range for TikTok, Instagram, and streaming CDNs)
-                        match send(self.client.get(url).header(RANGE, "bytes=0-")).await {
+                        match send(client.get(url).header(RANGE, "bytes=0-")).await {
                             Ok(res) if ok(res.status()) => res,
                             // Fallback 3: Plain GET without Range header
-                            _ => send(self.client.get(url)).await?,
+                            _ => send(client.get(url)).await.map_err(Self::net_error)?,
                         }
                     }
                 }
@@ -317,14 +364,18 @@ impl HttpClient {
             None => format!("bytes={}-", start),
         };
         let mut req = self
-            .client
+            .client_for(url, auth)?
             .get(url)
             .header(RANGE, range_val)
             .header(ACCEPT_ENCODING, "identity");
         if let Some(val) = validator {
             req = req.header(IF_RANGE, val);
         }
-        let res = self.apply_auth(req, auth).send().await?;
+        let res = self
+            .apply_auth(req, auth)
+            .send()
+            .await
+            .map_err(Self::net_error)?;
         let status = res.status();
         let headers = res.headers();
 

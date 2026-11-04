@@ -741,7 +741,7 @@ async fn stream_body(
                 file.flush().await?;
                 return Ok(StreamEnd::Interrupted {
                     progressed,
-                    err: HttpError::Network(e),
+                    err: HttpClient::net_error(e),
                 });
             }
             Ok(None) => {
