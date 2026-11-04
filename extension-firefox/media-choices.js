@@ -15,6 +15,22 @@
     } catch { return ''; }
   }
 
+  function stripByteRanges(value) {
+    try {
+      const u = new URL(value);
+      let changed = false;
+      for (const p of ['bytestart', 'byteend', '_nc_rid', 'sq']) {
+        if (u.searchParams.has(p)) {
+          u.searchParams.delete(p);
+          changed = true;
+        }
+      }
+      return changed ? u.href : value;
+    } catch {
+      return value || '';
+    }
+  }
+
   function cleanUrl(u) {
     try {
       const p = new URL(u);
@@ -26,6 +42,14 @@
 
   function mediaChoices(items,context={}) {
     if(items.some(i=>i.provider==='youtube'))return items.filter(i=>i.provider==='youtube');
+
+    // Strip byte-range chunk parameters (Meta/Instagram DASH streaming slices)
+    items = items.map(i => ({
+      ...i,
+      url: stripByteRanges(i.url),
+      audioUrl: i.audioUrl ? stripByteRanges(i.audioUrl) : undefined
+    }));
+
     let list=items.filter(i=>!i.unsupported && !/\.(m4s|ts|aac)(?:[?#]|$)/i.test(i.url)&&!/^https:\/\/(?:www\.)?youtube\.com\/s\//.test(i.url));
 
     const wanted=assetKey(context.url)||assetKey(context.poster);
@@ -44,6 +68,20 @@
       });
       if (scoped.length > 0) {
         list = scoped;
+      }
+    }
+
+    // Auto-pair separate video and audio streams for Meta/Instagram CDN
+    const metaAudios = list.filter(i => {
+      const u = i.url.toLowerCase();
+      const m = (i.mime || '').toLowerCase();
+      return /(cdninstagram\.com|fbcdn\.net)/.test(u) && (m.startsWith('audio/') || /mp4a|aac|opus/i.test(i.codecs || ''));
+    });
+    if (metaAudios.length > 0) {
+      for (const item of list) {
+        if (!item.audioUrl && /(cdninstagram\.com|fbcdn\.net)/.test(item.url) && !metaAudios.some(a => a.url === item.url)) {
+          item.audioUrl = metaAudios[0].url;
+        }
       }
     }
 

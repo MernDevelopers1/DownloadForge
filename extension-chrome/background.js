@@ -55,8 +55,23 @@ api.webRequest.onBeforeSendHeaders?.addListener(rememberRequest,{urls:['http://*
 function httpUrl(value) {
   try { const u = new URL(value); return ['http:', 'https:'].includes(u.protocol) && !u.username && !u.password ? u.href : null; } catch { return null; }
 }
+function normalizeMediaUrl(value) {
+  try {
+    const u = new URL(value);
+    let changed = false;
+    for (const p of ['bytestart', 'byteend', '_nc_rid', 'sq']) {
+      if (u.searchParams.has(p)) {
+        u.searchParams.delete(p);
+        changed = true;
+      }
+    }
+    return changed ? u.href : value;
+  } catch {
+    return value || '';
+  }
+}
 function unsupported(url, mime = '') { return /\.mpd(?:[?#]|$)/i.test(url) || /dash\+xml/i.test(mime); }
-function isFragment(url) { return /\.(m4s|ts|aac)(?:[?#]|$)/i.test(url) || /\/init[^/]*\.mp4(?:[?#]|$)/i.test(url); }
+function isFragment(url) { return /\.(m4s|ts|aac)(?:[?#]|$)/i.test(url) || /\/init[^/]*\.mp4(?:[?#]|$)/i.test(url) || /\bsidx\b/i.test(url); }
 function isIgnoredAsset(url) { return /tiktok_web_login_static/i.test(url) || /\/obj\/tiktok_web_login_static\//i.test(url) || /login.*static.*\.mp4/i.test(url); }
 const hlsSeen=new Map(); let hlsActive=0;
 async function discoverHls(tabId,url) {
@@ -117,9 +132,10 @@ async function enqueue(item, tabId) {
     // selected tracks, not every format advertised by YouTube's player.
     sabr={videoId:player.videoId,serverAbrStreamingUrl,videoPlaybackUstreamerConfig:player.ustreamerConfig,clientInfo:{clientName:player.clientName,clientVersion:player.clientVersion},formats:[video,audio].filter(Boolean),videoItag,audioItag,requestBody:captured.requestBody};
   }
-  const url = httpUrl(sabr?.serverAbrStreamingUrl||item.url);
+  const rawUrl = sabr?.serverAbrStreamingUrl || item.url;
+  const url = httpUrl(normalizeMediaUrl(rawUrl));
   if (!url) throw new Error('Only direct HTTP and HTTPS links are supported.');
-  let requestHeaders = requestContext.get(tabId)?.get(url);
+  let requestHeaders = requestContext.get(tabId)?.get(url) || requestContext.get(tabId)?.get(rawUrl);
   if (!requestHeaders && tabId >= 0) {
     const tabContext = requestContext.get(tabId);
     if (tabContext && tabContext.size > 0) {
@@ -167,8 +183,10 @@ async function remember(tabId, items) {
   await updateCache(map => {
     const prior = map[tabId] || [];
     for (const item of items.slice(0, 100)) {
-      const url = httpUrl(item.url);
-      if (!url || isFragment(url) || isIgnoredAsset(url)) continue;
+      const rawUrl = httpUrl(item.url);
+      if (!rawUrl) continue;
+      const url = normalizeMediaUrl(rawUrl);
+      if (isFragment(url) || isIgnoredAsset(url)) continue;
       const value={url, mime: String(item.mime || '').slice(0, 100), title: String(item.title || '').slice(0, 180), quality:String(item.quality||'').slice(0,40),bitrate:Number(item.bitrate)||0,format:String(item.format||'').slice(0,20),separateAudio:!!item.separateAudio,reason:String(item.reason||'').slice(0,180),unsupported: unsupported(url, item.mime)||!!item.unsupported};
       value.audioUrl=httpUrl(item.audioUrl)||undefined;
       value.codecs=String(item.codecs||'').slice(0,200);
@@ -196,7 +214,8 @@ api.webRequest.onHeadersReceived.addListener(details => {
     if(youtubeObserved.size>50)youtubeObserved.delete(youtubeObserved.keys().next().value);
   }
   if ((details.type === 'media' || /^(video|audio)\//i.test(mime) || unsupported(details.url, mime)) && !isIgnoredAsset(details.url)) {
-    remember(details.tabId, [{url: details.url, mime}]).catch(() => {});
+    const cleanUrl = normalizeMediaUrl(details.url);
+    remember(details.tabId, [{url: cleanUrl, mime}]).catch(() => {});
   }
   if(/\.m3u8(?:[?#]|$)/i.test(details.url)||/mpegurl/i.test(mime))discoverHls(details.tabId,details.url);
 }, {urls: ['http://*/*', 'https://*/*']}, ['responseHeaders']);

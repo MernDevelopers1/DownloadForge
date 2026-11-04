@@ -29,3 +29,25 @@ test('choices scope to the clicked video on infinite-scroll platforms like Insta
   assert.equal(choices.length, 1);
   assert.equal(choices[0].url, reel2);
 });
+
+test('choices strip bytestart and byteend from Meta/Instagram chunked DASH streams and deduplicate into one full video', () => {
+  const base = 'https://instagram.flhe7-1.fna.fbcdn.net/o1/v/t2/f2/m367/AQNGZa9t3swaU8jWgZK.mp4?_nc_cat=101&oh=test_token&oe=6789ABCD';
+  const chunks = [];
+  for (let i = 0; i < 68; i++) {
+    const start = i * 250000;
+    const end = (i + 1) * 250000 - 1;
+    chunks.push({
+      url: `${base}&bytestart=${start}&byteend=${end}&_nc_rid=123`,
+      format: 'MP4',
+      mime: 'video/mp4',
+      title: 'Instagram'
+    });
+  }
+
+  const choices = mediaChoices(chunks);
+  assert.equal(choices.length, 1);
+  assert.equal(choices[0].url.includes('bytestart'), false);
+  assert.equal(choices[0].url.includes('byteend'), false);
+  assert.equal(choices[0].url.includes('_nc_rid'), false);
+  assert.equal(choices[0].url.includes('oh=test_token'), true);
+});
