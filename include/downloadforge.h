@@ -4,6 +4,15 @@
  *
  * Provides a stable C-ABI boundary connecting native desktop interfaces
  * (C++ / Qt / Win32 / GTK) to the high-performance Rust download engine.
+ *
+ * Threading contract (ABI version 2):
+ * - No df_download_* call performs network I/O on the calling thread; they return immediately.
+ *   The only blocking call is df_probe_url (never call it from a UI thread).
+ * - The progress callback runs on an engine worker thread. Marshal to your UI thread
+ *   (e.g. a queued Qt signal). Every pointer inside df_progress_data_t is valid only for the
+ *   duration of the callback; copy what you need.
+ * - Job lifecycle: add -> PROBING -> (QUEUED | ERROR) ; start -> DOWNLOADING ->
+ *   (ASSEMBLING ->) COMPLETE | ERROR | PAUSED | CANCELLED. start may be called while PROBING.
  */
 
 #ifndef DOWNLOADFORGE_H
@@ -38,6 +47,10 @@ extern "C" {
 #define DF_ERR_ENGINE         -3
 #define DF_ERR_NOT_FOUND      -4
 #define DF_ERR_PANIC          -5
+#define DF_ERR_ALREADY_RUNNING -6  /**< df_download_start on a job that is already downloading */
+
+/** Version of this C contract; compare with df_abi_version() at startup. */
+#define DF_ABI_VERSION         2
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -73,7 +86,10 @@ typedef struct df_progress_data {
     int32_t status;                     /**< df_download_status_t code */
     uint32_t active_connections;        /**< Number of active parallel TCP connections */
     uint32_t segment_count;             /**< Number of segment items in the segments array */
-    const df_segment_info_t* segments;  /**< Real-time segment visualizer data */
+    const df_segment_info_t* segments;  /**< Real-time segment visualizer data (NULL if segment_count is 0) */
+    const char* error_code;             /**< Stable code when status is ERROR (e.g. "HTTP_404", "NET_TIMEOUT",
+                                             "INTEGRITY", "IO_DISK_FULL"); NULL otherwise */
+    const char* error_message;          /**< Human-readable error description when status is ERROR; NULL otherwise */
 } df_progress_data_t;
 
 /**
@@ -98,6 +114,11 @@ typedef struct df_probe_result {
  * @brief Returns the DownloadForge core library version string.
  */
 DF_API const char* df_version(void);
+
+/**
+ * @brief Returns the C-ABI contract version implemented by the loaded library (DF_ABI_VERSION).
+ */
+DF_API uint32_t df_abi_version(void);
 
 /**
  * @brief Frees a string previously allocated by DownloadForge FFI.
@@ -132,6 +153,7 @@ DF_API int32_t df_set_progress_callback(
 
 /**
  * @brief Probes a remote URL for Range support, Content-Length, and validators.
+ * @warning BLOCKING: performs network I/O on the calling thread. Never call from a UI thread.
  * @param handle Engine handle.
  * @param url Remote target URL to probe.
  * @param out_result Output struct populated with probe findings. Must be freed with df_probe_result_free.
@@ -149,7 +171,8 @@ DF_API int32_t df_probe_url(
 DF_API void df_probe_result_free(df_probe_result_t* result);
 
 /**
- * @brief Adds a new download job to the engine queue.
+ * @brief Adds a new download job. Returns immediately; the URL is probed in the background and
+ *        the job reports PROBING, then QUEUED (ready) or ERROR (with error_code).
  * @param handle Engine handle.
  * @param url HTTP/HTTPS download URL.
  * @param filename Target filename (or NULL to auto-detect from server headers/URL).
@@ -241,9 +264,11 @@ DF_API int32_t df_download_add_sabr(
 
 /**
  * @brief Starts or resumes a download job asynchronously.
+ *        If the job is still PROBING it starts when the probe completes; if its last probe failed
+ *        it is probed again; if it is still winding down after pause/stop it restarts afterwards.
  * @param handle Engine handle.
  * @param job_id UUID of the job to start.
- * @return DF_OK on success.
+ * @return DF_OK, DF_ERR_ALREADY_RUNNING if it is downloading, or DF_ERR_NOT_FOUND.
  */
 DF_API int32_t df_download_start(df_engine_handle_t handle, const char* job_id);
 
@@ -262,6 +287,19 @@ DF_API int32_t df_download_pause(df_engine_handle_t handle, const char* job_id);
  * @return DF_OK on success, or DF_ERR_NOT_FOUND if job is not active.
  */
 DF_API int32_t df_download_stop(df_engine_handle_t handle, const char* job_id);
+
+/**
+ * @brief Stops every running or pending job (each reports CANCELLED).
+ * @return Number of jobs signalled, or a negative error code.
+ */
+DF_API int32_t df_download_stop_all(df_engine_handle_t handle);
+
+/**
+ * @brief Removes a job: stops it if running, forgets it and deletes its partial (.part) data.
+ *        Completed output files are never deleted by this call.
+ * @return DF_OK on success, or DF_ERR_NOT_FOUND.
+ */
+DF_API int32_t df_download_remove(df_engine_handle_t handle, const char* job_id);
 
 /* --- Queue Scheduler API --- */
 

@@ -92,17 +92,27 @@ impl NormalizedSabrSession {
         if !raw.server_abr_streaming_url.contains("googlevideo.com")
             || !raw.server_abr_streaming_url.contains("/videoplayback")
         {
-            return Err(SessionError::InvalidStreamingUrl(raw.server_abr_streaming_url));
+            return Err(SessionError::InvalidStreamingUrl(
+                raw.server_abr_streaming_url,
+            ));
         }
 
-        let ustreamer_bytes = BASE64.decode(&raw.video_playback_ustreamer_config)
+        let ustreamer_bytes = BASE64
+            .decode(&raw.video_playback_ustreamer_config)
             .map_err(|_| SessionError::InvalidUstreamerConfig)?;
 
         let audio_format = if let Some(aud_itag) = raw.audio_itag {
             raw.formats.iter().find(|f| f.itag == aud_itag).cloned()
         } else {
-            raw.formats.iter().find(|f| f.audio_track_id.is_some() || f.mime_type.as_deref().map_or(false, |m| m.contains("audio"))).cloned()
-        }.unwrap_or_else(|| FormatDescriptor {
+            raw.formats
+                .iter()
+                .find(|f| {
+                    f.audio_track_id.is_some()
+                        || f.mime_type.as_deref().is_some_and(|m| m.contains("audio"))
+                })
+                .cloned()
+        }
+        .unwrap_or_else(|| FormatDescriptor {
             itag: raw.audio_itag.unwrap_or(140),
             mime_type: Some("audio/mp4".into()),
             content_length: None,
@@ -119,7 +129,10 @@ impl NormalizedSabrSession {
         let video_format = if let Some(v_itag) = raw.video_itag {
             raw.formats.iter().find(|f| f.itag == v_itag).cloned()
         } else {
-            raw.formats.iter().find(|f| f.mime_type.as_deref().map_or(false, |m| m.contains("video"))).cloned()
+            raw.formats
+                .iter()
+                .find(|f| f.mime_type.as_deref().is_some_and(|m| m.contains("video")))
+                .cloned()
         };
 
         let po_token_bytes = if let Some(ref token_str) = raw.po_token {
@@ -132,13 +145,21 @@ impl NormalizedSabrSession {
         let mut has_total = true;
 
         if let Some(ref v) = video_format {
-            if let Some(len) = v.content_length.as_ref().and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(len) = v
+                .content_length
+                .as_ref()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 total_bytes += len;
             } else {
                 has_total = false;
             }
         }
-        if let Some(len) = audio_format.content_length.as_ref().and_then(|s| s.parse::<u64>().ok()) {
+        if let Some(len) = audio_format
+            .content_length
+            .as_ref()
+            .and_then(|s| s.parse::<u64>().ok())
+        {
             total_bytes += len;
         } else {
             has_total = false;
@@ -180,7 +201,8 @@ mod tests {
     #[test]
     fn test_parse_valid_sabr_session() {
         let dummy_ustreamer = BASE64.encode(b"dummy_ustreamer_configuration_payload");
-        let json = format!(r#"{{
+        let json = format!(
+            r#"{{
             "videoId": "dQw4w9WgXcQ",
             "serverAbrStreamingUrl": "https://rr1---sn-dummy.googlevideo.com/videoplayback?sabr=1",
             "videoPlaybackUstreamerConfig": "{}",
@@ -203,9 +225,12 @@ mod tests {
                     "fps": 30
                 }}
             ]
-        }}"#, dummy_ustreamer);
+        }}"#,
+            dummy_ustreamer
+        );
 
-        let session = NormalizedSabrSession::parse_from_json(&json).expect("failed to parse valid session");
+        let session =
+            NormalizedSabrSession::parse_from_json(&json).expect("failed to parse valid session");
         assert_eq!(session.video_id, "dQw4w9WgXcQ");
         assert_eq!(session.audio_format.itag, 140);
         assert_eq!(session.video_format.as_ref().map(|v| v.itag), Some(137));
@@ -239,10 +264,12 @@ mod tests {
         };
 
         let mut buf = Vec::new();
-        req.encode(&mut buf).expect("failed to encode VideoPlaybackAbrRequest");
+        req.encode(&mut buf)
+            .expect("failed to encode VideoPlaybackAbrRequest");
         assert!(!buf.is_empty());
 
-        let decoded = VideoPlaybackAbrRequest::decode(&buf[..]).expect("failed to decode VideoPlaybackAbrRequest");
+        let decoded = VideoPlaybackAbrRequest::decode(&buf[..])
+            .expect("failed to decode VideoPlaybackAbrRequest");
         assert_eq!(decoded.selected_audio_format_ids.len(), 1);
         assert_eq!(decoded.selected_audio_format_ids[0].itag, Some(140));
         assert_eq!(decoded.selected_video_format_ids[0].itag, Some(137));

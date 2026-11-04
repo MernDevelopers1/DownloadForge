@@ -269,8 +269,22 @@ impl DownloadEngine {
             auth,
         };
 
-        self.jobs.write().await.push(job.clone());
+        let mut jobs = self.jobs.write().await;
+        jobs.retain(|j| j.id != id); // re-preparing an id replaces the stale record
+        jobs.push(job.clone());
         Ok(job)
+    }
+
+    /// Forgets a job and deletes its partial data. The caller must ensure it is not running.
+    pub async fn remove_job(&self, job_id: &str) -> Result<bool, EngineError> {
+        let existed = {
+            let mut jobs = self.jobs.write().await;
+            let before = jobs.len();
+            jobs.retain(|j| j.id != job_id);
+            jobs.len() != before
+        };
+        self.file_manager.cleanup_job_parts(job_id).await?;
+        Ok(existed)
     }
 
     fn event(

@@ -132,8 +132,10 @@ impl SabrDownloader {
                 return Err(SabrStreamError::Cancelled);
             }
 
-            let video_done = !has_video || (video_end_segment > 0 && video_last_completed_segment >= video_end_segment);
-            let audio_done = audio_end_segment > 0 && audio_last_completed_segment >= audio_end_segment;
+            let video_done = !has_video
+                || (video_end_segment > 0 && video_last_completed_segment >= video_end_segment);
+            let audio_done =
+                audio_end_segment > 0 && audio_last_completed_segment >= audio_end_segment;
 
             if video_done && audio_done {
                 break;
@@ -144,15 +146,19 @@ impl SabrDownloader {
 
             // Build ClientAbrState
             let enabled_bitfield = if has_video { 3 } else { 2 };
-            let video_cap = self.session.video_format.as_ref().map(|v| VideoFormatCapability {
-                video_codec: Some(1), // H.264
-                efficient: Some(true),
-                max_height: v.height,
-                max_width: v.width,
-                max_framerate: v.fps,
-                max_bitrate_bps: v.bitrate.map(|b| b as i32),
-                is_10_bit_supported: Some(false),
-            });
+            let video_cap = self
+                .session
+                .video_format
+                .as_ref()
+                .map(|v| VideoFormatCapability {
+                    video_codec: Some(1), // H.264
+                    efficient: Some(true),
+                    max_height: v.height,
+                    max_width: v.width,
+                    max_framerate: v.fps,
+                    max_bitrate_bps: v.bitrate.map(|b| b as i32),
+                    is_10_bit_supported: Some(false),
+                });
             let audio_cap = AudioFormatCapability {
                 audio_codec: Some(1), // AAC
                 num_channels: Some(2),
@@ -167,7 +173,11 @@ impl SabrDownloader {
 
             let abr_state = ClientAbrState {
                 time_since_last_manual_format_selection_ms: Some(0),
-                last_manual_selected_resolution: self.session.video_format.as_ref().and_then(|v| v.height),
+                last_manual_selected_resolution: self
+                    .session
+                    .video_format
+                    .as_ref()
+                    .and_then(|v| v.height),
                 sticky_resolution: self.session.video_format.as_ref().and_then(|v| v.height),
                 client_viewport_is_flexible: Some(false),
                 bandwidth_estimate: Some(15_000_000), // 15 Mbps
@@ -186,7 +196,12 @@ impl SabrDownloader {
 
             let selected_audio_ids = vec![FormatId {
                 itag: Some(self.session.audio_format.itag),
-                last_modified: self.session.audio_format.last_modified.as_ref().and_then(|s| s.parse::<u64>().ok()),
+                last_modified: self
+                    .session
+                    .audio_format
+                    .last_modified
+                    .as_ref()
+                    .and_then(|s| s.parse::<u64>().ok()),
                 xtags: self.session.audio_format.xtags.clone(),
             }];
             let mut selected_video_ids = Vec::new();
@@ -203,7 +218,12 @@ impl SabrDownloader {
                 device_make: self.session.client_info.device_make.clone(),
                 device_model: self.session.client_info.device_model.clone(),
                 client_name: self.session.client_info.client_name.or(Some(1)),
-                client_version: self.session.client_info.client_version.clone().or_else(|| Some("2.20241031.01.00".to_string())),
+                client_version: self
+                    .session
+                    .client_info
+                    .client_version
+                    .clone()
+                    .or_else(|| Some("2.20241031.01.00".to_string())),
                 os_name: self.session.client_info.os_name.clone(),
                 os_version: self.session.client_info.os_version.clone(),
             };
@@ -231,24 +251,40 @@ impl SabrDownloader {
 
             // Prepare HTTP request
             let mut req_headers = HeaderMap::new();
-            req_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-protobuf"));
+            req_headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/x-protobuf"),
+            );
             req_headers.insert(ACCEPT, HeaderValue::from_static("application/vnd.yt-ump"));
 
             for (k, v) in &self.headers {
                 let k_lower = k.to_lowercase();
-                if k_lower == "content-type" || k_lower == "accept" || k_lower == "host" || k_lower == "content-length" {
+                if k_lower == "content-type"
+                    || k_lower == "accept"
+                    || k_lower == "host"
+                    || k_lower == "content-length"
+                {
                     continue;
                 }
-                if let (Ok(hname), Ok(hval)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                if let (Ok(hname), Ok(hval)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(v),
+                ) {
                     req_headers.insert(hname, hval);
                 }
             }
 
             if !req_headers.contains_key("referer") && !req_headers.contains_key("Referer") {
-                req_headers.insert(HeaderName::from_static("referer"), HeaderValue::from_static("https://www.youtube.com/"));
+                req_headers.insert(
+                    HeaderName::from_static("referer"),
+                    HeaderValue::from_static("https://www.youtube.com/"),
+                );
             }
             if !req_headers.contains_key("origin") && !req_headers.contains_key("Origin") {
-                req_headers.insert(HeaderName::from_static("origin"), HeaderValue::from_static("https://www.youtube.com"));
+                req_headers.insert(
+                    HeaderName::from_static("origin"),
+                    HeaderValue::from_static("https://www.youtube.com"),
+                );
             }
             if !req_headers.contains_key(USER_AGENT) {
                 req_headers.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"));
@@ -306,7 +342,9 @@ impl SabrDownloader {
                         UmpPartId::SabrContextUpdate => {
                             if let Ok(ctx) = SabrContextUpdate::decode(&part.data[..]) {
                                 if let (Some(t), Some(val)) = (ctx.r#type, ctx.value) {
-                                    if let Some(pos) = sabr_contexts.iter().position(|c| c.r#type == Some(t)) {
+                                    if let Some(pos) =
+                                        sabr_contexts.iter().position(|c| c.r#type == Some(t))
+                                    {
                                         sabr_contexts[pos].value = Some(val);
                                     } else {
                                         sabr_contexts.push(SabrContext {
@@ -318,11 +356,15 @@ impl SabrDownloader {
                             }
                         }
                         UmpPartId::FormatInitializationMetadata => {
-                            if let Ok(init_meta) = FormatInitializationMetadata::decode(&part.data[..]) {
+                            if let Ok(init_meta) =
+                                FormatInitializationMetadata::decode(&part.data[..])
+                            {
                                 if let Some(ref fid) = init_meta.format_id {
                                     let itag = fid.itag.unwrap_or(0);
                                     if let Some(end_seg) = init_meta.end_segment_num {
-                                        if Some(itag) == self.session.video_format.as_ref().map(|v| v.itag) {
+                                        if Some(itag)
+                                            == self.session.video_format.as_ref().map(|v| v.itag)
+                                        {
                                             video_end_segment = end_seg as i32;
                                         } else if itag == self.session.audio_format.itag {
                                             audio_end_segment = end_seg as i32;
@@ -335,7 +377,8 @@ impl SabrDownloader {
                             if let Ok(header) = MediaHeader::decode(&part.data[..]) {
                                 let hid = header.header_id.unwrap_or(0);
                                 let itag = header.itag.unwrap_or(0);
-                                let is_video = Some(itag) == self.session.video_format.as_ref().map(|v| v.itag);
+                                let is_video = Some(itag)
+                                    == self.session.video_format.as_ref().map(|v| v.itag);
                                 let is_init = header.is_initialization_segment.unwrap_or(false);
                                 let seg_num = header.segment_num.unwrap_or(0);
 
@@ -406,10 +449,12 @@ impl SabrDownloader {
                                 if let Some(info) = active_headers.remove(&hid) {
                                     if info.is_video {
                                         if !info.is_init {
-                                            video_last_completed_segment = video_last_completed_segment.max(info.segment_num);
+                                            video_last_completed_segment =
+                                                video_last_completed_segment.max(info.segment_num);
                                         }
                                     } else if !info.is_init {
-                                        audio_last_completed_segment = audio_last_completed_segment.max(info.segment_num);
+                                        audio_last_completed_segment =
+                                            audio_last_completed_segment.max(info.segment_num);
                                     }
                                 }
                             }
@@ -459,7 +504,10 @@ impl SabrDownloader {
             tokio::fs::rename(&audio_part_path, &final_dest_path).await?;
         }
 
-        let final_size = tokio::fs::metadata(&final_dest_path).await.map(|m| m.len()).unwrap_or(total_downloaded);
+        let final_size = tokio::fs::metadata(&final_dest_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(total_downloaded);
 
         // Final complete event
         let complete_evt = ProgressEvent {

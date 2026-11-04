@@ -196,6 +196,7 @@ dependencies = [
  "download-http",
  "download-sabr",
  "download-storage",
+ "download-testkit",
  "libc",
  "serde",
  "serde_json",

@@ -1,0 +1,292 @@
+//! P0-D1..D5: C-ABI lifecycle tests driven through the exported functions, as the Qt app does.
+
+use download_ffi::*;
+use download_testkit::{fixture, sha256_hex, Faults, MockServer};
+use std::ffi::{c_void, CStr, CString};
+use std::os::raw::c_char;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+struct Ev {
+    job: String,
+    status: i32,
+    downloaded: u64,
+    code: Option<String>,
+}
+
+type Log = Mutex<Vec<Ev>>;
+
+unsafe extern "C" fn on_progress(d: *const DfProgressData, user: *mut c_void) {
+    let d = &*d;
+    let log = &*(user as *const Log);
+    let s =
+        |p: *const c_char| (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned());
+    log.lock().unwrap().push(Ev {
+        job: s(d.job_id).unwrap_or_default(),
+        status: d.status,
+        downloaded: d.downloaded_bytes,
+        code: s(d.error_code),
+    });
+}
+
+/// Runs a mock server on its own runtime thread (the FFI owns a separate runtime).
+struct Server {
+    url: String,
+    _rt: tokio::runtime::Runtime,
+    _srv: MockServer,
+}
+
+fn server(body: Vec<u8>, faults: Faults) -> Server {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let srv = rt.block_on(MockServer::start(body, faults));
+    Server {
+        url: srv.url.clone(),
+        _rt: rt,
+        _srv: srv,
+    }
+}
+
+struct Fixture {
+    handle: DfEngineHandle,
+    log: &'static Log,
+    out: std::path::PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("df-ffi-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        let parts = CString::new(root.join("parts").to_str().unwrap()).unwrap();
+        let log: &'static Log = Box::leak(Box::new(Mutex::new(Vec::new())));
+        let handle = unsafe { df_engine_create(parts.as_ptr()) };
+        assert!(!handle.is_null());
+        unsafe {
+            df_set_progress_callback(handle, Some(on_progress), log as *const Log as *mut c_void)
+        };
+        Fixture {
+            handle,
+            log,
+            out: root.join("out"),
+        }
+    }
+
+    fn add(&self, url: &str, conns: u32) -> String {
+        let url = CString::new(url).unwrap();
+        let dir = CString::new(self.out.to_str().unwrap()).unwrap();
+        let name = CString::new("fixture.bin").unwrap();
+        let mut id = [0 as c_char; 64];
+        let rc = unsafe {
+            df_download_add(
+                self.handle,
+                url.as_ptr(),
+                name.as_ptr(),
+                dir.as_ptr(),
+                conns,
+                id.as_mut_ptr(),
+                64,
+            )
+        };
+        assert_eq!(rc, DF_OK);
+        unsafe { CStr::from_ptr(id.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn call(&self, f: unsafe extern "C" fn(DfEngineHandle, *const c_char) -> i32, id: &str) -> i32 {
+        let id = CString::new(id).unwrap();
+        unsafe { f(self.handle, id.as_ptr()) }
+    }
+
+    fn wait_for(&self, id: &str, status: i32, timeout: Duration) -> Ev {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(e) = self
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|e| e.job == id && e.status == status)
+            {
+                return e.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for status {status}; log: {:?}",
+                self.statuses(id)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn statuses(&self, id: &str) -> Vec<i32> {
+        let mut v: Vec<i32> = self
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.job == id)
+            .map(|e| e.status)
+            .collect();
+        v.dedup();
+        v
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        unsafe { df_engine_destroy(self.handle) };
+        let _ = std::fs::remove_dir_all(self.out.parent().unwrap());
+    }
+}
+
+#[test]
+fn abi_version_is_2() {
+    assert_eq!(df_abi_version(), 2);
+}
+
+/// D1: `add` must return immediately even when the server never answers the probe.
+#[test]
+fn add_never_blocks_on_a_hanging_server() {
+    let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); // accepts, never responds
+    let url = format!("http://{}/never", blackhole.local_addr().unwrap());
+    let f = Fixture::new("hang");
+    let t = Instant::now();
+    let id = f.add(&url, 8);
+    assert!(
+        t.elapsed() < Duration::from_millis(200),
+        "add blocked for {:?}",
+        t.elapsed()
+    );
+    f.wait_for(&id, DF_STATUS_PROBING, Duration::from_secs(2));
+    // Start while probing, then stop: reported as stopped without ever downloading.
+    assert_eq!(f.call(df_download_start, &id), DF_OK);
+    assert_eq!(f.call(df_download_stop, &id), DF_OK);
+    f.wait_for(&id, DF_STATUS_CANCELLED, Duration::from_secs(2));
+}
+
+/// Start can be called before the probe finishes; the file arrives byte-exact.
+#[test]
+fn start_before_probe_completes_and_file_is_exact() {
+    let body = fixture(3 * 1024 * 1024);
+    let srv = server(body.clone(), Faults::default());
+    let f = Fixture::new("exact");
+    let id = f.add(&srv.url, 8);
+    assert_eq!(f.call(df_download_start, &id), DF_OK);
+    f.wait_for(&id, DF_STATUS_COMPLETE, Duration::from_secs(30));
+    let data = std::fs::read(f.out.join("fixture.bin")).unwrap();
+    assert_eq!(sha256_hex(&data), sha256_hex(&body));
+    assert!(!f.statuses(&id).contains(&DF_STATUS_ERROR));
+}
+
+/// D2 + resume: a second start while running is rejected; pause followed immediately by start
+/// resumes once the first run has released its files, and the result is exact.
+#[test]
+fn double_start_rejected_and_quick_resume_works() {
+    let body = fixture(8 * 1024 * 1024);
+    let srv = server(
+        body.clone(),
+        Faults {
+            throttle_per_64k: Some(Duration::from_millis(40)),
+            ..Default::default()
+        },
+    );
+    let f = Fixture::new("resume");
+    let id = f.add(&srv.url, 4);
+    assert_eq!(f.call(df_download_start, &id), DF_OK);
+    f.wait_for(&id, DF_STATUS_DOWNLOADING, Duration::from_secs(10));
+    assert_eq!(f.call(df_download_start, &id), DF_ERR_ALREADY_RUNNING);
+
+    assert_eq!(f.call(df_download_pause, &id), DF_OK);
+    assert_eq!(f.call(df_download_start, &id), DF_OK); // queued behind the winding-down run
+    let paused = f.wait_for(&id, DF_STATUS_PAUSED, Duration::from_secs(10));
+    assert!(
+        paused.downloaded > 0,
+        "D5: pause event must carry real progress"
+    );
+    f.wait_for(&id, DF_STATUS_COMPLETE, Duration::from_secs(60));
+    let data = std::fs::read(f.out.join("fixture.bin")).unwrap();
+    assert_eq!(sha256_hex(&data), sha256_hex(&body));
+}
+
+/// D3: probe failures surface as ERROR with a stable code; start re-probes.
+#[test]
+fn probe_error_carries_code_and_start_retries() {
+    let srv = server(
+        fixture(10),
+        Faults {
+            fail_status: Some(404),
+            head_status: Some(404),
+            ..Default::default()
+        },
+    );
+    let f = Fixture::new("404");
+    let id = f.add(&srv.url, 4);
+    let err = f.wait_for(&id, DF_STATUS_ERROR, Duration::from_secs(10));
+    assert_eq!(err.code.as_deref(), Some("HTTP_404"));
+    let errors_before = f
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.job == id && e.status == DF_STATUS_ERROR)
+        .count();
+    assert_eq!(f.call(df_download_start, &id), DF_OK);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.job == id && e.status == DF_STATUS_ERROR)
+        .count()
+        == errors_before
+    {
+        assert!(
+            Instant::now() < deadline,
+            "start after a failed probe must probe again"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// E2/E3 support: stop_all and remove clean up parts.
+#[test]
+fn stop_all_and_remove() {
+    let body = fixture(8 * 1024 * 1024);
+    let srv = server(
+        body,
+        Faults {
+            throttle_per_64k: Some(Duration::from_millis(40)),
+            ..Default::default()
+        },
+    );
+    let f = Fixture::new("stopall");
+    let a = f.add(&srv.url, 4);
+    let b = f.add(&srv.url, 4);
+    f.call(df_download_start, &a);
+    f.call(df_download_start, &b);
+    f.wait_for(&a, DF_STATUS_DOWNLOADING, Duration::from_secs(10));
+    f.wait_for(&b, DF_STATUS_DOWNLOADING, Duration::from_secs(10));
+    assert_eq!(unsafe { df_download_stop_all(f.handle) }, 2);
+    f.wait_for(&a, DF_STATUS_CANCELLED, Duration::from_secs(10));
+    f.wait_for(&b, DF_STATUS_CANCELLED, Duration::from_secs(10));
+
+    assert_eq!(f.call(df_download_remove, &a), DF_OK);
+    let parts = f.out.parent().unwrap().join("parts").join(&a);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while parts.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "parts of removed job not deleted"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(f.call(df_download_start, &a), DF_ERR_NOT_FOUND);
+}

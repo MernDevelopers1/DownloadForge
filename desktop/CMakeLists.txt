@@ -84,3 +84,11 @@ set_target_properties(downloadforge-desktop PROPERTIES
     BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$ORIGIN/../../target/debug:$ORIGIN/../lib"
 )
+
+# --- Tests (ctest --test-dir desktop/build) ---
+enable_testing()
+add_executable(test_c_abi ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_c_abi.cpp)
+target_link_directories(test_c_abi PRIVATE ${DOWNLOADFORGE_LIB_DIR})
+target_link_libraries(test_c_abi PRIVATE download_ffi pthread dl m)
+set_target_properties(test_c_abi PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
+add_test(NAME c_abi COMMAND test_c_abi)

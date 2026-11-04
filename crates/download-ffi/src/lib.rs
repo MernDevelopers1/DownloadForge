@@ -1,16 +1,27 @@
 //! DownloadForge FFI: Stable C-ABI interface for native C++/Qt desktop integration.
+//!
+//! Threading contract (see `include/downloadforge.h`):
+//! - Every `df_download_*` call returns immediately; network work runs on the engine's runtime.
+//! - Progress is delivered through the registered callback **on an engine thread**. Pointers inside
+//!   `DfProgressData` (job id, segments, error strings) are valid only for the duration of the call.
+//! - Job lifecycle: `add` (status PROBING, background probe) → `start` (may be called before the
+//!   probe finishes; the job starts when ready) → DOWNLOADING → COMPLETE | ERROR | PAUSED | CANCELLED.
 
 use download_core::engine::{DownloadEngine, ProgressEvent};
 use download_core::muxer::{extract_audio_to_mp3, mux_video_and_audio};
 use download_core::scheduler::{PowerAction, QueueScheduler};
+use download_core::segment::Segment;
 use download_core::state::DownloadStatus;
-use download_http::{HttpClient, RequestAuth};
+use download_core::EngineError;
+use download_http::{is_blocked_forward_header, HttpClient, RequestAuth};
 use download_storage::{SiteCredential, Storage};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::ops::Deref;
 use std::os::raw::{c_char, c_double, c_int, c_void};
 use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -24,6 +35,34 @@ pub const DF_ERR_INVALID_UTF8: c_int = -2;
 pub const DF_ERR_ENGINE: c_int = -3;
 pub const DF_ERR_NOT_FOUND: c_int = -4;
 pub const DF_ERR_PANIC: c_int = -5;
+pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
+
+/// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
+pub const DF_ABI_VERSION: u32 = 2;
+
+// --- Status codes (must match df_download_status_t) ---
+pub const DF_STATUS_QUEUED: c_int = 0;
+pub const DF_STATUS_PROBING: c_int = 1;
+pub const DF_STATUS_DOWNLOADING: c_int = 2;
+pub const DF_STATUS_PAUSED: c_int = 3;
+pub const DF_STATUS_ASSEMBLING: c_int = 4;
+pub const DF_STATUS_COMPLETE: c_int = 5;
+pub const DF_STATUS_ERROR: c_int = 6;
+pub const DF_STATUS_CANCELLED: c_int = 7;
+
+/// The single mapping from engine states to C status codes.
+pub fn status_code(s: DownloadStatus) -> c_int {
+    match s {
+        DownloadStatus::Queued => DF_STATUS_QUEUED,
+        DownloadStatus::Probing => DF_STATUS_PROBING,
+        DownloadStatus::Downloading => DF_STATUS_DOWNLOADING,
+        DownloadStatus::Paused => DF_STATUS_PAUSED,
+        DownloadStatus::Assembling => DF_STATUS_ASSEMBLING,
+        DownloadStatus::Complete => DF_STATUS_COMPLETE,
+        DownloadStatus::Error => DF_STATUS_ERROR,
+        DownloadStatus::Cancelled => DF_STATUS_CANCELLED,
+    }
+}
 
 // --- C-ABI Data Structures ---
 
@@ -48,9 +87,14 @@ pub struct DfProgressData {
     pub active_connections: u32,
     pub segment_count: u32,
     pub segments: *const DfSegmentInfo,
+    /// Stable machine-readable error code (e.g. "HTTP_404", "NET_TIMEOUT"); NULL unless status is ERROR.
+    pub error_code: *const c_char,
+    /// Human-readable error description; NULL unless status is ERROR.
+    pub error_message: *const c_char,
 }
 
-pub type DfProgressCallback = unsafe extern "C" fn(data: *const DfProgressData, user_data: *mut c_void);
+pub type DfProgressCallback =
+    unsafe extern "C" fn(data: *const DfProgressData, user_data: *mut c_void);
 
 #[repr(C)]
 pub struct DfProbeResult {
@@ -63,32 +107,555 @@ pub struct DfProbeResult {
 
 // --- Engine Context ---
 
+/// How a cancellation should be reported: PAUSED (3) or CANCELLED/stopped (7).
 struct ActiveJob {
     cancel_token: CancellationToken,
-    stop_mode: Arc<std::sync::atomic::AtomicU8>,
+    stop_mode: AtomicU8,
+    /// Set when `start` is called while the previous run is still winding down.
+    resume_requested: AtomicBool,
 }
 
 #[derive(Clone)]
-struct AdaptiveJobInfo {
-    video_job_id: String,
-    audio_job_id: String,
-    final_output_path: PathBuf,
+struct PlainSpec {
+    url: String,
+    filename: String,
+    dir: PathBuf,
+    connections: usize,
+    auth: Option<RequestAuth>,
 }
 
-struct EngineContext {
-    runtime: Runtime,
+// Few entries live at a time; boxing the adaptive variant would only add indirection.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+enum JobKind {
+    Plain(PlainSpec),
+    Adaptive {
+        video: PlainSpec,
+        audio: PlainSpec,
+        video_job_id: String,
+        audio_job_id: String,
+        output_dir: PathBuf,
+        output_name: String,
+    },
+    Sabr(Arc<download_sabr::SabrDownloader>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Preparing,
+    Ready,
+    Failed,
+}
+
+struct JobEntry {
+    kind: JobKind,
+    phase: Phase,
+    start_when_ready: bool,
+}
+
+/// Engine state shared with background tasks.
+struct Shared {
     engine: DownloadEngine,
     http_client: HttpClient,
     scheduler: QueueScheduler,
     storage: Arc<Mutex<Storage>>,
-    active_jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
-    adaptive_jobs: Arc<Mutex<HashMap<String, AdaptiveJobInfo>>>,
-    sabr_jobs: Arc<Mutex<HashMap<String, Arc<download_sabr::SabrDownloader>>>>,
-    callback: Arc<Mutex<Option<(DfProgressCallback, usize)>>>, // function pointer and user_data as usize
+    /// Lock order: `active_jobs` before `jobs`.
+    active_jobs: Mutex<HashMap<String, Arc<ActiveJob>>>,
+    jobs: Mutex<HashMap<String, JobEntry>>,
+    callback: Mutex<Option<(DfProgressCallback, usize)>>, // function pointer and user_data as usize
+}
+
+struct EngineContext {
+    runtime: Runtime,
+    shared: Arc<Shared>,
+}
+
+impl Deref for EngineContext {
+    type Target = Shared;
+    fn deref(&self) -> &Shared {
+        &self.shared
+    }
 }
 
 // Opaque handle for C/C++
 pub type DfEngineHandle = *mut c_void;
+
+// --- Progress emission ---
+
+#[derive(Clone, Default)]
+struct Snapshot {
+    total: u64,
+    downloaded: u64,
+    percent: f64,
+    segments: Vec<Segment>,
+}
+
+impl Snapshot {
+    fn of(e: &ProgressEvent) -> Self {
+        Snapshot {
+            total: e.total_bytes.unwrap_or(0),
+            downloaded: e.downloaded_bytes,
+            percent: e.percent,
+            segments: e.segments.clone(),
+        }
+    }
+}
+
+struct Report<'a> {
+    snap: &'a Snapshot,
+    speed: u64,
+    status: c_int,
+    active: u32,
+    error: Option<(&'a str, &'a str)>,
+}
+
+/// The one place that builds a `DfProgressData` and invokes the C callback.
+fn emit(shared: &Shared, job_id: &str, r: &Report) {
+    let Some((cb, user_data)) = shared.callback.lock().ok().and_then(|g| *g) else {
+        return;
+    };
+    let c_jid = CString::new(job_id).unwrap_or_default();
+    let segs: Vec<DfSegmentInfo> = r
+        .snap
+        .segments
+        .iter()
+        .map(|s| DfSegmentInfo {
+            index: s.index as u32,
+            start: s.start,
+            end: s.end,
+            downloaded: s.downloaded,
+            done: s.done as c_int,
+        })
+        .collect();
+    let (code, msg) = match r.error {
+        Some((c, m)) => (
+            CString::new(c).ok(),
+            CString::new(m.replace('\0', " ")).ok(),
+        ),
+        None => (None, None),
+    };
+    let data = DfProgressData {
+        job_id: c_jid.as_ptr(),
+        total_bytes: r.snap.total,
+        downloaded_bytes: r.snap.downloaded,
+        speed_bytes_per_sec: r.speed,
+        percent: r.snap.percent,
+        status: r.status,
+        active_connections: r.active,
+        segment_count: segs.len() as u32,
+        segments: if segs.is_empty() {
+            std::ptr::null()
+        } else {
+            segs.as_ptr()
+        },
+        error_code: code.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        error_message: msg.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+    };
+    // SAFETY: the callback contract is documented in downloadforge.h; all pointers outlive the call.
+    unsafe { cb(&data, user_data as *mut c_void) };
+}
+
+fn emit_status(
+    shared: &Shared,
+    job_id: &str,
+    snap: &Snapshot,
+    status: c_int,
+    error: Option<(&str, &str)>,
+) {
+    emit(
+        shared,
+        job_id,
+        &Report {
+            snap,
+            speed: 0,
+            status,
+            active: 0,
+            error,
+        },
+    );
+}
+
+fn emit_event(shared: &Shared, job_id: &str, e: &ProgressEvent) {
+    let snap = Snapshot::of(e);
+    emit(
+        shared,
+        job_id,
+        &Report {
+            snap: &snap,
+            speed: e.speed_bytes_per_sec,
+            status: status_code(e.status),
+            active: e.active_connections as u32,
+            error: None,
+        },
+    );
+}
+
+/// Terminal states are reported by the FFI itself (with mode and error details), not forwarded.
+fn is_terminal(s: DownloadStatus) -> bool {
+    matches!(
+        s,
+        DownloadStatus::Paused | DownloadStatus::Error | DownloadStatus::Cancelled
+    )
+}
+
+/// Forwards non-terminal engine events and returns the last snapshot seen.
+fn spawn_forwarder(
+    shared: Arc<Shared>,
+    job_id: String,
+    mut rx: mpsc::Receiver<ProgressEvent>,
+) -> tokio::task::JoinHandle<Snapshot> {
+    tokio::spawn(async move {
+        let mut last = Snapshot::default();
+        while let Some(e) = rx.recv().await {
+            if !is_terminal(e.status) {
+                emit_event(&shared, &job_id, &e);
+            }
+            last = Snapshot::of(&e);
+        }
+        last
+    })
+}
+
+// --- Job orchestration ---
+
+enum Outcome {
+    Done,
+    Cancelled,
+    Failed(String, String),
+}
+
+fn engine_failure(e: &EngineError) -> Outcome {
+    match e {
+        EngineError::Cancelled => Outcome::Cancelled,
+        _ => Outcome::Failed(e.code(), e.to_string()),
+    }
+}
+
+fn spec_job(
+    engine: &DownloadEngine,
+    id: &str,
+    s: &PlainSpec,
+) -> impl std::future::Future<Output = Result<(), EngineError>> {
+    let (engine, id, s) = (engine.clone(), id.to_string(), s.clone());
+    async move {
+        engine
+            .prepare_job_with_auth(&id, &s.url, &s.filename, s.dir, s.connections, s.auth)
+            .await
+            .map(|_| ())
+    }
+}
+
+/// Probes in the background, then starts the job if `start` was requested meanwhile.
+fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
+    let rt2 = rt.clone();
+    rt.spawn(async move {
+        let kind = match shared
+            .jobs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&job_id).map(|e| e.kind.clone()))
+        {
+            Some(k) => k,
+            None => return,
+        };
+        emit_status(
+            &shared,
+            &job_id,
+            &Snapshot::default(),
+            DF_STATUS_PROBING,
+            None,
+        );
+        let res = match &kind {
+            JobKind::Plain(s) => spec_job(&shared.engine, &job_id, s).await,
+            JobKind::Adaptive {
+                video,
+                audio,
+                video_job_id,
+                audio_job_id,
+                ..
+            } => {
+                let (v, a) = tokio::join!(
+                    spec_job(&shared.engine, video_job_id, video),
+                    spec_job(&shared.engine, audio_job_id, audio)
+                );
+                v.and(a)
+            }
+            JobKind::Sabr(_) => Ok(()),
+        };
+        let start = {
+            let mut jobs = shared.jobs.lock().expect("jobs lock");
+            let Some(entry) = jobs.get_mut(&job_id) else {
+                return;
+            };
+            entry.phase = if res.is_ok() {
+                Phase::Ready
+            } else {
+                Phase::Failed
+            };
+            std::mem::take(&mut entry.start_when_ready)
+        };
+        match res {
+            Ok(()) if start => spawn_run(shared, &rt2, job_id),
+            Ok(()) => emit_status(
+                &shared,
+                &job_id,
+                &Snapshot::default(),
+                DF_STATUS_QUEUED,
+                None,
+            ),
+            Err(e) => {
+                eprintln!("[DownloadForge FFI] probe failed for job {}: {}", job_id, e);
+                emit_status(
+                    &shared,
+                    &job_id,
+                    &Snapshot::default(),
+                    DF_STATUS_ERROR,
+                    Some((&e.code(), &e.to_string())),
+                );
+            }
+        }
+    });
+}
+
+/// Registers the job as active and runs it. Caller must hold no locks.
+fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
+    let active = {
+        let mut map = shared.active_jobs.lock().expect("active lock");
+        if map.contains_key(&job_id) {
+            return;
+        }
+        let a = Arc::new(ActiveJob {
+            cancel_token: CancellationToken::new(),
+            stop_mode: AtomicU8::new(DF_STATUS_PAUSED as u8),
+            resume_requested: AtomicBool::new(false),
+        });
+        map.insert(job_id.clone(), Arc::clone(&a));
+        a
+    };
+    let kind = match shared
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&job_id).map(|e| e.kind.clone()))
+    {
+        Some(k) => k,
+        None => {
+            shared
+                .active_jobs
+                .lock()
+                .expect("active lock")
+                .remove(&job_id);
+            return;
+        }
+    };
+    let rt2 = rt.clone();
+    rt.spawn(async move {
+        let token = active.cancel_token.clone();
+        let (outcome, last) = match kind {
+            JobKind::Plain(_) => run_plain(&shared, &job_id, token.clone()).await,
+            JobKind::Adaptive {
+                video_job_id,
+                audio_job_id,
+                output_dir,
+                output_name,
+                ..
+            } => {
+                let output = Output {
+                    dir: output_dir,
+                    name: output_name,
+                };
+                run_adaptive(
+                    &shared,
+                    &job_id,
+                    &video_job_id,
+                    &audio_job_id,
+                    output,
+                    token.clone(),
+                )
+                .await
+            }
+            JobKind::Sabr(d) => run_sabr(&shared, &job_id, d, token.clone()).await,
+        };
+        let cancelled = token.is_cancelled() || matches!(outcome, Outcome::Cancelled);
+        match outcome {
+            _ if cancelled => {
+                let mode = active.stop_mode.load(Ordering::SeqCst) as c_int;
+                emit_status(&shared, &job_id, &last, mode, None);
+            }
+            Outcome::Failed(code, msg) => emit_status(
+                &shared,
+                &job_id,
+                &last,
+                DF_STATUS_ERROR,
+                Some((&code, &msg)),
+            ),
+            Outcome::Done | Outcome::Cancelled => {}
+        }
+        shared
+            .active_jobs
+            .lock()
+            .expect("active lock")
+            .remove(&job_id);
+        if cancelled && active.resume_requested.load(Ordering::SeqCst) {
+            spawn_run(shared, &rt2, job_id);
+        }
+    });
+}
+
+async fn run_plain(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    token: CancellationToken,
+) -> (Outcome, Snapshot) {
+    let (tx, rx) = mpsc::channel(256);
+    let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
+    let res = shared.engine.start_download(job_id, token, tx).await;
+    let last = fwd.await.unwrap_or_default();
+    (
+        res.map_or_else(|e| engine_failure(&e), |_| Outcome::Done),
+        last,
+    )
+}
+
+struct Output {
+    dir: PathBuf,
+    name: String,
+}
+
+async fn run_adaptive(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    v_id: &str,
+    a_id: &str,
+    output: Output,
+    token: CancellationToken,
+) -> (Outcome, Snapshot) {
+    // One child token for the pair: if either track fails, the other stops too.
+    let pair = token.child_token();
+    let (v_tx, mut v_rx) = mpsc::channel::<ProgressEvent>(256);
+    let (a_tx, mut a_rx) = mpsc::channel::<ProgressEvent>(256);
+    let sh = Arc::clone(shared);
+    let jid = job_id.to_string();
+    let aggregator = tokio::spawn(async move {
+        let (mut v, mut a): (Option<ProgressEvent>, Option<ProgressEvent>) = (None, None);
+        let (mut v_open, mut a_open) = (true, true);
+        let mut combined = Snapshot::default();
+        while v_open || a_open {
+            tokio::select! {
+                e = v_rx.recv(), if v_open => match e { Some(e) => v = Some(e), None => v_open = false },
+                e = a_rx.recv(), if a_open => match e { Some(e) => a = Some(e), None => a_open = false },
+            }
+            let total = v.as_ref().and_then(|e| e.total_bytes).unwrap_or(0)
+                + a.as_ref().and_then(|e| e.total_bytes).unwrap_or(0);
+            let downloaded = v.as_ref().map_or(0, |e| e.downloaded_bytes)
+                + a.as_ref().map_or(0, |e| e.downloaded_bytes);
+            let speed = v.as_ref().map_or(0, |e| e.speed_bytes_per_sec)
+                + a.as_ref().map_or(0, |e| e.speed_bytes_per_sec);
+            let active = v.as_ref().map_or(0, |e| e.active_connections)
+                + a.as_ref().map_or(0, |e| e.active_connections);
+            combined = Snapshot {
+                total,
+                downloaded,
+                percent: if total > 0 {
+                    downloaded as f64 / total as f64 * 100.0
+                } else {
+                    0.0
+                },
+                segments: v.as_ref().map(|e| e.segments.clone()).unwrap_or_default(),
+            };
+            let any_terminal = v.as_ref().is_some_and(|e| is_terminal(e.status))
+                || a.as_ref().is_some_and(|e| is_terminal(e.status));
+            if !any_terminal {
+                emit(
+                    &sh,
+                    &jid,
+                    &Report {
+                        snap: &combined,
+                        speed,
+                        status: DF_STATUS_DOWNLOADING,
+                        active: active as u32,
+                        error: None,
+                    },
+                );
+            }
+        }
+        combined
+    });
+
+    let run = |id: String, tx: mpsc::Sender<ProgressEvent>| {
+        let (engine, pair) = (shared.engine.clone(), pair.clone());
+        async move {
+            let r = engine.start_download(&id, pair.clone(), tx).await;
+            if matches!(&r, Err(e) if !matches!(e, EngineError::Cancelled)) {
+                pair.cancel();
+            }
+            r
+        }
+    };
+    let (v_res, a_res) = tokio::join!(run(v_id.to_string(), v_tx), run(a_id.to_string(), a_tx));
+    let last = aggregator.await.unwrap_or_default();
+
+    let (v_path, a_path) = match (v_res, a_res) {
+        (Ok(v), Ok(a)) => (v, a),
+        (v, a) => {
+            if token.is_cancelled() {
+                return (Outcome::Cancelled, last);
+            }
+            // Report the first real failure (not the sibling's induced cancellation).
+            let err = [v.err(), a.err()]
+                .into_iter()
+                .flatten()
+                .find(|e| !matches!(e, EngineError::Cancelled));
+            return (err.map_or(Outcome::Cancelled, |e| engine_failure(&e)), last);
+        }
+    };
+
+    let assembling = Snapshot {
+        percent: 99.0,
+        ..last.clone()
+    };
+    emit_status(shared, job_id, &assembling, DF_STATUS_ASSEMBLING, None);
+    // Resolve the final name only now, so an existing file is never overwritten.
+    let output = download_files::resolve_unique_path(&output.dir, &output.name).await;
+    let out = output.clone();
+    let (vp, ap) = (v_path.clone(), a_path.clone());
+    let muxed = tokio::task::spawn_blocking(move || mux_video_and_audio(&vp, &ap, &out)).await;
+    match muxed {
+        Ok(Ok(())) => {
+            let _ = std::fs::remove_file(&v_path);
+            let _ = std::fs::remove_file(&a_path);
+            let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+            let done = Snapshot {
+                total: size,
+                downloaded: size,
+                percent: 100.0,
+                segments: last.segments.clone(),
+            };
+            emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
+            (Outcome::Done, done)
+        }
+        Ok(Err(e)) => (Outcome::Failed("MUX_FAILED".into(), e.to_string()), last),
+        Err(e) => (Outcome::Failed("MUX_FAILED".into(), e.to_string()), last),
+    }
+}
+
+async fn run_sabr(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    d: Arc<download_sabr::SabrDownloader>,
+    token: CancellationToken,
+) -> (Outcome, Snapshot) {
+    let (tx, rx) = mpsc::channel(256);
+    let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
+    let res = d.execute(job_id, token, tx).await;
+    let last = fwd.await.unwrap_or_default();
+    let outcome = match res {
+        Ok(_) => Outcome::Done,
+        Err(download_sabr::SabrStreamError::Cancelled) => Outcome::Cancelled,
+        Err(e) => Outcome::Failed("SABR_ERROR".into(), e.to_string()),
+    };
+    (outcome, last)
+}
 
 // --- Exported C-ABI Functions ---
 
@@ -99,7 +666,16 @@ pub extern "C" fn df_version() -> *const c_char {
     VERSION.as_ptr() as *const c_char
 }
 
+/// Returns the C-ABI contract version (see `DF_ABI_VERSION` in downloadforge.h).
+#[no_mangle]
+pub extern "C" fn df_abi_version() -> u32 {
+    DF_ABI_VERSION
+}
+
 /// Frees a string previously allocated by this library.
+///
+/// # Safety
+/// `s` must be NULL or a pointer returned by this library that has not been freed yet.
 #[no_mangle]
 pub unsafe extern "C" fn df_string_free(s: *mut c_char) {
     if !s.is_null() {
@@ -109,38 +685,35 @@ pub unsafe extern "C" fn df_string_free(s: *mut c_char) {
 
 /// Initializes a new DownloadForge engine instance and background async runtime.
 /// Returns an opaque pointer handle, or NULL on error.
+///
+/// # Safety
+/// `parts_dir` must be NULL or a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineHandle {
     let result = catch_unwind(|| {
         if parts_dir.is_null() {
             return std::ptr::null_mut();
         }
-
         let parts_path_str = match CStr::from_ptr(parts_dir).to_str() {
             Ok(s) => s,
             Err(_) => return std::ptr::null_mut(),
         };
-
         let runtime = match Runtime::new() {
             Ok(rt) => rt,
             Err(_) => return std::ptr::null_mut(),
         };
 
         let parts_path = PathBuf::from(parts_path_str);
+        let _ = std::fs::create_dir_all(&parts_path);
         let db_path = parts_path.join("downloads.db");
-        let storage = match Storage::open(&db_path) {
+        let storage = match Storage::open(&db_path).or_else(|_| Storage::open(":memory:")) {
             Ok(s) => Arc::new(Mutex::new(s)),
-            Err(_) => match Storage::open(":memory:") {
-                Ok(s) => Arc::new(Mutex::new(s)),
-                Err(_) => return std::ptr::null_mut(),
-            },
+            Err(_) => return std::ptr::null_mut(),
         };
-
         let engine = match DownloadEngine::new(&parts_path) {
             Ok(eng) => eng,
             Err(_) => return std::ptr::null_mut(),
         };
-
         let http_client = match HttpClient::new() {
             Ok(hc) => hc,
             Err(_) => return std::ptr::null_mut(),
@@ -148,43 +721,52 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
 
         let ctx = Box::new(EngineContext {
             runtime,
-            engine,
-            http_client,
-            scheduler: QueueScheduler::new(),
-            storage,
-            active_jobs: Arc::new(Mutex::new(HashMap::new())),
-            adaptive_jobs: Arc::new(Mutex::new(HashMap::new())),
-            sabr_jobs: Arc::new(Mutex::new(HashMap::new())),
-            callback: Arc::new(Mutex::new(None)),
+            shared: Arc::new(Shared {
+                engine,
+                http_client,
+                scheduler: QueueScheduler::new(),
+                storage,
+                active_jobs: Mutex::new(HashMap::new()),
+                jobs: Mutex::new(HashMap::new()),
+                callback: Mutex::new(None),
+            }),
         });
-
         Box::into_raw(ctx) as DfEngineHandle
     });
-
     result.unwrap_or(std::ptr::null_mut())
 }
 
 /// Destroys a DownloadForge engine instance and cancels any running downloads.
+///
+/// # Safety
+/// `handle` must be NULL or a handle from `df_engine_create` that has not been destroyed yet.
 #[no_mangle]
 pub unsafe extern "C" fn df_engine_destroy(handle: DfEngineHandle) {
     if handle.is_null() {
         return;
     }
-
     let _ = catch_unwind(|| {
         let ctx = Box::from_raw(handle as *mut EngineContext);
-        let jobs_arc = Arc::clone(&ctx.active_jobs);
-        if let Ok(mut jobs) = jobs_arc.lock() {
-            for (_, job) in jobs.drain() {
+        // Silence callbacks first: the host may be tearing down the object behind user_data.
+        if let Ok(mut cb) = ctx.callback.lock() {
+            *cb = None;
+        }
+        if let Ok(jobs) = ctx.active_jobs.lock() {
+            for job in jobs.values() {
                 job.cancel_token.cancel();
             }
-        };
-        drop(ctx);
-        // ctx is dropped here, cleanly shutting down runtime
+        }
+        let EngineContext { runtime, shared } = *ctx;
+        runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+        drop(shared);
     });
 }
 
 /// Registers a progress callback for real-time progress events and segment visualization.
+///
+/// # Safety
+/// `handle` must be a live engine handle. `user_data` must stay valid until the callback is
+/// replaced or the engine is destroyed; the callback is invoked from engine threads.
 #[no_mangle]
 pub unsafe extern "C" fn df_set_progress_callback(
     handle: DfEngineHandle,
@@ -194,18 +776,23 @@ pub unsafe extern "C" fn df_set_progress_callback(
     if handle.is_null() {
         return DF_ERR_NULL_PTR;
     }
-
     let ctx = &*(handle as *const EngineContext);
     let mut cb_guard = match ctx.callback.lock() {
         Ok(g) => g,
         Err(_) => return DF_ERR_ENGINE,
     };
-
     *cb_guard = callback.map(|cb| (cb, user_data as usize));
     DF_OK
 }
 
 /// Probes a remote URL for Range support, Content-Length, and validators.
+///
+/// **Blocking:** performs network I/O on the calling thread (up to ~80 s). Never call it from a
+/// UI thread; `df_download_add*` probe asynchronously instead.
+///
+/// # Safety
+/// `handle` must be a live engine handle, `url` a valid NUL-terminated string and `out_result`
+/// a valid writable pointer. Free the result with `df_probe_result_free`.
 #[no_mangle]
 pub unsafe extern "C" fn df_probe_url(
     handle: DfEngineHandle,
@@ -215,29 +802,27 @@ pub unsafe extern "C" fn df_probe_url(
     if handle.is_null() || url.is_null() || out_result.is_null() {
         return DF_ERR_NULL_PTR;
     }
-
     let url_str = match CStr::from_ptr(url).to_str() {
         Ok(s) => s,
         Err(_) => return DF_ERR_INVALID_UTF8,
     };
-
     let ctx = &*(handle as *const EngineContext);
-
-    let probe_res = ctx.runtime.block_on(async {
-        ctx.http_client.probe(url_str).await
-    });
+    let probe_res = ctx
+        .runtime
+        .block_on(async { ctx.http_client.probe(url_str).await });
 
     match probe_res {
         Ok(info) => {
             (*out_result).success = 1;
             (*out_result).total_bytes = info.total_bytes.unwrap_or(0);
-            (*out_result).ranges_supported = if info.ranges { 1 } else { 0 };
+            (*out_result).ranges_supported = info.ranges as c_int;
             (*out_result).validator = match info.validator {
-                Some(v) => CString::new(v).map(|cs| cs.into_raw()).unwrap_or(std::ptr::null_mut()),
+                Some(v) => CString::new(v)
+                    .map(|cs| cs.into_raw())
+                    .unwrap_or(std::ptr::null_mut()),
                 None => std::ptr::null_mut(),
             };
             (*out_result).error_message = std::ptr::null_mut();
-            DF_OK
         }
         Err(e) => {
             (*out_result).success = 0;
@@ -247,12 +832,15 @@ pub unsafe extern "C" fn df_probe_url(
             (*out_result).error_message = CString::new(e.to_string())
                 .map(|cs| cs.into_raw())
                 .unwrap_or(std::ptr::null_mut());
-            DF_OK
         }
     }
+    DF_OK
 }
 
 /// Frees memory allocated within a DfProbeResult.
+///
+/// # Safety
+/// `result` must be NULL or point to a `DfProbeResult` filled by `df_probe_url`.
 #[no_mangle]
 pub unsafe extern "C" fn df_probe_result_free(result: *mut DfProbeResult) {
     if !result.is_null() {
@@ -272,12 +860,12 @@ fn parse_auth_from_headers_json(url: &str, headers_json: *const c_char) -> Optio
 
     if !headers_json.is_null() {
         if let Ok(json_str) = unsafe { CStr::from_ptr(headers_json).to_str() } {
-            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(json_str)
+            {
                 for (k, v) in map {
-                    let k_lower = k.to_lowercase();
-                    // Never forward transport or range headers into custom auth headers:
-                    // IDM multi-connection chunking generates its own byte ranges!
-                    if k_lower == "range" || k_lower == "if-range" || k_lower == "content-length" || k_lower == "host" || k_lower == "connection" {
+                    // Never forward transport, range or encoding headers: the engine owns them.
+                    if is_blocked_forward_header(&k) {
                         continue;
                     }
                     if let Some(s) = v.as_str() {
@@ -300,67 +888,96 @@ fn parse_auth_from_headers_json(url: &str, headers_json: *const c_char) -> Optio
         || url_lower.contains("fbcdn.net")
         || url_lower.contains("instagram.com");
 
-    let has_referer = custom_headers.keys().any(|k| k.eq_ignore_ascii_case("referer"));
-    let has_origin = custom_headers.keys().any(|k| k.eq_ignore_ascii_case("origin"));
-
+    let mut set_default = |name: &str, value: &str| {
+        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+            custom_headers.insert(name.to_string(), value.to_string());
+        }
+    };
     if is_tiktok {
-        if !has_referer {
-            custom_headers.insert("Referer".to_string(), "https://www.tiktok.com/".to_string());
-        }
-        if !has_origin {
-            custom_headers.insert("Origin".to_string(), "https://www.tiktok.com".to_string());
-        }
-        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-dest")) {
-            custom_headers.insert("Sec-Fetch-Dest".to_string(), "video".to_string());
-        }
-        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-mode")) {
-            custom_headers.insert("Sec-Fetch-Mode".to_string(), "no-cors".to_string());
-        }
-        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-site")) {
-            custom_headers.insert("Sec-Fetch-Site".to_string(), "cross-site".to_string());
-        }
-        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("accept")) {
-            custom_headers.insert("Accept".to_string(), "*/*".to_string());
-        }
+        set_default("Referer", "https://www.tiktok.com/");
+        set_default("Origin", "https://www.tiktok.com");
+        set_default("Sec-Fetch-Dest", "video");
+        set_default("Sec-Fetch-Mode", "no-cors");
+        set_default("Sec-Fetch-Site", "cross-site");
+        set_default("Accept", "*/*");
     } else if is_instagram {
-        if !has_referer {
-            custom_headers.insert("Referer".to_string(), "https://www.instagram.com/".to_string());
-        }
-        if !has_origin {
-            custom_headers.insert("Origin".to_string(), "https://www.instagram.com".to_string());
-        }
-        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-dest")) {
-            custom_headers.insert("Sec-Fetch-Dest".to_string(), "video".to_string());
-        }
-        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-mode")) {
-            custom_headers.insert("Sec-Fetch-Mode".to_string(), "no-cors".to_string());
-        }
-        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-site")) {
-            custom_headers.insert("Sec-Fetch-Site".to_string(), "cross-site".to_string());
-        }
+        set_default("Referer", "https://www.instagram.com/");
+        set_default("Origin", "https://www.instagram.com");
+        set_default("Sec-Fetch-Dest", "video");
+        set_default("Sec-Fetch-Mode", "no-cors");
+        set_default("Sec-Fetch-Site", "cross-site");
     }
+    set_default(
+        "User-Agent",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    );
 
-    let has_ua = custom_headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent"));
-    if !has_ua {
-        custom_headers.insert(
-            "User-Agent".to_string(),
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
-        );
-    }
+    Some(RequestAuth {
+        username: None,
+        password: None,
+        custom_headers,
+    })
+}
 
-    if custom_headers.is_empty() {
-        None
+unsafe fn opt_str<'a>(p: *const c_char) -> Result<Option<&'a str>, c_int> {
+    if p.is_null() {
+        Ok(None)
     } else {
-        Some(RequestAuth {
-            username: None,
-            password: None,
-            custom_headers,
-        })
+        CStr::from_ptr(p)
+            .to_str()
+            .map(Some)
+            .map_err(|_| DF_ERR_INVALID_UTF8)
     }
 }
 
-/// Adds a new download job to the engine with custom HTTP request headers (JSON).
-/// Writes the generated job_id into `out_job_id` buffer.
+unsafe fn req_str<'a>(p: *const c_char) -> Result<&'a str, c_int> {
+    opt_str(p)?.ok_or(DF_ERR_NULL_PTR)
+}
+
+unsafe fn write_job_id(id: &str, out: *mut c_char, size: u32) {
+    if !out.is_null() && size > 0 {
+        let bytes = id.as_bytes();
+        let n = bytes.len().min((size - 1) as usize);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, n);
+        *out.add(n) = 0;
+    }
+}
+
+fn media_filename(name: &str, url: &str) -> String {
+    let mut clean = if name.trim().is_empty() {
+        let derived = url.split(['?', '#']).next().unwrap_or(url);
+        download_files::sanitize_filename(derived.rsplit('/').next().unwrap_or("download"))
+    } else {
+        download_files::sanitize_filename(name)
+    };
+    if clean.to_lowercase().ends_with(".m3u8") {
+        let base = &clean[..clean.len() - 5];
+        clean = format!("{}.mp4", if base.is_empty() { "video" } else { base });
+    }
+    if !clean.contains('.') {
+        clean = format!("{}.mp4", clean);
+    }
+    clean
+}
+
+fn register(ctx: &EngineContext, id: &str, kind: JobKind, phase: Phase) {
+    ctx.jobs.lock().expect("jobs lock").insert(
+        id.to_string(),
+        JobEntry {
+            kind,
+            phase,
+            start_when_ready: false,
+        },
+    );
+}
+
+/// Adds a new download job with custom HTTP request headers (JSON object of name → value).
+/// Returns immediately with the job id; the URL is probed in the background (status PROBING,
+/// then QUEUED or ERROR). Call `df_download_start` at any time to start it once ready.
+///
+/// # Safety
+/// `handle` must be a live engine handle; string arguments must be NULL or NUL-terminated;
+/// `out_job_id` must be NULL or point to at least `out_job_id_size` writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_add_with_headers(
     handle: DfEngineHandle,
@@ -375,75 +992,34 @@ pub unsafe extern "C" fn df_download_add_with_headers(
     if handle.is_null() || url.is_null() || destination_dir.is_null() {
         return DF_ERR_NULL_PTR;
     }
-
-    let url_str = match CStr::from_ptr(url).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-
-    let filename_str = if !filename.is_null() {
-        match CStr::from_ptr(filename).to_str() {
-            Ok(s) => s,
-            Err(_) => return DF_ERR_INVALID_UTF8,
-        }
-    } else {
-        ""
-    };
-
-    let dest_dir_str = match CStr::from_ptr(destination_dir).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-
+    let (url_str, filename_str, dest_dir_str) =
+        match (req_str(url), opt_str(filename), req_str(destination_dir)) {
+            (Ok(u), Ok(f), Ok(d)) => (u, f.unwrap_or(""), d),
+            _ => return DF_ERR_INVALID_UTF8,
+        };
     let ctx = &*(handle as *const EngineContext);
     let job_id = Uuid::new_v4().to_string();
-    let auth = parse_auth_from_headers_json(url_str, headers_json);
-
-    let mut clean_name = if filename_str.is_empty() {
-        let derived = url_str.split('?').next().unwrap_or(url_str);
-        let cand = derived.rsplit('/').next().unwrap_or("video.mp4");
-        download_files::sanitize_filename(cand)
-    } else {
-        download_files::sanitize_filename(filename_str)
+    let spec = PlainSpec {
+        url: url_str.to_string(),
+        filename: media_filename(filename_str, url_str),
+        dir: PathBuf::from(dest_dir_str),
+        connections: connections.max(1) as usize,
+        auth: parse_auth_from_headers_json(url_str, headers_json),
     };
-    if clean_name.to_lowercase().ends_with(".m3u8") {
-        let base = &clean_name[..clean_name.len() - 5];
-        clean_name = format!("{}.mp4", if base.is_empty() { "video" } else { base });
-    }
-    if !clean_name.contains('.') {
-        clean_name = format!("{}.mp4", clean_name);
-    }
-
-    let prep_res = ctx.runtime.block_on(async {
-        ctx.engine.prepare_job_with_auth(
-            &job_id,
-            url_str,
-            &clean_name,
-            PathBuf::from(dest_dir_str),
-            connections.max(1) as usize,
-            auth,
-        ).await
-    });
-
-    match prep_res {
-        Ok(job) => {
-            if !out_job_id.is_null() && out_job_id_size > 0 {
-                let bytes = job.id.as_bytes();
-                let copy_len = bytes.len().min((out_job_id_size - 1) as usize);
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_job_id as *mut u8, copy_len);
-                *out_job_id.add(copy_len) = 0;
-            }
-            DF_OK
-        }
-        Err(e) => {
-            eprintln!("[DownloadForge FFI] prepare_job_with_auth failed: {}", e);
-            DF_ERR_ENGINE
-        }
-    }
+    register(ctx, &job_id, JobKind::Plain(spec), Phase::Preparing);
+    spawn_prepare(
+        Arc::clone(&ctx.shared),
+        ctx.runtime.handle(),
+        job_id.clone(),
+    );
+    write_job_id(&job_id, out_job_id, out_job_id_size);
+    DF_OK
 }
 
-/// Adds a new download job to the engine.
-/// Writes the generated job_id into `out_job_id` buffer.
+/// Adds a new download job to the engine. See `df_download_add_with_headers`.
+///
+/// # Safety
+/// Same as `df_download_add_with_headers`.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_add(
     handle: DfEngineHandle,
@@ -466,8 +1042,11 @@ pub unsafe extern "C" fn df_download_add(
     )
 }
 
-/// Adds an adaptive video + audio download job to the engine with custom HTTP headers.
-/// Writes the generated job_id into `out_job_id` buffer.
+/// Adds an adaptive video + audio job (two tracks downloaded in parallel, then muxed losslessly).
+/// Returns immediately; both URLs are probed in the background.
+///
+/// # Safety
+/// Same as `df_download_add_with_headers`.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_add_adaptive_with_headers(
     handle: DfEngineHandle,
@@ -483,78 +1062,49 @@ pub unsafe extern "C" fn df_download_add_adaptive_with_headers(
     if handle.is_null() || video_url.is_null() || audio_url.is_null() || destination_dir.is_null() {
         return DF_ERR_NULL_PTR;
     }
-
-    let v_url_str = match CStr::from_ptr(video_url).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
+    let (v_url, a_url, fname, dest) = match (
+        req_str(video_url),
+        req_str(audio_url),
+        opt_str(filename),
+        req_str(destination_dir),
+    ) {
+        (Ok(v), Ok(a), Ok(f), Ok(d)) => (v, a, f.unwrap_or("video.mp4"), d),
+        _ => return DF_ERR_INVALID_UTF8,
     };
-    let a_url_str = match CStr::from_ptr(audio_url).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let filename_str = if !filename.is_null() {
-        match CStr::from_ptr(filename).to_str() {
-            Ok(s) => s,
-            Err(_) => return DF_ERR_INVALID_UTF8,
-        }
-    } else {
-        "video.mp4"
-    };
-    let dest_dir_str = match CStr::from_ptr(destination_dir).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-
     let ctx = &*(handle as *const EngineContext);
     let job_id = Uuid::new_v4().to_string();
-    let v_job_id = format!("{}-v", job_id);
-    let a_job_id = format!("{}-a", job_id);
-
-    let v_auth = parse_auth_from_headers_json(v_url_str, headers_json);
-    let a_auth = parse_auth_from_headers_json(a_url_str, headers_json);
-
-    let mut clean_name = download_files::sanitize_filename(filename_str);
-    if clean_name.to_lowercase().ends_with(".m3u8") {
-        let base = &clean_name[..clean_name.len() - 5];
-        clean_name = format!("{}.mp4", if base.is_empty() { "video" } else { base });
-    }
-    if !clean_name.contains('.') {
-        clean_name = format!("{}.mp4", clean_name);
-    }
-
-    let dest_dir = PathBuf::from(dest_dir_str);
-    let final_output = dest_dir.join(&clean_name);
-    let vid_temp_name = format!("{}.video.part", clean_name);
-    let aud_temp_name = format!("{}.audio.part", clean_name);
-
-    let (v_prep, a_prep) = ctx.runtime.block_on(async {
-        let v_res = ctx.engine.prepare_job_with_auth(&v_job_id, v_url_str, &vid_temp_name, dest_dir.clone(), connections.max(1) as usize, v_auth).await;
-        let a_res = ctx.engine.prepare_job_with_auth(&a_job_id, a_url_str, &aud_temp_name, dest_dir.clone(), connections.max(1) as usize, a_auth).await;
-        (v_res, a_res)
-    });
-
-    if v_prep.is_ok() && a_prep.is_ok() {
-        if let Ok(mut map) = ctx.adaptive_jobs.lock() {
-            map.insert(job_id.clone(), AdaptiveJobInfo {
-                video_job_id: v_job_id,
-                audio_job_id: a_job_id,
-                final_output_path: final_output,
-            });
-        }
-        if !out_job_id.is_null() && out_job_id_size > 0 {
-            let bytes = job_id.as_bytes();
-            let copy_len = bytes.len().min((out_job_id_size - 1) as usize);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_job_id as *mut u8, copy_len);
-            *out_job_id.add(copy_len) = 0;
-        }
-        DF_OK
-    } else {
-        DF_ERR_ENGINE
-    }
+    let clean_name = media_filename(fname, v_url);
+    let dir = PathBuf::from(dest);
+    let conns = connections.max(1) as usize;
+    let track = |url: &str, suffix: &str| PlainSpec {
+        url: url.to_string(),
+        filename: format!("{}.{}.part", clean_name, suffix),
+        dir: dir.clone(),
+        connections: conns,
+        auth: parse_auth_from_headers_json(url, headers_json),
+    };
+    let kind = JobKind::Adaptive {
+        video: track(v_url, "video"),
+        audio: track(a_url, "audio"),
+        video_job_id: format!("{}-v", job_id),
+        audio_job_id: format!("{}-a", job_id),
+        output_dir: dir.clone(),
+        output_name: clean_name.clone(),
+    };
+    register(ctx, &job_id, kind, Phase::Preparing);
+    spawn_prepare(
+        Arc::clone(&ctx.shared),
+        ctx.runtime.handle(),
+        job_id.clone(),
+    );
+    write_job_id(&job_id, out_job_id, out_job_id_size);
+    DF_OK
 }
 
 /// Adds an adaptive video + audio download job to the engine.
-/// Writes the generated job_id into `out_job_id` buffer.
+///
+/// # Safety
+/// Same as `df_download_add_with_headers`.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_add_adaptive(
     handle: DfEngineHandle,
@@ -580,7 +1130,9 @@ pub unsafe extern "C" fn df_download_add_adaptive(
 }
 
 /// Adds a native YouTube SABR streaming download job to the engine.
-/// Decodes protobuf wire packets, fetches UMP chunks in native Rust, and muxes video+audio losslessly.
+///
+/// # Safety
+/// Same as `df_download_add_with_headers`.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_add_sabr(
     handle: DfEngineHandle,
@@ -594,587 +1146,270 @@ pub unsafe extern "C" fn df_download_add_sabr(
     if handle.is_null() || sabr_json.is_null() || destination_dir.is_null() {
         return DF_ERR_NULL_PTR;
     }
-
-    let sabr_json_str = match CStr::from_ptr(sabr_json).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
+    let (sabr_str, fname, dest) = match (
+        req_str(sabr_json),
+        opt_str(filename),
+        req_str(destination_dir),
+    ) {
+        (Ok(s), Ok(f), Ok(d)) => (s, f.unwrap_or("").to_string(), d),
+        _ => return DF_ERR_INVALID_UTF8,
     };
-
-    let session = match download_sabr::NormalizedSabrSession::parse_from_json(sabr_json_str) {
+    let session = match download_sabr::NormalizedSabrSession::parse_from_json(sabr_str) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[download-ffi] Failed to parse SABR session JSON: {:?}", e);
             return DF_ERR_ENGINE;
         }
     };
-
-    let fname = if !filename.is_null() {
-        CStr::from_ptr(filename).to_str().unwrap_or("").to_string()
-    } else {
-        String::new()
-    };
-
-    let dest_dir_str = match CStr::from_ptr(destination_dir).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let dest_dir = PathBuf::from(dest_dir_str);
-
-    let headers: HashMap<String, String> = if !headers_json.is_null() {
-        if let Ok(s) = CStr::from_ptr(headers_json).to_str() {
-            serde_json::from_str(s).unwrap_or_default()
-        } else {
-            HashMap::new()
-        }
-    } else {
-        HashMap::new()
-    };
+    let headers: HashMap<String, String> = opt_str(headers_json)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
 
     let ctx = &*(handle as *const EngineContext);
     let job_id = Uuid::new_v4().to_string();
-
     let downloader = Arc::new(download_sabr::SabrDownloader::new(
         session,
-        dest_dir,
+        PathBuf::from(dest),
         fname,
         headers,
     ));
-
-    if let Ok(mut map) = ctx.sabr_jobs.lock() {
-        map.insert(job_id.clone(), downloader);
-    }
-
-    if !out_job_id.is_null() && out_job_id_size > 0 {
-        let bytes = job_id.as_bytes();
-        let copy_len = bytes.len().min((out_job_id_size - 1) as usize);
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_job_id as *mut u8, copy_len);
-        *out_job_id.add(copy_len) = 0;
-    }
-
+    register(ctx, &job_id, JobKind::Sabr(downloader), Phase::Ready);
+    write_job_id(&job_id, out_job_id, out_job_id_size);
     DF_OK
 }
 
 /// Starts or resumes a download job asynchronously.
+///
+/// Returns `DF_ERR_ALREADY_RUNNING` if the job is actively downloading. If the job is still being
+/// probed it starts as soon as the probe completes; if it is winding down after a pause/stop it
+/// restarts as soon as the previous run has released its files.
+///
+/// # Safety
+/// `handle` must be a live engine handle and `job_id` a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
     if handle.is_null() || job_id.is_null() {
         return DF_ERR_NULL_PTR;
     }
-
-    let job_id_str = match CStr::from_ptr(job_id).to_str() {
+    let id = match req_str(job_id) {
         Ok(s) => s.to_string(),
-        Err(_) => return DF_ERR_INVALID_UTF8,
+        Err(e) => return e,
     };
-
     let ctx = &*(handle as *const EngineContext);
-    let cancel_token = CancellationToken::new();
-    let stop_mode = Arc::new(std::sync::atomic::AtomicU8::new(3));
-
-    // Register active job
-    if let Ok(mut jobs) = ctx.active_jobs.lock() {
-        jobs.insert(
-            job_id_str.clone(),
-            ActiveJob {
-                cancel_token: cancel_token.clone(),
-                stop_mode: Arc::clone(&stop_mode),
-            },
-        );
-    }
-
-    // Check if this is a YouTube SABR streaming job
-    let maybe_sabr = {
-        ctx.sabr_jobs.lock().ok().and_then(|m| m.get(&job_id_str).cloned())
-    };
-
-    if let Some(sabr_downloader) = maybe_sabr {
-        let cb_holder = Arc::clone(&ctx.callback);
-        let active_jobs_ref = Arc::clone(&ctx.active_jobs);
-        let j_id = job_id_str.clone();
-
-        ctx.runtime.spawn(async move {
-            let (tx, mut rx) = mpsc::channel::<ProgressEvent>(100);
-            let cb_task_jid = j_id.clone();
-            let cb_holder_clone = Arc::clone(&cb_holder);
-
-            let progress_collector = tokio::spawn(async move {
-                while let Some(evt) = rx.recv().await {
-                    let cb_opt = cb_holder_clone.lock().ok().and_then(|g| *g);
-                    if let Some((cb, user_data_raw)) = cb_opt {
-                        let c_jid = CString::new(cb_task_jid.clone()).unwrap_or_default();
-                        let c_segments: Vec<DfSegmentInfo> = evt.segments.iter().map(|s| DfSegmentInfo {
-                            index: s.index as u32,
-                            start: s.start,
-                            end: s.end,
-                            downloaded: s.downloaded,
-                            done: if s.done { 1 } else { 0 },
-                        }).collect();
-
-                        let status_int = match evt.status {
-                            DownloadStatus::Queued | DownloadStatus::Probing => 1,
-                            DownloadStatus::Downloading => 2,
-                            DownloadStatus::Paused | DownloadStatus::Cancelled => 3,
-                            DownloadStatus::Assembling => 4,
-                            DownloadStatus::Complete => 5,
-                            DownloadStatus::Error => 6,
-                        };
-
-                        let data = DfProgressData {
-                            job_id: c_jid.as_ptr(),
-                            total_bytes: evt.total_bytes.unwrap_or(0),
-                            downloaded_bytes: evt.downloaded_bytes,
-                            speed_bytes_per_sec: evt.speed_bytes_per_sec,
-                            percent: evt.percent,
-                            status: status_int,
-                            active_connections: evt.active_connections as u32,
-                            segment_count: c_segments.len() as u32,
-                            segments: c_segments.as_ptr(),
-                        };
-                        cb(&data, user_data_raw as *mut c_void);
-                    }
-                }
-            });
-
-            let res = sabr_downloader.execute(&j_id, cancel_token.clone(), tx).await;
-            let _ = progress_collector.await;
-            if let Err(e) = res {
-                if matches!(e, download_sabr::SabrStreamError::Cancelled) || cancel_token.is_cancelled() {
-                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
-                    if let Some((cb, user_data_raw)) = cb_opt {
-                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
-                        let data = DfProgressData {
-                            job_id: c_jid.as_ptr(),
-                            total_bytes: 0,
-                            downloaded_bytes: 0,
-                            speed_bytes_per_sec: 0,
-                            percent: 0.0,
-                            status: 3, // Paused
-                            active_connections: 0,
-                            segment_count: 0,
-                            segments: std::ptr::null(),
-                        };
-                        cb(&data, user_data_raw as *mut c_void);
-                    }
-                } else {
-                    eprintln!("[download-ffi] SABR download error: {:?}", e);
-                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
-                    if let Some((cb, user_data_raw)) = cb_opt {
-                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
-                        let data = DfProgressData {
-                            job_id: c_jid.as_ptr(),
-                            total_bytes: 0,
-                            downloaded_bytes: 0,
-                            speed_bytes_per_sec: 0,
-                            percent: 0.0,
-                            status: 6, // Error
-                            active_connections: 0,
-                            segment_count: 0,
-                            segments: std::ptr::null(),
-                        };
-                        cb(&data, user_data_raw as *mut c_void);
-                    }
-                }
+    {
+        let active = ctx.active_jobs.lock().expect("active lock");
+        if let Some(a) = active.get(&id) {
+            if a.cancel_token.is_cancelled() {
+                a.resume_requested.store(true, Ordering::SeqCst);
+                return DF_OK;
             }
-
-            if let Ok(mut jobs) = active_jobs_ref.lock() {
-                jobs.remove(&j_id);
-            }
-        });
-
-        return DF_OK;
-    }
-
-    // Check if this is an adaptive video + audio job
-    let maybe_adaptive = {
-        ctx.adaptive_jobs.lock().ok().and_then(|m| m.get(&job_id_str).cloned())
-    };
-
-    if let Some(adaptive_info) = maybe_adaptive {
-        let engine = ctx.engine.clone();
-        let cb_holder = Arc::clone(&ctx.callback);
-        let active_jobs_ref = Arc::clone(&ctx.active_jobs);
-        let j_id = job_id_str.clone();
-
-        ctx.runtime.spawn(async move {
-            let (v_tx, mut v_rx) = mpsc::channel::<ProgressEvent>(100);
-            let (a_tx, mut a_rx) = mpsc::channel::<ProgressEvent>(100);
-
-            let cb_task_jid = j_id.clone();
-            let cb_holder_clone = Arc::clone(&cb_holder);
-            let v_fwd = tokio::spawn(async move {
-                while let Some(evt) = v_rx.recv().await {
-                    let cb_opt = cb_holder_clone.lock().ok().and_then(|g| *g);
-                    if let Some((cb, user_data_raw)) = cb_opt {
-                        let c_jid = CString::new(cb_task_jid.clone()).unwrap_or_default();
-                        let c_segments: Vec<DfSegmentInfo> = evt.segments.iter().map(|s| DfSegmentInfo {
-                            index: s.index as u32,
-                            start: s.start,
-                            end: s.end,
-                            downloaded: s.downloaded,
-                            done: if s.done { 1 } else { 0 },
-                        }).collect();
-
-                        let status_code = match evt.status {
-                            DownloadStatus::Queued => 0,
-                            DownloadStatus::Probing => 1,
-                            DownloadStatus::Downloading => 2,
-                            DownloadStatus::Paused => 3,
-                            DownloadStatus::Assembling => 4,
-                            DownloadStatus::Complete => 5,
-                            DownloadStatus::Error => 6,
-                            DownloadStatus::Cancelled => 7,
-                        };
-
-                        let data = DfProgressData {
-                            job_id: c_jid.as_ptr(),
-                            total_bytes: evt.total_bytes.unwrap_or(0),
-                            downloaded_bytes: evt.downloaded_bytes,
-                            speed_bytes_per_sec: evt.speed_bytes_per_sec,
-                            percent: evt.percent,
-                            status: status_code,
-                            active_connections: evt.active_connections as u32,
-                            segment_count: c_segments.len() as u32,
-                            segments: c_segments.as_ptr(),
-                        };
-                        cb(&data, user_data_raw as *mut c_void);
-                    }
-                }
-            });
-
-            let a_fwd = tokio::spawn(async move { while let Some(_) = a_rx.recv().await {} });
-
-            let v_down = engine.start_download(&adaptive_info.video_job_id, cancel_token.clone(), v_tx);
-            let a_down = engine.start_download(&adaptive_info.audio_job_id, cancel_token.clone(), a_tx);
-
-            let (v_res, a_res) = tokio::join!(v_down, a_down);
-            let _ = v_fwd.await;
-            let _ = a_fwd.await;
-
-            if let (Ok(ref v_path), Ok(ref a_path)) = (&v_res, &a_res) {
-                // Fire assembling status (status 4)
-                let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
-                if let Some((cb, user_data_raw)) = cb_opt {
-                    let c_jid = CString::new(j_id.clone()).unwrap_or_default();
-                    let data = DfProgressData {
-                        job_id: c_jid.as_ptr(),
-                        total_bytes: 0,
-                        downloaded_bytes: 0,
-                        speed_bytes_per_sec: 0,
-                        percent: 99.0,
-                        status: 4, // Assembling
-                        active_connections: 0,
-                        segment_count: 0,
-                        segments: std::ptr::null(),
-                    };
-                    cb(&data, user_data_raw as *mut c_void);
-                }
-
-                if let Ok(()) = mux_video_and_audio(&v_path, &a_path, &adaptive_info.final_output_path) {
-                    let final_size = std::fs::metadata(&adaptive_info.final_output_path)
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    let _ = std::fs::remove_file(v_path);
-                    let _ = std::fs::remove_file(a_path);
-
-                    // Fire Complete status (status 5)
-                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
-                    if let Some((cb, user_data_raw)) = cb_opt {
-                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
-                        let data = DfProgressData {
-                            job_id: c_jid.as_ptr(),
-                            total_bytes: final_size,
-                            downloaded_bytes: final_size,
-                            speed_bytes_per_sec: 0,
-                            percent: 100.0,
-                            status: 5, // Complete
-                            active_connections: 0,
-                            segment_count: 0,
-                            segments: std::ptr::null(),
-                        };
-                        cb(&data, user_data_raw as *mut c_void);
-                    }
-                } else {
-                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
-                    if let Some((cb, user_data_raw)) = cb_opt {
-                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
-                        let data = DfProgressData {
-                            job_id: c_jid.as_ptr(),
-                            total_bytes: 0,
-                            downloaded_bytes: 0,
-                            speed_bytes_per_sec: 0,
-                            percent: 0.0,
-                            status: 6, // Error
-                            active_connections: 0,
-                            segment_count: 0,
-                            segments: std::ptr::null(),
-                        };
-                        cb(&data, user_data_raw as *mut c_void);
-                    }
-                }
-            } else {
-                if cancel_token.is_cancelled()
-                    || matches!(&v_res, Err(download_core::EngineError::Cancelled))
-                    || matches!(&a_res, Err(download_core::EngineError::Cancelled))
-                {
-                    let mode = stop_mode.load(std::sync::atomic::Ordering::SeqCst) as i32;
-                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
-                    if let Some((cb, user_data_raw)) = cb_opt {
-                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
-                        let data = DfProgressData {
-                            job_id: c_jid.as_ptr(),
-                            total_bytes: 0,
-                            downloaded_bytes: 0,
-                            speed_bytes_per_sec: 0,
-                            percent: 0.0,
-                            status: mode, // 3 (Paused) or 7 (Stopped)
-                            active_connections: 0,
-                            segment_count: 0,
-                            segments: std::ptr::null(),
-                        };
-                        cb(&data, user_data_raw as *mut c_void);
-                    }
-                } else {
-                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
-                    if let Some((cb, user_data_raw)) = cb_opt {
-                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
-                        let data = DfProgressData {
-                            job_id: c_jid.as_ptr(),
-                            total_bytes: 0,
-                            downloaded_bytes: 0,
-                            speed_bytes_per_sec: 0,
-                            percent: 0.0,
-                            status: 6, // Error
-                            active_connections: 0,
-                            segment_count: 0,
-                            segments: std::ptr::null(),
-                        };
-                        cb(&data, user_data_raw as *mut c_void);
-                    }
-                }
-            }
-
-            if let Ok(mut jobs) = active_jobs_ref.lock() {
-                jobs.remove(&j_id);
-            }
-        });
-
-        return DF_OK;
-    }
-
-    let engine = ctx.engine.clone();
-    let cb_holder = Arc::clone(&ctx.callback);
-    let active_jobs_ref = Arc::clone(&ctx.active_jobs);
-    let j_id = job_id_str.clone();
-
-    ctx.runtime.spawn(async move {
-        let (tx, mut rx) = mpsc::channel::<ProgressEvent>(100);
-
-        // Forward progress events to C-ABI callback
-        let cb_task_jid = j_id.clone();
-        let cb_holder_task = Arc::clone(&cb_holder);
-        let progress_forwarder = tokio::spawn(async move {
-            while let Some(evt) = rx.recv().await {
-                let cb_opt = {
-                    cb_holder_task.lock().ok().and_then(|g| *g)
-                };
-
-                if let Some((cb, user_data_raw)) = cb_opt {
-                    let c_jid = CString::new(evt.job_id).unwrap_or_default();
-                    let c_segments: Vec<DfSegmentInfo> = evt
-                        .segments
-                        .iter()
-                        .map(|s| DfSegmentInfo {
-                            index: s.index as u32,
-                            start: s.start,
-                            end: s.end,
-                            downloaded: s.downloaded,
-                            done: if s.done { 1 } else { 0 },
-                        })
-                        .collect();
-
-                    let status_code = match evt.status {
-                        DownloadStatus::Queued => 0,
-                        DownloadStatus::Probing => 1,
-                        DownloadStatus::Downloading => 2,
-                        DownloadStatus::Paused => 3,
-                        DownloadStatus::Assembling => 4,
-                        DownloadStatus::Complete => 5,
-                        DownloadStatus::Error => 6,
-                        DownloadStatus::Cancelled => 7,
-                    };
-
-                    let data = DfProgressData {
-                        job_id: c_jid.as_ptr(),
-                        total_bytes: evt.total_bytes.unwrap_or(0),
-                        downloaded_bytes: evt.downloaded_bytes,
-                        speed_bytes_per_sec: evt.speed_bytes_per_sec,
-                        percent: evt.percent,
-                        status: status_code,
-                        active_connections: evt.active_connections as u32,
-                        segment_count: c_segments.len() as u32,
-                        segments: c_segments.as_ptr(),
-                    };
-
-                    cb(&data, user_data_raw as *mut c_void);
-                }
-            }
-        });
-
-        let dl_res = engine.start_download(&j_id, cancel_token.clone(), tx).await;
-        let _ = progress_forwarder.await;
-
-        if let Err(err) = dl_res {
-            if matches!(err, download_core::EngineError::Cancelled) || cancel_token.is_cancelled() {
-                let mode = stop_mode.load(std::sync::atomic::Ordering::SeqCst) as i32;
-                if mode == 7 {
-                    let cb_opt = { cb_holder.lock().ok().and_then(|g| *g) };
-                    if let Some((cb, user_data_raw)) = cb_opt {
-                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
-                        let data = DfProgressData {
-                            job_id: c_jid.as_ptr(),
-                            total_bytes: 0,
-                            downloaded_bytes: 0,
-                            speed_bytes_per_sec: 0,
-                            percent: 0.0,
-                            status: 7, // DF_STATUS_CANCELLED (Stopped)
-                            active_connections: 0,
-                            segment_count: 0,
-                            segments: std::ptr::null(),
-                        };
-                        cb(&data, user_data_raw as *mut c_void);
-                    }
-                }
-                return;
-            }
-
-            eprintln!("[DownloadForge FFI] Download job {} failed: {}", j_id, err);
-            let cb_opt = {
-                cb_holder.lock().ok().and_then(|g| *g)
-            };
-            if let Some((cb, user_data_raw)) = cb_opt {
-                let c_jid = CString::new(j_id.clone()).unwrap_or_default();
-                let data = DfProgressData {
-                    job_id: c_jid.as_ptr(),
-                    total_bytes: 0,
-                    downloaded_bytes: 0,
-                    speed_bytes_per_sec: 0,
-                    percent: 0.0,
-                    status: 6, // DF_STATUS_ERROR
-                    active_connections: 0,
-                    segment_count: 0,
-                    segments: std::ptr::null(),
-                };
-                cb(&data, user_data_raw as *mut c_void);
-            }
+            return DF_ERR_ALREADY_RUNNING;
         }
-
-        // Cleanup active job entry on termination
-        if let Ok(mut jobs) = active_jobs_ref.lock() {
-            jobs.remove(&cb_task_jid);
+    }
+    enum Action {
+        Run,
+        Probe,
+        Wait,
+    }
+    let action = {
+        let mut jobs = ctx.jobs.lock().expect("jobs lock");
+        let Some(entry) = jobs.get_mut(&id) else {
+            return DF_ERR_NOT_FOUND;
+        };
+        match entry.phase {
+            // A probe is already running; it will start the job when it finishes.
+            Phase::Preparing => {
+                entry.start_when_ready = true;
+                Action::Wait
+            }
+            // The last probe failed: probe again, then start.
+            Phase::Failed => {
+                entry.phase = Phase::Preparing;
+                entry.start_when_ready = true;
+                Action::Probe
+            }
+            Phase::Ready => Action::Run,
         }
-    });
-
+    };
+    match action {
+        Action::Run => spawn_run(Arc::clone(&ctx.shared), ctx.runtime.handle(), id),
+        Action::Probe => spawn_prepare(Arc::clone(&ctx.shared), ctx.runtime.handle(), id),
+        Action::Wait => {}
+    }
     DF_OK
 }
 
-/// Pauses an active download job (sets status to Paused, keeps progress).
+fn signal_stop(ctx: &EngineContext, id: &str, mode: c_int) -> bool {
+    let mut found = false;
+    if let Some(a) = ctx.active_jobs.lock().expect("active lock").get(id) {
+        a.stop_mode.store(mode as u8, Ordering::SeqCst);
+        a.resume_requested.store(false, Ordering::SeqCst);
+        a.cancel_token.cancel();
+        found = true;
+    }
+    let was_waiting = {
+        let mut jobs = ctx.jobs.lock().expect("jobs lock");
+        match jobs.get_mut(id) {
+            Some(e) => {
+                std::mem::take(&mut e.start_when_ready) || (!found && e.phase != Phase::Failed)
+            }
+            None => false,
+        }
+    };
+    if !found && was_waiting {
+        emit_status(&ctx.shared, id, &Snapshot::default(), mode, None);
+        return true;
+    }
+    found
+}
+
+/// Pauses an active download job (keeps progress; `df_download_start` resumes it).
+///
+/// # Safety
+/// `handle` must be a live engine handle and `job_id` a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_pause(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
     if handle.is_null() || job_id.is_null() {
         return DF_ERR_NULL_PTR;
     }
-
-    let job_id_str = match CStr::from_ptr(job_id).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
+    let Ok(id) = req_str(job_id) else {
+        return DF_ERR_INVALID_UTF8;
     };
-
     let ctx = &*(handle as *const EngineContext);
-
-    let mut found = false;
-
-    if let Ok(mut jobs) = ctx.active_jobs.lock() {
-        if let Some(job) = jobs.remove(job_id_str) {
-            job.stop_mode.store(3, std::sync::atomic::Ordering::SeqCst);
-            job.cancel_token.cancel();
-            found = true;
-        }
-    }
-
-    // Also pause child jobs if this is an adaptive job
-    if let Ok(adaptive_map) = ctx.adaptive_jobs.lock() {
-        if let Some(info) = adaptive_map.get(job_id_str) {
-            if let Ok(mut jobs) = ctx.active_jobs.lock() {
-                if let Some(j) = jobs.remove(&info.video_job_id) {
-                    j.stop_mode.store(3, std::sync::atomic::Ordering::SeqCst);
-                    j.cancel_token.cancel();
-                    found = true;
-                }
-                if let Some(j) = jobs.remove(&info.audio_job_id) {
-                    j.stop_mode.store(3, std::sync::atomic::Ordering::SeqCst);
-                    j.cancel_token.cancel();
-                    found = true;
-                }
-            }
-        }
-    }
-
-    if found {
+    if signal_stop(ctx, id, DF_STATUS_PAUSED) {
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
     }
 }
 
-/// Stops an active download job (sets status to Stopped, closes connections without error).
+/// Stops an active download job (reported as CANCELLED/stopped; progress is kept for resume).
+///
+/// # Safety
+/// `handle` must be a live engine handle and `job_id` a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_stop(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
     if handle.is_null() || job_id.is_null() {
         return DF_ERR_NULL_PTR;
     }
-
-    let job_id_str = match CStr::from_ptr(job_id).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
+    let Ok(id) = req_str(job_id) else {
+        return DF_ERR_INVALID_UTF8;
     };
-
     let ctx = &*(handle as *const EngineContext);
-
-    let mut found = false;
-
-    if let Ok(mut jobs) = ctx.active_jobs.lock() {
-        if let Some(job) = jobs.remove(job_id_str) {
-            job.stop_mode.store(7, std::sync::atomic::Ordering::SeqCst);
-            job.cancel_token.cancel();
-            found = true;
-        }
-    }
-
-    // Also stop child jobs if this is an adaptive job
-    if let Ok(adaptive_map) = ctx.adaptive_jobs.lock() {
-        if let Some(info) = adaptive_map.get(job_id_str) {
-            if let Ok(mut jobs) = ctx.active_jobs.lock() {
-                if let Some(j) = jobs.remove(&info.video_job_id) {
-                    j.stop_mode.store(7, std::sync::atomic::Ordering::SeqCst);
-                    j.cancel_token.cancel();
-                    found = true;
-                }
-                if let Some(j) = jobs.remove(&info.audio_job_id) {
-                    j.stop_mode.store(7, std::sync::atomic::Ordering::SeqCst);
-                    j.cancel_token.cancel();
-                    found = true;
-                }
-            }
-        }
-    }
-
-    if found {
+    if signal_stop(ctx, id, DF_STATUS_CANCELLED) {
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
     }
 }
 
+/// Stops every running or pending job. Returns the number of jobs signalled.
+///
+/// # Safety
+/// `handle` must be a live engine handle.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_stop_all(handle: DfEngineHandle) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let mut ids: Vec<String> = ctx
+        .active_jobs
+        .lock()
+        .expect("active lock")
+        .keys()
+        .cloned()
+        .collect();
+    ids.extend(
+        ctx.jobs
+            .lock()
+            .expect("jobs lock")
+            .iter()
+            .filter(|(_, e)| e.start_when_ready)
+            .map(|(k, _)| k.clone()),
+    );
+    ids.sort();
+    ids.dedup();
+    ids.iter()
+        .filter(|id| signal_stop(ctx, id, DF_STATUS_CANCELLED))
+        .count() as c_int
+}
+
+/// Removes a job: stops it if running, forgets it and deletes its partial data (`.part` files).
+/// Completed output files are never touched; deleting them is the caller's decision.
+///
+/// # Safety
+/// `handle` must be a live engine handle and `job_id` a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_remove(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let Ok(id) = req_str(job_id) else {
+        return DF_ERR_INVALID_UTF8;
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let running = ctx
+        .active_jobs
+        .lock()
+        .expect("active lock")
+        .get(id)
+        .map(|a| {
+            a.stop_mode
+                .store(DF_STATUS_CANCELLED as u8, Ordering::SeqCst);
+            a.resume_requested.store(false, Ordering::SeqCst);
+            a.cancel_token.cancel();
+        });
+    let Some(entry) = ctx.jobs.lock().expect("jobs lock").remove(id) else {
+        return if running.is_some() {
+            DF_OK
+        } else {
+            DF_ERR_NOT_FOUND
+        };
+    };
+    let engine_ids = match entry.kind {
+        JobKind::Plain(_) => vec![id.to_string()],
+        JobKind::Adaptive {
+            video_job_id,
+            audio_job_id,
+            ..
+        } => vec![video_job_id, audio_job_id],
+        JobKind::Sabr(_) => vec![],
+    };
+    let shared = Arc::clone(&ctx.shared);
+    let id = id.to_string();
+    ctx.runtime.spawn(async move {
+        // Wait (bounded) for the run to release its part files before deleting them.
+        for _ in 0..100 {
+            if !shared
+                .active_jobs
+                .lock()
+                .expect("active lock")
+                .contains_key(&id)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        for eid in engine_ids {
+            if let Err(e) = shared.engine.remove_job(&eid).await {
+                eprintln!("[DownloadForge FFI] cleanup of job {} failed: {}", eid, e);
+            }
+        }
+    });
+    DF_OK
+}
+
 /// Creates or updates a named queue with a concurrency limit.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
+/// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_queue_create(
     handle: DfEngineHandle,
@@ -1189,11 +1424,16 @@ pub unsafe extern "C" fn df_queue_create(
         Err(_) => return DF_ERR_INVALID_UTF8,
     };
     let ctx = &*(handle as *const EngineContext);
-    ctx.scheduler.create_or_update_queue(name_str, max_simultaneous as usize);
+    ctx.scheduler
+        .create_or_update_queue(name_str, max_simultaneous as usize);
     DF_OK
 }
 
 /// Assigns a download job to a specific named queue.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
+/// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_queue_add_job(
     handle: DfEngineHandle,
@@ -1220,6 +1460,10 @@ pub unsafe extern "C" fn df_queue_add_job(
 }
 
 /// Starts processing downloads in a named queue.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
+/// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_queue_start(
     handle: DfEngineHandle,
@@ -1242,11 +1486,12 @@ pub unsafe extern "C" fn df_queue_start(
 }
 
 /// Pauses a named download queue.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
+/// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
-pub unsafe extern "C" fn df_queue_stop(
-    handle: DfEngineHandle,
-    queue_name: *const c_char,
-) -> c_int {
+pub unsafe extern "C" fn df_queue_stop(handle: DfEngineHandle, queue_name: *const c_char) -> c_int {
     if handle.is_null() || queue_name.is_null() {
         return DF_ERR_NULL_PTR;
     }
@@ -1260,6 +1505,10 @@ pub unsafe extern "C" fn df_queue_stop(
 }
 
 /// Configures schedule triggers and post-completion power actions for a queue.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
+/// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_queue_configure_schedule(
     handle: DfEngineHandle,
@@ -1281,11 +1530,22 @@ pub unsafe extern "C" fn df_queue_configure_schedule(
         3 => PowerAction::ExitApp,
         _ => PowerAction::None,
     };
-    let start_opt = if start_at_sec > 0 { Some(start_at_sec) } else { None };
-    let stop_opt = if stop_at_sec > 0 { Some(stop_at_sec) } else { None };
+    let start_opt = if start_at_sec > 0 {
+        Some(start_at_sec)
+    } else {
+        None
+    };
+    let stop_opt = if stop_at_sec > 0 {
+        Some(stop_at_sec)
+    } else {
+        None
+    };
 
     let ctx = &*(handle as *const EngineContext);
-    if ctx.scheduler.configure_schedule(queue_name_str, start_opt, stop_opt, action) {
+    if ctx
+        .scheduler
+        .configure_schedule(queue_name_str, start_opt, stop_opt, action)
+    {
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
@@ -1293,6 +1553,10 @@ pub unsafe extern "C" fn df_queue_configure_schedule(
 }
 
 /// Losslessly muxes separate video and audio streams using system FFmpeg.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
+/// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_media_mux(
     video_path: *const c_char,
@@ -1322,6 +1586,10 @@ pub unsafe extern "C" fn df_media_mux(
 }
 
 /// Extracts audio track from video and encodes to high-quality MP3.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
+/// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_media_extract_audio(
     input_path: *const c_char,
@@ -1356,6 +1624,10 @@ pub struct DfSiteCredential {
 }
 
 /// Saves or updates a site login credential in SQLite.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
+/// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_site_credential_save(
     handle: DfEngineHandle,
@@ -1405,6 +1677,10 @@ pub unsafe extern "C" fn df_site_credential_save(
 }
 
 /// Retrieves credentials matching a specific hostname (exact or wildcard).
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
+/// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_site_credential_get(
     handle: DfEngineHandle,
@@ -1444,6 +1720,10 @@ pub unsafe extern "C" fn df_site_credential_get(
 }
 
 /// Deletes a site login credential by pattern.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
+/// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_site_credential_delete(
     handle: DfEngineHandle,
@@ -1468,6 +1748,10 @@ pub unsafe extern "C" fn df_site_credential_delete(
 }
 
 /// Frees strings allocated inside a DfSiteCredential.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
+/// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_site_credential_free(cred: *mut DfSiteCredential) {
     if !cred.is_null() {
@@ -1505,7 +1789,8 @@ mod tests {
 
     #[test]
     fn test_engine_lifecycle_c_abi() {
-        let parts_dir = CString::new(std::env::temp_dir().join("df_ffi_test").to_str().unwrap()).unwrap();
+        let parts_dir =
+            CString::new(std::env::temp_dir().join("df_ffi_test").to_str().unwrap()).unwrap();
         unsafe {
             let handle = df_engine_create(parts_dir.as_ptr());
             assert!(!handle.is_null());
@@ -1533,7 +1818,8 @@ mod tests {
 
     #[test]
     fn test_queue_scheduler_c_abi() {
-        let parts_dir = CString::new(std::env::temp_dir().join("df_ffi_q_test").to_str().unwrap()).unwrap();
+        let parts_dir =
+            CString::new(std::env::temp_dir().join("df_ffi_q_test").to_str().unwrap()).unwrap();
         unsafe {
             let handle = df_engine_create(parts_dir.as_ptr());
             assert!(!handle.is_null());
@@ -1550,7 +1836,13 @@ mod tests {
             assert_eq!(rc, DF_OK);
 
             // Configure schedule with shutdown
-            let rc = df_queue_configure_schedule(handle, q_name.as_ptr(), 3600, 7200, 1 /* DF_POWER_SHUTDOWN */);
+            let rc = df_queue_configure_schedule(
+                handle,
+                q_name.as_ptr(),
+                3600,
+                7200,
+                1, /* DF_POWER_SHUTDOWN */
+            );
             assert_eq!(rc, DF_OK);
 
             // Stop queue
@@ -1563,7 +1855,13 @@ mod tests {
 
     #[test]
     fn test_site_manager_c_abi() {
-        let parts_dir = CString::new(std::env::temp_dir().join("df_ffi_site_test").to_str().unwrap()).unwrap();
+        let parts_dir = CString::new(
+            std::env::temp_dir()
+                .join("df_ffi_site_test")
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
         unsafe {
             let handle = df_engine_create(parts_dir.as_ptr());
             assert!(!handle.is_null());
