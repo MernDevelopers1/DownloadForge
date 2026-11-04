@@ -7,11 +7,13 @@ async fn test_bridge_ping_and_clean_exit() {
     let bridge_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/debug/downloadforge-bridge");
 
     let mut child = Command::new(bridge_bin)
+        .arg("chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("Failed to spawn downloadforge-bridge");
+
 
     let mut stdin = child.stdin.take().expect("Failed to open stdin");
     let mut stdout = child.stdout.take().expect("Failed to open stdout");

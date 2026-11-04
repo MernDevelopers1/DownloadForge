@@ -296,3 +296,32 @@ cmake ..
 make -j$(nproc)
 ./downloadforge-desktop
 ```
+
+---
+
+## 9. Future Phases (Post-Stabilization Roadmap)
+
+The immediate objective is stabilizing the current production build (real-time speed display smoothness, stream runner lifecycles, and persistent IPC connection stability). Once the core engine and UI are completely stabilized, the following four major feature sets will be implemented in sequential order:
+
+### 1. Audio Extraction & Multi-Quality Format Options
+- **Floating Grabber Quality Menu**: Allow the user to select from available resolutions (360p, 720p, 1080p, 1440p, 4K) directly from the browser floating grabber dropdown.
+- **Audio-Only MP3 Extraction**: Add "Download Audio Only (.mp3 / .m4a)" option to grabber and context menu, invoking the FFmpeg audio pipeline with auto ID3 tagging and bitrate selection (128k, 192k, 320k).
+- **Format Transcoding**: Optional automatic conversion to standard containers (.mp4, .mkv, .mp3, .wav) post-download.
+
+### 2. Batch & Multi-Queue Automation
+- **Named Queues**: Support custom user-created queues (e.g., "Night Downloads", "Courses", "Work Sync") alongside the default Main and Synchronization queues.
+- **Time-Triggered Scheduler**: Automated start/stop times with weekly recurring rules (e.g., run every night from 2:00 AM to 6:00 AM).
+- **Post-Download Power Actions**: Configurable system actions upon queue completion: Close Application, Disconnect Internet, System Sleep / Suspend, or System Power Off (`systemctl poweroff` / `shutdown.exe /s /t 0`).
+- **Batch Clipboard Importer**: Paste multiple URLs or import URL list files (`.txt`, `.lst`) with target folder routing.
+
+### 3. Other Video Platforms & Direct Downloads
+- **Universal Range Testing**: Comprehensive verification against enterprise CDNs, direct file hosting (Google Drive, Dropbox, Mega, MediaFire), and direct HTTP/1.1 & HTTP/2 servers.
+- **Social & Video Platform Expanders**: Native stream capture and authentication handoff for Twitter/X, Vimeo, Dailymotion, Facebook, Instagram, TikTok, and Bilibili.
+- **HLS & DASH Playlist Assembly**: Advanced multi-bitrate HLS (`.m3u8`) and MPEG-DASH (`.mpd`) fragment fetching with parallel TS segment downloads and container stitching.
+
+### 4. Desktop UI Polish & Theming
+- **Cyber-Industrial & Classic IDM Themes**: User toggle between modern Cyber-Industrial Dark Glass (`#00E5FF`, `#FF9100`, `#0D1117`) and Classic Authentic IDM Light theme.
+- **Custom Sound Scheme**: Per-event sound notifications (Download Complete, Error, Queue Complete) with custom `.wav` selector.
+- **Advanced Column Customization**: Drag-and-drop column reordering, custom visibility toggles, and persistent column widths saved to SQLite/QSettings.
+- **Global Speed Limiter Toggle**: Floating speed limiter slider in status bar to dynamically throttle global bandwidth between 50 KB/s and Unlimited.
+
