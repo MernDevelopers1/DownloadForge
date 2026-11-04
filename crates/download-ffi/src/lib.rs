@@ -4,7 +4,7 @@ use download_core::engine::{DownloadEngine, ProgressEvent};
 use download_core::muxer::{extract_audio_to_mp3, mux_video_and_audio};
 use download_core::scheduler::{PowerAction, QueueScheduler};
 use download_core::state::DownloadStatus;
-use download_http::HttpClient;
+use download_http::{HttpClient, RequestAuth};
 use download_storage::{SiteCredential, Storage};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -264,15 +264,108 @@ pub unsafe extern "C" fn df_probe_result_free(result: *mut DfProbeResult) {
     }
 }
 
-/// Adds a new download job to the engine.
+fn parse_auth_from_headers_json(url: &str, headers_json: *const c_char) -> Option<RequestAuth> {
+    let mut custom_headers = HashMap::new();
+
+    if !headers_json.is_null() {
+        if let Ok(json_str) = unsafe { CStr::from_ptr(headers_json).to_str() } {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json_str) {
+                for (k, v) in map {
+                    let k_lower = k.to_lowercase();
+                    // Never forward transport or range headers into custom auth headers:
+                    // IDM multi-connection chunking generates its own byte ranges!
+                    if k_lower == "range" || k_lower == "if-range" || k_lower == "content-length" || k_lower == "host" || k_lower == "connection" {
+                        continue;
+                    }
+                    if let Some(s) = v.as_str() {
+                        if !s.is_empty() {
+                            custom_headers.insert(k, s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Platform-specific headers for video streaming CDNs
+    let url_lower = url.to_lowercase();
+    let is_tiktok = url_lower.contains("tiktok.com")
+        || url_lower.contains("tiktokcdn.com")
+        || url_lower.contains("byteoversea.com")
+        || url_lower.contains("ibytedtos.com");
+    let is_instagram = url_lower.contains("cdninstagram.com")
+        || url_lower.contains("fbcdn.net")
+        || url_lower.contains("instagram.com");
+
+    let has_referer = custom_headers.keys().any(|k| k.eq_ignore_ascii_case("referer"));
+    let has_origin = custom_headers.keys().any(|k| k.eq_ignore_ascii_case("origin"));
+
+    if is_tiktok {
+        if !has_referer {
+            custom_headers.insert("Referer".to_string(), "https://www.tiktok.com/".to_string());
+        }
+        if !has_origin {
+            custom_headers.insert("Origin".to_string(), "https://www.tiktok.com".to_string());
+        }
+        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-dest")) {
+            custom_headers.insert("Sec-Fetch-Dest".to_string(), "video".to_string());
+        }
+        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-mode")) {
+            custom_headers.insert("Sec-Fetch-Mode".to_string(), "no-cors".to_string());
+        }
+        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-site")) {
+            custom_headers.insert("Sec-Fetch-Site".to_string(), "cross-site".to_string());
+        }
+        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("accept")) {
+            custom_headers.insert("Accept".to_string(), "*/*".to_string());
+        }
+    } else if is_instagram {
+        if !has_referer {
+            custom_headers.insert("Referer".to_string(), "https://www.instagram.com/".to_string());
+        }
+        if !has_origin {
+            custom_headers.insert("Origin".to_string(), "https://www.instagram.com".to_string());
+        }
+        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-dest")) {
+            custom_headers.insert("Sec-Fetch-Dest".to_string(), "video".to_string());
+        }
+        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-mode")) {
+            custom_headers.insert("Sec-Fetch-Mode".to_string(), "no-cors".to_string());
+        }
+        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("sec-fetch-site")) {
+            custom_headers.insert("Sec-Fetch-Site".to_string(), "cross-site".to_string());
+        }
+    }
+
+    let has_ua = custom_headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent"));
+    if !has_ua {
+        custom_headers.insert(
+            "User-Agent".to_string(),
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
+        );
+    }
+
+    if custom_headers.is_empty() {
+        None
+    } else {
+        Some(RequestAuth {
+            username: None,
+            password: None,
+            custom_headers,
+        })
+    }
+}
+
+/// Adds a new download job to the engine with custom HTTP request headers (JSON).
 /// Writes the generated job_id into `out_job_id` buffer.
 #[no_mangle]
-pub unsafe extern "C" fn df_download_add(
+pub unsafe extern "C" fn df_download_add_with_headers(
     handle: DfEngineHandle,
     url: *const c_char,
     filename: *const c_char,
     destination_dir: *const c_char,
     connections: u32,
+    headers_json: *const c_char,
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
@@ -301,14 +394,31 @@ pub unsafe extern "C" fn df_download_add(
 
     let ctx = &*(handle as *const EngineContext);
     let job_id = Uuid::new_v4().to_string();
+    let auth = parse_auth_from_headers_json(url_str, headers_json);
+
+    let mut clean_name = if filename_str.is_empty() {
+        let derived = url_str.split('?').next().unwrap_or(url_str);
+        let cand = derived.rsplit('/').next().unwrap_or("video.mp4");
+        download_files::sanitize_filename(cand)
+    } else {
+        download_files::sanitize_filename(filename_str)
+    };
+    if clean_name.to_lowercase().ends_with(".m3u8") {
+        let base = &clean_name[..clean_name.len() - 5];
+        clean_name = format!("{}.mp4", if base.is_empty() { "video" } else { base });
+    }
+    if !clean_name.contains('.') {
+        clean_name = format!("{}.mp4", clean_name);
+    }
 
     let prep_res = ctx.runtime.block_on(async {
-        ctx.engine.prepare_job(
+        ctx.engine.prepare_job_with_auth(
             &job_id,
             url_str,
-            filename_str,
+            &clean_name,
             PathBuf::from(dest_dir_str),
             connections.max(1) as usize,
+            auth,
         ).await
     });
 
@@ -322,20 +432,48 @@ pub unsafe extern "C" fn df_download_add(
             }
             DF_OK
         }
-        Err(_) => DF_ERR_ENGINE,
+        Err(e) => {
+            eprintln!("[DownloadForge FFI] prepare_job_with_auth failed: {}", e);
+            DF_ERR_ENGINE
+        }
     }
 }
 
-/// Adds an adaptive video + audio download job to the engine.
+/// Adds a new download job to the engine.
 /// Writes the generated job_id into `out_job_id` buffer.
 #[no_mangle]
-pub unsafe extern "C" fn df_download_add_adaptive(
+pub unsafe extern "C" fn df_download_add(
+    handle: DfEngineHandle,
+    url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    df_download_add_with_headers(
+        handle,
+        url,
+        filename,
+        destination_dir,
+        connections,
+        std::ptr::null(),
+        out_job_id,
+        out_job_id_size,
+    )
+}
+
+/// Adds an adaptive video + audio download job to the engine with custom HTTP headers.
+/// Writes the generated job_id into `out_job_id` buffer.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_adaptive_with_headers(
     handle: DfEngineHandle,
     video_url: *const c_char,
     audio_url: *const c_char,
     filename: *const c_char,
     destination_dir: *const c_char,
     connections: u32,
+    headers_json: *const c_char,
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
@@ -369,15 +507,26 @@ pub unsafe extern "C" fn df_download_add_adaptive(
     let v_job_id = format!("{}-v", job_id);
     let a_job_id = format!("{}-a", job_id);
 
-    let clean_name = download_files::sanitize_filename(filename_str);
+    let v_auth = parse_auth_from_headers_json(v_url_str, headers_json);
+    let a_auth = parse_auth_from_headers_json(a_url_str, headers_json);
+
+    let mut clean_name = download_files::sanitize_filename(filename_str);
+    if clean_name.to_lowercase().ends_with(".m3u8") {
+        let base = &clean_name[..clean_name.len() - 5];
+        clean_name = format!("{}.mp4", if base.is_empty() { "video" } else { base });
+    }
+    if !clean_name.contains('.') {
+        clean_name = format!("{}.mp4", clean_name);
+    }
+
     let dest_dir = PathBuf::from(dest_dir_str);
     let final_output = dest_dir.join(&clean_name);
     let vid_temp_name = format!("{}.video.part", clean_name);
     let aud_temp_name = format!("{}.audio.part", clean_name);
 
     let (v_prep, a_prep) = ctx.runtime.block_on(async {
-        let v_res = ctx.engine.prepare_job(&v_job_id, v_url_str, &vid_temp_name, dest_dir.clone(), connections.max(1) as usize).await;
-        let a_res = ctx.engine.prepare_job(&a_job_id, a_url_str, &aud_temp_name, dest_dir.clone(), connections.max(1) as usize).await;
+        let v_res = ctx.engine.prepare_job_with_auth(&v_job_id, v_url_str, &vid_temp_name, dest_dir.clone(), connections.max(1) as usize, v_auth).await;
+        let a_res = ctx.engine.prepare_job_with_auth(&a_job_id, a_url_str, &aud_temp_name, dest_dir.clone(), connections.max(1) as usize, a_auth).await;
         (v_res, a_res)
     });
 
@@ -399,6 +548,32 @@ pub unsafe extern "C" fn df_download_add_adaptive(
     } else {
         DF_ERR_ENGINE
     }
+}
+
+/// Adds an adaptive video + audio download job to the engine.
+/// Writes the generated job_id into `out_job_id` buffer.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_adaptive(
+    handle: DfEngineHandle,
+    video_url: *const c_char,
+    audio_url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    df_download_add_adaptive_with_headers(
+        handle,
+        video_url,
+        audio_url,
+        filename,
+        destination_dir,
+        connections,
+        std::ptr::null(),
+        out_job_id,
+        out_job_id_size,
+    )
 }
 
 /// Starts or resumes a download job asynchronously.
@@ -498,6 +673,9 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
                 }
 
                 if let Ok(()) = mux_video_and_audio(&v_path, &a_path, &adaptive_info.final_output_path) {
+                    let final_size = std::fs::metadata(&adaptive_info.final_output_path)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
                     let _ = std::fs::remove_file(v_path);
                     let _ = std::fs::remove_file(a_path);
 
@@ -507,8 +685,8 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
                         let c_jid = CString::new(j_id.clone()).unwrap_or_default();
                         let data = DfProgressData {
                             job_id: c_jid.as_ptr(),
-                            total_bytes: 0,
-                            downloaded_bytes: 0,
+                            total_bytes: final_size,
+                            downloaded_bytes: final_size,
                             speed_bytes_per_sec: 0,
                             percent: 100.0,
                             status: 5, // Complete
@@ -518,6 +696,40 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
                         };
                         cb(&data, user_data_raw as *mut c_void);
                     }
+                } else {
+                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
+                    if let Some((cb, user_data_raw)) = cb_opt {
+                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
+                        let data = DfProgressData {
+                            job_id: c_jid.as_ptr(),
+                            total_bytes: 0,
+                            downloaded_bytes: 0,
+                            speed_bytes_per_sec: 0,
+                            percent: 0.0,
+                            status: 6, // Error
+                            active_connections: 0,
+                            segment_count: 0,
+                            segments: std::ptr::null(),
+                        };
+                        cb(&data, user_data_raw as *mut c_void);
+                    }
+                }
+            } else {
+                let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
+                if let Some((cb, user_data_raw)) = cb_opt {
+                    let c_jid = CString::new(j_id.clone()).unwrap_or_default();
+                    let data = DfProgressData {
+                        job_id: c_jid.as_ptr(),
+                        total_bytes: 0,
+                        downloaded_bytes: 0,
+                        speed_bytes_per_sec: 0,
+                        percent: 0.0,
+                        status: 6, // Error
+                        active_connections: 0,
+                        segment_count: 0,
+                        segments: std::ptr::null(),
+                    };
+                    cb(&data, user_data_raw as *mut c_void);
                 }
             }
 
@@ -539,10 +751,11 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
 
         // Forward progress events to C-ABI callback
         let cb_task_jid = j_id.clone();
+        let cb_holder_task = Arc::clone(&cb_holder);
         tokio::spawn(async move {
             while let Some(evt) = rx.recv().await {
                 let cb_opt = {
-                    cb_holder.lock().ok().and_then(|g| *g)
+                    cb_holder_task.lock().ok().and_then(|g| *g)
                 };
 
                 if let Some((cb, user_data_raw)) = cb_opt {
@@ -587,7 +800,28 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
             }
         });
 
-        let _ = engine.start_download(&j_id, cancel_token, tx).await;
+        let dl_res = engine.start_download(&j_id, cancel_token, tx).await;
+        if let Err(err) = dl_res {
+            eprintln!("[DownloadForge FFI] Download job {} failed: {}", j_id, err);
+            let cb_opt = {
+                cb_holder.lock().ok().and_then(|g| *g)
+            };
+            if let Some((cb, user_data_raw)) = cb_opt {
+                let c_jid = CString::new(j_id.clone()).unwrap_or_default();
+                let data = DfProgressData {
+                    job_id: c_jid.as_ptr(),
+                    total_bytes: 0,
+                    downloaded_bytes: 0,
+                    speed_bytes_per_sec: 0,
+                    percent: 0.0,
+                    status: 6, // DF_STATUS_ERROR
+                    active_connections: 0,
+                    segment_count: 0,
+                    segments: std::ptr::null(),
+                };
+                cb(&data, user_data_raw as *mut c_void);
+            }
+        }
 
         // Cleanup active job entry on termination
         if let Ok(mut jobs) = active_jobs_ref.lock() {

@@ -170,6 +170,22 @@ DF_API int32_t df_download_add(
 );
 
 /**
+ * @brief Adds a new download job to the engine queue with custom HTTP request headers (JSON).
+ * @param headers_json JSON string of key-value headers (e.g. "{\"Referer\":\"...\",\"Cookie\":\"...\"}"), or NULL.
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_add_with_headers(
+    df_engine_handle_t handle,
+    const char* url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    const char* headers_json,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
  * @brief Adds an adaptive video + separate audio stream download job.
  * Downloads both streams concurrently and losslessly muxes them on completion.
  * @return DF_OK on success.
@@ -181,6 +197,22 @@ DF_API int32_t df_download_add_adaptive(
     const char* filename,
     const char* destination_dir,
     uint32_t connections,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
+ * @brief Adds an adaptive video + separate audio stream download job with custom HTTP headers.
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_add_adaptive_with_headers(
+    df_engine_handle_t handle,
+    const char* video_url,
+    const char* audio_url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    const char* headers_json,
     char* out_job_id,
     uint32_t out_job_id_size
 );
