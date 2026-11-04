@@ -44,6 +44,8 @@ public:
     QString selectedJobId() const;
     void filterByCategory(const QString& category);
     int activeDownloadCount() const;
+    QStringList jobIdsWithStatus(int status) const;
+    const TableDownloadEntry* findEntry(const QString& jobId) const;
 
 signals:
     void downloadDoubleClicked(const QString& jobId);

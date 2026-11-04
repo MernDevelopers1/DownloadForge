@@ -912,10 +912,13 @@ fn parse_auth_from_headers_json(url: &str, headers_json: *const c_char) -> Optio
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     );
 
+    // Jobs that arrive with browser context (headers JSON) originate from a web page and must not
+    // reach the local network; manual adds (NULL headers) may.
     Some(RequestAuth {
         username: None,
         password: None,
         custom_headers,
+        public_only: !headers_json.is_null(),
     })
 }
 

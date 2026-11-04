@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+// One request is parsed per browser message and handled immediately; boxing buys nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum NativeRequest {
@@ -79,20 +81,23 @@ impl NativeResponse {
     }
 }
 
-/// Validates that a URL is a legitimate HTTP(S) download target without embedded credentials.
+/// Validates that a URL from a web page is an HTTP(S) download target: no embedded credentials,
+/// and no literal local/private destination (the engine re-checks DNS answers and redirects).
 pub fn validate_url(url: &str) -> Result<(), &'static str> {
     if url.len() > 16384 {
         return Err("URL exceeds maximum length");
     }
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    let parsed = url::Url::parse(url).map_err(|_| "Invalid URL")?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("Only HTTP and HTTPS URLs are supported");
     }
-    // Check for credentials embedded in URL: https://user:pass@example.com
-    if let Some(host_part) = url.split("://").nth(1) {
-        let domain_part = host_part.split('/').next().unwrap_or("");
-        if domain_part.contains('@') {
-            return Err("URLs with embedded user credentials are not permitted");
-        }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URLs with embedded user credentials are not permitted");
+    }
+    if download_http::policy::check_url(&parsed).is_err() {
+        return Err(
+            "Downloads from local or private network addresses are not allowed from web pages",
+        );
     }
     Ok(())
 }
@@ -108,6 +113,10 @@ mod tests {
         assert!(validate_url("ftp://example.com/file").is_err());
         assert!(validate_url("file:///etc/passwd").is_err());
         assert!(validate_url("https://admin:secret@example.com/file").is_err());
+        assert!(validate_url("http://127.0.0.1/x").is_err());
+        assert!(validate_url("http://localhost:3000/x").is_err());
+        assert!(validate_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_url("http://[::1]/x").is_err());
     }
 
     #[test]

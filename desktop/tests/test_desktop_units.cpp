@@ -1,0 +1,117 @@
+// P0-T4: unit tests for desktop logic that has no widget dependency.
+#include <QCoreApplication>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include "AppPaths.h"
+#include "Categories.h"
+#include "IpcProtocol.h"
+
+class DesktopUnits : public QObject {
+    Q_OBJECT
+
+private slots:
+    void initTestCase()
+    {
+        QStandardPaths::setTestModeEnabled(true); // never touch the real user's folders
+        QCoreApplication::setOrganizationName("DownloadForgeTest");
+        QCoreApplication::setApplicationName("DownloadForgeTest");
+    }
+
+    void categories_data()
+    {
+        QTest::addColumn<QString>("file");
+        QTest::addColumn<QString>("category");
+        QTest::newRow("zip") << "a.ZIP" << "Compressed";
+        QTest::newRow("pdf") << "report.pdf" << "Documents";
+        QTest::newRow("mp3") << "song.mp3" << "Music";
+        QTest::newRow("deb") << "app_1.0_amd64.deb" << "Programs";
+        QTest::newRow("mkv") << "movie.mkv" << "Video";
+        QTest::newRow("noext") << "README" << "Other";
+        QTest::newRow("multi") << "backup.tar.gz" << "Compressed";
+    }
+
+    void categories()
+    {
+        QFETCH(QString, file);
+        QFETCH(QString, category);
+        QCOMPARE(categoryForFilename(file), category);
+    }
+
+    // P0-E5: a message split across many reads must be reassembled, not dropped.
+    void lineBufferReassemblesSplitMessages()
+    {
+        const QByteArray msg = QJsonDocument(QJsonObject{{"action", "download"}, {"blob", QString(600 * 1024, 'x')}})
+                                   .toJson(QJsonDocument::Compact) + "\n";
+        IpcLineBuffer buf;
+        QList<QByteArray> lines;
+        for (qsizetype i = 0; i < msg.size(); i += 4096) {
+            QVERIFY(buf.feed(msg.mid(i, 4096), lines));
+        }
+        QCOMPARE(lines.size(), 1);
+        QCOMPARE(QJsonDocument::fromJson(lines[0]).object().value("action").toString(), QString("download"));
+    }
+
+    void lineBufferHandlesManyLinesPerRead()
+    {
+        IpcLineBuffer buf;
+        QList<QByteArray> lines;
+        QVERIFY(buf.feed("{\"a\":1}\n\n{\"a\":2}\n{\"a\"", lines));
+        QCOMPARE(lines.size(), 2);
+        QVERIFY(buf.feed(":3}\n", lines));
+        QCOMPARE(lines.size(), 3);
+    }
+
+    void lineBufferRejectsOversizedLines()
+    {
+        IpcLineBuffer buf;
+        QList<QByteArray> lines;
+        QVERIFY(!buf.feed(QByteArray(IpcLineBuffer::kMaxLineBytes + 10, 'x'), lines));
+    }
+
+    // P0-F1: messages need the per-launch token; the info file is owner-only.
+    void tokenAuthentication()
+    {
+        const QString token = IpcAuth::generateToken();
+        QCOMPARE(token.size(), 64);
+        QVERIFY(token != IpcAuth::generateToken());
+        QVERIFY(IpcAuth::tokenMatches(QJsonObject{{"token", token}}, token));
+        QVERIFY(!IpcAuth::tokenMatches(QJsonObject{{"token", token.left(63) + "0"}}, token) || token.endsWith('0'));
+        QVERIFY(!IpcAuth::tokenMatches(QJsonObject{}, token));
+        QVERIFY(!IpcAuth::tokenMatches(QJsonObject{{"token", ""}}, QString()));
+    }
+
+    void infoFileIsOwnerOnly()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("ipc.json");
+        QVERIFY(IpcAuth::writeInfoFile(path, "/run/user/1/downloadforge/ipc.sock", "abc"));
+        const auto perms = QFileInfo(path).permissions();
+        QVERIFY(perms.testFlag(QFileDevice::ReadOwner));
+        QVERIFY(!perms.testFlag(QFileDevice::ReadGroup));
+        QVERIFY(!perms.testFlag(QFileDevice::ReadOther));
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(QJsonDocument::fromJson(f.readAll()).object().value("token").toString(), QString("abc"));
+    }
+
+    // P0-E1: every location comes from QStandardPaths; nothing machine-specific.
+    void pathsAreStandardAndPerUser()
+    {
+        for (const QString& p : {AppPaths::dataDir(), AppPaths::partsDir(), AppPaths::downloadsDir(), AppPaths::ipcSocket()}) {
+            QVERIFY2(!p.contains("/run/media"), qPrintable(p));
+            QVERIFY2(!p.startsWith("/tmp/downloadforge"), qPrintable(p));
+        }
+        QVERIFY(AppPaths::partsDir().startsWith(AppPaths::dataDir()));
+        AppPaths::setDownloadsDir(QDir::tempPath() + "/df-dl-test");
+        QCOMPARE(AppPaths::downloadsDir(), QDir::cleanPath(QDir::tempPath() + "/df-dl-test"));
+    }
+};
+
+QTEST_GUILESS_MAIN(DesktopUnits)
+#include "test_desktop_units.moc"

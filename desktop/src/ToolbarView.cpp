@@ -16,11 +16,8 @@ ToolbarView::ToolbarView(QWidget *parent)
 // In MERN terms: Helper function to load an image asset (like `import addIcon from '../assets/toolbar/tb-add-url.png'`)
 // If the image file exists on disk, use it; otherwise fallback to the default system icon.
 static QIcon loadCustomIcon(const QString& relativePath, QStyle::StandardPixmap fallback, QStyle* style) {
-    QString fullPath = QString("%1/../assets/%2").arg(QCoreApplication::applicationDirPath(), relativePath);
-    if (!QFile::exists(fullPath)) {
-        // Also check direct workspace relative path
-        fullPath = QString("assets/%1").arg(relativePath);
-    }
+    // Icons are compiled into the binary (desktop/resources.qrc), independent of the working directory.
+    const QString fullPath = QString(":/%1").arg(relativePath);
     if (QFile::exists(fullPath)) {
         return QIcon(fullPath);
     }

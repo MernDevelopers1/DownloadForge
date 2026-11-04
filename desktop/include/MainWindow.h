@@ -16,6 +16,7 @@
 #include "CategoryTreeView.h"
 #include "DownloadsTableView.h"
 #include "DownloadStatusDialog.h"
+#include "IpcProtocol.h"
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -37,7 +38,9 @@ signals:
         double percent,
         int status,
         quint32 activeConnections,
-        std::vector<VisualizerSegment> segments
+        std::vector<VisualizerSegment> segments,
+        QString errorCode,
+        QString errorMessage
     );
 
 private slots:
@@ -65,7 +68,9 @@ private slots:
         double percent,
         int status,
         quint32 activeConnections,
-        std::vector<VisualizerSegment> segments
+        std::vector<VisualizerSegment> segments,
+        QString errorCode,
+        QString errorMessage
     );
 
     void onPauseJob(const QString& jobId);
@@ -102,6 +107,9 @@ private:
     );
 
     void updateStatusBarCounts();
+    void handleIpcMessage(const QByteArray& line);
+    void removeJob(const QString& jobId);
+    DownloadStatusDialog* statusDialogFor(const QString& jobId, const QString& filename);
 
     struct StreamJob {
         QString jobId;
@@ -113,6 +121,8 @@ private:
         QProcess *process{nullptr};
         quint64 totalBytes{0};
         quint64 downloadedBytes{0};
+        qint64 durationUs{0};
+        qint64 positionUs{0};
         bool stoppedByUser{false};
     };
     std::map<QString, StreamJob> m_streamJobs;
@@ -135,6 +145,8 @@ private:
     // In MERN / desktop terms: System Tray Icon (displays in the OS notification taskbar)
     class QSystemTrayIcon *m_trayIcon{nullptr};
     class QLocalServer *m_localServer{nullptr};
+    QString m_ipcToken;
+    std::map<class QLocalSocket*, IpcLineBuffer> m_ipcBuffers;
     bool m_isQuitting{false};
     void setupSystemTray();
     void playCompletionSound();

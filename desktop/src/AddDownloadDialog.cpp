@@ -1,4 +1,6 @@
 #include "AddDownloadDialog.h"
+#include "AppPaths.h"
+#include "Categories.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -36,27 +38,7 @@ void AddDownloadDialog::setupUi()
 
     // Save To directory
     formLayout->addWidget(new QLabel("Save To:"), 2, 0);
-    QString defaultDownloads;
-    QStringList candidates = {
-        "/run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM CLONE IN NATIVE/Downloads",
-        "/tmp/downloadforge/downloads",
-        QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),
-        QDir::tempPath()
-    };
-    for (const QString& cand : candidates) {
-        if (cand.isEmpty()) continue;
-        QDir().mkpath(cand);
-        QString testFile = cand + "/.df_write_test";
-        QFile f(testFile);
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write("1");
-            f.close();
-            f.remove();
-            defaultDownloads = cand;
-            break;
-        }
-    }
-    if (defaultDownloads.isEmpty()) defaultDownloads = "/tmp/downloadforge/downloads";
+    const QString defaultDownloads = AppPaths::downloadsDir();
     m_editSaveTo->setText(defaultDownloads);
     formLayout->addWidget(m_editSaveTo, 2, 1);
 
@@ -67,7 +49,7 @@ void AddDownloadDialog::setupUi()
     // Category
     formLayout->addWidget(new QLabel("Category:"), 3, 0);
     m_comboCategory = new QComboBox();
-    m_comboCategory->addItems({"General", "Compressed", "Documents", "Music", "Programs", "Video"});
+    m_comboCategory->addItems({"Other", "Compressed", "Documents", "Music", "Programs", "Video"});
     formLayout->addWidget(m_comboCategory, 3, 1, 1, 2);
 
     // Connections
@@ -116,14 +98,16 @@ void AddDownloadDialog::onBrowseClicked()
 
 void AddDownloadDialog::onUrlChanged(const QString& text)
 {
-    if (m_editFilename->text().isEmpty()) {
-        QUrl u(text.trimmed());
-        QString path = u.path();
-        QFileInfo fi(path);
-        QString base = fi.fileName();
-        if (!base.isEmpty()) {
-            m_editFilename->setText(base);
-        }
+    // Follow the URL only while the name is still the one we derived (the user has not edited it).
+    if (m_editFilename->text() != m_autoFilename) {
+        return;
+    }
+    const QString base = QFileInfo(QUrl(text.trimmed()).path()).fileName();
+    m_autoFilename = base;
+    m_editFilename->setText(base);
+    const int idx = m_comboCategory->findText(categoryForFilename(base));
+    if (idx >= 0) {
+        m_comboCategory->setCurrentIndex(idx);
     }
 }
 

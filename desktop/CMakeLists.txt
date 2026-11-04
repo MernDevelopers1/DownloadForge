@@ -37,7 +37,15 @@ include_directories(
 )
 
 # Source files
+# Units without UI dependencies, shared with the unit tests.
+set(CORE_SOURCES
+    src/AppPaths.cpp
+    src/Categories.cpp
+    src/IpcProtocol.cpp
+)
+
 set(SOURCES
+    ${CORE_SOURCES}
     src/main.cpp
     src/MainWindow.cpp
     src/ToolbarView.cpp
@@ -51,6 +59,9 @@ set(SOURCES
 )
 
 set(HEADERS
+    include/AppPaths.h
+    include/Categories.h
+    include/IpcProtocol.h
     include/MainWindow.h
     include/ToolbarView.h
     include/CategoryTreeView.h
@@ -66,6 +77,7 @@ set(HEADERS
 add_executable(downloadforge-desktop
     ${SOURCES}
     ${HEADERS}
+    resources.qrc
 )
 
 # Link Rust C-ABI engine library
@@ -92,3 +104,10 @@ target_link_directories(test_c_abi PRIVATE ${DOWNLOADFORGE_LIB_DIR})
 target_link_libraries(test_c_abi PRIVATE download_ffi pthread dl m)
 set_target_properties(test_c_abi PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
 add_test(NAME c_abi COMMAND test_c_abi)
+
+find_package(Qt6 COMPONENTS Test QUIET)
+if (Qt6Test_FOUND)
+    add_executable(test_desktop_units tests/test_desktop_units.cpp ${CORE_SOURCES})
+    target_link_libraries(test_desktop_units PRIVATE ${QT_LIBRARIES} Qt6::Test)
+    add_test(NAME desktop_units COMMAND test_desktop_units)
+endif()

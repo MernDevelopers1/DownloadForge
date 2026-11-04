@@ -152,10 +152,8 @@ name = "download-bridge"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "download-core",
  "download-files",
  "download-http",
- "download-storage",
  "futures-util",
  "serde",
  "serde_json",
@@ -163,6 +161,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
  "uuid",
 ]
 

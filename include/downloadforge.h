@@ -195,6 +195,9 @@ DF_API int32_t df_download_add(
 /**
  * @brief Adds a new download job to the engine queue with custom HTTP request headers (JSON).
  * @param headers_json JSON string of key-value headers (e.g. "{\"Referer\":\"...\",\"Cookie\":\"...\"}"), or NULL.
+ *        A non-NULL value marks the job as browser-originated: destinations on loopback, private
+ *        or link-local networks are refused (error_code "POLICY_BLOCKED"), including via redirects.
+ *        Pass "{}" for browser downloads without headers. NULL = manual add (LAN allowed).
  * @return DF_OK on success.
  */
 DF_API int32_t df_download_add_with_headers(
