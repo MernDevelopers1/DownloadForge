@@ -43,6 +43,7 @@ signals:
 private slots:
     void onAddUrl();
     void onResumeSelected();
+    void onPauseSelected();
     void onStopSelected();
     void onStopAll();
     void onDeleteSelected();
@@ -68,6 +69,7 @@ private slots:
     );
 
     void onPauseJob(const QString& jobId);
+    void onStopJob(const QString& jobId);
     void onResumeJob(const QString& jobId);
     void onCancelJob(const QString& jobId);
 

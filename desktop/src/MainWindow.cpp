@@ -61,6 +61,7 @@ void MainWindow::setupUi()
 
     connect(m_toolbar, &ToolbarView::addUrlRequested, this, &MainWindow::onAddUrl);
     connect(m_toolbar, &ToolbarView::resumeRequested, this, &MainWindow::onResumeSelected);
+    connect(m_toolbar, &ToolbarView::pauseRequested, this, &MainWindow::onPauseSelected);
     connect(m_toolbar, &ToolbarView::stopRequested, this, &MainWindow::onStopSelected);
     connect(m_toolbar, &ToolbarView::stopAllRequested, this, &MainWindow::onStopAll);
     connect(m_toolbar, &ToolbarView::deleteRequested, this, &MainWindow::onDeleteSelected);
@@ -144,6 +145,7 @@ void MainWindow::createMenus()
     tasksMenu->addAction("&Exit", this, &MainWindow::quitApplication, QKeySequence::Quit);
 
     auto *fileMenu = menuBar->addMenu("&File");
+    fileMenu->addAction("&Pause download", this, &MainWindow::onPauseSelected);
     fileMenu->addAction("&Stop download", this, &MainWindow::onStopSelected);
     fileMenu->addAction("&Resume download", this, &MainWindow::onResumeSelected);
     fileMenu->addSeparator();
@@ -257,6 +259,9 @@ void MainWindow::onProgressEvent(
     } else if (status == 3 /* DF_STATUS_PAUSED */) {
         entry.errorMessage = "";
         m_statusEngineState->setText("Engine: Paused");
+    } else if (status == 7 /* DF_STATUS_CANCELLED / Stopped */) {
+        entry.errorMessage = "";
+        m_statusEngineState->setText("Engine: Stopped");
     } else if (status == 2 /* DF_STATUS_DOWNLOADING */) {
         entry.errorMessage = "";
     } else if (status == 5 /* DF_STATUS_COMPLETE */) {
@@ -299,9 +304,9 @@ void MainWindow::onProgressEvent(
         if (status == 2 /* downloading */) {
             m_trayIcon->setIcon(QIcon("assets/branding/tray-downloading.png"));
             m_trayIcon->setToolTip(QString("DownloadForge: Downloading (%.1f%%)").arg(percent));
-        } else if (status == 3 /* paused */) {
+        } else if (status == 3 /* paused */ || status == 7 /* stopped */) {
             m_trayIcon->setIcon(QIcon("assets/branding/tray-paused.png"));
-            m_trayIcon->setToolTip("DownloadForge: Paused");
+            m_trayIcon->setToolTip(status == 7 ? "DownloadForge: Stopped" : "DownloadForge: Paused");
         } else if (status == 5 /* complete */) {
             m_trayIcon->setIcon(QIcon("assets/branding/tray-idle.png"));
             m_trayIcon->setToolTip("DownloadForge: Idle");
@@ -372,7 +377,7 @@ void MainWindow::onResumeSelected()
     }
 }
 
-void MainWindow::onStopSelected()
+void MainWindow::onPauseSelected()
 {
     QString jobId = m_downloadsTable->selectedJobId();
     if (!jobId.isEmpty()) {
@@ -380,11 +385,23 @@ void MainWindow::onStopSelected()
     }
 }
 
+void MainWindow::onStopSelected()
+{
+    QString jobId = m_downloadsTable->selectedJobId();
+    if (!jobId.isEmpty()) {
+        onStopJob(jobId);
+    }
+}
+
 void MainWindow::onStopAll()
 {
-    // Iterate through active dialogs and stop
+    // Stop all active dialogs
     for (const auto& pair : m_statusDialogs) {
-        onPauseJob(pair.first);
+        onStopJob(pair.first);
+    }
+    // Stop all running stream jobs
+    for (const auto& pair : m_streamJobs) {
+        onStopJob(pair.first);
     }
 }
 
@@ -475,6 +492,18 @@ void MainWindow::onPauseJob(const QString& jobId)
     }
 }
 
+void MainWindow::onStopJob(const QString& jobId)
+{
+    auto it = m_streamJobs.find(jobId);
+    if (it != m_streamJobs.end() && it->second.process) {
+        it->second.stoppedByUser = true;
+        it->second.process->kill();
+    }
+    if (m_engineHandle) {
+        df_download_stop(m_engineHandle, jobId.toUtf8().constData());
+    }
+}
+
 void MainWindow::onResumeJob(const QString& jobId)
 {
     if (m_engineHandle) {
@@ -484,7 +513,7 @@ void MainWindow::onResumeJob(const QString& jobId)
 
 void MainWindow::onCancelJob(const QString& jobId)
 {
-    onPauseJob(jobId);
+    onStopJob(jobId);
 }
 
 void MainWindow::setupIpcServer()
@@ -563,7 +592,7 @@ void MainWindow::onIpcReadyRead()
                 else if (spd > 1024) m_statusTotalSpeed->setText(QString("Speed: %1 KB/s").arg(spd / 1024.0, 0, 'f', 1));
                 else if (spd > 0) m_statusTotalSpeed->setText(QString("Speed: %1 B/s").arg(spd));
                 else if (entry.status == 2) m_statusTotalSpeed->setText("Speed: 0.00 KB/s");
-                else if (entry.status == 5) m_statusTotalSpeed->setText("Speed: 0 KB/s");
+                else if (entry.status == 5 || entry.status == 3 || entry.status == 7) m_statusTotalSpeed->setText("Speed: 0 KB/s");
             }
 
             if (entry.status == 5 /* complete */) {
@@ -571,6 +600,10 @@ void MainWindow::onIpcReadyRead()
             } else if (entry.status == 6 /* error */) {
                 QString err = entry.errorMessage.isEmpty() ? "Unknown download error" : entry.errorMessage;
                 statusBar()->showMessage(QString("Download failed: %1 — %2").arg(entry.filename, err), 10000);
+            } else if (entry.status == 3 /* paused */) {
+                statusBar()->showMessage(QString("Download paused: %1").arg(entry.filename), 3000);
+            } else if (entry.status == 7 /* stopped */) {
+                statusBar()->showMessage(QString("Download stopped: %1").arg(entry.filename), 3000);
             }
 
         } else if (action == "show_window" || action == "focus" || action == "open") {

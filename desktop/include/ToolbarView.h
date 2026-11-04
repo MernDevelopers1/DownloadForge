@@ -14,6 +14,7 @@ public:
 signals:
     void addUrlRequested();
     void resumeRequested();
+    void pauseRequested();
     void stopRequested();
     void stopAllRequested();
     void deleteRequested();
@@ -28,6 +29,7 @@ private:
 
     QAction *m_actionAddUrl{nullptr};
     QAction *m_actionResume{nullptr};
+    QAction *m_actionPause{nullptr};
     QAction *m_actionStop{nullptr};
     QAction *m_actionStopAll{nullptr};
     QAction *m_actionDelete{nullptr};

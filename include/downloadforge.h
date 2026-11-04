@@ -255,6 +255,14 @@ DF_API int32_t df_download_start(df_engine_handle_t handle, const char* job_id);
  */
 DF_API int32_t df_download_pause(df_engine_handle_t handle, const char* job_id);
 
+/**
+ * @brief Stops an active download job.
+ * @param handle Engine handle.
+ * @param job_id UUID of the job to stop.
+ * @return DF_OK on success, or DF_ERR_NOT_FOUND if job is not active.
+ */
+DF_API int32_t df_download_stop(df_engine_handle_t handle, const char* job_id);
+
 /* --- Queue Scheduler API --- */
 
 /**

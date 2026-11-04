@@ -207,6 +207,13 @@ impl DownloadEngine {
                             let start_time = Instant::now();
                             let mut completed_fully = true;
 
+                            let bytes_expected = if seg.end == u64::MAX {
+                                u64::MAX
+                            } else {
+                                seg.remaining_bytes()
+                            };
+                            let mut seg_bytes_read = 0u64;
+
                             while let Some(chunk_res) = stream.next().await {
                                 if token.is_cancelled() {
                                     completed_fully = false;
@@ -219,6 +226,7 @@ impl DownloadEngine {
 
                                     let mut c = chunker.lock().await;
                                     c.record_progress(seg_idx, chunk_len);
+                                    seg_bytes_read += chunk_len;
 
                                     let total_dl = c.total_downloaded();
                                     let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
@@ -239,6 +247,12 @@ impl DownloadEngine {
                                         segments: c.segments.clone(),
                                     };
                                     let _ = progress_chan.try_send(evt);
+
+                                    // Crucial fix: Once all bytes for this segment are received,
+                                    // break immediately so persistent HTTP keep-alive connections don't hang!
+                                    if seg_bytes_read >= bytes_expected {
+                                        break;
+                                    }
                                 } else {
                                     completed_fully = false;
                                     break;
@@ -317,7 +331,12 @@ impl DownloadEngine {
 
         let dest_path = resolve_unique_path(&job.directory, &job.filename).await;
 
-        if is_done {
+        let should_assemble = is_done || match job.total_bytes {
+            Some(tot) if tot > 0 => total_dl >= tot,
+            _ => false,
+        };
+
+        if should_assemble {
             self.file_manager
                 .assemble_parts(&job.id, &ordered_indices, &dest_path)
                 .await?;
@@ -344,17 +363,21 @@ impl DownloadEngine {
             let _ = progress_tx.send(final_evt).await;
             Ok(dest_path)
         } else {
-            let err_evt = ProgressEvent {
+            let percent = match job.total_bytes {
+                Some(tot) if tot > 0 => (total_dl as f64 / tot as f64) * 100.0,
+                _ => 0.0,
+            };
+            let paused_evt = ProgressEvent {
                 job_id: job.id.clone(),
                 total_bytes: job.total_bytes,
-                downloaded_bytes: shared_chunker.lock().await.total_downloaded(),
+                downloaded_bytes: total_dl,
                 speed_bytes_per_sec: 0,
-                percent: 0.0,
-                status: DownloadStatus::Error,
+                percent,
+                status: DownloadStatus::Paused,
                 active_connections: 0,
                 segments: shared_chunker.lock().await.segments.clone(),
             };
-            let _ = progress_tx.send(err_evt).await;
+            let _ = progress_tx.send(paused_evt).await;
             Err(EngineError::Cancelled)
         }
     }

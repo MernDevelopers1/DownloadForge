@@ -46,7 +46,7 @@ void DownloadsTableView::upsertDownload(const TableDownloadEntry& entry)
         if (!entry.filename.isEmpty()) it->filename = entry.filename;
         if (!entry.category.isEmpty()) it->category = entry.category;
         if (!entry.description.isEmpty()) it->description = entry.description;
-        if (entry.status == 3 || entry.status == 2 || entry.status == 5) {
+        if (entry.status == 3 || entry.status == 7 || entry.status == 2 || entry.status == 5) {
             it->errorMessage = "";
         } else if (!entry.errorMessage.isEmpty()) {
             if (it->errorMessage.isEmpty() || !entry.errorMessage.startsWith("Download process terminated")) {
@@ -175,6 +175,8 @@ void DownloadsTableView::refreshTable()
             itemStatus->setForeground(QBrush(QColor("#00E5FF"))); // Cyan
         } else if (entry.status == 3) {
             itemStatus->setForeground(QBrush(QColor("#FFB74D"))); // Amber/Orange
+        } else if (entry.status == 7) {
+            itemStatus->setForeground(QBrush(QColor("#EF5350"))); // Coral/Muted Red
         }
         setItem(row, ColStatus, itemStatus);
 
@@ -237,7 +239,7 @@ QString DownloadsTableView::formatStatus(int status, double percent) const
         case 4: return "Assembling...";
         case 5: return "Complete";
         case 6: return "Error";
-        case 7: return "Cancelled";
+        case 7: return percent > 0.0 ? QString::asprintf("Stopped (%.1f%%)", percent) : "Stopped";
         default: return "Unknown";
     }
 }
@@ -297,6 +299,8 @@ void DownloadsTableView::updateRowInPlace(const TableDownloadEntry& entry)
                     itemStatus->setForeground(QBrush(QColor("#00E5FF")));
                 } else if (entry.status == 3) {
                     itemStatus->setForeground(QBrush(QColor("#FFB74D")));
+                } else if (entry.status == 7) {
+                    itemStatus->setForeground(QBrush(QColor("#EF5350")));
                 }
             }
 

@@ -65,6 +65,7 @@ pub struct DfProbeResult {
 
 struct ActiveJob {
     cancel_token: CancellationToken,
+    stop_mode: Arc<std::sync::atomic::AtomicU8>,
 }
 
 #[derive(Clone)]
@@ -667,6 +668,7 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
 
     let ctx = &*(handle as *const EngineContext);
     let cancel_token = CancellationToken::new();
+    let stop_mode = Arc::new(std::sync::atomic::AtomicU8::new(3));
 
     // Register active job
     if let Ok(mut jobs) = ctx.active_jobs.lock() {
@@ -674,6 +676,7 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
             job_id_str.clone(),
             ActiveJob {
                 cancel_token: cancel_token.clone(),
+                stop_mode: Arc::clone(&stop_mode),
             },
         );
     }
@@ -912,8 +915,23 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
                     || matches!(&v_res, Err(download_core::EngineError::Cancelled))
                     || matches!(&a_res, Err(download_core::EngineError::Cancelled))
                 {
-                    // User paused the download: v_fwd has already forwarded the Paused event (status 3).
-                    // Do NOT treat cancellation as a download error!
+                    let mode = stop_mode.load(std::sync::atomic::Ordering::SeqCst) as i32;
+                    let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
+                    if let Some((cb, user_data_raw)) = cb_opt {
+                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
+                        let data = DfProgressData {
+                            job_id: c_jid.as_ptr(),
+                            total_bytes: 0,
+                            downloaded_bytes: 0,
+                            speed_bytes_per_sec: 0,
+                            percent: 0.0,
+                            status: mode, // 3 (Paused) or 7 (Stopped)
+                            active_connections: 0,
+                            segment_count: 0,
+                            segments: std::ptr::null(),
+                        };
+                        cb(&data, user_data_raw as *mut c_void);
+                    }
                 } else {
                     let cb_opt = cb_holder.lock().ok().and_then(|g| *g);
                     if let Some((cb, user_data_raw)) = cb_opt {
@@ -1006,8 +1024,25 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
 
         if let Err(err) = dl_res {
             if matches!(err, download_core::EngineError::Cancelled) || cancel_token.is_cancelled() {
-                // Normal user-initiated pause: progress forwarder already dispatched Paused (status 3)
-                // Do NOT emit DF_STATUS_ERROR
+                let mode = stop_mode.load(std::sync::atomic::Ordering::SeqCst) as i32;
+                if mode == 7 {
+                    let cb_opt = { cb_holder.lock().ok().and_then(|g| *g) };
+                    if let Some((cb, user_data_raw)) = cb_opt {
+                        let c_jid = CString::new(j_id.clone()).unwrap_or_default();
+                        let data = DfProgressData {
+                            job_id: c_jid.as_ptr(),
+                            total_bytes: 0,
+                            downloaded_bytes: 0,
+                            speed_bytes_per_sec: 0,
+                            percent: 0.0,
+                            status: 7, // DF_STATUS_CANCELLED (Stopped)
+                            active_connections: 0,
+                            segment_count: 0,
+                            segments: std::ptr::null(),
+                        };
+                        cb(&data, user_data_raw as *mut c_void);
+                    }
+                }
                 return;
             }
 
@@ -1041,7 +1076,7 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
     DF_OK
 }
 
-/// Pauses an active download job.
+/// Pauses an active download job (sets status to Paused, keeps progress).
 #[no_mangle]
 pub unsafe extern "C" fn df_download_pause(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
     if handle.is_null() || job_id.is_null() {
@@ -1059,20 +1094,72 @@ pub unsafe extern "C" fn df_download_pause(handle: DfEngineHandle, job_id: *cons
 
     if let Ok(mut jobs) = ctx.active_jobs.lock() {
         if let Some(job) = jobs.remove(job_id_str) {
+            job.stop_mode.store(3, std::sync::atomic::Ordering::SeqCst);
             job.cancel_token.cancel();
             found = true;
         }
     }
 
-    // Also cancel child jobs if this is an adaptive job
+    // Also pause child jobs if this is an adaptive job
     if let Ok(adaptive_map) = ctx.adaptive_jobs.lock() {
         if let Some(info) = adaptive_map.get(job_id_str) {
             if let Ok(mut jobs) = ctx.active_jobs.lock() {
                 if let Some(j) = jobs.remove(&info.video_job_id) {
+                    j.stop_mode.store(3, std::sync::atomic::Ordering::SeqCst);
                     j.cancel_token.cancel();
                     found = true;
                 }
                 if let Some(j) = jobs.remove(&info.audio_job_id) {
+                    j.stop_mode.store(3, std::sync::atomic::Ordering::SeqCst);
+                    j.cancel_token.cancel();
+                    found = true;
+                }
+            }
+        }
+    }
+
+    if found {
+        DF_OK
+    } else {
+        DF_ERR_NOT_FOUND
+    }
+}
+
+/// Stops an active download job (sets status to Stopped, closes connections without error).
+#[no_mangle]
+pub unsafe extern "C" fn df_download_stop(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
+    if handle.is_null() || job_id.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+
+    let job_id_str = match CStr::from_ptr(job_id).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+
+    let mut found = false;
+
+    if let Ok(mut jobs) = ctx.active_jobs.lock() {
+        if let Some(job) = jobs.remove(job_id_str) {
+            job.stop_mode.store(7, std::sync::atomic::Ordering::SeqCst);
+            job.cancel_token.cancel();
+            found = true;
+        }
+    }
+
+    // Also stop child jobs if this is an adaptive job
+    if let Ok(adaptive_map) = ctx.adaptive_jobs.lock() {
+        if let Some(info) = adaptive_map.get(job_id_str) {
+            if let Ok(mut jobs) = ctx.active_jobs.lock() {
+                if let Some(j) = jobs.remove(&info.video_job_id) {
+                    j.stop_mode.store(7, std::sync::atomic::Ordering::SeqCst);
+                    j.cancel_token.cancel();
+                    found = true;
+                }
+                if let Some(j) = jobs.remove(&info.audio_job_id) {
+                    j.stop_mode.store(7, std::sync::atomic::Ordering::SeqCst);
                     j.cancel_token.cancel();
                     found = true;
                 }

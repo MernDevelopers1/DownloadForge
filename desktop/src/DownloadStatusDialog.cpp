@@ -122,6 +122,7 @@ void DownloadStatusDialog::updateProgress(
         case 4: m_lblStatus->setText("Assembling parts into file..."); break;
         case 5: m_lblStatus->setText("Complete"); break;
         case 6: m_lblStatus->setText("Error occurred"); break;
+        case 7: m_lblStatus->setText("Stopped"); break;
         default: break;
     }
 
@@ -139,7 +140,7 @@ void DownloadStatusDialog::updateProgress(
     // Update connection visualizer segments
     m_visualizer->updateSegments(totalBytes, segments);
 
-    if (status == 3 /* paused */) {
+    if (status == 3 /* paused */ || status == 7 /* stopped */) {
         m_btnPauseResume->setText("Resume");
         m_isPaused = true;
     } else if (status == 2 /* downloading */) {

@@ -108,7 +108,12 @@ impl DynamicChunker {
 
     /// Check if all segments have finished downloading.
     pub fn is_all_done(&self) -> bool {
-        !self.segments.is_empty() && self.segments.iter().all(|s| s.done)
+        if let Some(total) = self.total_bytes {
+            if total > 0 && self.total_downloaded() >= total {
+                return true;
+            }
+        }
+        !self.segments.is_empty() && self.segments.iter().all(|s| s.done || s.remaining_bytes() == 0)
     }
 
     /// Returns segment indices ordered strictly by their start byte offset.

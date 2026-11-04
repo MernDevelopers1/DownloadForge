@@ -38,10 +38,13 @@ void ToolbarView::setupActions()
     m_actionResume = addAction(loadCustomIcon("toolbar/tb-resume.png", QStyle::SP_MediaPlay, style), "Resume");
     connect(m_actionResume, &QAction::triggered, this, &ToolbarView::resumeRequested);
 
-    m_actionStop = addAction(loadCustomIcon("toolbar/tb-stop.png", QStyle::SP_MediaPause, style), "Stop");
+    m_actionPause = addAction(loadCustomIcon("toolbar/tb-pause.png", QStyle::SP_MediaPause, style), "Pause");
+    connect(m_actionPause, &QAction::triggered, this, &ToolbarView::pauseRequested);
+
+    m_actionStop = addAction(loadCustomIcon("toolbar/tb-stop.png", QStyle::SP_MediaStop, style), "Stop");
     connect(m_actionStop, &QAction::triggered, this, &ToolbarView::stopRequested);
 
-    m_actionStopAll = addAction(loadCustomIcon("toolbar/tb-stop-all.png", QStyle::SP_MediaStop, style), "Stop All");
+    m_actionStopAll = addAction(loadCustomIcon("toolbar/tb-stop-all.png", QStyle::SP_DialogCancelButton, style), "Stop All");
     connect(m_actionStopAll, &QAction::triggered, this, &ToolbarView::stopAllRequested);
 
     addSeparator();
