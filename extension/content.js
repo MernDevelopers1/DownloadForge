@@ -297,7 +297,9 @@
             hint.textContent='Choose a format to download';
             let candidates=result?.items||[];
             const youtube=/(^|\.)youtube\.com$/.test(location.hostname);
-            const igMeta = await inspectInstagram(video);
+            // Site adapters are best-effort: if Instagram changes its page internals, fall back to the
+            // generic media list instead of failing the whole menu.
+            const igMeta = await inspectInstagram(video).catch(err => { console.warn('[DownloadForge] Instagram adapter failed:', err); return null; });
             if (igMeta && igMeta.directItems && igMeta.directItems.length > 0) {
               candidates = igMeta.directItems.map(item => ({
                 ...item,

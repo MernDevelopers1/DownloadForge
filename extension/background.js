@@ -258,6 +258,11 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
       }
       return {ok:true};
     }
+    if (message.action === 'status') {
+      // Popup health check: is the native host installed and the desktop app reachable?
+      try { const r = await nativeSend({action: 'ping'}); return {ok: true, version: r.version}; }
+      catch (e) { const {lastError} = await api.storage.local.get('lastError'); return {ok: false, error: e.message, lastError}; }
+    }
     if (message.action === 'remember' && sender.tab) { await remember(sender.tab.id, message.items || []); return {ok: true}; }
     if (message.action === 'download') {
       const tabId=sender.tab?.id ?? message.tabId;
