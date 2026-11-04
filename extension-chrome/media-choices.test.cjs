@@ -1,5 +1,5 @@
 const test=require('node:test'),assert=require('node:assert/strict');
-const {mediaChoices}=require('./media-choices.js');
+const {mediaChoices, classifyMetaMedia}=require('./media-choices.js');
 test('choices keep only the matching tweet and deduplicate paired audio',()=>{
   const base='https://video.twimg.com/amplify_video/123/';
   const audioUrl=base+'audio.m3u8';
@@ -50,4 +50,82 @@ test('choices strip bytestart and byteend from Meta/Instagram chunked DASH strea
   assert.equal(choices[0].url.includes('byteend'), false);
   assert.equal(choices[0].url.includes('_nc_rid'), false);
   assert.equal(choices[0].url.includes('oh=test_token'), true);
+});
+
+test('classifyMetaMedia identifies audio and video streams from efg and path patterns', () => {
+  const videoUrl = 'https://instagram.flhe7-1.fna.fbcdn.net/o1/v/t2/f2/m367/AQNGZa9L3swaU8jWgZK.mp4?token=123';
+  const audioUrl = 'https://instagram.flhe3-1.fna.fbcdn.net/o1/v/t2/f2/m366/AQOVZhVGAEVwRXhsz00Z.mp4?token=456';
+
+  const vClass = classifyMetaMedia(videoUrl);
+  const aClass = classifyMetaMedia(audioUrl);
+
+  assert.equal(vClass.type, 'video');
+  assert.equal(aClass.type, 'audio');
+  assert.equal(aClass.codecs, 'mp4a.40.2');
+
+  // Test efg base64 parameter decoding
+  const efgAudio = Buffer.from(JSON.stringify({ aencode_tag: 'dash_sep_audio_v1' })).toString('base64');
+  const efgAudioUrl = `https://instagram.fna.fbcdn.net/v/t50.2886-16/test.mp4?efg=${efgAudio}`;
+  assert.equal(classifyMetaMedia(efgAudioUrl).type, 'audio');
+
+  const efgProg = Buffer.from(JSON.stringify({ vencode_tag: 'xpv_progressive.INSTAGRAM.CLIPS' })).toString('base64');
+  const efgProgUrl = `https://instagram.fna.fbcdn.net/v/t50.2886-16/test.mp4?efg=${efgProg}`;
+  assert.equal(classifyMetaMedia(efgProgUrl).progressive, true);
+});
+
+test('auto-pairs separate Meta/Instagram DASH video and audio streams and formats title and filename', () => {
+  const videoUrl = 'https://instagram.flhe7-1.fna.fbcdn.net/o1/v/t2/f2/m367/AQNGZa9L3swaU8jWgZK.mp4?bytestart=0&byteend=1000';
+  const audioUrl = 'https://instagram.flhe3-1.fna.fbcdn.net/o1/v/t2/f2/m366/AQOVZhVGAEVwRXhsz00Z.mp4?bytestart=0&byteend=200';
+
+  const items = [
+    { url: videoUrl, title: 'Instagram', mime: 'video/mp4' },
+    { url: audioUrl, title: 'Instagram', mime: 'video/mp4' },
+  ];
+
+  const context = {
+    title: 'darainqularooba: Karam Hussain(AS)ka ha...',
+    site: 'instagram'
+  };
+
+  const choices = mediaChoices(items, context);
+
+  // Video choice should be paired with audioUrl and labeled Video + audio
+  assert.equal(choices.length, 2); // 1 video+audio + 1 audio-only MP3
+  const videoChoice = choices.find(c => c.format === 'MP4');
+  assert.ok(videoChoice);
+  assert.equal(videoChoice.audioState, 'Video + audio');
+  assert.equal(videoChoice.audioUrl.includes('m366'), true);
+  assert.equal(videoChoice.audioUrl.includes('bytestart'), false);
+  assert.equal(videoChoice.url.includes('m367'), true);
+  assert.equal(videoChoice.url.includes('bytestart'), false);
+  assert.equal(videoChoice.title, 'darainqularooba: Karam Hussain(AS)ka ha...');
+  assert.equal(videoChoice.filename, 'darainqularooba Karam Hussain(AS)ka ha....mp4');
+
+  const audioChoice = choices.find(c => c.format === 'MP3');
+  assert.ok(audioChoice);
+  assert.equal(audioChoice.audioState, 'Audio only');
+  assert.equal(audioChoice.url.includes('m366'), true);
+});
+
+test('scopes strictly to targetUrls to prevent infinite-scrolling feed clutter', () => {
+  const items = [];
+  for (let i = 0; i < 20; i++) {
+    items.push({
+      url: `https://instagram.fna.fbcdn.net/o1/v/t2/f2/m367/video_${i}.mp4`,
+      title: `Old Video ${i}`,
+      mime: 'video/mp4'
+    });
+  }
+
+  // Active target URLs from performance resource timing for current reel
+  const currentVideo = 'https://instagram.fna.fbcdn.net/o1/v/t2/f2/m367/video_15.mp4?bytestart=0&byteend=500';
+  const choices = mediaChoices(items, {
+    targetUrls: [currentVideo],
+    title: 'active_creator: Amazing Reel',
+    site: 'instagram'
+  });
+
+  assert.equal(choices.length, 1);
+  assert.equal(choices[0].url, 'https://instagram.fna.fbcdn.net/o1/v/t2/f2/m367/video_15.mp4');
+  assert.equal(choices[0].title, 'active_creator: Amazing Reel');
 });

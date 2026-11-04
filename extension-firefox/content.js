@@ -30,6 +30,136 @@
     try{return await api.runtime.sendMessage(message);}
     catch(error){if(/extension context invalidated/i.test(error?.message||''))shutdown();throw error;}
   }
+  function findInstagramMediaNodes(root, shortcode) {
+    const results = [];
+    function walk(node, depth = 0) {
+      if (!node || depth > 20 || results.length > 0) return;
+      if (typeof node !== 'object') return;
+
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item, depth + 1);
+        return;
+      }
+
+      const matchesShortcode = !shortcode || node.code === shortcode || node.shortcode === shortcode;
+
+      if (Array.isArray(node.video_versions) && node.video_versions.length > 0 && matchesShortcode) {
+        const sorted = [...node.video_versions].sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0));
+        for (const v of sorted) {
+          if (v.url) {
+            results.push({
+              url: v.url,
+              format: 'MP4',
+              outputFormat: 'mp4',
+              quality: v.height ? `${Math.min(v.width || v.height, v.height)}p` : 'HD',
+              audioState: 'Video + audio',
+              codecs: 'avc1,mp4a'
+            });
+          }
+        }
+        return;
+      }
+
+      if (typeof node.video_dash_manifest === 'string' && matchesShortcode) {
+        const vMatch = node.video_dash_manifest.match(/<AdaptationSet[^>]*contentType=["']video["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
+        const aMatch = node.video_dash_manifest.match(/<AdaptationSet[^>]*contentType=["']audio["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
+        const unescapeXml = s => s ? s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').trim() : '';
+        const videoUrl = unescapeXml(vMatch?.[1]);
+        const audioUrl = unescapeXml(aMatch?.[1]);
+        if (videoUrl) {
+          results.push({
+            url: videoUrl,
+            audioUrl: audioUrl || undefined,
+            format: 'MP4',
+            outputFormat: 'mp4',
+            quality: 'HD',
+            audioState: audioUrl ? 'Video + audio' : 'Audio not verified'
+          });
+        }
+        return;
+      }
+
+      for (const key of Object.keys(node)) {
+        walk(node[key], depth + 1);
+      }
+    }
+    walk(root);
+    return results;
+  }
+
+  function inspectInstagram(video) {
+    if (!/(^|\.)instagram\.com$/.test(location.hostname)) return null;
+
+    const container = video.closest('article, [role="dialog"], [role="presentation"], section, main') || video.parentElement;
+
+    const linkEl = container?.querySelector('a[href*="/reel/"], a[href*="/p/"]') || document.querySelector(`a[href*="${location.pathname}"]`);
+    const permalink = linkEl?.getAttribute('href') || location.pathname;
+    const shortcodeMatch = permalink.match(/\/(?:reel|p)\/([a-zA-Z0-9_-]+)/);
+    const shortcode = shortcodeMatch ? shortcodeMatch[1] : '';
+
+    let username = '';
+    const userEl = container?.querySelector('header a[role="link"], a[href^="/"][role="link"]:not([href^="/explore"]):not([href^="/reels"]):not([href^="/direct"]):not([href^="/stories"]):not([href^="/accounts"])');
+    if (userEl) {
+      username = userEl.textContent.trim().replace(/^@/, '');
+    }
+    if (!username) {
+      const avatarImg = container?.querySelector('img[alt*="profile picture"], img[alt*="’s profile picture"]');
+      const altMatch = avatarImg?.getAttribute('alt')?.match(/^(.+?)(?:'s|’s|\s+profile)/i);
+      if (altMatch) username = altMatch[1].trim();
+    }
+
+    let caption = '';
+    const captionCandidates = container?.querySelectorAll('h1, span[dir="auto"], div[dir="auto"]') || [];
+    for (const el of captionCandidates) {
+      const text = el.textContent.trim();
+      if (text && text !== username && !/^(View all|Liked by|hours? ago|minutes? ago|days? ago|\d+[kmb]?$|Follow|Following|Audio|Original)/i.test(text)) {
+        caption = text.replace(/\s+/g, ' ').slice(0, 80);
+        break;
+      }
+    }
+
+    const postTitle = username && caption ? `${username}: ${caption}` : username ? `@${username}` : caption || 'Instagram Video';
+
+    let scriptDirectItems = [];
+    try {
+      const scripts = document.querySelectorAll('script[type="application/json"]');
+      for (const script of scripts) {
+        const text = script.textContent;
+        if (!text || (!text.includes('video_versions') && !text.includes('video_dash_manifest'))) continue;
+        if (shortcode && !text.includes(shortcode)) continue;
+        try {
+          const json = JSON.parse(text);
+          const extracted = findInstagramMediaNodes(json, shortcode);
+          if (extracted && extracted.length > 0) {
+            scriptDirectItems = extracted;
+            break;
+          }
+        } catch {}
+      }
+    } catch {}
+
+    const recentUrls = [];
+    try {
+      const resources = window.performance.getEntriesByType('resource');
+      for (let i = resources.length - 1; i >= 0 && recentUrls.length < 10; i--) {
+        const name = resources[i].name;
+        if (/(cdninstagram\.com|fbcdn\.net)/.test(name) && (/\.mp4(?:[?#]|$)/.test(name) || /\/m36\d\//.test(name))) {
+          recentUrls.push(name);
+        }
+      }
+    } catch {}
+
+    return {
+      isInstagram: true,
+      shortcode,
+      username,
+      caption,
+      title: postTitle,
+      scriptDirectItems,
+      recentUrls
+    };
+  }
+
   function scan() {
     pending = false;
     if(!connected())return;
@@ -74,24 +204,40 @@
             const result=await send({action:'listForFrame'});
             if(!result?.ok)throw new Error(result?.error||'Could not list video formats.');
             hint.textContent='Choose a format to download';
-            const candidates=result?.items||[];
+            let candidates=result?.items||[];
             const youtube=/(^|\.)youtube\.com$/.test(location.hostname);
-            if(!youtube&&url&&!/tiktok_web_login_static/i.test(url)&&!candidates.some(item=>item.url===url)) candidates.unshift({url,title:document.title});
+            const igMeta=inspectInstagram(video);
+            if(igMeta && igMeta.scriptDirectItems.length > 0) {
+              for(const item of igMeta.scriptDirectItems) {
+                if(!candidates.some(c => c.url === item.url)) {
+                  candidates.unshift({...item, title: igMeta.title});
+                }
+              }
+            } else if(!youtube&&url&&!/tiktok_web_login_static/i.test(url)&&!candidates.some(item=>item.url===url)) {
+              candidates.unshift({url,title:igMeta?.title || document.title});
+            }
             if (!candidates.length) { hint.textContent=result.notice || (youtube?'Play the video briefly, then reopen this menu. No complete video with audio has been captured yet.':'No direct media links detected. Play the video and try again.'); return; }
             const poster = video.poster || video.getAttribute('poster') || video.closest('article, [role="presentation"]')?.querySelector('img')?.src;
-            const choices=globalThis.mediaChoices(candidates,{url,poster});
+            const choices=globalThis.mediaChoices(candidates,{
+              url,
+              poster,
+              targetUrls: igMeta?.recentUrls,
+              title: igMeta?.title,
+              site: igMeta ? 'instagram' : undefined
+            });
             if(!choices.length){hint.textContent='No complete formats detected for this video yet. Play it briefly, then try again.';return;}
             choices.forEach((item,index)=>{
               const row=document.createElement('button');row.className='row';row.type='button';row.disabled=item.unsupported;
               row.title=item.reason||'';
               const format=item.format||(/\.m3u8(?:[?#]|$)/i.test(item.url)?'HLS':/\.(mp4|webm|mp3|m4a|mov)(?:[?#]|$)/i.exec(item.url)?.[1]?.toUpperCase()||'Media');
-              const title = item.asset ? `Video ${item.asset}` : item.title || document.title || 'Video';
+              const title = item.title || (item.asset ? `Video ${item.asset}` : document.title || 'Video');
               row.textContent = `${index+1}. ${item.quality || format} · ${format} · ${item.audioState}${item.bitrate ? ' · '+Math.round(item.bitrate/1000)+' kbps' : ''} — ${title}`;
               row.onclick=async event=>{
                 event.preventDefault();event.stopPropagation();row.disabled=true;
                 hint.textContent='Opening download options…';
                 try{
-                  const response=await send({action:'download',item:{...item,referer:location.href,startNow:false}});
+                  const filename = (igMeta?.title ? `${igMeta.title.replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim()}.${item.outputFormat || 'mp4'}` : item.filename);
+                  const response=await send({action:'download',item:{...item,filename,referer:location.href,startNow:false}});
                   globalThis.awesomeMenuResult(response,{
                     accepted:()=>{chooser.remove();position();},
                     rejected:message=>{hint.textContent=friendlyError(message);}

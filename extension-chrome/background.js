@@ -1,5 +1,5 @@
 /* Downloads require extension UI messages; page player metadata is bounded and sanitized. */
-if(typeof importScripts==='function') importScripts('hls.js','youtube-media.js');
+if(typeof importScripts==='function') importScripts('hls.js','youtube-media.js','media-choices.js');
 const api = globalThis.browser || chrome;
 const HOST = 'com.downloadforge.nativehost';
 const COMPAT_HOST = 'com.awesome.downloader';
@@ -215,7 +215,10 @@ api.webRequest.onHeadersReceived.addListener(details => {
   }
   if ((details.type === 'media' || /^(video|audio)\//i.test(mime) || unsupported(details.url, mime)) && !isIgnoredAsset(details.url)) {
     const cleanUrl = normalizeMediaUrl(details.url);
-    remember(details.tabId, [{url: cleanUrl, mime}]).catch(() => {});
+    const metaClass = globalThis.classifyMetaMedia?.(cleanUrl);
+    const effectiveMime = metaClass?.type === 'audio' ? 'audio/mp4' : mime;
+    const codecs = metaClass?.codecs || '';
+    remember(details.tabId, [{url: cleanUrl, mime: effectiveMime, codecs}]).catch(() => {});
   }
   if(/\.m3u8(?:[?#]|$)/i.test(details.url)||/mpegurl/i.test(mime))discoverHls(details.tabId,details.url);
 }, {urls: ['http://*/*', 'https://*/*']}, ['responseHeaders']);
