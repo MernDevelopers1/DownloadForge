@@ -177,6 +177,7 @@ impl DownloadEngine {
                     let seg_idx = seg.index;
 
                     let part_file_res = fm.open_part_append(&j_id, seg_idx).await;
+                    let mut seg_succeeded = false;
                     if let Ok(mut part_file) = part_file_res {
                         let range_res = http
                             .fetch_range_with_auth(
@@ -228,11 +229,14 @@ impl DownloadEngine {
                                 }
                             }
                             let _ = part_file.flush().await;
+                            seg_succeeded = true;
+                        } else if let Err(e) = range_res {
+                            eprintln!("[DownloadForge Engine] Range request failed for segment {}: {}", seg_idx, e);
                         }
                     }
 
-                    // Mark this segment done
-                    {
+                    if seg_succeeded {
+                        // Mark this segment done
                         let mut c = chunker.lock().await;
                         c.mark_segment_done(seg_idx);
                         // IDM ACCELERATION MECHANISM:
@@ -259,9 +263,9 @@ impl DownloadEngine {
         }
 
         // Assemble all parts into destination file
-        let (ordered_indices, is_done) = {
+        let (ordered_indices, is_done, total_dl) = {
             let c = shared_chunker.lock().await;
-            (c.ordered_segment_indices(), c.is_all_done())
+            (c.ordered_segment_indices(), c.is_all_done(), c.total_downloaded())
         };
 
         let dest_path = resolve_unique_path(&job.directory, &job.filename).await;
@@ -272,10 +276,11 @@ impl DownloadEngine {
                 .await?;
             self.file_manager.cleanup_job_parts(&job.id).await?;
 
+            let final_bytes = job.total_bytes.unwrap_or(total_dl);
             let final_evt = ProgressEvent {
                 job_id: job.id.clone(),
-                total_bytes: job.total_bytes,
-                downloaded_bytes: job.total_bytes.unwrap_or(0),
+                total_bytes: Some(final_bytes),
+                downloaded_bytes: final_bytes,
                 speed_bytes_per_sec: 0,
                 percent: 100.0,
                 status: DownloadStatus::Complete,
@@ -283,8 +288,20 @@ impl DownloadEngine {
                 segments: shared_chunker.lock().await.segments.clone(),
             };
             let _ = progress_tx.send(final_evt).await;
+            Ok(dest_path)
+        } else {
+            let err_evt = ProgressEvent {
+                job_id: job.id.clone(),
+                total_bytes: job.total_bytes,
+                downloaded_bytes: shared_chunker.lock().await.total_downloaded(),
+                speed_bytes_per_sec: 0,
+                percent: 0.0,
+                status: DownloadStatus::Error,
+                active_connections: 0,
+                segments: shared_chunker.lock().await.segments.clone(),
+            };
+            let _ = progress_tx.send(err_evt).await;
+            Err(EngineError::Cancelled)
         }
-
-        Ok(dest_path)
     }
 }

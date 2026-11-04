@@ -9,7 +9,7 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use reqwest::header::{
-    HeaderName, HeaderValue, ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, ETAG,
+    HeaderName, HeaderValue, ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG,
     IF_RANGE, LAST_MODIFIED, RANGE,
 };
 use reqwest::Client;
@@ -69,6 +69,7 @@ pub struct HttpClient {
 impl HttpClient {
     pub fn new() -> Result<Self, HttpError> {
         let client = Client::builder()
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(32)
             .build()?;
@@ -86,7 +87,12 @@ impl HttpClient {
             }
 
             // Apply custom headers (like Cookie, Referer, User-Agent)
+            // Filter out transport/range headers so they never override segment range requests
             for (key, val) in &a.custom_headers {
+                let k_lower = key.to_lowercase();
+                if k_lower == "range" || k_lower == "if-range" || k_lower == "content-length" || k_lower == "host" || k_lower == "connection" {
+                    continue;
+                }
                 if let (Ok(hname), Ok(hval)) = (HeaderName::from_str(key), HeaderValue::from_str(val)) {
                     req = req.header(hname, hval);
                 }
@@ -100,22 +106,63 @@ impl HttpClient {
     }
 
     /// Probes remote URL with optional authentication credentials.
+    /// Uses HEAD first, and falls back to GET Range 0-0, then GET Range 0-, then plain GET.
     pub async fn probe_with_auth(&self, url: &str, auth: Option<&RequestAuth>) -> Result<ProbeInfo, HttpError> {
         let req = self.client.head(url);
         let req = self.apply_auth(req, auth);
-        let response = req.send().await?;
+        let head_res = req.send().await;
+
+        let response = match head_res {
+            Ok(res) if res.status().is_success() && res.headers().contains_key(CONTENT_LENGTH) => res,
+            _ => {
+                // Fallback 1: GET range 0-0 for media streams (YouTube, CDNs that block HEAD)
+                let get_req = self.client.get(url).header(RANGE, "bytes=0-0");
+                let get_req = self.apply_auth(get_req, auth);
+                match get_req.send().await {
+                    Ok(res) if res.status().is_success() || res.status() == reqwest::StatusCode::PARTIAL_CONTENT => res,
+                    _ => {
+                        // Fallback 2: GET range 0- (open range for TikTok, Instagram, and streaming CDNs)
+                        let open_req = self.client.get(url).header(RANGE, "bytes=0-");
+                        let open_req = self.apply_auth(open_req, auth);
+                        match open_req.send().await {
+                            Ok(res) if res.status().is_success() || res.status() == reqwest::StatusCode::PARTIAL_CONTENT => res,
+                            _ => {
+                                // Fallback 3: Plain GET without Range header
+                                let plain_req = self.client.get(url);
+                                let plain_req = self.apply_auth(plain_req, auth);
+                                plain_req.send().await?
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let status = response.status();
+        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(HttpError::HttpStatus(status.as_u16()));
+        }
+
         let headers = response.headers();
 
         let total_bytes = headers
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| {
+                headers.get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.rsplit('/').next())
+                    .and_then(|v| v.parse::<u64>().ok())
+            });
 
         let ranges = headers
             .get(ACCEPT_RANGES)
             .and_then(|v| v.to_str().ok())
             .map(|v| v.eq_ignore_ascii_case("bytes"))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || headers.contains_key(CONTENT_RANGE)
+            || response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
 
         let validator = headers
             .get(ETAG)
@@ -155,6 +202,16 @@ impl HttpClient {
         let status = res.status();
         if status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT {
             Ok(res)
+        } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && start == 0 {
+            // Server returned 416 on start=0, retry once with a plain GET request
+            let mut plain_req = self.client.get(url);
+            plain_req = self.apply_auth(plain_req, auth);
+            let plain_res = plain_req.send().await?;
+            if plain_res.status().is_success() {
+                Ok(plain_res)
+            } else {
+                Err(HttpError::HttpStatus(plain_res.status().as_u16()))
+            }
         } else {
             Err(HttpError::HttpStatus(status.as_u16()))
         }
