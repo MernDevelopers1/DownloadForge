@@ -126,7 +126,9 @@
       const u = i.url.toLowerCase();
       const m = (i.mime || '').toLowerCase();
       const meta = classifyMetaMedia(i.url);
-      return (meta?.type === 'audio') || /(cdninstagram\.com|fbcdn\.net)/.test(u) && (m.startsWith('audio/') || /mp4a|aac|opus/i.test(i.codecs || ''));
+      const isProgressive = meta?.progressive || (/avc1|h264|vp9|av01/i.test(i.codecs || '') && /mp4a|aac|opus/i.test(i.codecs || ''));
+      if (isProgressive) return false;
+      return (meta?.type === 'audio') || /(cdninstagram\.com|fbcdn\.net)/.test(u) && (m.startsWith('audio/') || (!/avc1|h264|vp9/i.test(i.codecs || '') && /mp4a|aac|opus/i.test(i.codecs || '')));
     });
 
     if (metaAudios.length > 0) {
@@ -149,7 +151,13 @@
       const metaAudioUrls = new Set(metaAudios.map(a => a.url));
       let videoItems = list.filter(i => !metaAudioUrls.has(i.url));
 
-      // If targetUrls matched any video, filter to only those matched
+      // 1. If any video item is progressive (already has audio built-in), prefer that!
+      const progressiveVideo = videoItems.find(i => {
+        const meta = classifyMetaMedia(i.url);
+        return meta?.progressive || (/mp4a/i.test(i.codecs || '') && /avc1/i.test(i.codecs || ''));
+      });
+
+      // 2. If targetUrls matched any video, filter to only those matched
       if (Array.isArray(context.targetUrls) && context.targetUrls.length > 0) {
         const targetCleanSet = new Set(context.targetUrls.map(stripByteRanges).map(cleanUrl));
         const matched = videoItems.filter(i => targetCleanSet.has(cleanUrl(i.url)));
@@ -159,7 +167,7 @@
       }
 
       // Instagram Reels are individual videos. Always narrow down to the single active video!
-      const chosenVideo = videoItems.length > 0 ? videoItems[videoItems.length - 1] : list[0];
+      const chosenVideo = progressiveVideo || (videoItems.length > 0 ? (context.targetUrls?.length ? videoItems[0] : videoItems[videoItems.length - 1]) : list[0]);
       if (chosenVideo) {
         // Ensure it has an audio track paired if available
         if (!chosenVideo.audioUrl && metaAudios.length > 0) {
@@ -200,5 +208,7 @@
     return choices;
   }
   root.mediaChoices=mediaChoices;
+  root.assetKey=assetKey;
+  root.classifyMetaMedia=classifyMetaMedia;
   if(typeof module!=='undefined')module.exports={mediaChoices,assetKey,classifyMetaMedia};
 })(globalThis);

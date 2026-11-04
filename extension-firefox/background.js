@@ -213,10 +213,11 @@ api.webRequest.onHeadersReceived.addListener(details => {
     youtubeObserved.set(details.tabId,urls.slice(0,100));
     if(youtubeObserved.size>50)youtubeObserved.delete(youtubeObserved.keys().next().value);
   }
-  if ((details.type === 'media' || /^(video|audio)\//i.test(mime) || unsupported(details.url, mime)) && !isIgnoredAsset(details.url)) {
-    const cleanUrl = normalizeMediaUrl(details.url);
-    const metaClass = globalThis.classifyMetaMedia?.(cleanUrl);
-    const effectiveMime = metaClass?.type === 'audio' ? 'audio/mp4' : mime;
+  const isMeta = /(cdninstagram\.com|fbcdn\.net)/i.test(details.url);
+  const cleanUrl = normalizeMediaUrl(details.url);
+  const metaClass = globalThis.classifyMetaMedia ? globalThis.classifyMetaMedia(cleanUrl) : null;
+  if ((details.type === 'media' || /^(video|audio)\//i.test(mime) || metaClass || isMeta || unsupported(details.url, mime)) && !isIgnoredAsset(details.url)) {
+    const effectiveMime = metaClass?.type === 'audio' ? 'audio/mp4' : (metaClass?.type === 'video' ? 'video/mp4' : mime);
     const codecs = metaClass?.codecs || '';
     remember(details.tabId, [{url: cleanUrl, mime: effectiveMime, codecs}]).catch(() => {});
   }
@@ -286,7 +287,7 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
       }
       await serial;
       const data = await api.storage.session.get(CACHE_KEY);
-      return {ok:true, items:(data[CACHE_KEY]?.[sender.tab.id] || []).filter(item => item.unsupported || item.format==='HLS' || /^(video|audio)\//i.test(item.mime) || /\.(m3u8|mp4|webm|mov|m4v|mp3|m4a|ogg|wav)(?:[?#]|$)/i.test(item.url))};
+      return {ok:true, items:(data[CACHE_KEY]?.[sender.tab.id] || []).filter(item => item.unsupported || item.format==='HLS' || /^(video|audio)\//i.test(item.mime) || /\.(m3u8|mp4|webm|mov|m4v|mp3|m4a|ogg|wav)(?:[?#]|$)/i.test(item.url) || /(cdninstagram\.com|fbcdn\.net)/i.test(item.url))};
     }
     throw new Error('Unsupported extension request.');
   };

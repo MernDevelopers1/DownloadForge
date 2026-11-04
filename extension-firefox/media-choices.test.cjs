@@ -124,3 +124,30 @@ test('scopes strictly to targetUrls to prevent infinite-scrolling feed clutter',
   assert.equal(choices[0].url, 'https://instagram.fna.fbcdn.net/o1/v/t2/f2/m367/video_15.mp4');
   assert.equal(choices[0].title, 'active_creator: Amazing Reel');
 });
+
+test('prioritizes progressive video_versions with built-in audio and produces exactly 1 choice', () => {
+  const efgProg = Buffer.from(JSON.stringify({ vencode_tag: 'xpv_progressive.INSTAGRAM.CLIPS' })).toString('base64');
+  const items = [
+    // Pre-buffered future video DASH chunk
+    { url: 'https://instagram.fna.fbcdn.net/o1/v/t2/f2/m367/future_video.mp4', mime: 'video/mp4' },
+    // Active video progressive direct MP4
+    {
+      url: `https://instagram.fna.fbcdn.net/o1/v/t2/f2/m367/current_prog.mp4?efg=${efgProg}`,
+      mime: 'video/mp4',
+      codecs: 'avc1,mp4a',
+      quality: '720p',
+      format: 'MP4'
+    }
+  ];
+
+  const choices = mediaChoices(items, {
+    title: 'creator: Active Video',
+    site: 'instagram'
+  });
+
+  assert.equal(choices.length, 1);
+  assert.equal(choices[0].audioState, 'Video + audio');
+  assert.equal(choices[0].url.includes('current_prog'), true);
+  assert.equal(choices[0].title, 'creator: Active Video');
+  assert.equal(choices[0].filename, 'creator Active Video.mp4');
+});

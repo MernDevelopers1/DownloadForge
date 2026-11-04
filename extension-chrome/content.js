@@ -87,67 +87,123 @@
     return results;
   }
 
-  function inspectInstagram(video) {
+  function ensureInstagramPage() {
+    if (!/(^|\.)instagram\.com$/.test(location.hostname)) return;
+    if (typeof document.getElementById === 'function' && document.getElementById('df-ig-script')) return;
+    try {
+      const s = document.createElement('script');
+      s.id = 'df-ig-script';
+      if (typeof api?.runtime?.getURL === 'function') {
+        s.src = api.runtime.getURL('instagram-page.js');
+      }
+      (document.head || document.documentElement)?.appendChild(s);
+    } catch {}
+  }
+
+  function queryInstagramPage(shortcode, url) {
+    if (typeof window.dispatchEvent !== 'function' || typeof CustomEvent === 'undefined') return Promise.resolve(null);
+    return new Promise(resolve => {
+      const requestId = 'df_' + Math.random().toString(36).slice(2);
+      const timer = setTimeout(() => {
+        if (typeof window.removeEventListener === 'function') window.removeEventListener('df-response-instagram-media', onResponse);
+        resolve(null);
+      }, 150);
+      function onResponse(e) {
+        if (e.detail?.requestId === requestId) {
+          clearTimeout(timer);
+          if (typeof window.removeEventListener === 'function') window.removeEventListener('df-response-instagram-media', onResponse);
+          resolve(e.detail?.record || null);
+        }
+      }
+      if (typeof window.addEventListener === 'function') window.addEventListener('df-response-instagram-media', onResponse);
+      window.dispatchEvent(new CustomEvent('df-query-instagram-media', {
+        detail: { requestId, shortcode, url }
+      }));
+    });
+  }
+
+  async function inspectInstagram(video) {
     if (!/(^|\.)instagram\.com$/.test(location.hostname)) return null;
 
-    const container = video.closest('article, [role="dialog"], [role="presentation"], section, main') || video.parentElement;
+    ensureInstagramPage();
 
-    const linkEl = container?.querySelector('a[href*="/reel/"], a[href*="/p/"]') || document.querySelector(`a[href*="${location.pathname}"]`);
-    const permalink = linkEl?.getAttribute('href') || location.pathname;
-    const shortcodeMatch = permalink.match(/\/(?:reel|p)\/([a-zA-Z0-9_-]+)/);
+    const container = (typeof video.closest === 'function' ? video.closest('article, [role="dialog"], [role="presentation"], section, main') : null) || video.parentElement;
+
+    const linkEl = container?.querySelector?.('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]') || (typeof document.querySelector === 'function' ? document.querySelector(`a[href*="${location.pathname}"]`) : null);
+    const permalink = linkEl?.getAttribute?.('href') || location.pathname || '';
+    const shortcodeMatch = permalink.match(/\/(?:reels?|p)\/([a-zA-Z0-9_-]+)/);
     const shortcode = shortcodeMatch ? shortcodeMatch[1] : '';
 
     let username = '';
-    const userEl = container?.querySelector('header a[role="link"], a[href^="/"][role="link"]:not([href^="/explore"]):not([href^="/reels"]):not([href^="/direct"]):not([href^="/stories"]):not([href^="/accounts"])');
-    if (userEl) {
+    const userEl = container?.querySelector?.('header a[role="link"], a[href^="/"][role="link"]:not([href^="/explore"]):not([href^="/reels"]):not([href^="/direct"]):not([href^="/stories"]):not([href^="/accounts"])');
+    if (userEl?.textContent) {
       username = userEl.textContent.trim().replace(/^@/, '');
     }
     if (!username) {
-      const avatarImg = container?.querySelector('img[alt*="profile picture"], img[alt*="’s profile picture"]');
-      const altMatch = avatarImg?.getAttribute('alt')?.match(/^(.+?)(?:'s|’s|\s+profile)/i);
+      const avatarImg = container?.querySelector?.('img[alt*="profile picture"], img[alt*="’s profile picture"]');
+      const altMatch = avatarImg?.getAttribute?.('alt')?.match(/^(.+?)(?:'s|’s|\s+profile)/i);
       if (altMatch) username = altMatch[1].trim();
     }
 
     let caption = '';
-    const captionCandidates = container?.querySelectorAll('h1, span[dir="auto"], div[dir="auto"]') || [];
+    const captionCandidates = (container?.querySelectorAll?.('h1, span[dir="auto"], div[dir="auto"]')) || [];
     for (const el of captionCandidates) {
-      const text = el.textContent.trim();
+      const text = el?.textContent?.trim?.() || '';
       if (text && text !== username && !/^(View all|Liked by|hours? ago|minutes? ago|days? ago|\d+[kmb]?$|Follow|Following|Audio|Original)/i.test(text)) {
         caption = text.replace(/\s+/g, ' ').slice(0, 80);
         break;
       }
     }
 
-    const postTitle = username && caption ? `${username}: ${caption}` : username ? `@${username}` : caption || 'Instagram Video';
+    let directItems = [];
+    const videoDirectSrc = direct(video.currentSrc || video.src || '');
+    const pageRecord = await queryInstagramPage(shortcode, videoDirectSrc);
+    if (pageRecord) {
+      if (pageRecord.user && !username) username = pageRecord.user;
+      if (pageRecord.caption && !caption) caption = pageRecord.caption;
 
-    let scriptDirectItems = [];
-    try {
-      const scripts = document.querySelectorAll('script[type="application/json"]');
-      for (const script of scripts) {
-        const text = script.textContent;
-        if (!text || (!text.includes('video_versions') && !text.includes('video_dash_manifest'))) continue;
-        if (shortcode && !text.includes(shortcode)) continue;
-        try {
-          const json = JSON.parse(text);
-          const extracted = findInstagramMediaNodes(json, shortcode);
-          if (extracted && extracted.length > 0) {
-            scriptDirectItems = extracted;
-            break;
-          }
-        } catch {}
+      if (Array.isArray(pageRecord.progressiveUrls) && pageRecord.progressiveUrls.length > 0) {
+        directItems = pageRecord.progressiveUrls.map(p => ({
+          url: p.url,
+          format: 'MP4',
+          outputFormat: 'mp4',
+          quality: p.quality || 'HD',
+          audioState: 'Video + audio',
+          codecs: 'avc1,mp4a'
+        }));
+      } else if (pageRecord.dashVideo) {
+        directItems = [{
+          url: pageRecord.dashVideo,
+          audioUrl: pageRecord.dashAudio || undefined,
+          format: 'MP4',
+          outputFormat: 'mp4',
+          quality: 'HD',
+          audioState: pageRecord.dashAudio ? 'Video + audio' : 'Audio not verified',
+          codecs: 'avc1'
+        }];
       }
-    } catch {}
+    }
 
-    const recentUrls = [];
-    try {
-      const resources = window.performance.getEntriesByType('resource');
-      for (let i = resources.length - 1; i >= 0 && recentUrls.length < 10; i--) {
-        const name = resources[i].name;
-        if (/(cdninstagram\.com|fbcdn\.net)/.test(name) && (/\.mp4(?:[?#]|$)/i.test(name) || /\/m(?:[0-9]{2,3})\//i.test(name) || /bytestart=/i.test(name) || /efg=/i.test(name))) {
-          recentUrls.push(name);
+    if (directItems.length === 0) {
+      try {
+        const scripts = typeof document.querySelectorAll === 'function' ? document.querySelectorAll('script[type="application/json"]') : [];
+        for (const script of scripts) {
+          const text = script.textContent;
+          if (!text || (!text.includes('video_versions') && !text.includes('video_dash_manifest'))) continue;
+          if (shortcode && !text.includes(shortcode)) continue;
+          try {
+            const json = JSON.parse(text);
+            const extracted = findInstagramMediaNodes(json, shortcode);
+            if (extracted && extracted.length > 0) {
+              directItems = extracted;
+              break;
+            }
+          } catch {}
         }
-      }
-    } catch {}
+      } catch {}
+    }
+
+    const postTitle = username && caption ? `${username}: ${caption}` : username ? `@${username}` : caption || 'Instagram Video';
 
     return {
       isInstagram: true,
@@ -155,14 +211,14 @@
       username,
       caption,
       title: postTitle,
-      scriptDirectItems,
-      recentUrls
+      directItems
     };
   }
 
   function scan() {
     pending = false;
     if(!connected())return;
+    ensureInstagramPage();
     for (const video of document.querySelectorAll('video')) {
       if (seen.has(video)) continue;
       const initialSrc = video.currentSrc || video.src || '';
@@ -206,22 +262,20 @@
             hint.textContent='Choose a format to download';
             let candidates=result?.items||[];
             const youtube=/(^|\.)youtube\.com$/.test(location.hostname);
-            const igMeta=inspectInstagram(video);
-            if(igMeta && igMeta.scriptDirectItems.length > 0) {
-              for(const item of igMeta.scriptDirectItems) {
-                if(!candidates.some(c => c.url === item.url)) {
-                  candidates.unshift({...item, title: igMeta.title});
-                }
-              }
-            } else if(!youtube&&url&&!/tiktok_web_login_static/i.test(url)&&!candidates.some(item=>item.url===url)) {
-              candidates.unshift({url,title:igMeta?.title || document.title});
+            const igMeta = await inspectInstagram(video);
+            if (igMeta && igMeta.directItems && igMeta.directItems.length > 0) {
+              candidates = igMeta.directItems.map(item => ({
+                ...item,
+                title: igMeta.title
+              }));
+            } else if (!youtube && url && !/tiktok_web_login_static/i.test(url) && !candidates.some(item => item.url === url)) {
+              candidates.unshift({ url, title: igMeta?.title || document.title });
             }
             if (!candidates.length) { hint.textContent=result.notice || (youtube?'Play the video briefly, then reopen this menu. No complete video with audio has been captured yet.':'No direct media links detected. Play the video and try again.'); return; }
             const poster = video.poster || video.getAttribute('poster') || video.closest('article, [role="presentation"]')?.querySelector('img')?.src;
             const choices=globalThis.mediaChoices(candidates,{
               url,
               poster,
-              targetUrls: igMeta?.recentUrls,
               title: igMeta?.title,
               site: igMeta ? 'instagram' : undefined
             });
