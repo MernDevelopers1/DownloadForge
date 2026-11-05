@@ -56,6 +56,15 @@ pub struct Stats {
     pub heads: AtomicUsize,
     pub body_bytes: AtomicU64,
     pub ranges: Mutex<Vec<String>>,
+    pub active_connections: AtomicUsize,
+    pub peak_connections: AtomicUsize,
+}
+
+struct ConnGuard(Arc<Stats>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub struct MockServer {
@@ -108,6 +117,9 @@ impl MockServer {
             while let Ok((sock, _)) = listener.accept().await {
                 let c = Arc::clone(&ctx);
                 tokio::spawn(async move {
+                    let cur = c.stats.active_connections.fetch_add(1, Ordering::SeqCst) + 1;
+                    c.stats.peak_connections.fetch_max(cur, Ordering::SeqCst);
+                    let _guard = ConnGuard(Arc::clone(&c.stats));
                     let _ = serve_conn(sock, c).await;
                 });
             }
@@ -368,8 +380,10 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
             written += chunk.len() as u64;
             st.body_bytes
                 .fetch_add(chunk.len() as u64, Ordering::SeqCst);
-            if let Some(d) = delay {
-                tokio::time::sleep(d).await;
+            if written < slice.len() as u64 {
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
+                }
             }
         }
         if !f.keep_alive {

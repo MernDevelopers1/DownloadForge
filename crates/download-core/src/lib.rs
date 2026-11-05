@@ -2,6 +2,7 @@
 
 pub mod dynamic_chunker;
 pub mod engine;
+pub mod host_limiter;
 pub mod limiter;
 pub mod muxer;
 pub mod persist;
@@ -14,6 +15,7 @@ pub use dynamic_chunker::DynamicChunker;
 pub use engine::{
     DownloadEngine, DownloadJob, EngineConfig, EngineError, ProgressEvent, RecoveredJob,
 };
+pub use host_limiter::{server_host_key, HostLimiter};
 pub use limiter::RateLimiter;
 pub use muxer::{extract_audio_to_mp3, find_ffmpeg, mux_video_and_audio, MuxerError};
 pub use retry::RetryPolicy;

@@ -137,6 +137,8 @@ pub struct EngineConfig {
     pub retry: RetryPolicy,
     /// Minimum interval between progress events per job.
     pub progress_interval: Duration,
+    /// Maximum simultaneous connections to the same host/server across all jobs (0 = unlimited).
+    pub max_connections_per_host: usize,
 }
 
 impl Default for EngineConfig {
@@ -145,6 +147,7 @@ impl Default for EngineConfig {
             idle_timeout: Duration::from_secs(30),
             retry: RetryPolicy::default(),
             progress_interval: Duration::from_millis(200),
+            max_connections_per_host: 32,
         }
     }
 }
@@ -157,6 +160,7 @@ pub struct DownloadEngine {
     config: EngineConfig,
     store: Option<crate::persist::JobStoreHandle>,
     global_limiter: Arc<crate::limiter::RateLimiter>,
+    host_limiter: Arc<crate::host_limiter::HostLimiter>,
 }
 
 /// Why a single transfer pass stopped without completing.
@@ -170,6 +174,7 @@ enum Failure {
 struct Transfer {
     job_id: String,
     url: String,
+    host: String,
     validator: Option<String>,
     auth: Option<RequestAuth>,
     ranges: bool,
@@ -191,6 +196,7 @@ struct Transfer {
     progress_tx: mpsc::Sender<ProgressEvent>,
     job_limiter: Arc<crate::limiter::RateLimiter>,
     global_limiter: Arc<crate::limiter::RateLimiter>,
+    host_limiter: Arc<crate::host_limiter::HostLimiter>,
 }
 
 enum StreamEnd {
@@ -208,6 +214,7 @@ impl DownloadEngine {
         parts_dir: P,
         config: EngineConfig,
     ) -> Result<Self, EngineError> {
+        let host_limit = config.max_connections_per_host;
         Ok(Self {
             http_client: HttpClient::new()?,
             file_manager: FileManager::new(parts_dir),
@@ -215,7 +222,16 @@ impl DownloadEngine {
             config,
             store: None,
             global_limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
+            host_limiter: Arc::new(crate::host_limiter::HostLimiter::new(host_limit)),
         })
+    }
+
+    pub fn set_max_connections_per_host(&self, limit: usize) {
+        self.host_limiter.set_limit(limit);
+    }
+
+    pub fn max_connections_per_host(&self) -> usize {
+        self.host_limiter.get_limit()
     }
 
     pub fn with_store(mut self, store: crate::persist::JobStoreHandle) -> Self {
@@ -858,9 +874,11 @@ impl DownloadEngine {
             }
         };
 
+        let host = crate::host_limiter::server_host_key(&job.url);
         let t = Arc::new(Transfer {
             job_id: job.id.clone(),
             url: job.url.clone(),
+            host,
             validator: job.validator.clone(),
             auth: job.auth.clone(),
             ranges: job.ranges,
@@ -878,6 +896,7 @@ impl DownloadEngine {
             progress_tx: progress_tx.clone(),
             job_limiter: Arc::clone(&job.limiter),
             global_limiter: Arc::clone(&self.global_limiter),
+            host_limiter: Arc::clone(&self.host_limiter),
         });
 
         let mut workers = JoinSet::new();
@@ -1088,6 +1107,10 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
         };
 
         let end_opt = if open_ended { None } else { Some(end) };
+        let _host_permit = tokio::select! {
+            _ = t.token.cancelled() => return Ok(()),
+            permit = t.host_limiter.acquire(&t.host) => permit,
+        };
         let err = match t
             .http
             .fetch_range_with_auth(
@@ -1113,6 +1136,7 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
             }
             Err(e) => e,
         };
+        drop(_host_permit);
 
         if !err.is_transient() {
             return Err(Failure::Fatal(EngineError::Http(err)));
