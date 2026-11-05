@@ -131,6 +131,7 @@ pub struct DownloadEngine {
     file_manager: FileManager,
     jobs: Arc<RwLock<Vec<DownloadJob>>>,
     config: EngineConfig,
+    store: Option<crate::persist::JobStoreHandle>,
 }
 
 /// Why a single transfer pass stopped without completing.
@@ -157,6 +158,7 @@ struct Transfer {
     active: AtomicUsize,
     config: EngineConfig,
     token: CancellationToken,
+    store: Option<crate::persist::JobStoreHandle>,
 }
 
 enum StreamEnd {
@@ -179,7 +181,17 @@ impl DownloadEngine {
             file_manager: FileManager::new(parts_dir),
             jobs: Arc::new(RwLock::new(Vec::new())),
             config,
+            store: None,
         })
+    }
+
+    pub fn with_store(mut self, store: crate::persist::JobStoreHandle) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn store(&self) -> Option<&crate::persist::JobStoreHandle> {
+        self.store.as_ref()
     }
 
     pub fn file_manager(&self) -> &FileManager {
@@ -272,6 +284,12 @@ impl DownloadEngine {
         let mut jobs = self.jobs.write().await;
         jobs.retain(|j| j.id != id); // re-preparing an id replaces the stale record
         jobs.push(job.clone());
+
+        if let Some(store) = &self.store {
+            store.upsert(crate::persist::JobSnapshot::from_job(&job));
+            store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+        }
+
         Ok(job)
     }
 
@@ -284,6 +302,9 @@ impl DownloadEngine {
             jobs.len() != before
         };
         self.file_manager.cleanup_job_parts(job_id).await?;
+        if let Some(store) = &self.store {
+            store.delete(job_id.to_string());
+        }
         Ok(existed)
     }
 
@@ -329,6 +350,11 @@ impl DownloadEngine {
         self.file_manager.ensure_job_dir(&job.id).await?;
         self.update_job(job_id, |j| j.status = DownloadStatus::Downloading)
             .await;
+        if let Some(store) = &self.store {
+            let mut snap = crate::persist::JobSnapshot::from_job(&job);
+            snap.status = DownloadStatus::Downloading;
+            store.upsert(snap);
+        }
 
         let mut restarts = 0;
         loop {
@@ -340,6 +366,12 @@ impl DownloadEngine {
             if cancel_token.is_cancelled() {
                 self.update_job(job_id, |j| j.status = DownloadStatus::Paused)
                     .await;
+                if let Some(store) = &self.store {
+                    let mut snap = crate::persist::JobSnapshot::from_job(&job);
+                    snap.status = DownloadStatus::Paused;
+                    store.upsert(snap);
+                    store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+                }
                 let _ = progress_tx
                     .send(Self::event(
                         &job,
@@ -367,6 +399,13 @@ impl DownloadEngine {
             };
             self.update_job(job_id, |j| j.status = DownloadStatus::Error)
                 .await;
+            if let Some(store) = &self.store {
+                let mut snap = crate::persist::JobSnapshot::from_job(&job);
+                snap.status = DownloadStatus::Error;
+                snap.error_message = Some(failure.to_string());
+                store.upsert(snap);
+                store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+            }
             let _ = progress_tx
                 .send(Self::event(&job, &job.chunker, DownloadStatus::Error, 0, 0))
                 .await;
@@ -374,9 +413,16 @@ impl DownloadEngine {
         }
 
         let result = self.finalize(&job, &progress_tx).await;
-        if result.is_err() {
+        if let Err(ref e) = result {
             self.update_job(job_id, |j| j.status = DownloadStatus::Error)
                 .await;
+            if let Some(store) = &self.store {
+                let mut snap = crate::persist::JobSnapshot::from_job(&job);
+                snap.status = DownloadStatus::Error;
+                snap.error_message = Some(e.to_string());
+                store.upsert(snap);
+                store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+            }
             let _ = progress_tx
                 .send(Self::event(&job, &job.chunker, DownloadStatus::Error, 0, 0))
                 .await;
@@ -459,6 +505,16 @@ impl DownloadEngine {
         self.update_job(&job.id, |j| j.status = DownloadStatus::Complete)
             .await;
 
+        if let Some(store) = &self.store {
+            let mut snap = crate::persist::JobSnapshot::from_job(job);
+            snap.status = DownloadStatus::Complete;
+            snap.total_bytes = Some(written);
+            snap.final_path = Some(dest_path.clone());
+            snap.completed_at = Some(crate::persist::iso8601_now());
+            store.upsert(snap);
+            store.replace_segments(job.id.clone(), chunker.segments.clone());
+        }
+
         let mut final_evt = Self::event(job, chunker, DownloadStatus::Complete, 0, 0);
         final_evt.total_bytes = Some(written);
         final_evt.downloaded_bytes = written;
@@ -498,6 +554,7 @@ impl DownloadEngine {
             active: AtomicUsize::new(0),
             config: self.config.clone(),
             token: cancel_token.child_token(),
+            store: self.store.clone(),
         });
 
         let mut workers = JoinSet::new();
@@ -543,6 +600,7 @@ async fn reporter(
     stop: CancellationToken,
 ) {
     let mut samples: VecDeque<(Instant, u64)> = VecDeque::from([(Instant::now(), 0)]);
+    let mut last_segment_persist = Instant::now();
     loop {
         let snapshot = t.chunker.lock().await.clone();
         let now = Instant::now();
@@ -566,6 +624,13 @@ async fn reporter(
             speed,
             active,
         ));
+
+        if let Some(store) = &t.store {
+            if now.duration_since(last_segment_persist) >= Duration::from_secs(2) {
+                store.replace_segments(job.id.clone(), snapshot.segments.clone());
+                last_segment_persist = now;
+            }
+        }
 
         tokio::select! {
             _ = stop.cancelled() => return,

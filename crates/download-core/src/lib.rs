@@ -3,6 +3,7 @@
 pub mod dynamic_chunker;
 pub mod engine;
 pub mod muxer;
+pub mod persist;
 pub mod retry;
 pub mod scheduler;
 pub mod segment;
