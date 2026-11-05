@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
 
+pub mod settings;
+pub use settings::TypedSettings;
+
 #[derive(Error, Debug)]
 pub enum StorageError {
     #[error("SQLite error: {0}")]
@@ -419,6 +422,119 @@ impl Storage {
             .prepare("SELECT value FROM settings WHERE key = ?1;")?;
         let res = stmt.query_row(params![key], |row| row.get(0)).optional()?;
         Ok(res)
+    }
+
+    /// Gets a setting value by key, falling back to standard default if unset.
+    pub fn get_setting_or_default(&self, key: &str) -> Result<String, StorageError> {
+        if let Some(val) = self.get_setting(key)? {
+            return Ok(val);
+        }
+        TypedSettings::default_for_key(key)
+            .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows.into())
+    }
+
+    /// Loads all strongly-typed settings, filling in defaults for any unset keys.
+    pub fn get_typed_settings(&self) -> Result<TypedSettings, StorageError> {
+        let def = TypedSettings::default();
+        let max_conn_dl = self
+            .get_setting("connection.max_connections_per_download")?
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(def.max_connections_per_download);
+        let max_conn_srv = self
+            .get_setting("connection.max_connections_per_server")?
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(def.max_connections_per_server);
+        let speed_limit = self
+            .get_setting("connection.global_speed_limit_kbps")?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(def.global_speed_limit_kbps);
+        let duplicate_policy = self
+            .get_setting("downloads.duplicate_policy")?
+            .unwrap_or(def.file_exists_policy);
+        let default_dir = self
+            .get_setting("downloads.default_directory")?
+            .unwrap_or(def.default_download_directory);
+        let temp_dir = self
+            .get_setting("downloads.temporary_directory")?
+            .unwrap_or(def.temporary_directory);
+        let clip = self
+            .get_setting("general.monitor_clipboard")?
+            .and_then(|s| s.parse::<bool>().ok())
+            .unwrap_or(def.monitor_clipboard);
+        let file_info = self
+            .get_setting("general.show_file_info_dialog")?
+            .and_then(|s| s.parse::<bool>().ok())
+            .unwrap_or(def.show_file_info_dialog);
+        let login = self
+            .get_setting("general.start_on_login")?
+            .and_then(|s| s.parse::<bool>().ok())
+            .unwrap_or(def.start_on_login);
+        let av_enabled = self
+            .get_setting("antivirus.enabled")?
+            .and_then(|s| s.parse::<bool>().ok())
+            .unwrap_or(def.antivirus_enabled);
+        let av_cmd = self
+            .get_setting("antivirus.command")?
+            .unwrap_or(def.antivirus_command);
+        let av_args = self
+            .get_setting("antivirus.args")?
+            .unwrap_or(def.antivirus_args);
+
+        Ok(TypedSettings {
+            max_connections_per_download: max_conn_dl,
+            max_connections_per_server: max_conn_srv,
+            global_speed_limit_kbps: speed_limit,
+            file_exists_policy: duplicate_policy,
+            default_download_directory: default_dir,
+            temporary_directory: temp_dir,
+            monitor_clipboard: clip,
+            show_file_info_dialog: file_info,
+            start_on_login: login,
+            antivirus_enabled: av_enabled,
+            antivirus_command: av_cmd,
+            antivirus_args: av_args,
+        })
+    }
+
+    /// Persists all strongly-typed settings into the SQLite settings table.
+    pub fn save_typed_settings(&self, settings: &TypedSettings) -> Result<(), StorageError> {
+        self.set_setting(
+            "connection.max_connections_per_download",
+            &settings.max_connections_per_download.to_string(),
+        )?;
+        self.set_setting(
+            "connection.max_connections_per_server",
+            &settings.max_connections_per_server.to_string(),
+        )?;
+        self.set_setting(
+            "connection.global_speed_limit_kbps",
+            &settings.global_speed_limit_kbps.to_string(),
+        )?;
+        self.set_setting("downloads.duplicate_policy", &settings.file_exists_policy)?;
+        self.set_setting(
+            "downloads.default_directory",
+            &settings.default_download_directory,
+        )?;
+        self.set_setting(
+            "downloads.temporary_directory",
+            &settings.temporary_directory,
+        )?;
+        self.set_setting(
+            "general.monitor_clipboard",
+            &settings.monitor_clipboard.to_string(),
+        )?;
+        self.set_setting(
+            "general.show_file_info_dialog",
+            &settings.show_file_info_dialog.to_string(),
+        )?;
+        self.set_setting(
+            "general.start_on_login",
+            &settings.start_on_login.to_string(),
+        )?;
+        self.set_setting("antivirus.enabled", &settings.antivirus_enabled.to_string())?;
+        self.set_setting("antivirus.command", &settings.antivirus_command)?;
+        self.set_setting("antivirus.args", &settings.antivirus_args)?;
+        Ok(())
     }
 
     /// Sets or updates a setting key-value pair.

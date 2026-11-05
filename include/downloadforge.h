@@ -421,6 +421,54 @@ DF_API int32_t df_download_refresh_url(
     const char* headers_json
 );
 
+/* --- Settings Service API --- */
+
+/**
+ * @brief Callback invoked when a setting value is changed.
+ * @param key The setting key name.
+ * @param value The new setting value.
+ * @param user_data User-supplied context pointer.
+ */
+typedef void (*df_settings_change_callback_t)(const char* key, const char* value, void* user_data);
+
+/**
+ * @brief Registers a callback to be notified of setting changes.
+ */
+DF_API void df_settings_set_change_callback(
+    df_engine_handle_t handle,
+    df_settings_change_callback_t callback,
+    void* user_data
+);
+
+/**
+ * @brief Retrieves a setting value from SQLite storage by key.
+ * @param handle Engine handle.
+ * @param key Setting key name.
+ * @param out_buf Buffer to receive the value string (NUL-terminated).
+ * @param out_size Size of out_buf in bytes.
+ * @return DF_OK on success, DF_ERR_NOT_FOUND if the key does not exist, or a negative error code.
+ */
+DF_API int32_t df_setting_get(
+    df_engine_handle_t handle,
+    const char* key,
+    char* out_buf,
+    uint32_t out_size
+);
+
+/**
+ * @brief Sets a setting value in SQLite storage and notifies listeners.
+ * Also dynamically applies engine-level settings (e.g. speed limits, connection limits).
+ * @param handle Engine handle.
+ * @param key Setting key name.
+ * @param value Setting value string.
+ * @return DF_OK on success, or a negative error code.
+ */
+DF_API int32_t df_setting_set(
+    df_engine_handle_t handle,
+    const char* key,
+    const char* value
+);
+
 /* --- Queue Scheduler API --- */
 
 /**

@@ -105,6 +105,9 @@ pub struct DfProgressData {
 pub type DfProgressCallback =
     unsafe extern "C" fn(data: *const DfProgressData, user_data: *mut c_void);
 
+pub type DfSettingsChangeCallback =
+    unsafe extern "C" fn(key: *const c_char, value: *const c_char, user_data: *mut c_void);
+
 #[repr(C)]
 pub struct DfProbeResult {
     pub success: c_int,
@@ -188,6 +191,7 @@ struct Shared {
     active_jobs: Mutex<HashMap<String, Arc<ActiveJob>>>,
     jobs: Mutex<HashMap<String, JobEntry>>,
     callback: Mutex<Option<(DfProgressCallback, usize)>>, // function pointer and user_data as usize
+    settings_callback: Mutex<Option<(DfSettingsChangeCallback, usize)>>,
 }
 
 struct EngineContext {
@@ -1039,6 +1043,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                 active_jobs: Mutex::new(HashMap::new()),
                 jobs: Mutex::new(initial_jobs),
                 callback: Mutex::new(None),
+                settings_callback: Mutex::new(None),
             }),
         });
         Box::into_raw(ctx) as DfEngineHandle
@@ -2258,6 +2263,136 @@ pub unsafe extern "C" fn df_download_refresh_url(
         DF_STATUS_PAUSED,
         None,
     );
+
+    DF_OK
+}
+
+/// Registers a callback invoked whenever a setting is updated.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn df_settings_set_change_callback(
+    handle: DfEngineHandle,
+    callback: Option<DfSettingsChangeCallback>,
+    user_data: *mut c_void,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    if let Ok(mut guard) = ctx.settings_callback.lock() {
+        *guard = callback.map(|cb| (cb, user_data as usize));
+    }
+}
+
+/// Retrieves a setting value from SQLite storage by key.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_setting_get(
+    handle: DfEngineHandle,
+    key: *const c_char,
+    out_buf: *mut c_char,
+    out_size: u32,
+) -> c_int {
+    if handle.is_null() || key.is_null() || out_buf.is_null() || out_size == 0 {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let key_str = match CStr::from_ptr(key).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let storage = match ctx.storage.lock() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+
+    let val = match storage.get_setting_or_default(key_str) {
+        Ok(v) => v,
+        Err(_) => return DF_ERR_NOT_FOUND,
+    };
+
+    let c_val = match CString::new(val) {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    let bytes = c_val.as_bytes_with_nul();
+    if bytes.len() > out_size as usize {
+        return DF_ERR_ENGINE;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
+    DF_OK
+}
+
+/// Sets a setting value in SQLite storage and notifies listeners.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_setting_set(
+    handle: DfEngineHandle,
+    key: *const c_char,
+    value: *const c_char,
+) -> c_int {
+    if handle.is_null() || key.is_null() || value.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let key_str = match CStr::from_ptr(key).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let val_str = match CStr::from_ptr(value).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    {
+        let storage = match ctx.storage.lock() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        if let Err(e) = storage.set_setting(key_str, val_str) {
+            eprintln!("Failed to persist setting: {e}");
+            return DF_ERR_ENGINE;
+        }
+    }
+
+    // Dynamic application to engine
+    match key_str {
+        "connection.global_speed_limit_kbps" | "global_speed_limit_kbps" | "speed_limit" => {
+            if let Ok(limit_kbps) = val_str.parse::<u64>() {
+                ctx.engine.set_global_speed_limit(limit_kbps);
+            }
+        }
+        "connection.max_connections_per_server" | "max_connections_per_server" => {
+            if let Ok(max_conn) = val_str.parse::<usize>() {
+                if max_conn > 0 {
+                    ctx.engine.set_max_connections_per_host(max_conn);
+                }
+            }
+        }
+        "downloads.duplicate_policy" | "duplicate_policy" => {
+            let policy = match val_str {
+                "overwrite" => download_files::FileExistsPolicy::Overwrite,
+                "ask" => download_files::FileExistsPolicy::Ask,
+                _ => download_files::FileExistsPolicy::Rename,
+            };
+            ctx.engine.set_file_exists_policy(policy);
+        }
+        _ => {}
+    }
+
+    // Notify callback
+    if let Ok(guard) = ctx.settings_callback.lock() {
+        if let Some((cb, user_data_raw)) = *guard {
+            cb(key, value, user_data_raw as *mut c_void);
+        }
+    }
 
     DF_OK
 }

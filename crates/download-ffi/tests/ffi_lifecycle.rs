@@ -900,3 +900,82 @@ fn test_refresh_url_mismatch_reports_refresh_mismatch() {
         .find(|e| e.code.as_deref() == Some("REFRESH_MISMATCH"));
     assert!(mismatch_ev.is_some(), "expected REFRESH_MISMATCH event");
 }
+
+static LAST_CHANGED_SETTING: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+unsafe extern "C" fn on_setting_changed(
+    key: *const c_char,
+    val: *const c_char,
+    _user_data: *mut c_void,
+) {
+    let k = CStr::from_ptr(key).to_str().unwrap().to_string();
+    let v = CStr::from_ptr(val).to_str().unwrap().to_string();
+    *LAST_CHANGED_SETTING.lock().unwrap() = Some((k, v));
+}
+
+/// P3-6: Typed settings service with SQLite persistence, defaults fallback, and change events.
+#[test]
+fn test_settings_service_roundtrip_defaults_and_callback() {
+    let f = Fixture::new("settings");
+
+    // 1. Verify default fallback for known setting key
+    let c_srv_key = CString::new("connection.max_connections_per_server").unwrap();
+    let mut buf = [0 as c_char; 128];
+    let rc = unsafe {
+        df_setting_get(
+            f.handle,
+            c_srv_key.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let val_str = unsafe { CStr::from_ptr(buf.as_ptr()).to_str().unwrap() };
+    assert_eq!(val_str, "4");
+
+    // 2. Unknown key returns DF_ERR_NOT_FOUND
+    let c_unknown = CString::new("non_existent_setting_xyz").unwrap();
+    let rc_unknown = unsafe {
+        df_setting_get(
+            f.handle,
+            c_unknown.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    };
+    assert_eq!(rc_unknown, DF_ERR_NOT_FOUND);
+
+    // 3. Register change callback
+    unsafe {
+        df_settings_set_change_callback(f.handle, Some(on_setting_changed), std::ptr::null_mut());
+    }
+
+    // 4. Update setting
+    let c_new_val = CString::new("8").unwrap();
+    let rc_set = unsafe { df_setting_set(f.handle, c_srv_key.as_ptr(), c_new_val.as_ptr()) };
+    assert_eq!(rc_set, DF_OK);
+
+    // 5. Verify callback was notified
+    let changed = LAST_CHANGED_SETTING.lock().unwrap().take();
+    assert_eq!(
+        changed,
+        Some((
+            "connection.max_connections_per_server".to_string(),
+            "8".to_string()
+        ))
+    );
+
+    // 6. Read back updated value
+    let mut buf2 = [0 as c_char; 128];
+    let rc_get = unsafe {
+        df_setting_get(
+            f.handle,
+            c_srv_key.as_ptr(),
+            buf2.as_mut_ptr(),
+            buf2.len() as u32,
+        )
+    };
+    assert_eq!(rc_get, DF_OK);
+    let val2_str = unsafe { CStr::from_ptr(buf2.as_ptr()).to_str().unwrap() };
+    assert_eq!(val2_str, "8");
+}

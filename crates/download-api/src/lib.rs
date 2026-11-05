@@ -326,6 +326,13 @@ pub enum Command {
         job_id: String,
         category: String,
     },
+    SetSetting {
+        key: String,
+        value: String,
+    },
+    GetSetting {
+        key: String,
+    },
     AddSiteCredential {
         pattern: String,
         username: String,
@@ -385,5 +392,9 @@ pub enum Event {
     SpeedReport {
         total_speed_bytes_per_sec: u64,
         active_count: u32,
+    },
+    SettingChanged {
+        key: String,
+        value: String,
     },
 }

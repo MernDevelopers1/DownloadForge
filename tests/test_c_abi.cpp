@@ -141,6 +141,14 @@ int main() {
     // Verify URL Refresh export (ABI v5)
     CHECK(df_download_refresh_url(engine, "no-such-job", "http://example.com/new", nullptr) == DF_ERR_NOT_FOUND);
 
+    // Verify Settings Service exports (ABI v5)
+    char setting_buf[64] = {0};
+    CHECK(df_setting_get(engine, "connection.max_connections_per_server", setting_buf, sizeof(setting_buf)) == DF_OK);
+    CHECK(std::strcmp(setting_buf, "4") == 0);
+    CHECK(df_setting_set(engine, "connection.max_connections_per_server", "8") == DF_OK);
+    CHECK(df_setting_get(engine, "connection.max_connections_per_server", setting_buf, sizeof(setting_buf)) == DF_OK);
+    CHECK(std::strcmp(setting_buf, "8") == 0);
+
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;
