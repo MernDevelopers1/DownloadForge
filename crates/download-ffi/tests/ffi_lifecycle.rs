@@ -156,8 +156,22 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn abi_version_is_4() {
-    assert_eq!(df_abi_version(), 4);
+fn abi_version_is_5() {
+    assert_eq!(df_abi_version(), 5);
+}
+
+#[test]
+fn speed_limiter_ffi_calls() {
+    let f = Fixture::new("speed_limiter");
+    unsafe {
+        assert_eq!(df_set_global_speed_limit(f.handle, 256), DF_OK);
+        assert_eq!(df_set_global_speed_limit(f.handle, 0), DF_OK);
+        let fake_id = CString::new("00000000-0000-0000-0000-000000000000").unwrap();
+        assert_eq!(
+            df_set_job_speed_limit(f.handle, fake_id.as_ptr(), 128),
+            DF_ERR_NOT_FOUND
+        );
+    }
 }
 
 /// D1: `add` must return immediately even when the server never answers the probe.

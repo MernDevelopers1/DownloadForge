@@ -51,10 +51,10 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v4 (Phase 2): status codes 8-11 (RETRY_WAIT, VERIFYING, CREATED, REMOVED),
- * df_engine_storage_error and df_error_catalog_message.
+ * v5 (Phase 3): Speed limiter (df_set_global_speed_limit, df_set_job_speed_limit),
+ * URL refresh (df_download_refresh_url), settings service, and checksums.
  */
-#define DF_ABI_VERSION         4
+#define DF_ABI_VERSION         5
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -381,6 +381,27 @@ DF_API int32_t df_download_set_category(
     const char* job_id,
     const char* category
 );
+
+/* --- Speed Limiter API --- */
+
+/**
+ * @brief Sets the global download speed limit across all active downloads in KB/s.
+ * Pass 0 for unlimited speed.
+ * @param handle Engine handle.
+ * @param kbps Rate limit in kilobytes per second (0 = unlimited).
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_set_global_speed_limit(df_engine_handle_t handle, uint64_t kbps);
+
+/**
+ * @brief Sets the speed limit for a specific download job in KB/s.
+ * Pass 0 for unlimited speed.
+ * @param handle Engine handle.
+ * @param job_id UUID of the download job.
+ * @param kbps Rate limit in kilobytes per second (0 = unlimited).
+ * @return DF_OK on success, or DF_ERR_NOT_FOUND if the job does not exist.
+ */
+DF_API int32_t df_set_job_speed_limit(df_engine_handle_t handle, const char* job_id, uint64_t kbps);
 
 /* --- Queue Scheduler API --- */
 

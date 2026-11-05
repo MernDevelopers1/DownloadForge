@@ -133,6 +133,11 @@ int main() {
     CHECK(df_download_remove(engine, job_id) == DF_OK);
     CHECK(df_download_stop_all(engine) >= 0);
 
+    // Verify Speed Limiter exports (ABI v5)
+    CHECK(df_set_global_speed_limit(engine, 1024) == DF_OK);
+    CHECK(df_set_global_speed_limit(engine, 0) == DF_OK);
+    CHECK(df_set_job_speed_limit(engine, "no-such-job", 512) == DF_ERR_NOT_FOUND);
+
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;

@@ -115,6 +115,8 @@ pub struct DownloadJob {
     pub ranges: bool,
     pub chunker: DynamicChunker,
     pub auth: Option<RequestAuth>,
+    pub speed_limit: u64,
+    pub limiter: Arc<crate::limiter::RateLimiter>,
 }
 
 /// Metadata and state for a job recovered across restarts.
@@ -154,6 +156,7 @@ pub struct DownloadEngine {
     jobs: Arc<RwLock<Vec<DownloadJob>>>,
     config: EngineConfig,
     store: Option<crate::persist::JobStoreHandle>,
+    global_limiter: Arc<crate::limiter::RateLimiter>,
 }
 
 /// Why a single transfer pass stopped without completing.
@@ -186,6 +189,8 @@ struct Transfer {
     token: CancellationToken,
     store: Option<crate::persist::JobStoreHandle>,
     progress_tx: mpsc::Sender<ProgressEvent>,
+    job_limiter: Arc<crate::limiter::RateLimiter>,
+    global_limiter: Arc<crate::limiter::RateLimiter>,
 }
 
 enum StreamEnd {
@@ -209,6 +214,7 @@ impl DownloadEngine {
             jobs: Arc::new(RwLock::new(Vec::new())),
             config,
             store: None,
+            global_limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
         })
     }
 
@@ -337,6 +343,8 @@ impl DownloadEngine {
                 ranges: record.ranges,
                 chunker,
                 auth,
+                speed_limit: 0,
+                limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
             };
 
             // If status changed or SABR expired, update store
@@ -408,6 +416,34 @@ impl DownloadEngine {
         if let Some(j) = self.jobs.write().await.iter_mut().find(|j| j.id == job_id) {
             f(j);
         }
+    }
+
+    /// Sets the global speed limit across all active downloads in KB/s. Pass 0 for unlimited.
+    pub fn set_global_speed_limit(&self, kbps: u64) {
+        self.global_limiter.set_limit(kbps);
+    }
+
+    /// Returns the current global speed limit in KB/s (0 = unlimited).
+    pub fn global_speed_limit(&self) -> u64 {
+        self.global_limiter.limit()
+    }
+
+    /// Sets the speed limit for a specific download job in KB/s. Pass 0 for unlimited.
+    pub async fn set_job_speed_limit(&self, job_id: &str, kbps: u64) -> bool {
+        let mut jobs = self.jobs.write().await;
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
+            j.speed_limit = kbps;
+            j.limiter.set_limit(kbps);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the speed limit for a specific download job in KB/s (None if job not found).
+    pub async fn get_job_speed_limit(&self, job_id: &str) -> Option<u64> {
+        let jobs = self.jobs.read().await;
+        jobs.iter().find(|j| j.id == job_id).map(|j| j.speed_limit)
     }
 
     /// Prepares a new download job by probing the URL for Range support and Content-Length.
@@ -492,6 +528,8 @@ impl DownloadEngine {
             ranges: probe.ranges && probe.total_bytes.is_some(),
             chunker: Self::chunker_for(&probe, connections),
             auth,
+            speed_limit: 0,
+            limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
         };
 
         let mut jobs = self.jobs.write().await;
@@ -838,6 +876,8 @@ impl DownloadEngine {
             token: cancel_token.child_token(),
             store: self.store.clone(),
             progress_tx: progress_tx.clone(),
+            job_limiter: Arc::clone(&job.limiter),
+            global_limiter: Arc::clone(&self.global_limiter),
         });
 
         let mut workers = JoinSet::new();
@@ -1100,21 +1140,18 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
             Some(tot) if tot > 0 => downloaded as f64 / tot as f64 * 100.0,
             _ => 0.0,
         };
-        let _ = t
-            .progress_tx
-            .send(ProgressEvent {
-                job_id: t.job_id.clone(),
-                total_bytes: total,
-                downloaded_bytes: downloaded,
-                speed_bytes_per_sec: 0,
-                percent,
-                status: DownloadStatus::RetryWait,
-                active_connections: t.active.load(Ordering::Relaxed),
-                segments: chunker_snap.segments.clone(),
-                error_code: Some(err.code()),
-                error_message: Some(err.to_string()),
-            })
-            .await;
+        let _ = t.progress_tx.try_send(ProgressEvent {
+            job_id: t.job_id.clone(),
+            total_bytes: total,
+            downloaded_bytes: downloaded,
+            speed_bytes_per_sec: 0,
+            percent,
+            status: DownloadStatus::RetryWait,
+            active_connections: t.active.load(Ordering::Relaxed),
+            segments: chunker_snap.segments.clone(),
+            error_code: Some(err.code()),
+            error_message: Some(err.to_string()),
+        });
         tokio::select! {
             _ = t.token.cancelled() => return Ok(()),
             _ = tokio::time::sleep(delay) => {}
@@ -1174,6 +1211,15 @@ async fn stream_body(
             }
             Ok(Some(Ok(chunk))) => chunk,
         };
+
+        // Contract A5.10: Rate limiter wait happens before claim and before acquiring write_gate
+        t.job_limiter.acquire(chunk.len(), Some(&t.token)).await;
+        t.global_limiter.acquire(chunk.len(), Some(&t.token)).await;
+
+        if t.token.is_cancelled() {
+            let _ = t.writer.sync_all();
+            return Ok(StreamEnd::Cancelled);
+        }
 
         // Claim under the lock; the segment's end may have moved since the request was sent.
         // The gate stays held until the claimed bytes are written (see `Transfer::write_gate`).

@@ -39,7 +39,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 4;
+pub const DF_ABI_VERSION: u32 = 5;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -2039,6 +2039,50 @@ pub unsafe extern "C" fn df_download_set_category(
         Ok(true) => DF_OK,
         Ok(false) => DF_ERR_NOT_FOUND,
         Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Sets the global download speed limit across all active downloads in KB/s.
+/// Pass 0 for unlimited speed.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_set_global_speed_limit(handle: DfEngineHandle, kbps: u64) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    ctx.engine.set_global_speed_limit(kbps);
+    DF_OK
+}
+
+/// Sets the speed limit for a specific download job in KB/s.
+/// Pass 0 for unlimited speed.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_set_job_speed_limit(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    kbps: u64,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let id_str = match req_str(job_id) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let found = ctx
+        .runtime
+        .block_on(ctx.engine.set_job_speed_limit(id_str, kbps));
+    if found {
+        DF_OK
+    } else {
+        DF_ERR_NOT_FOUND
     }
 }
 
