@@ -235,6 +235,17 @@ int DownloadsTableModel::activeDownloadCount() const
     return count;
 }
 
+uint64_t DownloadsTableModel::totalSpeedBytesPerSec() const
+{
+    uint64_t total = 0;
+    for (const auto& e : m_entries) {
+        if (e.status == 1 || e.status == 2 || e.status == 4) {
+            total += e.speedBytesPerSec;
+        }
+    }
+    return total;
+}
+
 QStringList DownloadsTableModel::jobIdsWithStatus(int status) const
 {
     QStringList ids;

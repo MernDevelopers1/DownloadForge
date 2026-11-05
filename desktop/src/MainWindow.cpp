@@ -6,6 +6,8 @@
 #include "DownloadCompleteDialog.h"
 #include <QLineEdit>
 #include <QShortcut>
+#include <QToolButton>
+#include <QInputDialog>
 #include <QSettings>
 #include <QMenuBar>
 #include <QMenu>
@@ -149,11 +151,59 @@ void MainWindow::setupUi()
 
     // Status Bar
     m_statusActiveCount = new QLabel("Active: 0", this);
-    m_statusTotalSpeed = new QLabel("Speed: 0 KB/s", this);
+    m_statusTotalSpeed = new QLabel("Speed: 0.00 B/s", this);
+
+    m_btnSpeedLimiterToggle = new QToolButton(this);
+    m_btnSpeedLimiterToggle->setIcon(QIcon(":/toolbar/tb-speed-limiter.png"));
+    m_btnSpeedLimiterToggle->setText("Limiter: Off");
+    m_btnSpeedLimiterToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_btnSpeedLimiterToggle->setCheckable(true);
+    m_btnSpeedLimiterToggle->setPopupMode(QToolButton::MenuButtonPopup);
+    m_btnSpeedLimiterToggle->setToolTip(tr("Speed Limiter: Click to toggle global download bandwidth throttling"));
+    m_btnSpeedLimiterToggle->setStyleSheet(
+        "QToolButton { background-color: #161B22; color: #C9D1D9; border: 1px solid #30363D; border-radius: 3px; padding: 2px 6px; font-size: 11px; }"
+        "QToolButton:hover { border-color: #00E5FF; color: #FFFFFF; }"
+        "QToolButton:checked { background-color: #0D2D3A; border-color: #00E5FF; color: #00E5FF; font-weight: bold; }"
+    );
+
+    auto *limiterMenu = new QMenu(m_btnSpeedLimiterToggle);
+    auto *actOff = limiterMenu->addAction(tr("Turn Off (Unlimited)"), [this]() { applyGlobalSpeedLimit(0); });
+    limiterMenu->addSeparator();
+    limiterMenu->addAction("50 KB/s", [this]() { applyGlobalSpeedLimit(50); });
+    limiterMenu->addAction("100 KB/s", [this]() { applyGlobalSpeedLimit(100); });
+    limiterMenu->addAction("250 KB/s", [this]() { applyGlobalSpeedLimit(250); });
+    limiterMenu->addAction("500 KB/s", [this]() { applyGlobalSpeedLimit(500); });
+    limiterMenu->addAction("1000 KB/s (1 MB/s)", [this]() { applyGlobalSpeedLimit(1000); });
+    limiterMenu->addAction("2000 KB/s (2 MB/s)", [this]() { applyGlobalSpeedLimit(2000); });
+    limiterMenu->addSeparator();
+    limiterMenu->addAction(tr("Custom limit..."), [this]() {
+        bool ok = false;
+        int val = QInputDialog::getInt(this, tr("Global Speed Limit"), tr("Speed limit in KB/s (0 = unlimited):"), 500, 0, 1000000, 50, &ok);
+        if (ok) {
+            applyGlobalSpeedLimit(static_cast<uint64_t>(val));
+        }
+    });
+    m_btnSpeedLimiterToggle->setMenu(limiterMenu);
+
+    connect(m_btnSpeedLimiterToggle, &QToolButton::clicked, this, [this](bool checked) {
+        if (!checked) {
+            applyGlobalSpeedLimit(0);
+        } else {
+            char buf[32] = {0};
+            uint64_t limit = 500;
+            if (m_engineHandle && df_setting_get(m_engineHandle, "connection.global_speed_limit_kbps", buf, sizeof(buf)) == DF_OK) {
+                uint64_t parsed = QString::fromUtf8(buf).toULongLong();
+                if (parsed > 0) limit = parsed;
+            }
+            applyGlobalSpeedLimit(limit);
+        }
+    });
+
     m_statusEngineState = new QLabel("Engine: Ready (Rust C-ABI)", this);
 
     statusBar()->addPermanentWidget(m_statusActiveCount, 1);
     statusBar()->addPermanentWidget(m_statusTotalSpeed, 1);
+    statusBar()->addPermanentWidget(m_btnSpeedLimiterToggle, 0);
     statusBar()->addPermanentWidget(m_statusEngineState, 2);
 
     setupSystemTray();
@@ -279,6 +329,13 @@ void MainWindow::setupEngine()
                 m_downloadsTable->upsertDownload(tableEntryFromJobInfo(jobList[i]));
             }
             df_download_list_free(jobList, jobCount);
+        }
+        char globalLimitBuf[32] = {0};
+        if (df_setting_get(m_engineHandle, "connection.global_speed_limit_kbps", globalLimitBuf, sizeof(globalLimitBuf)) == DF_OK) {
+            uint64_t initialLimit = QString::fromUtf8(globalLimitBuf).toULongLong();
+            if (initialLimit > 0) {
+                applyGlobalSpeedLimit(initialLimit);
+            }
         }
         updateStatusBarCounts();
     } else {
@@ -978,9 +1035,36 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
 void MainWindow::updateStatusBarCounts()
 {
-    if (m_statusActiveCount && m_downloadsTable) {
-        int count = m_downloadsTable->activeDownloadCount();
+    if (!m_downloadsTable) return;
+    int count = m_downloadsTable->activeDownloadCount();
+    uint64_t totalSpeed = m_downloadsTable->totalSpeedBytesPerSec();
+
+    if (m_statusActiveCount) {
         m_statusActiveCount->setText(QString("Active: %1").arg(count));
+    }
+    if (m_statusTotalSpeed) {
+        m_statusTotalSpeed->setText(QString("Speed: %1").arg(DownloadsTableModel::formatSpeed(totalSpeed, 2)));
+    }
+}
+
+void MainWindow::applyGlobalSpeedLimit(uint64_t kbps)
+{
+    if (m_engineHandle) {
+        df_set_global_speed_limit(m_engineHandle, kbps);
+        QString limitStr = QString::number(kbps);
+        df_setting_set(m_engineHandle, "connection.global_speed_limit_kbps", limitStr.toUtf8().constData());
+    }
+
+    if (m_btnSpeedLimiterToggle) {
+        bool enabled = (kbps > 0);
+        m_btnSpeedLimiterToggle->setChecked(enabled);
+        if (enabled) {
+            m_btnSpeedLimiterToggle->setText(QString("Limiter: %1 KB/s").arg(kbps));
+            statusBar()->showMessage(QString("Global speed limiter enabled: %1 KB/s").arg(kbps), 4000);
+        } else {
+            m_btnSpeedLimiterToggle->setText("Limiter: Off");
+            statusBar()->showMessage("Global speed limiter disabled (unlimited)", 4000);
+        }
     }
 }
 

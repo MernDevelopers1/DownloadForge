@@ -27,6 +27,7 @@ public:
     void setSearchFilter(const QString& text);
 
     int activeDownloadCount() const;
+    uint64_t totalSpeedBytesPerSec() const;
     QStringList jobIdsWithStatus(int status) const;
     const TableDownloadEntry* findEntry(const QString& jobId) const;
 

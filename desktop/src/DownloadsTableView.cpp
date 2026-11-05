@@ -81,6 +81,11 @@ int DownloadsTableView::activeDownloadCount() const
     return m_sourceModel->activeDownloadCount();
 }
 
+uint64_t DownloadsTableView::totalSpeedBytesPerSec() const
+{
+    return m_sourceModel->totalSpeedBytesPerSec();
+}
+
 QStringList DownloadsTableView::jobIdsWithStatus(int status) const
 {
     return m_sourceModel->jobIdsWithStatus(status);

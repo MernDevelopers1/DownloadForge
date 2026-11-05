@@ -143,7 +143,10 @@ private:
 
     QLabel *m_statusActiveCount{nullptr};
     QLabel *m_statusTotalSpeed{nullptr};
+    class QToolButton *m_btnSpeedLimiterToggle{nullptr};
     QLabel *m_statusEngineState{nullptr};
+
+    void applyGlobalSpeedLimit(uint64_t kbps);
 
     std::map<QString, DownloadStatusDialog*> m_statusDialogs;
 

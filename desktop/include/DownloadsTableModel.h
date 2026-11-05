@@ -46,6 +46,7 @@ public:
     const TableDownloadEntry* entryAt(int row) const;
     int findRow(const QString& jobId) const;
     int activeDownloadCount() const;
+    uint64_t totalSpeedBytesPerSec() const;
     QStringList jobIdsWithStatus(int status) const;
     const std::vector<TableDownloadEntry>& entries() const { return m_entries; }
 
