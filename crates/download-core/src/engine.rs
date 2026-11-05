@@ -15,8 +15,8 @@ use download_files::{resolve_unique_path, sanitize_filename, FileError, FileMana
 use download_http::{HttpClient, HttpError, ProbeInfo, RequestAuth};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -51,6 +51,8 @@ pub enum EngineError {
     },
     #[error("Integrity check failed: {0}")]
     Integrity(String),
+    #[error("Database error: {0}")]
+    Database(String),
 }
 
 impl EngineError {
@@ -74,6 +76,7 @@ impl EngineError {
             EngineError::Cancelled => "CANCELLED".into(),
             EngineError::NotFound(_) => "NOT_FOUND".into(),
             EngineError::RetriesExhausted { code, .. } => code.clone(),
+            EngineError::Database(_) => "ENGINE_DB".into(),
         }
     }
 }
@@ -103,6 +106,16 @@ pub struct DownloadJob {
     pub ranges: bool,
     pub chunker: DynamicChunker,
     pub auth: Option<RequestAuth>,
+}
+
+/// Metadata and state for a job recovered across restarts.
+#[derive(Debug, Clone)]
+pub struct RecoveredJob {
+    pub job: DownloadJob,
+    pub kind: download_storage::DownloadKind,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub final_path: Option<PathBuf>,
 }
 
 /// Tunables for the transfer engine.
@@ -192,6 +205,132 @@ impl DownloadEngine {
 
     pub fn store(&self) -> Option<&crate::persist::JobStoreHandle> {
         self.store.as_ref()
+    }
+
+    /// Loads persisted download jobs and their segment states across app restarts and crashes.
+    ///
+    /// Reconciles on-disk part files against recorded segment bytes, rewinds segments if files
+    /// were truncated or corrupted, and resets any in-flight transfer state to `Paused`.
+    pub async fn recover<P: AsRef<Path>>(
+        &self,
+        db_path: P,
+    ) -> Result<Vec<RecoveredJob>, EngineError> {
+        let storage = download_storage::Storage::open(db_path)
+            .map_err(|e| EngineError::Database(e.to_string()))?;
+        let all_rows = storage
+            .load_all()
+            .map_err(|e| EngineError::Database(e.to_string()))?;
+
+        let mut recovered = Vec::new();
+        let mut jobs_guard = self.jobs.write().await;
+
+        for (record, seg_records) in all_rows {
+            let mut status = match record.status.as_str() {
+                "downloading" | "probing" | "assembling" => DownloadStatus::Paused,
+                other => DownloadStatus::from_str_opt(other).unwrap_or(DownloadStatus::Paused),
+            };
+
+            let mut error_code = record.error_code.clone();
+            let mut error_message = record.error_message.clone();
+
+            // D4. SABR jobs are not resumable after a restart (their session expires).
+            // Load them as Error with code SESSION_EXPIRED.
+            if record.kind == download_storage::DownloadKind::Sabr {
+                status = DownloadStatus::Error;
+                error_code = Some("SESSION_EXPIRED".to_string());
+                error_message = Some("YouTube SABR session expired across restart".to_string());
+            }
+
+            // Reconstruct segments and reconcile with on-disk part files
+            let mut segments = Vec::new();
+            for s in &seg_records {
+                let mut seg = Segment::new(s.idx as usize, s.start, s.end);
+                seg.downloaded = s.downloaded;
+                seg.done = s.done;
+
+                // Part file reconciliation:
+                let on_disk = self.file_manager.part_len(&record.id, seg.index).await?;
+                if on_disk < seg.downloaded {
+                    seg.downloaded = on_disk;
+                    seg.done = false;
+                } else if on_disk > seg.downloaded {
+                    let _ = self
+                        .file_manager
+                        .truncate_part(&record.id, seg.index, seg.downloaded)
+                        .await;
+                }
+                segments.push(seg);
+            }
+
+            let mut chunker = if record.ranges && record.total_bytes.is_some() {
+                DynamicChunker::new(
+                    record.total_bytes,
+                    record.connections as usize,
+                    record.connections as usize,
+                )
+            } else {
+                DynamicChunker::new(record.total_bytes, 1, 1)
+            };
+
+            if !segments.is_empty() {
+                chunker.segments = segments;
+            }
+
+            // Parse safe headers into RequestAuth
+            let mut custom_headers = HashMap::new();
+            if let Ok(parsed) =
+                serde_json::from_str::<HashMap<String, String>>(&record.safe_headers_json)
+            {
+                custom_headers = parsed;
+            }
+            let auth = if !custom_headers.is_empty() || record.public_only {
+                Some(RequestAuth {
+                    username: None,
+                    password: None,
+                    custom_headers,
+                    public_only: record.public_only,
+                })
+            } else {
+                None
+            };
+
+            let job = DownloadJob {
+                id: record.id.clone(),
+                url: record.url.clone(),
+                filename: record.filename.clone(),
+                directory: PathBuf::from(record.directory.clone()),
+                total_bytes: record.total_bytes,
+                status,
+                validator: record.validator.clone(),
+                ranges: record.ranges,
+                chunker,
+                auth,
+            };
+
+            // If status changed or SABR expired, update store
+            if let Some(store) = &self.store {
+                let mut snap = crate::persist::JobSnapshot::from_job(&job);
+                snap.status = status;
+                snap.error_code = error_code.clone();
+                snap.error_message = error_message.clone();
+                snap.final_path = record.final_path.as_ref().map(PathBuf::from);
+                store.upsert(snap);
+                store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+            }
+
+            jobs_guard.retain(|j| j.id != job.id);
+            jobs_guard.push(job.clone());
+
+            recovered.push(RecoveredJob {
+                job,
+                kind: record.kind,
+                error_code,
+                error_message,
+                final_path: record.final_path.map(PathBuf::from),
+            });
+        }
+
+        Ok(recovered)
     }
 
     pub fn file_manager(&self) -> &FileManager {

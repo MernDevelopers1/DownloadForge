@@ -10,7 +10,9 @@ pub mod segment;
 pub mod state;
 
 pub use dynamic_chunker::DynamicChunker;
-pub use engine::{DownloadEngine, DownloadJob, EngineConfig, EngineError, ProgressEvent};
+pub use engine::{
+    DownloadEngine, DownloadJob, EngineConfig, EngineError, ProgressEvent, RecoveredJob,
+};
 pub use muxer::{extract_audio_to_mp3, find_ffmpeg, mux_video_and_audio, MuxerError};
 pub use retry::RetryPolicy;
 pub use scheduler::{NamedQueue, PowerAction, QueueScheduler};
