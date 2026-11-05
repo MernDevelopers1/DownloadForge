@@ -3,7 +3,7 @@
 > **Document Version:** 1.0.0  
 > **Workspace:** `/run/media/.../IDM CLONE IN NATIVE/downloadforge/`  
 > **Target Audience:** Core Developer (with MERN Stack context & analogies)  
-> **Status Summary (verified 2026-11-04, branch `phase-0-stabilization`):** Phase 0 stabilization in progress; see §0. Earlier "100 % complete / 87 of 87 tests" claims were inaccurate (DOCS/DownloadForge_Gap_Analysis_Report.md §6).
+> **Status Summary (verified 2026-11-05, branch `phase-4-desktop-ui`):** Phase 4 Desktop UI Parity complete; all 10 tasks P4-1..P4-10 verified; see §0. Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
 
 ---
 
@@ -16,13 +16,28 @@
 | Suite | Command | Result |
 |---|---|---|
 | Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **148 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (98.70 s) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (103.04 s) |
 | 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.17 s** on this machine |
 | Browser extension (single shared source) | `cd extension && npm test` | **42 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (Qt checks; ABI v5 program; CMake builds `download-ffi` first) |
-| Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean, both run with the exact commands shown (Phase 3 first ran clippy without `--all-targets` and missed 9 errors) |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (Qt checks; ABI v6 program; CMake builds `download-ffi` first) |
+| Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean, both run with the exact commands shown |
 
-Before Phase 3 the counts were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_3_REPORT.md](docs/reviews/PHASE_3_REPORT.md); §9 lists the 11 review findings and their fixes. DF_ABI_VERSION is 5.
+Before Phase 4 the counts were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_4_REPORT.md](docs/reviews/PHASE_4_REPORT.md). DF_ABI_VERSION is 6.
+
+### Phase 4 task status (Desktop UI Parity)
+
+| Package | Status | Notes |
+|---|---|---|
+| P4-1 Options dialog | ✅ | 9 tabs (General, File types, Save To, Downloads, Connection, Proxy, Site Logins, Sounds, Appearance) routing strictly to `SCHEMA` keys. Zero new QSettings keys. |
+| P4-2 Download File Info dialog | ✅ | Live URL probing via `df_probe_url`, pre-start duplicate Ask policy check, auto-category folder memory, ABI v6 bumped. |
+| P4-3 Download progress dialog | ✅ | Tabbed progress dialog: Multi-connection segment visualizer, per-job speed limiter slider calling `df_set_job_speed_limit` directly, post-completion actions. |
+| P4-4 Download Complete dialog | ✅ | Open, Open with, Open folder, "Don't show again" check updating `downloads.show_complete_dialog`. |
+| P4-5 Main table virtualization | ✅ | Virtualized `DownloadsTableModel` + `DownloadsFilterProxyModel`, numeric sorting, multi-select, search (Ctrl+F), context menu (Open, Open folder, Copy URL, Redownload, Refresh address, Move to queue, Properties, Delete), header layout state saved. |
+| P4-6 Categories tree | ✅ | User-defined custom categories (name, extensions, folder) with auto-assignment, context menu (Add, Edit, Delete), persistent schema setting `categories.custom`. |
+| P4-7 Status bar | ✅ | Total speed aggregation across active jobs, active download counter, quick speed-limiter toggle button with popup presets menu. |
+| P4-8 System tray & notifications | ✅ | System tray menu: Show, Pause all, Resume all, Speed limit submenu, Exit. Native completion and error notifications via `QSystemTrayIcon::showMessage`. |
+| P4-9 Accessibility & i18n | ✅ | Accessible names, tooltips, keyboard shortcuts across all controls, `tr()` everywhere, `.ts` translation scaffold (`desktop/i18n/downloadforge_en.ts`, 256 strings extracted). |
+| P4-10 Sounds via Qt Multimedia | ✅ | `SoundManager` singleton managing Complete, Error, and QueueFinished events; CMake integrates `Qt6::Multimedia` (`QSoundEffect`); removed `paplay` and `powershell` subprocesses. |
 
 ### Phase 3 task status (Core IDM Engine Features)
 
@@ -79,7 +94,6 @@ Before Phase 3 the counts were 109 Rust tests; before Phase 2 they were 92 Rust 
 
 ### Known gaps carried into later phases
 - Scheduler times and power actions are stored but never triggered (Phase 5).
-- Options dialog is a folder picker only and does not use the settings service yet (Phase 4).
 - HLS uses an FFmpeg subprocess and cannot pause/resume (Phase 7).
 - Site Manager passwords are stored in plain text (Phase 7, OS keyring).
 
