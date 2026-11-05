@@ -60,9 +60,7 @@ set(CORE_HEADERS
     include/SoundManager.h
 )
 
-set(SOURCES
-    ${CORE_SOURCES}
-    src/main.cpp
+set(APP_SOURCES
     src/MainWindow.cpp
     src/ToolbarView.cpp
     src/CategoryTreeView.cpp
@@ -74,6 +72,12 @@ set(SOURCES
     src/SiteManagerDialog.cpp
     src/OptionsDialog.cpp
     src/DownloadCompleteDialog.cpp
+)
+
+set(SOURCES
+    ${CORE_SOURCES}
+    src/main.cpp
+    ${APP_SOURCES}
 )
 
 set(HEADERS
@@ -139,6 +143,12 @@ target_link_libraries(test_c_abi PRIVATE download_ffi pthread dl m)
 set_target_properties(test_c_abi PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
 add_dependencies(test_c_abi download_ffi_rust)
 add_test(NAME c_abi COMMAND test_c_abi)
+
+add_executable(capture_screenshots tests/capture_screenshots.cpp ${CORE_SOURCES} ${APP_SOURCES} ${HEADERS} resources.qrc)
+target_link_directories(capture_screenshots PRIVATE ${DOWNLOADFORGE_LIB_DIR})
+target_link_libraries(capture_screenshots PRIVATE ${QT_LIBRARIES} download_ffi pthread dl m)
+set_target_properties(capture_screenshots PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
+add_dependencies(capture_screenshots download_ffi_rust)
 
 find_package(Qt6 COMPONENTS Test QUIET)
 if (Qt6Test_FOUND)
