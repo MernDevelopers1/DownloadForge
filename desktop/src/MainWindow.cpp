@@ -3,6 +3,7 @@
 #include "SchedulerDialog.h"
 #include "SiteManagerDialog.h"
 #include "OptionsDialog.h"
+#include "DownloadCompleteDialog.h"
 #include <QSettings>
 #include <QMenuBar>
 #include <QMenu>
@@ -375,6 +376,16 @@ void MainWindow::onProgressEvent(
             m_trayIcon->setIcon(QIcon(":/branding/tray-idle.png"));
             m_trayIcon->setToolTip("DownloadForge: Idle");
             playCompletionSound();
+
+            if (existing && existing->status != 5) {
+                char showBuf[16] = {0};
+                df_setting_get(m_engineHandle, "downloads.show_complete_dialog", showBuf, sizeof(showBuf));
+                if (strcmp(showBuf, "false") != 0) {
+                    auto *compDlg = new DownloadCompleteDialog(m_engineHandle, entry.finalPath, entry.filename, entry.totalBytes, this);
+                    compDlg->setAttribute(Qt::WA_DeleteOnClose);
+                    compDlg->show();
+                }
+            }
         }
     }
 }

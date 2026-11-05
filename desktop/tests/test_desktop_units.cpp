@@ -257,6 +257,31 @@ private slots:
 
         df_engine_destroy(engine);
     }
+
+    void downloadCompleteDialogRespectsSettings()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        df_engine_handle_t engine = df_engine_create(tmp.path().toUtf8().constData());
+        QVERIFY(engine != nullptr);
+
+        char buf[32] = {0};
+        // 1. By default show_complete_dialog is true
+        QCOMPARE(df_setting_get(engine, "downloads.show_complete_dialog", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("true"));
+
+        // 2. Set to false (e.g. from "Don't show again" checkbox)
+        QCOMPARE(df_setting_set(engine, "downloads.show_complete_dialog", "false"), DF_OK);
+        QCOMPARE(df_setting_get(engine, "downloads.show_complete_dialog", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("false"));
+
+        // 3. Reset to true
+        QCOMPARE(df_setting_set(engine, "downloads.show_complete_dialog", "true"), DF_OK);
+        QCOMPARE(df_setting_get(engine, "downloads.show_complete_dialog", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("true"));
+
+        df_engine_destroy(engine);
+    }
 };
 
 QTEST_GUILESS_MAIN(DesktopUnits)

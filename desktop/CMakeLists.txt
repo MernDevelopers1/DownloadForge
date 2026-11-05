@@ -57,6 +57,7 @@ set(SOURCES
     src/SchedulerDialog.cpp
     src/SiteManagerDialog.cpp
     src/OptionsDialog.cpp
+    src/DownloadCompleteDialog.cpp
 )
 
 set(HEADERS
@@ -73,6 +74,7 @@ set(HEADERS
     include/SchedulerDialog.h
     include/SiteManagerDialog.h
     include/OptionsDialog.h
+    include/DownloadCompleteDialog.h
 )
 
 # Desktop executable
