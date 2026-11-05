@@ -13,6 +13,7 @@
 #include "IpcProtocol.h"
 #include "DownloadEntryMapper.h"
 #include "DownloadsTableModel.h"
+#include "SoundManager.h"
 #include <downloadforge.h>
 #include <QSettings>
 
@@ -473,6 +474,35 @@ private slots:
         // Remove category
         QVERIFY(mgr.removeCategoryByName("Code"));
         QCOMPARE(categoryForFilename("engine.rs"), QString("Other"));
+    }
+
+    void soundManagerRespectsSettings()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        df_engine_handle_t engine = df_engine_create(tmp.path().toUtf8().constData());
+        QVERIFY(engine != nullptr);
+
+        SoundManager& sm = SoundManager::instance();
+        sm.setEngineHandle(engine);
+
+        // Default: enabled
+        QVERIFY(sm.isEnabled());
+
+        // Toggle via engine setting
+        df_setting_set(engine, "sounds.enabled", "false");
+        QVERIFY(!sm.isEnabled());
+
+        df_setting_set(engine, "sounds.enabled", "true");
+        QVERIFY(sm.isEnabled());
+
+        // Play event sounds shouldn't crash
+        sm.playEventSound(SoundManager::Complete);
+        sm.playEventSound(SoundManager::Error);
+        sm.playEventSound(SoundManager::QueueFinished);
+
+        sm.setEngineHandle(nullptr);
+        df_engine_destroy(engine);
     }
 };
 

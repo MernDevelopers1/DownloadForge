@@ -14,6 +14,12 @@ find_package(Qt6 COMPONENTS Widgets Core Gui Network QUIET)
 if (Qt6_FOUND)
     message(STATUS "Found Qt6: ${Qt6_VERSION}")
     set(QT_LIBRARIES Qt6::Widgets Qt6::Core Qt6::Gui Qt6::Network)
+    find_package(Qt6 COMPONENTS Multimedia QUIET)
+    if (TARGET Qt6::Multimedia)
+        message(STATUS "Found Qt6::Multimedia - enabling native QSoundEffect")
+        add_compile_definitions(HAVE_QT_MULTIMEDIA)
+        list(APPEND QT_LIBRARIES Qt6::Multimedia)
+    endif()
 else()
     find_package(Qt5 COMPONENTS Widgets Core Gui Network QUIET)
     if (Qt5_FOUND)
@@ -43,6 +49,7 @@ set(CORE_SOURCES
     src/Categories.cpp
     src/IpcProtocol.cpp
     src/DownloadsTableModel.cpp
+    src/SoundManager.cpp
 )
 
 set(CORE_HEADERS
@@ -50,6 +57,7 @@ set(CORE_HEADERS
     include/Categories.h
     include/IpcProtocol.h
     include/DownloadsTableModel.h
+    include/SoundManager.h
 )
 
 set(SOURCES
@@ -84,6 +92,7 @@ set(HEADERS
     include/SiteManagerDialog.h
     include/OptionsDialog.h
     include/DownloadCompleteDialog.h
+    include/SoundManager.h
 )
 
 # Desktop executable

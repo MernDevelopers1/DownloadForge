@@ -4,6 +4,7 @@
 #include "SiteManagerDialog.h"
 #include "OptionsDialog.h"
 #include "DownloadCompleteDialog.h"
+#include "SoundManager.h"
 #include <QLineEdit>
 #include <QShortcut>
 #include <QToolButton>
@@ -253,17 +254,9 @@ void MainWindow::setupSystemTray()
     m_trayIcon->show();
 }
 
-// In MERN / Web terms: Plays the completion audio chime (like `new Audio(...).play()`)
 void MainWindow::playCompletionSound()
 {
-    const QString soundPath = AppPaths::assetFile("sounds/download-complete.wav");
-    if (!soundPath.isEmpty()) {
-        #if defined(Q_OS_LINUX)
-        QProcess::startDetached("paplay", {soundPath});
-        #elif defined(Q_OS_WIN)
-        QProcess::startDetached("powershell", {"-c", QString("(New-Object Media.SoundPlayer '%1').PlaySync()").arg(soundPath)});
-        #endif
-    }
+    SoundManager::instance().playEventSound(SoundManager::Complete);
 }
 
 void MainWindow::createMenus()
@@ -318,6 +311,7 @@ void MainWindow::setupEngine()
     if (m_engineHandle) {
         m_downloadsTable->setEngineHandle(m_engineHandle);
         m_categoryTree->setEngineHandle(m_engineHandle);
+        SoundManager::instance().setEngineHandle(m_engineHandle);
         df_set_progress_callback(m_engineHandle, MainWindow::ffiProgressCallback, this);
         m_statusEngineState->setText("Engine: Connected (Tokio Runtime)");
 
@@ -520,6 +514,7 @@ void MainWindow::onProgressEvent(
                 QSystemTrayIcon::Critical,
                 7000
             );
+            SoundManager::instance().playEventSound(SoundManager::Error);
         }
     }
 }
