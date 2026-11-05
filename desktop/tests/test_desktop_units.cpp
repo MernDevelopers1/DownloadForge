@@ -504,6 +504,50 @@ private slots:
         sm.setEngineHandle(nullptr);
         df_engine_destroy(engine);
     }
+
+    void eventLoopResponsivenessUnderLoad()
+    {
+        DownloadsTableModel model;
+        DownloadsFilterProxyModel proxy;
+        proxy.setSourceModel(&model);
+
+        // Pre-populate with 10 concurrent jobs
+        for (int i = 0; i < 10; ++i) {
+            TableDownloadEntry e;
+            e.jobId = QString("job-load-%1").arg(i);
+            e.filename = QString("file-%1.iso").arg(i);
+            e.totalBytes = 100000000;
+            e.downloadedBytes = 0;
+            e.speedBytesPerSec = 1048576;
+            e.status = 2; // Downloading
+            model.upsertDownload(e);
+        }
+
+        // Measure event processing loop latency under rapid progress updates
+        qint64 maxStallMs = 0;
+        QElapsedTimer timer;
+
+        for (int round = 0; round < 100; ++round) {
+            timer.start();
+            for (int i = 0; i < 10; ++i) {
+                TableDownloadEntry e;
+                e.jobId = QString("job-load-%1").arg(i);
+                e.downloadedBytes = round * 1000000;
+                e.percent = static_cast<double>(round);
+                e.speedBytesPerSec = 1048576 + (i * 1024);
+                e.status = 2;
+                model.upsertDownload(e);
+            }
+            QCoreApplication::processEvents();
+            qint64 elapsed = timer.elapsed();
+            if (elapsed > maxStallMs) {
+                maxStallMs = elapsed;
+            }
+        }
+
+        // Must never stall the event loop for more than 16 ms (1 frame at 60 fps)
+        QVERIFY2(maxStallMs <= 16, qPrintable(QString("Event loop stalled for %1 ms (> 16 ms)").arg(maxStallMs)));
+    }
 };
 
 QTEST_GUILESS_MAIN(DesktopUnits)
