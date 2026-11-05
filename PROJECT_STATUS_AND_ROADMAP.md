@@ -15,14 +15,28 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **109 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** |
-| 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.03 s** (≈84 MB/s on this machine; the v1 comparison figure is unverified) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **133 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (97.64 s) |
+| 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.04 s** (≈84.2 MB/s on this machine) |
 | Browser extension (single shared source) | `cd extension && npm test` | **42 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (Qt checks; ABI v4 program; CMake now builds `download-ffi` first) |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (Qt checks; ABI v5 program; CMake builds `download-ffi` first) |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean |
 
-Before Phase 2 the counts were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_2_REPORT.md](docs/reviews/PHASE_2_REPORT.md). §9 of that report lists the review fixes: an SSRF regression on recovery, the state machine wired into the engine, the error catalogue covering every emitted code, ABI v4, and CMake building the Rust library. ADR-0003 and ADR-0005 are decided.
+Before Phase 3 the counts were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_3_REPORT.md](docs/reviews/PHASE_3_REPORT.md). DF_ABI_VERSION is bumped to 5.
+
+### Phase 3 task status (Core IDM Engine Features)
+
+| Package | Status | Notes |
+|---|---|---|
+| P3-1 Speed limiter | ✅ | Global + per-job token bucket limiter (virtual clock reservation); FFI `df_set_global_speed_limit` / `df_set_job_speed_limit` |
+| P3-2 Per-server connection limit | ✅ | `HostLimiter` across jobs; max sockets per host strictly enforced |
+| P3-3 Filenames | ✅ | RFC 5987 / 6266 `Content-Disposition`, final URL after redirects, MIME fallback, 180-char limit |
+| P3-4 Duplicates | ✅ | Duplicate active URL focus; `FileExistsPolicy` (Rename, Overwrite, Ask); new error codes |
+| P3-5 Refresh address | ✅ | `df_download_refresh_url` validator/size check, `REFRESH_MISMATCH`, preserves `public_only` |
+| P3-6 Settings service | ✅ | Typed settings schema in SQLite, `df_setting_get`/`set`, change callbacks, dynamic engine application |
+| P3-7 Checksums | ✅ | Streaming SHA-256, SHA-1, MD5, CRC32 in `Verifying` state; `CHECKSUM_MISMATCH` rejection |
+| P3-8 HTTP/2 | ✅ | Enabled `http2` in `download-http`; connection multiplexing documented in `docs/architecture/http2-multiplexing.md` |
+| P3-9 Post-download hooks | ✅ | File/folder launch and safe antivirus command execution without shell interpolation |
 
 ### Phase 2 task status (Engine API Contract & Architecture Records)
 

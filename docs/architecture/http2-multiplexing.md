@@ -25,3 +25,4 @@ Under HTTP/2:
 
 - **Integrity Matrix:** All 16 integrity cases passed, including transient errors, dynamic re-splitting, and resume.
 - **Large Payload Benchmark:** `large_256mib_32_connections` completed in **3.04 seconds** (~84.2 MiB/s transfer throughput) in release mode.
+
