@@ -331,7 +331,47 @@ impl FileManager {
             let is_cross_device = false;
 
             if is_cross_device || e.kind() == std::io::ErrorKind::CrossesDevices {
-                fs::copy(&data_path, destination).await?;
+                let temp_dest = match destination.file_name() {
+                    Some(name) => {
+                        let mut temp_name = name.to_os_string();
+                        temp_name.push(".dfpart");
+                        destination.with_file_name(temp_name)
+                    }
+                    None => {
+                        return Err(FileError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "invalid destination path",
+                        )));
+                    }
+                };
+
+                // Copy to temporary part file on destination device
+                if let Err(copy_err) = fs::copy(&data_path, &temp_dest).await {
+                    let _ = fs::remove_file(&temp_dest).await;
+                    return Err(FileError::Io(copy_err));
+                }
+
+                // Force durability on destination disk before renaming
+                let sync_res = {
+                    let td = temp_dest.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let f = std::fs::File::open(&td)?;
+                        f.sync_all()
+                    })
+                    .await
+                };
+                if let Err(sync_err) = sync_res.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+                    let _ = fs::remove_file(&temp_dest).await;
+                    return Err(FileError::Io(sync_err));
+                }
+
+                // Atomic rename on destination device
+                if let Err(rename_err) = fs::rename(&temp_dest, destination).await {
+                    let _ = fs::remove_file(&temp_dest).await;
+                    return Err(FileError::Io(rename_err));
+                }
+
+                // Clean up source part file
                 let _ = fs::remove_file(&data_path).await;
             } else {
                 return Err(FileError::Io(e));
@@ -616,5 +656,42 @@ mod tests {
         assert!(!fs::try_exists(fm.data_part_path(job)).await.unwrap());
 
         let _ = fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_cross_device_finalize_atomic() {
+        if !std::path::Path::new("/dev/shm").exists() {
+            return;
+        }
+        let shm_dir = PathBuf::from("/dev/shm").join(format!("df_shm_{}", std::process::id()));
+        let fm = FileManager::new(&shm_dir);
+        let job = "job_cross_dev";
+
+        let writer = fm
+            .open_positional_writer(job, Some(64 * 1024))
+            .await
+            .unwrap();
+        writer.write_at(0, &[0x42; 64 * 1024]).unwrap();
+        writer.sync_all().unwrap();
+
+        let local_dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/test_xdev_{}", std::process::id()));
+        let dest = local_dir.join("final_xdev.bin");
+        let temp_part = local_dir.join("final_xdev.bin.dfpart");
+
+        let written = fm
+            .finalize_data_file(job, &dest, Some(64 * 1024))
+            .await
+            .unwrap();
+        assert_eq!(written, 64 * 1024);
+
+        assert!(!fs::try_exists(&temp_part).await.unwrap());
+        assert!(fs::try_exists(&dest).await.unwrap());
+        let meta = fs::metadata(&dest).await.unwrap();
+        assert_eq!(meta.len(), 64 * 1024);
+
+        let _ = fs::remove_dir_all(&shm_dir).await;
+        let _ = fs::remove_dir_all(&local_dir).await;
     }
 }
