@@ -403,6 +403,24 @@ DF_API int32_t df_set_global_speed_limit(df_engine_handle_t handle, uint64_t kbp
  */
 DF_API int32_t df_set_job_speed_limit(df_engine_handle_t handle, const char* job_id, uint64_t kbps);
 
+/* --- Download URL Refresh API --- */
+
+/**
+ * @brief Updates the URL and authentication headers for an existing download job (e.g. after expiry).
+ * Validates that the resource size and validator match before accepting; otherwise reports REFRESH_MISMATCH.
+ * @param handle Engine handle.
+ * @param job_id UUID of the job to refresh.
+ * @param new_url New valid download address.
+ * @param headers_json Optional JSON object of HTTP headers (or NULL).
+ * @return DF_OK on success, or an error code.
+ */
+DF_API int32_t df_download_refresh_url(
+    df_engine_handle_t handle,
+    const char* job_id,
+    const char* new_url,
+    const char* headers_json
+);
+
 /* --- Queue Scheduler API --- */
 
 /**

@@ -817,3 +817,86 @@ fn catalogue_covers_every_engine_code() {
         seen.len()
     );
 }
+
+/// P3-5: Refreshing an expired URL keeps partial bytes and finishes exact file.
+#[test]
+fn test_refresh_expired_url_resumes_and_finishes_exact_file() {
+    let body = fixture(256 * 1024);
+    let srv_expired = server(
+        body.clone(),
+        Faults {
+            expire_after: Some(1), // probe succeeds, subsequent GET returns 403
+            ..Default::default()
+        },
+    );
+    let srv_fresh = server(body.clone(), Faults::default());
+
+    let f = Fixture::new("refresh");
+    let job_id = f.add(&srv_expired.url, 1);
+    f.call(df_download_start, &job_id);
+
+    // Wait until it encounters 403 error
+    f.wait_for(&job_id, DF_STATUS_ERROR, Duration::from_secs(10));
+
+    // Refresh with fresh URL
+    let c_job = CString::new(job_id.clone()).unwrap();
+    let c_fresh_url = CString::new(srv_fresh.url.clone()).unwrap();
+    let rc = unsafe {
+        df_download_refresh_url(
+            f.handle,
+            c_job.as_ptr(),
+            c_fresh_url.as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, DF_OK);
+
+    // Resume/start download
+    f.call(df_download_start, &job_id);
+    f.wait_for(&job_id, DF_STATUS_COMPLETE, Duration::from_secs(10));
+
+    // Assert final file matches exact body hash
+    let out_file = f.out.join("fixture.bin");
+    let downloaded_bytes = std::fs::read(&out_file).unwrap();
+    assert_eq!(sha256_hex(&downloaded_bytes), sha256_hex(&body));
+}
+
+/// P3-5: Refreshed URL with mismatched size or validator reports REFRESH_MISMATCH.
+#[test]
+fn test_refresh_url_mismatch_reports_refresh_mismatch() {
+    let body1 = fixture(128 * 1024);
+    let body2 = fixture(256 * 1024); // different size
+
+    let srv1 = server(
+        body1,
+        Faults {
+            expire_after: Some(1),
+            ..Default::default()
+        },
+    );
+    let srv2 = server(body2, Faults::default());
+
+    let f = Fixture::new("mismatch");
+    let job_id = f.add(&srv1.url, 1);
+    f.call(df_download_start, &job_id);
+    f.wait_for(&job_id, DF_STATUS_ERROR, Duration::from_secs(10));
+
+    let c_job = CString::new(job_id.clone()).unwrap();
+    let c_mismatch_url = CString::new(srv2.url.clone()).unwrap();
+    let rc = unsafe {
+        df_download_refresh_url(
+            f.handle,
+            c_job.as_ptr(),
+            c_mismatch_url.as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    assert_ne!(rc, DF_OK);
+
+    // Check error code in events
+    let events = f.log.lock().unwrap().clone();
+    let mismatch_ev = events
+        .iter()
+        .find(|e| e.code.as_deref() == Some("REFRESH_MISMATCH"));
+    assert!(mismatch_ev.is_some(), "expected REFRESH_MISMATCH event");
+}

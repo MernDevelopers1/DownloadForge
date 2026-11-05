@@ -631,6 +631,28 @@ impl DownloadEngine {
         Ok(existed)
     }
 
+    /// Updates the URL and authentication credentials for an existing job (e.g. after address refresh).
+    pub async fn refresh_job_url(
+        &self,
+        job_id: &str,
+        new_url: &str,
+        auth: Option<RequestAuth>,
+    ) -> Result<(), EngineError> {
+        let mut jobs = self.jobs.write().await;
+        let job = jobs
+            .iter_mut()
+            .find(|j| j.id == job_id)
+            .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
+        job.url = new_url.to_string();
+        job.auth = auth;
+        job.status = DownloadStatus::Paused;
+        if let Some(store) = &self.store {
+            store.clear_job_error(job_id);
+            store.upsert(crate::persist::JobSnapshot::from_job(job));
+        }
+        Ok(())
+    }
+
     fn event(
         job: &DownloadJob,
         chunker: &DynamicChunker,

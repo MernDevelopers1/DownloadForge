@@ -138,6 +138,9 @@ int main() {
     CHECK(df_set_global_speed_limit(engine, 0) == DF_OK);
     CHECK(df_set_job_speed_limit(engine, "no-such-job", 512) == DF_ERR_NOT_FOUND);
 
+    // Verify URL Refresh export (ABI v5)
+    CHECK(df_download_refresh_url(engine, "no-such-job", "http://example.com/new", nullptr) == DF_ERR_NOT_FOUND);
+
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;

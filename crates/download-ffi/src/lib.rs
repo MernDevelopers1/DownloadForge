@@ -9,7 +9,7 @@
 
 use download_core::engine::{DownloadEngine, ProgressEvent};
 use download_core::muxer::{extract_audio_to_mp3, mux_video_and_audio};
-use download_core::persist::iso8601_now;
+use download_core::persist::{extract_safe_headers_and_public_only, iso8601_now};
 use download_core::scheduler::{PowerAction, QueueScheduler};
 use download_core::segment::Segment;
 use download_core::state::DownloadStatus;
@@ -2109,6 +2109,157 @@ pub unsafe extern "C" fn df_set_job_speed_limit(
     } else {
         DF_ERR_NOT_FOUND
     }
+}
+
+/// Updates the URL and authentication headers for an existing download job (e.g. after expiry).
+/// Validates that the resource size and validator match before accepting; otherwise reports REFRESH_MISMATCH.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_refresh_url(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    new_url: *const c_char,
+    headers_json: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || new_url.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (id_str, new_url_str) = match (req_str(job_id), req_str(new_url)) {
+        (Ok(i), Ok(u)) => (i, u),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+
+    // Retrieve existing job context and its public_only policy
+    let (old_url, existing_public_only, existing_total, existing_validator) = {
+        let storage = match ctx.storage.lock() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        match storage.get_download(id_str) {
+            Ok(Some(rec)) => (
+                rec.url,
+                rec.public_only,
+                rec.total_bytes.filter(|&t| t > 0),
+                rec.validator,
+            ),
+            _ => return DF_ERR_NOT_FOUND,
+        }
+    };
+
+    // Parse new auth, preserving public_only (Contract A5.15)
+    let mut new_auth = parse_auth_from_headers_json(new_url_str, headers_json);
+    if existing_public_only {
+        if let Some(ref mut a) = new_auth {
+            a.public_only = true;
+        } else {
+            new_auth = Some(RequestAuth {
+                public_only: true,
+                ..Default::default()
+            });
+        }
+    }
+
+    // Probe the new URL
+    let probe = match ctx.runtime.block_on(
+        ctx.http_client
+            .probe_with_auth(new_url_str, new_auth.as_ref()),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let code = e.code();
+            let msg = e.to_string();
+            emit_status(
+                &ctx.shared,
+                id_str,
+                &Snapshot::default(),
+                DF_STATUS_ERROR,
+                Some((&code, &msg)),
+            );
+            return DF_ERR_ENGINE;
+        }
+    };
+
+    // Validator & size check
+    let size_mismatch = match (existing_total, probe.total_bytes) {
+        (Some(e), Some(p)) => e != p,
+        _ => false,
+    };
+    let validator_mismatch = match (&existing_validator, &probe.validator) {
+        (Some(e), Some(p)) if !e.is_empty() && !p.is_empty() => e != p,
+        _ => false,
+    };
+
+    if size_mismatch || validator_mismatch {
+        emit_status(
+            &ctx.shared,
+            id_str,
+            &Snapshot::default(),
+            DF_STATUS_ERROR,
+            Some((
+                "REFRESH_MISMATCH",
+                "The refreshed link points to a different file or size and cannot be used.",
+            )),
+        );
+        return DF_ERR_ENGINE;
+    }
+
+    // Update shared jobs spec
+    {
+        let mut jobs = ctx.jobs.lock().expect("jobs lock");
+        if let Some(entry) = jobs.get_mut(id_str) {
+            match &mut entry.kind {
+                JobKind::Plain(ref mut s) => {
+                    s.url = new_url_str.to_string();
+                    s.auth = new_auth.clone();
+                }
+                JobKind::Adaptive { ref mut video, .. } if video.url == old_url => {
+                    video.url = new_url_str.to_string();
+                    video.auth = new_auth.clone();
+                }
+                JobKind::Adaptive { ref mut audio, .. } if audio.url == old_url => {
+                    audio.url = new_url_str.to_string();
+                    audio.auth = new_auth.clone();
+                }
+                _ => {}
+            }
+            entry.phase = Phase::Ready;
+        }
+    }
+
+    // Update storage
+    {
+        let storage = ctx.storage.lock().unwrap();
+        if let Ok(Some(mut rec)) = storage.get_download(id_str) {
+            rec.url = new_url_str.to_string();
+            let (safe_json, pub_only) = extract_safe_headers_and_public_only(new_auth.as_ref());
+            rec.safe_headers_json = safe_json;
+            rec.public_only = pub_only;
+            rec.status = "paused".to_string();
+            rec.error_code = None;
+            rec.error_message = None;
+            rec.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&rec);
+        }
+    }
+
+    // Update engine
+    let _ = ctx
+        .runtime
+        .block_on(ctx.engine.refresh_job_url(id_str, new_url_str, new_auth));
+
+    // Emit paused status event
+    emit_status(
+        &ctx.shared,
+        id_str,
+        &Snapshot::default(),
+        DF_STATUS_PAUSED,
+        None,
+    );
+
+    DF_OK
 }
 
 /// Creates or updates a named queue with a concurrency limit.

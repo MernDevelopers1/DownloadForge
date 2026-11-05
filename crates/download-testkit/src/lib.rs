@@ -39,6 +39,8 @@ pub struct Faults {
     pub content_disposition: Option<String>,
     /// Send `Content-Type` with this raw header value.
     pub content_type: Option<String>,
+    /// After `n` requests, return 403 Forbidden (simulating link expiry).
+    pub expire_after: Option<usize>,
     /// Redirect the first request of every path through this many 302 hops.
     pub redirect_hops: u32,
     /// Omit `Accept-Ranges` and `ETag` (server with no range support advertised).
@@ -210,8 +212,22 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
         };
         let f = &ctx.faults;
         let st = &ctx.stats;
-        st.requests.fetch_add(1, Ordering::SeqCst);
+        let req_no = st.requests.fetch_add(1, Ordering::SeqCst) + 1;
         let conn_hdr = if f.keep_alive { "keep-alive" } else { "close" };
+
+        if let Some(n) = f.expire_after {
+            if req_no > n {
+                let h = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: {}\r\n\r\n",
+                    conn_hdr
+                );
+                sock.write_all(h.as_bytes()).await?;
+                if !f.keep_alive {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
 
         // Redirect chain: /files/x -> /r/1/files/x -> ... -> final
         if f.redirect_hops > 0 && !req.path.starts_with("/final") {
