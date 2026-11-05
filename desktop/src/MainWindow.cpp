@@ -581,7 +581,7 @@ DownloadStatusDialog* MainWindow::statusDialogFor(const QString& jobId, const QS
     if (it != m_statusDialogs.end() && it->second) {
         return it->second;
     }
-    auto *dlg = new DownloadStatusDialog(jobId, filename, this);
+    auto *dlg = new DownloadStatusDialog(m_engineHandle, jobId, filename, this);
     connect(dlg, &DownloadStatusDialog::pauseRequested, this, &MainWindow::onPauseJob);
     connect(dlg, &DownloadStatusDialog::resumeRequested, this, &MainWindow::onResumeJob);
     connect(dlg, &DownloadStatusDialog::cancelRequested, this, &MainWindow::onCancelJob);

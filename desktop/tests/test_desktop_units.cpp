@@ -230,6 +230,33 @@ private slots:
 
         df_engine_destroy(engine);
     }
+
+    void jobSpeedLimiterCallsEngineDirectlyWithoutQSettings()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        df_engine_handle_t engine = df_engine_create(tmp.path().toUtf8().constData());
+        QVERIFY(engine != nullptr);
+
+        char id[64] = {0};
+        int rc = df_download_add(engine, "http://example.com/speed_limit_test.bin", "file.bin",
+                                 tmp.path().toUtf8().constData(), 4, id, sizeof(id));
+        QCOMPARE(rc, DF_OK);
+
+        // Before setting limit, verify QSettings has no job speed limit key
+        QSettings settings;
+        QString settingsKey = QString("speed_limit/%1").arg(QString::fromUtf8(id));
+        QVERIFY(!settings.contains(settingsKey));
+
+        // Call df_set_job_speed_limit directly
+        int limitRc = df_set_job_speed_limit(engine, id, 512);
+        QCOMPARE(limitRc, DF_OK);
+
+        // Verify still zero QSettings entries created
+        QVERIFY(!settings.contains(settingsKey));
+
+        df_engine_destroy(engine);
+    }
 };
 
 QTEST_GUILESS_MAIN(DesktopUnits)

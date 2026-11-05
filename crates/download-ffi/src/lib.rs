@@ -180,6 +180,7 @@ struct JobEntry {
     kind: JobKind,
     phase: Phase,
     start_when_ready: bool,
+    speed_limit: Option<u64>,
 }
 
 /// Engine state shared with background tasks.
@@ -410,6 +411,18 @@ fn spec_job(
 /// Probes in the background, then starts the job if `start` was requested meanwhile.
 fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
     let rt2 = rt.clone();
+    if let Some(limit) = shared
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&job_id).and_then(|e| e.speed_limit))
+    {
+        let engine_clone = shared.engine.clone();
+        let jid = job_id.clone();
+        rt.spawn(async move {
+            engine_clone.set_job_speed_limit(&jid, limit).await;
+        });
+    }
     rt.spawn(async move {
         let kind = match shared
             .jobs
@@ -527,6 +540,18 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
         }
     };
     let rt2 = rt.clone();
+    if let Some(limit) = shared
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&job_id).and_then(|e| e.speed_limit))
+    {
+        let engine_clone = shared.engine.clone();
+        let jid = job_id.clone();
+        rt.spawn(async move {
+            engine_clone.set_job_speed_limit(&jid, limit).await;
+        });
+    }
     rt.spawn(async move {
         let token = active.cancel_token.clone();
         let (outcome, last) = match kind {
@@ -1009,6 +1034,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                                 kind,
                                 phase,
                                 start_when_ready: false,
+                                speed_limit: None,
                             },
                         );
                     }
@@ -1020,6 +1046,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                             kind: JobKind::Sabr(None),
                             phase: Phase::Failed,
                             start_when_ready: false,
+                            speed_limit: None,
                         },
                     );
                 }
@@ -1041,6 +1068,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                             kind: JobKind::Plain(spec),
                             phase,
                             start_when_ready: false,
+                            speed_limit: None,
                         },
                     );
                 }
@@ -1383,6 +1411,7 @@ fn register(ctx: &EngineContext, id: &str, kind: JobKind, phase: Phase) {
             kind,
             phase,
             start_when_ready: false,
+            speed_limit: None,
         },
     );
 }
@@ -2141,7 +2170,11 @@ pub unsafe extern "C" fn df_set_job_speed_limit(
     let found = ctx
         .runtime
         .block_on(ctx.engine.set_job_speed_limit(id_str, kbps));
-    if found {
+    let mut jobs = ctx.jobs.lock().unwrap();
+    if let Some(entry) = jobs.get_mut(id_str) {
+        entry.speed_limit = Some(kbps);
+        DF_OK
+    } else if found {
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
