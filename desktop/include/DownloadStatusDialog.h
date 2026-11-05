@@ -37,6 +37,9 @@ public:
     );
 
     bool openFileOnComplete() const;
+    // When Options already opens the file/folder for every download, show that box checked and
+    // locked here (the engine runs it; MainWindow must not run it a second time).
+    void setGlobalCompletionActions(bool openFile, bool openFolder);
     bool openFolderOnComplete() const;
     bool turnOffComputerOnComplete() const;
 

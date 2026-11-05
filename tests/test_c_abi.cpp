@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -138,6 +139,15 @@ int main() {
     CHECK(df_set_global_speed_limit(engine, 1024) == DF_OK);
     CHECK(df_set_global_speed_limit(engine, 0) == DF_OK);
     CHECK(df_set_job_speed_limit(engine, "no-such-job", 512) == DF_ERR_NOT_FOUND);
+
+    // Per-job file-exists policy and the resolved-name field (ABI v6)
+    CHECK(df_download_set_file_exists_policy(engine, "no-such-job", "overwrite") == DF_ERR_NOT_FOUND);
+    char redl_id[64] = {0};
+    CHECK(df_download_redownload(engine, "no-such-job", redl_id, sizeof(redl_id)) == DF_ERR_NOT_FOUND);
+    static_assert(offsetof(df_progress_data_t, filename) > offsetof(df_progress_data_t, error_message),
+                  "ABI v6 appends filename after error_message");
+    static_assert(offsetof(df_progress_data_t, final_path) > offsetof(df_progress_data_t, filename),
+                  "ABI v6 appends final_path after filename");
 
     // Verify URL Refresh export (ABI v5)
     CHECK(df_download_refresh_url(engine, "no-such-job", "http://example.com/new", nullptr) == DF_ERR_NOT_FOUND);

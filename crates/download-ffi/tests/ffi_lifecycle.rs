@@ -14,6 +14,8 @@ struct Ev {
     status: i32,
     downloaded: u64,
     code: Option<String>,
+    name: Option<String>,
+    final_path: Option<String>,
 }
 
 type Log = Mutex<Vec<Ev>>;
@@ -28,6 +30,8 @@ unsafe extern "C" fn on_progress(d: *const DfProgressData, user: *mut c_void) {
         status: d.status,
         downloaded: d.downloaded_bytes,
         code: s(d.error_code),
+        name: s(d.filename),
+        final_path: s(d.final_path),
     });
 }
 
@@ -86,9 +90,13 @@ impl Fixture {
     }
 
     fn add(&self, url: &str, conns: u32) -> String {
+        self.add_named(url, "fixture.bin", conns)
+    }
+
+    fn add_named(&self, url: &str, name: &str, conns: u32) -> String {
         let url = CString::new(url).unwrap();
         let dir = CString::new(self.out.to_str().unwrap()).unwrap();
-        let name = CString::new("fixture.bin").unwrap();
+        let name = CString::new(name).unwrap();
         let mut id = [0 as c_char; 64];
         let rc = unsafe {
             df_download_add(
@@ -1154,4 +1162,216 @@ fn persisted_speed_limit_applies_after_restart() {
         sha256_hex(&std::fs::read(f.out.join("fixture.bin")).unwrap()),
         sha256_hex(&body)
     );
+}
+
+/// P4-5 review (ABI v6): with no name from the UI, the engine resolves one from the server and
+/// every progress event carries it, so the table can replace its provisional label.
+#[test]
+fn progress_carries_the_engine_resolved_name() {
+    let body = fixture(128 * 1024);
+    let srv = server(
+        body.clone(),
+        Faults {
+            content_disposition: Some("attachment; filename=\"server-name.iso\"".into()),
+            ..Default::default()
+        },
+    );
+    let f = Fixture::new("resolved-name");
+    let id = f.add_named(&srv.url, "", 2);
+    f.call(df_download_start, &id);
+    let done = f.wait_for(&id, DF_STATUS_COMPLETE, Duration::from_secs(20));
+    assert_eq!(done.name.as_deref(), Some("server-name.iso"));
+    let path = f.out.join("server-name.iso");
+    assert_eq!(done.final_path.as_deref(), path.to_str());
+    assert_eq!(
+        sha256_hex(&std::fs::read(&path).unwrap()),
+        sha256_hex(&body)
+    );
+    // Only COMPLETE carries a final path.
+    assert!(f
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.job == id && e.status != DF_STATUS_COMPLETE)
+        .all(|e| e.final_path.is_none()));
+
+    // The default rename policy picks another name; the COMPLETE event reports the real one.
+    let id2 = f.add_named(&srv.url, "", 2);
+    f.call(df_download_start, &id2);
+    let done2 = f.wait_for(&id2, DF_STATUS_COMPLETE, Duration::from_secs(20));
+    let renamed = f.out.join("server-name (1).iso");
+    assert_eq!(done2.name.as_deref(), Some("server-name (1).iso"));
+    assert_eq!(done2.final_path.as_deref(), renamed.to_str());
+    assert_eq!(
+        sha256_hex(&std::fs::read(&renamed).unwrap()),
+        sha256_hex(&body)
+    );
+}
+
+/// P4-3 review: a per-job limit set while the job is still probing (before the engine job
+/// exists) must apply when it runs. Phase 4 applied it from a separately spawned task.
+#[test]
+fn job_speed_limit_set_before_start_applies() {
+    let body = fixture(256 * 1024);
+    let srv = server(body.clone(), Faults::default());
+    let f = Fixture::new("job-limit-early");
+    let id = f.add(&srv.url, 4);
+    let cid = CString::new(id.as_str()).unwrap();
+    assert_eq!(
+        unsafe { df_set_job_speed_limit(f.handle, cid.as_ptr(), 128) },
+        DF_OK
+    );
+    let unknown = CString::new("no-such-job").unwrap();
+    assert_eq!(
+        unsafe { df_set_job_speed_limit(f.handle, unknown.as_ptr(), 128) },
+        DF_ERR_NOT_FOUND
+    );
+    let t0 = Instant::now();
+    f.call(df_download_start, &id);
+    f.wait_for(&id, DF_STATUS_COMPLETE, Duration::from_secs(20));
+    let secs = t0.elapsed().as_secs_f64();
+    assert!(secs >= 1.8, "128 KB/s job limit not applied: {secs:.3}s");
+    assert_eq!(
+        sha256_hex(&std::fs::read(f.out.join("fixture.bin")).unwrap()),
+        sha256_hex(&body)
+    );
+}
+
+/// P4-2 review: under the `ask` policy the dialog asks before the start. If the user picks
+/// "Overwrite", the job must complete over the old file instead of failing at the end.
+#[test]
+fn answered_overwrite_completes_under_ask_policy() {
+    let body = fixture(128 * 1024);
+    let srv = server(body.clone(), Faults::default());
+    let f = Fixture::new("ask-overwrite");
+    let key = CString::new("downloads.duplicate_policy").unwrap();
+    let ask = CString::new("ask").unwrap();
+    assert_eq!(
+        unsafe { df_setting_set(f.handle, key.as_ptr(), ask.as_ptr()) },
+        DF_OK
+    );
+    std::fs::write(f.out.join("fixture.bin"), b"older copy").unwrap();
+
+    let id = f.add(&srv.url, 2);
+    let cid = CString::new(id.as_str()).unwrap();
+    let bad = CString::new("shred").unwrap();
+    assert_eq!(
+        unsafe { df_download_set_file_exists_policy(f.handle, cid.as_ptr(), bad.as_ptr()) },
+        DF_ERR_ENGINE
+    );
+    let ow = CString::new("overwrite").unwrap();
+    assert_eq!(
+        unsafe { df_download_set_file_exists_policy(f.handle, cid.as_ptr(), ow.as_ptr()) },
+        DF_OK
+    );
+    f.call(df_download_start, &id);
+    f.wait_for(&id, DF_STATUS_COMPLETE, Duration::from_secs(20));
+    assert_eq!(
+        sha256_hex(&std::fs::read(f.out.join("fixture.bin")).unwrap()),
+        sha256_hex(&body)
+    );
+
+    // Without an answer the global `ask` still refuses to touch an existing file.
+    let id2 = f.add(&srv.url, 2);
+    f.call(df_download_start, &id2);
+    let err = f.wait_for(&id2, DF_STATUS_ERROR, Duration::from_secs(20));
+    assert_eq!(err.code.as_deref(), Some("FILE_ALREADY_EXISTS"));
+}
+
+/// P4-1 review: timeout and retry settings from the Options dialog reach the engine.
+#[test]
+fn retry_setting_reaches_the_engine() {
+    let body = fixture(64 * 1024);
+    let srv = server(
+        body,
+        Faults {
+            transient: Some((503, 0, 3)),
+            ..Default::default()
+        },
+    );
+    let f = Fixture::new("retry-setting");
+    let key = CString::new("connection.max_retries").unwrap();
+    let one = CString::new("1").unwrap();
+    assert_eq!(
+        unsafe { df_setting_set(f.handle, key.as_ptr(), one.as_ptr()) },
+        DF_OK
+    );
+    let id = f.add(&srv.url, 1);
+    f.call(df_download_start, &id);
+    f.wait_for(&id, DF_STATUS_ERROR, Duration::from_secs(20));
+}
+
+fn redownload(f: &Fixture, id: &str) -> (i32, String) {
+    let cid = CString::new(id).unwrap();
+    let mut out = [0 as c_char; 64];
+    let rc = unsafe { df_download_redownload(f.handle, cid.as_ptr(), out.as_mut_ptr(), 64) };
+    let new_id = unsafe { CStr::from_ptr(out.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    (rc, new_id)
+}
+
+/// P4-5 review: "Redownload" makes a new job from the old one's spec and downloads it again.
+#[test]
+fn redownload_fetches_the_file_again() {
+    let body = fixture(128 * 1024);
+    let srv = server(body.clone(), Faults::default());
+    let f = Fixture::new("redownload");
+    let id = f.add(&srv.url, 2);
+    f.call(df_download_start, &id);
+    f.wait_for(&id, DF_STATUS_COMPLETE, Duration::from_secs(20));
+    std::fs::remove_file(f.out.join("fixture.bin")).unwrap();
+
+    let (rc, new_id) = redownload(&f, &id);
+    assert_eq!(rc, DF_OK);
+    assert_ne!(new_id, id);
+    f.call(df_download_start, &new_id);
+    f.wait_for(&new_id, DF_STATUS_COMPLETE, Duration::from_secs(20));
+    assert_eq!(
+        sha256_hex(&std::fs::read(f.out.join("fixture.bin")).unwrap()),
+        sha256_hex(&body)
+    );
+    assert_eq!(redownload(&f, "no-such-job").0, DF_ERR_NOT_FOUND);
+}
+
+/// The desktop's Redownload used to re-add the URL through the *browser* path, which made every
+/// copy public_only (blocking LAN downloads). The FFI copy keeps the original policy both ways.
+#[test]
+fn redownload_keeps_the_public_only_policy() {
+    let srv = server(fixture(64 * 1024), Faults::default());
+    let f = Fixture::new("redownload-policy");
+    let url = CString::new(srv.url.as_str()).unwrap();
+    let dir = CString::new(f.out.to_str().unwrap()).unwrap();
+    let name = CString::new("b.bin").unwrap();
+    let headers = CString::new("{}").unwrap();
+    let mut id = [0 as c_char; 64];
+    let rc = unsafe {
+        df_download_add_with_headers(
+            f.handle,
+            url.as_ptr(),
+            name.as_ptr(),
+            dir.as_ptr(),
+            2,
+            headers.as_ptr(),
+            id.as_mut_ptr(),
+            64,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let browser_id = unsafe { CStr::from_ptr(id.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let (rc, copy) = redownload(&f, &browser_id);
+    assert_eq!(rc, DF_OK);
+    f.call(df_download_start, &copy);
+    let ev = f.wait_for(&copy, DF_STATUS_ERROR, Duration::from_secs(20));
+    assert_eq!(ev.code.as_deref(), Some("POLICY_BLOCKED"));
+
+    // A job the user added by hand (no headers) may reach the loopback server, and so may its copy.
+    let local = f.add(&srv.url, 2);
+    let (rc, copy) = redownload(&f, &local);
+    assert_eq!(rc, DF_OK);
+    f.call(df_download_start, &copy);
+    f.wait_for(&copy, DF_STATUS_COMPLETE, Duration::from_secs(20));
 }

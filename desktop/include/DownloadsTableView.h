@@ -23,6 +23,8 @@ public:
     QString selectedJobId() const;
     QStringList selectedJobIds() const;
     void selectRowByJobId(const QString& jobId);
+    // Selects, scrolls to and focuses the row of `jobId`. Returns false when it is not listed.
+    bool focusJob(const QString& jobId);
     void filterByCategory(const QString& category);
     void setSearchFilter(const QString& text);
 
@@ -45,6 +47,8 @@ signals:
     void resumeRequested(const QString& jobId);
     void moveToQueueRequested(const QString& jobId, const QString& queueName);
     void searchShortcutTriggered();
+    // focusJob() cleared the search/category filter to show a row.
+    void filtersReset();
 
 protected:
     void keyPressEvent(QKeyEvent *event) override;
@@ -53,6 +57,7 @@ private slots:
     void onDoubleClicked(const QModelIndex &index);
     void onContextMenu(const QPoint& pos);
     void onRefreshAddress(const QString& jobId);
+    void onHeaderContextMenu(const QPoint& pos);
 
 private:
     void setupColumns();

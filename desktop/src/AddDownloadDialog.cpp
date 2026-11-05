@@ -1,6 +1,7 @@
 #include "AddDownloadDialog.h"
 #include "AppPaths.h"
 #include "Categories.h"
+#include "EngineSettings.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -10,15 +11,21 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <QFileInfo>
+#include <QDir>
 #include <QMessageBox>
 #include <QThread>
 #include <QGroupBox>
+#include <QPointer>
+#include <QCoreApplication>
 
 AddDownloadDialog::AddDownloadDialog(df_engine_handle_t engineHandle, QWidget *parent)
     : QDialog(parent), m_engineHandle(engineHandle)
 {
     setWindowTitle(tr("Download File Info - DownloadForge"));
     resize(580, 360);
+    m_probeDebounce.setSingleShot(true);
+    m_probeDebounce.setInterval(400);
+    connect(&m_probeDebounce, &QTimer::timeout, this, &AddDownloadDialog::triggerProbe);
     setupUi();
 
     connect(this, &AddDownloadDialog::probeFinished, this, &AddDownloadDialog::handleProbeResult, Qt::QueuedConnection);
@@ -26,7 +33,7 @@ AddDownloadDialog::AddDownloadDialog(df_engine_handle_t engineHandle, QWidget *p
 
 AddDownloadDialog::~AddDownloadDialog()
 {
-    m_probeGen++; // Invalidate pending background probe results
+    ++*m_probeGen; // a probe still running delivers nothing
 }
 
 void AddDownloadDialog::setupUi()
@@ -51,44 +58,71 @@ void AddDownloadDialog::setupUi()
     auto *formLayout = new QGridLayout();
 
     // URL
-    formLayout->addWidget(new QLabel(tr("Address:")), 0, 0);
+    auto *lblUrl = new QLabel(tr("&Address:"));
+    formLayout->addWidget(lblUrl, 0, 0);
     m_editUrl = new QLineEdit();
+    m_editUrl->setObjectName("editUrl");
     m_editUrl->setPlaceholderText("http:// or https://");
+    m_editUrl->setAccessibleName(tr("Download address"));
+    lblUrl->setBuddy(m_editUrl);
     connect(m_editUrl, &QLineEdit::textChanged, this, &AddDownloadDialog::onUrlChanged);
     formLayout->addWidget(m_editUrl, 0, 1, 1, 2);
 
     // Filename
-    formLayout->addWidget(new QLabel(tr("Save As:")), 1, 0);
+    auto *lblName = new QLabel(tr("Save &As:"));
+    formLayout->addWidget(lblName, 1, 0);
     m_editFilename = new QLineEdit();
+    m_editFilename->setObjectName("editFilename");
+    m_editFilename->setPlaceholderText(tr("Detected from the server when left as is"));
+    m_editFilename->setAccessibleName(tr("File name"));
+    lblName->setBuddy(m_editFilename);
     formLayout->addWidget(m_editFilename, 1, 1, 1, 2);
 
     // Save To directory
-    formLayout->addWidget(new QLabel(tr("Save To:")), 2, 0);
+    auto *lblDir = new QLabel(tr("Save &To:"));
+    formLayout->addWidget(lblDir, 2, 0);
     m_editSaveTo = new QLineEdit();
-    const QString defaultDownloads = readSetting("downloads.default_directory", AppPaths::downloadsDir());
-    m_editSaveTo->setText(defaultDownloads.isEmpty() ? AppPaths::downloadsDir() : defaultDownloads);
+    m_editSaveTo->setObjectName("editSaveTo");
+    m_editSaveTo->setAccessibleName(tr("Destination folder"));
+    lblDir->setBuddy(m_editSaveTo);
+    m_editSaveTo->setText(EngineSettings::defaultDirectory(m_engineHandle));
     formLayout->addWidget(m_editSaveTo, 2, 1);
 
     m_btnBrowse = new QPushButton(tr("Browse..."));
     connect(m_btnBrowse, &QPushButton::clicked, this, &AddDownloadDialog::onBrowseClicked);
     formLayout->addWidget(m_btnBrowse, 2, 2);
 
-    // Category
-    formLayout->addWidget(new QLabel(tr("Category:")), 3, 0);
+    // Category: built-ins plus the user's own categories (P4-6).
+    auto *lblCat = new QLabel(tr("&Category:"));
+    formLayout->addWidget(lblCat, 3, 0);
     m_comboCategory = new QComboBox();
+    m_comboCategory->setObjectName("comboCategory");
+    m_comboCategory->setAccessibleName(tr("Category"));
+    lblCat->setBuddy(m_comboCategory);
     m_comboCategory->addItems({"Other", "Compressed", "Documents", "Music", "Programs", "Video"});
+    for (const auto& c : CategoryManager::instance().customCategories()) {
+        if (m_comboCategory->findText(c.name, Qt::MatchFixedString) < 0) {
+            m_comboCategory->addItem(c.name);
+        }
+    }
     connect(m_comboCategory, &QComboBox::currentTextChanged, this, &AddDownloadDialog::onCategoryChanged);
     formLayout->addWidget(m_comboCategory, 3, 1);
 
     m_chkRememberCategory = new QCheckBox(tr("Remember folder"));
-    m_chkRememberCategory->setChecked(readSetting("paths.remember_category_folder", "true") == "true");
+    m_chkRememberCategory->setObjectName("chkRememberCategory");
+    m_chkRememberCategory->setChecked(EngineSettings::getBool(m_engineHandle, "paths.remember_category_folder", true));
     formLayout->addWidget(m_chkRememberCategory, 3, 2);
 
     // Connections
-    formLayout->addWidget(new QLabel(tr("Max Connections:")), 4, 0);
+    auto *lblConn = new QLabel(tr("Max &Connections:"));
+    formLayout->addWidget(lblConn, 4, 0);
     m_comboConnections = new QComboBox();
+    m_comboConnections->setObjectName("comboConnections");
+    m_comboConnections->setAccessibleName(tr("Connections for this download"));
+    lblConn->setBuddy(m_comboConnections);
     m_comboConnections->addItems({"1", "2", "4", "8", "16", "32"});
-    QString defaultConns = readSetting("connection.max_connections_per_download", "8");
+    const QString defaultConns = EngineSettings::get(m_engineHandle, "connection.max_connections_per_download", "8");
+    if (m_comboConnections->findText(defaultConns) < 0) m_comboConnections->addItem(defaultConns);
     m_comboConnections->setCurrentText(defaultConns);
     formLayout->addWidget(m_comboConnections, 4, 1, 1, 2);
 
@@ -117,13 +151,15 @@ void AddDownloadDialog::setupUi()
     auto *btnLayout = new QHBoxLayout();
     btnLayout->addStretch();
 
-    m_btnDownloadNow = new QPushButton(tr("Start Download"));
+    m_btnDownloadNow = new QPushButton(tr("&Start Download"));
     m_btnDownloadNow->setObjectName("btnStartNow");
     m_btnDownloadNow->setDefault(true);
     connect(m_btnDownloadNow, &QPushButton::clicked, this, &AddDownloadDialog::onStartNowClicked);
     btnLayout->addWidget(m_btnDownloadNow);
 
-    m_btnDownloadLater = new QPushButton(tr("Download Later"));
+    // Adds the job without starting it. Choosing a queue arrives with queue scheduling (Phase 5).
+    m_btnDownloadLater = new QPushButton(tr("Download &Later"));
+    m_btnDownloadLater->setToolTip(tr("Add to the list without starting (queues arrive in Phase 5)"));
     connect(m_btnDownloadLater, &QPushButton::clicked, this, &AddDownloadDialog::onDownloadLaterClicked);
     btnLayout->addWidget(m_btnDownloadLater);
 
@@ -132,6 +168,28 @@ void AddDownloadDialog::setupUi()
     btnLayout->addWidget(m_btnCancel);
 
     mainLayout->addLayout(btnLayout);
+}
+
+void AddDownloadDialog::setInitialUrl(const QString& url)
+{
+    m_editUrl->setText(url.trimmed());
+}
+
+void AddDownloadDialog::setSuggestedFilename(const QString& name)
+{
+    const QString clean = name.trimmed();
+    if (clean.isEmpty()) return;
+    m_autoFilename = clean;
+    m_autoIsSuggested = true;
+    m_editFilename->setText(clean);
+    const int idx = m_comboCategory->findText(categoryForFilename(clean), Qt::MatchFixedString);
+    if (idx >= 0) m_comboCategory->setCurrentIndex(idx);
+}
+
+void AddDownloadDialog::setInitialCategory(const QString& category)
+{
+    const int idx = m_comboCategory->findText(category, Qt::MatchFixedString);
+    if (idx >= 0) m_comboCategory->setCurrentIndex(idx);
 }
 
 void AddDownloadDialog::onBrowseClicked()
@@ -144,62 +202,64 @@ void AddDownloadDialog::onBrowseClicked()
 
 void AddDownloadDialog::onUrlChanged(const QString& text)
 {
-    // Follow the URL only while the name is still the one we derived (the user has not edited it).
-    if (m_editFilename->text() == m_autoFilename) {
+    // Follow the URL only while the name is still the one we derived (the user has not edited
+    // it) and the browser did not suggest one.
+    if (!m_autoIsSuggested && m_editFilename->text().trimmed() == m_autoFilename) {
         const QString base = QFileInfo(QUrl(text.trimmed()).path()).fileName();
         m_autoFilename = base;
         m_editFilename->setText(base);
-        const int idx = m_comboCategory->findText(categoryForFilename(base));
+        const int idx = m_comboCategory->findText(categoryForFilename(base), Qt::MatchFixedString);
         if (idx >= 0) {
             m_comboCategory->setCurrentIndex(idx);
         }
     }
 
-    triggerProbe(text.trimmed());
+    ++*m_probeGen; // results for the previous text are stale now
+    m_probeDebounce.start();
 }
 
 void AddDownloadDialog::onCategoryChanged(const QString& cat)
 {
-    if (cat.isEmpty() || cat == "Other") return;
-    QString key = QString("paths.category.%1").arg(cat.toLower());
-    QString catDir = readSetting(key.toUtf8().constData());
+    const QString catDir = EngineSettings::folderForCategory(m_engineHandle, cat);
     if (!catDir.isEmpty()) {
         m_editSaveTo->setText(catDir);
     }
 }
 
-void AddDownloadDialog::triggerProbe(const QString& url)
+void AddDownloadDialog::triggerProbe()
 {
-    if (!m_engineHandle || !url.startsWith("http://", Qt::CaseInsensitive) && !url.startsWith("https://", Qt::CaseInsensitive)) {
+    const QString url = m_editUrl->text().trimmed();
+    if (!m_engineHandle || (!url.startsWith("http://", Qt::CaseInsensitive) && !url.startsWith("https://", Qt::CaseInsensitive))) {
         m_lblFileSize->setText(tr("Unknown"));
         m_lblResumable->setText(tr("Unknown"));
         m_lblProbeStatus->setText(tr("Invalid or missing URL"));
         return;
     }
 
-    int curGen = ++m_probeGen;
+    const int curGen = ++*m_probeGen;
     m_lblProbeStatus->setText(tr("Probing remote server..."));
     m_lblFileSize->setText(tr("Measuring..."));
     m_lblResumable->setText(tr("Checking..."));
 
+    // The worker owns copies only: the engine handle (lives for the whole app), the URL, the
+    // shared generation counter and a guard checked on the GUI thread.
     df_engine_handle_t handle = m_engineHandle;
-    QThread* thread = QThread::create([this, handle, url, curGen]() {
-        df_probe_result_t result;
-        int rc = df_probe_url(handle, url.toUtf8().constData(), &result);
-        if (curGen == m_probeGen) {
-            if (rc == DF_OK && result.success) {
-                quint64 sz = result.total_bytes;
-                bool res = result.ranges_supported != 0;
-                QString val = result.validator ? QString::fromUtf8(result.validator) : QString();
-                df_probe_result_free(&result);
-                emit probeFinished(true, sz, res, val);
-            } else {
-                df_probe_result_free(&result);
-                emit probeFinished(false, 0, false, QString());
+    std::shared_ptr<std::atomic<int>> gen = m_probeGen;
+    QPointer<AddDownloadDialog> guard(this);
+    QThread* thread = QThread::create([handle, url, curGen, gen, guard]() {
+        df_probe_result_t result{};
+        const int rc = df_probe_url(handle, url.toUtf8().constData(), &result);
+        const bool ok = rc == DF_OK && result.success;
+        const quint64 size = result.total_bytes;
+        const bool resumable = result.ranges_supported != 0;
+        const QString validator = result.validator ? QString::fromUtf8(result.validator) : QString();
+        df_probe_result_free(&result);
+        if (gen->load() != curGen) return;
+        QMetaObject::invokeMethod(qApp, [guard, gen, curGen, ok, size, resumable, validator]() {
+            if (guard && gen->load() == curGen) {
+                emit guard->probeFinished(ok, size, resumable, validator);
             }
-        } else {
-            df_probe_result_free(&result);
-        }
+        }, Qt::QueuedConnection);
     });
     connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     thread->start();
@@ -233,88 +293,78 @@ void AddDownloadDialog::handleProbeResult(bool success, quint64 totalBytes, bool
     }
 }
 
+AddDownloadDialog::ExistsChoice AddDownloadDialog::askExists(const QString& name, const QString& dir)
+{
+    if (m_existsPrompt) return m_existsPrompt(name, dir);
+
+    QMessageBox msgBox(this);
+    msgBox.setWindowTitle(tr("File Already Exists"));
+    msgBox.setText(tr("A file named '%1' already exists in '%2'.\nWhat would you like to do?").arg(name, dir));
+    auto *btnOverwrite = msgBox.addButton(tr("Overwrite"), QMessageBox::ActionRole);
+    auto *btnRename = msgBox.addButton(tr("Rename"), QMessageBox::ActionRole);
+    auto *btnCancel = msgBox.addButton(tr("Cancel"), QMessageBox::RejectRole);
+    msgBox.setDefaultButton(btnRename);
+    msgBox.exec();
+    if (msgBox.clickedButton() == btnOverwrite) return ExistsChoice::Overwrite;
+    if (msgBox.clickedButton() == btnRename) return ExistsChoice::Rename;
+    Q_UNUSED(btnCancel);
+    return ExistsChoice::Cancel;
+}
+
 bool AddDownloadDialog::checkDuplicateAndAsk()
 {
-    QString name = filenameEdited() ? filename() : m_autoFilename;
-    if (name.isEmpty()) name = "download";
-    QDir dir(destinationDir());
-    QString targetPath = dir.filePath(name);
+    m_existsChoice = ExistsChoice::None;
+    // The name known now; with no name the engine may still pick another one from the server,
+    // and the engine-wide policy covers that case at the end of the download.
+    const QString name = filename();
+    const QDir dir(destinationDir());
 
-    QString policy = readSetting("downloads.duplicate_policy", "rename");
-    if (policy == "ask" && QFile::exists(targetPath)) {
-        QMessageBox msgBox(this);
-        msgBox.setWindowTitle(tr("File Already Exists"));
-        msgBox.setText(tr("A file named '%1' already exists in '%2'.\nWhat would you like to do?")
-            .arg(name).arg(destinationDir()));
-        auto *btnOverwrite = msgBox.addButton(tr("Overwrite"), QMessageBox::ActionRole);
-        auto *btnRename = msgBox.addButton(tr("Rename"), QMessageBox::ActionRole);
-        auto *btnCancel = msgBox.addButton(tr("Cancel"), QMessageBox::RejectRole);
-        msgBox.setDefaultButton(btnRename);
-        msgBox.exec();
-
-        if (msgBox.clickedButton() == btnCancel) {
+    const QString policy = EngineSettings::get(m_engineHandle, "downloads.duplicate_policy", "rename");
+    if (policy == "ask" && !name.isEmpty() && QFile::exists(dir.filePath(name))) {
+        m_existsChoice = askExists(name, destinationDir());
+        if (m_existsChoice == ExistsChoice::Cancel) {
             return false;
-        } else if (msgBox.clickedButton() == btnRename) {
-            QFileInfo fi(targetPath);
-            QString base = fi.completeBaseName();
-            QString ext = fi.suffix().isEmpty() ? "" : "." + fi.suffix();
+        }
+        if (m_existsChoice == ExistsChoice::Rename) {
+            // Same pattern as the engine's rename policy: "name (1).ext".
+            const QFileInfo fi(dir.filePath(name));
+            const QString base = fi.completeBaseName();
+            const QString ext = fi.suffix().isEmpty() ? QString() : "." + fi.suffix();
             int counter = 1;
             QString newName;
             do {
-                newName = QString("%1_%2%3").arg(base).arg(counter++).arg(ext);
+                newName = QString("%1 (%2)%3").arg(base).arg(counter++).arg(ext);
             } while (dir.exists(newName));
             m_editFilename->setText(newName);
         }
-        // If Overwrite, proceed as is
     }
 
     if (m_chkRememberCategory->isChecked()) {
-        QString cat = category();
-        if (!cat.isEmpty() && cat != "Other") {
-            QString key = QString("paths.category.%1").arg(cat.toLower());
-            writeSetting(key.toUtf8().constData(), destinationDir());
-        }
+        EngineSettings::rememberFolderForCategory(m_engineHandle, category(), destinationDir());
     }
+    return true;
+}
 
+bool AddDownloadDialog::confirm(bool startNow)
+{
+    if (url().isEmpty()) {
+        QMessageBox::warning(this, tr("Invalid Address"), tr("Please provide a valid download URL."));
+        return false;
+    }
+    if (!checkDuplicateAndAsk()) return false;
+    m_startNow = startNow;
+    accept();
     return true;
 }
 
 void AddDownloadDialog::onStartNowClicked()
 {
-    if (url().isEmpty()) {
-        QMessageBox::warning(this, tr("Invalid Address"), tr("Please provide a valid download URL."));
-        return;
-    }
-    if (!checkDuplicateAndAsk()) return;
-    m_startNow = true;
-    accept();
+    confirm(true);
 }
 
 void AddDownloadDialog::onDownloadLaterClicked()
 {
-    if (url().isEmpty()) {
-        QMessageBox::warning(this, tr("Invalid Address"), tr("Please provide a valid download URL."));
-        return;
-    }
-    if (!checkDuplicateAndAsk()) return;
-    m_startNow = false;
-    accept();
-}
-
-QString AddDownloadDialog::readSetting(const char* key, const QString& defaultVal)
-{
-    if (!m_engineHandle) return defaultVal;
-    char buf[1024] = {0};
-    if (df_setting_get(m_engineHandle, key, buf, sizeof(buf)) == DF_OK) {
-        return QString::fromUtf8(buf);
-    }
-    return defaultVal;
-}
-
-bool AddDownloadDialog::writeSetting(const char* key, const QString& val)
-{
-    if (!m_engineHandle) return false;
-    return df_setting_set(m_engineHandle, key, val.toUtf8().constData()) == DF_OK;
+    confirm(false);
 }
 
 QString AddDownloadDialog::url() const
@@ -329,7 +379,23 @@ QString AddDownloadDialog::filename() const
 
 bool AddDownloadDialog::filenameEdited() const
 {
-    return !m_autoFilename.isEmpty() && m_editFilename->text().trimmed() != m_autoFilename;
+    return !filename().isEmpty() && filename() != m_autoFilename;
+}
+
+QString AddDownloadDialog::requestedFilename() const
+{
+    if (filenameEdited()) return filename();
+    if (m_autoIsSuggested) return m_autoFilename;
+    return QString();
+}
+
+QString AddDownloadDialog::fileExistsOverride() const
+{
+    switch (m_existsChoice) {
+        case ExistsChoice::Overwrite: return QStringLiteral("overwrite");
+        case ExistsChoice::Rename: return QStringLiteral("rename");
+        default: return QString();
+    }
 }
 
 QString AddDownloadDialog::destinationDir() const

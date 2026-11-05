@@ -100,8 +100,10 @@ pub struct DfProgressData {
     pub error_code: *const c_char,
     /// Human-readable error description; NULL unless status is ERROR.
     pub error_message: *const c_char,
-    /// Resolved or current filename (ABI v6).
+    /// The engine's current name for the file (ABI v6); NULL when the event carries none.
     pub filename: *const c_char,
+    /// Absolute path of the finished file; set only on COMPLETE (ABI v6).
+    pub final_path: *const c_char,
 }
 
 pub type DfProgressCallback =
@@ -180,7 +182,10 @@ struct JobEntry {
     kind: JobKind,
     phase: Phase,
     start_when_ready: bool,
+    /// Per-job overrides the UI may set before the engine job exists; applied right before
+    /// every run (`apply_job_overrides`). Held in memory only; persisting them is Phase 5.
     speed_limit: Option<u64>,
+    file_exists_policy: Option<download_files::FileExistsPolicy>,
 }
 
 /// Engine state shared with background tasks.
@@ -221,6 +226,7 @@ struct Snapshot {
     percent: f64,
     segments: Vec<Segment>,
     filename: Option<String>,
+    final_path: Option<String>,
 }
 
 impl Snapshot {
@@ -231,6 +237,7 @@ impl Snapshot {
             percent: e.percent,
             segments: e.segments.clone(),
             filename: e.filename.clone(),
+            final_path: e.final_path.clone(),
         }
     }
 }
@@ -273,6 +280,11 @@ fn emit(shared: &Shared, job_id: &str, r: &Report) {
         .filename
         .as_deref()
         .and_then(|f| CString::new(f).ok());
+    let c_final = r
+        .snap
+        .final_path
+        .as_deref()
+        .and_then(|f| CString::new(f).ok());
     let data = DfProgressData {
         job_id: c_jid.as_ptr(),
         total_bytes: r.snap.total,
@@ -290,6 +302,7 @@ fn emit(shared: &Shared, job_id: &str, r: &Report) {
         error_code: code.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         error_message: msg.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         filename: c_fname.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
+        final_path: c_final.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
     };
     // SAFETY: the callback contract is documented in downloadforge.h; all pointers outlive the call.
     unsafe { cb(&data, user_data as *mut c_void) };
@@ -411,18 +424,6 @@ fn spec_job(
 /// Probes in the background, then starts the job if `start` was requested meanwhile.
 fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
     let rt2 = rt.clone();
-    if let Some(limit) = shared
-        .jobs
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&job_id).and_then(|e| e.speed_limit))
-    {
-        let engine_clone = shared.engine.clone();
-        let jid = job_id.clone();
-        rt.spawn(async move {
-            engine_clone.set_job_speed_limit(&jid, limit).await;
-        });
-    }
     rt.spawn(async move {
         let kind = match shared
             .jobs
@@ -540,18 +541,6 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
         }
     };
     let rt2 = rt.clone();
-    if let Some(limit) = shared
-        .jobs
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&job_id).and_then(|e| e.speed_limit))
-    {
-        let engine_clone = shared.engine.clone();
-        let jid = job_id.clone();
-        rt.spawn(async move {
-            engine_clone.set_job_speed_limit(&jid, limit).await;
-        });
-    }
     rt.spawn(async move {
         let token = active.cancel_token.clone();
         let (outcome, last) = match kind {
@@ -612,6 +601,26 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
     });
 }
 
+/// Pushes the UI's per-job overrides into the engine job. Runs inside the run task, after the
+/// probe created the engine job and before the transfer starts, so nothing races with it.
+async fn apply_job_overrides(shared: &Arc<Shared>, job_id: &str) {
+    let (limit, policy) = shared
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(job_id).map(|e| (e.speed_limit, e.file_exists_policy)))
+        .unwrap_or_default();
+    if let Some(kbps) = limit {
+        shared.engine.set_job_speed_limit(job_id, kbps).await;
+    }
+    if policy.is_some() {
+        shared
+            .engine
+            .set_job_file_exists_policy(job_id, policy)
+            .await;
+    }
+}
+
 async fn run_plain(
     shared: &Arc<Shared>,
     job_id: &str,
@@ -619,6 +628,7 @@ async fn run_plain(
 ) -> (Outcome, Snapshot) {
     let (tx, rx) = mpsc::channel(256);
     let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
+    apply_job_overrides(shared, job_id).await;
     let res = shared.engine.start_download(job_id, token, tx).await;
     let last = fwd.await.unwrap_or_default();
     (
@@ -680,6 +690,7 @@ async fn run_adaptive(
                 },
                 segments: v.as_ref().map(|e| e.segments.clone()).unwrap_or_default(),
                 filename: None,
+                final_path: None,
             };
             let any_terminal = v.as_ref().is_some_and(|e| is_terminal(e.status))
                 || a.as_ref().is_some_and(|e| is_terminal(e.status));
@@ -768,6 +779,7 @@ async fn run_adaptive(
                 percent: 100.0,
                 segments: last.segments.clone(),
                 filename: None,
+                final_path: None,
             };
             emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
             if let Ok(storage) = shared.storage.lock() {
@@ -1035,6 +1047,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                                 phase,
                                 start_when_ready: false,
                                 speed_limit: None,
+                                file_exists_policy: None,
                             },
                         );
                     }
@@ -1047,6 +1060,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                             phase: Phase::Failed,
                             start_when_ready: false,
                             speed_limit: None,
+                            file_exists_policy: None,
                         },
                     );
                 }
@@ -1069,6 +1083,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                             phase,
                             start_when_ready: false,
                             speed_limit: None,
+                            file_exists_policy: None,
                         },
                     );
                 }
@@ -1412,6 +1427,7 @@ fn register(ctx: &EngineContext, id: &str, kind: JobKind, phase: Phase) {
             phase,
             start_when_ready: false,
             speed_limit: None,
+            file_exists_policy: None,
         },
     );
 }
@@ -1485,6 +1501,47 @@ pub unsafe extern "C" fn df_download_add_with_headers(
         job_id.clone(),
     );
     write_job_id(&job_id, out_job_id, out_job_id_size);
+    DF_OK
+}
+
+/// Adds a fresh copy of an existing plain job (same URL, folder, requested name, connections and
+/// request context) and returns the new id; the new job is probed and must be started with
+/// `df_download_start`. The copy keeps the original's `public_only` policy (A5.15), so
+/// "Redownload" of a browser download stays restricted to public destinations.
+///
+/// # Safety
+/// Pointer arguments must be valid; `out_job_id` must hold `out_job_id_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_redownload(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || out_job_id.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let id_str = match req_str(job_id) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let spec = match ctx.jobs.lock() {
+        Ok(jobs) => match jobs.get(id_str).map(|e| &e.kind) {
+            Some(JobKind::Plain(s)) => s.clone(),
+            Some(_) => return DF_ERR_ENGINE,
+            None => return DF_ERR_NOT_FOUND,
+        },
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    let new_id = Uuid::new_v4().to_string();
+    register(ctx, &new_id, JobKind::Plain(spec), Phase::Preparing);
+    spawn_prepare(
+        Arc::clone(&ctx.shared),
+        ctx.runtime.handle(),
+        new_id.clone(),
+    );
+    write_job_id(&new_id, out_job_id, out_job_id_size);
     DF_OK
 }
 
@@ -2165,14 +2222,64 @@ pub unsafe extern "C" fn df_set_job_speed_limit(
         Err(e) => return e,
     };
     let ctx = &*(handle as *const EngineContext);
+    // Remember it for the next run first (the engine job may not exist yet while probing),
+    // then apply it to a transfer that is already running.
+    let known = match ctx.jobs.lock() {
+        Ok(mut jobs) => jobs
+            .get_mut(id_str)
+            .map(|entry| entry.speed_limit = Some(kbps))
+            .is_some(),
+        Err(_) => return DF_ERR_ENGINE,
+    };
     let found = ctx
         .runtime
         .block_on(ctx.engine.set_job_speed_limit(id_str, kbps));
-    let mut jobs = ctx.jobs.lock().unwrap();
-    if let Some(entry) = jobs.get_mut(id_str) {
-        entry.speed_limit = Some(kbps);
+    if known || found {
         DF_OK
-    } else if found {
+    } else {
+        DF_ERR_NOT_FOUND
+    }
+}
+
+/// Overrides the file-exists policy for one job: `"rename"`, `"overwrite"` or `"ask"`, or an
+/// empty string to fall back to the `downloads.duplicate_policy` setting. Used when the user has
+/// already answered the `Ask` prompt before the download starts (P4-2). In memory only.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_set_file_exists_policy(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    policy: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || policy.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let id_str = match req_str(job_id) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let policy = match req_str(policy).map(|p| p.trim().to_ascii_lowercase()) {
+        Ok(p) if p.is_empty() => None,
+        Ok(p) if p == "rename" => Some(download_files::FileExistsPolicy::Rename),
+        Ok(p) if p == "overwrite" => Some(download_files::FileExistsPolicy::Overwrite),
+        Ok(p) if p == "ask" => Some(download_files::FileExistsPolicy::Ask),
+        Ok(_) => return DF_ERR_ENGINE,
+        Err(e) => return e,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let known = match ctx.jobs.lock() {
+        Ok(mut jobs) => jobs
+            .get_mut(id_str)
+            .map(|entry| entry.file_exists_policy = policy)
+            .is_some(),
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    let found = ctx
+        .runtime
+        .block_on(ctx.engine.set_job_file_exists_policy(id_str, policy));
+    if known || found {
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
@@ -2476,6 +2583,10 @@ fn apply_settings(engine: &DownloadEngine, t: &download_storage::TypedSettings) 
         "ask" => download_files::FileExistsPolicy::Ask,
         _ => download_files::FileExistsPolicy::Rename,
     });
+    engine.set_idle_timeout(std::time::Duration::from_secs(u64::from(
+        t.timeout_seconds.max(1),
+    )));
+    engine.set_max_retries(t.max_retries);
     engine.set_post_download_config(download_core::hooks::PostDownloadConfig {
         open_file: t.open_file_on_complete,
         open_folder: t.open_folder_on_complete,

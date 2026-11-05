@@ -7,23 +7,50 @@
 #include <QPushButton>
 #include <QLabel>
 #include <QCheckBox>
+#include <QTimer>
+#include <atomic>
+#include <functional>
+#include <memory>
 #include <downloadforge.h>
 
+// "Download File Info" dialog (P4-2): address, name, folder, category, live probe results, and the
+// duplicate-file question asked *before* the download starts when the policy is "ask".
 class AddDownloadDialog : public QDialog {
     Q_OBJECT
 
 public:
+    enum class ExistsChoice { None, Overwrite, Rename, Cancel };
+    // Asked when the destination already exists and downloads.duplicate_policy is "ask".
+    using ExistsPrompt = std::function<ExistsChoice(const QString& name, const QString& dir)>;
+
     explicit AddDownloadDialog(df_engine_handle_t engineHandle = nullptr, QWidget *parent = nullptr);
     ~AddDownloadDialog() override;
 
+    // Pre-fill from a browser click. A browser-supplied name is sent to the engine as given.
+    void setInitialUrl(const QString& url);
+    void setSuggestedFilename(const QString& name);
+    void setInitialCategory(const QString& category);
+
     QString url() const;
     QString filename() const;
-    // True when the user typed the name; false while it is the one derived from the URL.
+    // True when the user typed the name; false while it is the derived or suggested one.
     bool filenameEdited() const;
+    // The name to hand to the engine: the typed one, else the browser's, else empty so the
+    // engine resolves it (Content-Disposition, final URL, MIME type).
+    QString requestedFilename() const;
     QString destinationDir() const;
     QString category() const;
     uint32_t connections() const;
     bool startImmediately() const;
+    // The user's answer to the duplicate question (None when it was not asked).
+    ExistsChoice existsChoice() const { return m_existsChoice; }
+    // "overwrite"/"rename" for df_download_set_file_exists_policy, or empty.
+    QString fileExistsOverride() const;
+
+    void setExistsPrompt(ExistsPrompt prompt) { m_existsPrompt = std::move(prompt); }
+    // Validates, asks the duplicate question if needed, remembers the category folder and
+    // accepts. Returns false (dialog stays open) on an empty URL or when the user cancels.
+    bool confirm(bool startNow);
 
 signals:
     void probeFinished(bool success, quint64 totalBytes, bool resumable, QString validator);
@@ -38,10 +65,9 @@ private slots:
 
 private:
     void setupUi();
-    void triggerProbe(const QString& url);
+    void triggerProbe();
     bool checkDuplicateAndAsk();
-    QString readSetting(const char* key, const QString& defaultVal = QString());
-    bool writeSetting(const char* key, const QString& val);
+    ExistsChoice askExists(const QString& name, const QString& dir);
 
     df_engine_handle_t m_engineHandle{nullptr};
 
@@ -63,9 +89,18 @@ private:
     QPushButton *m_btnCancel{nullptr};
 
     bool m_startNow{true};
-    // Last filename derived from the URL; the field keeps following the URL until the user edits it.
+    // Last filename derived from the URL (or suggested by the browser); the field keeps
+    // following the URL until the user edits it.
     QString m_autoFilename;
-    int m_probeGen{0};
+    bool m_autoIsSuggested{false};
+    ExistsChoice m_existsChoice{ExistsChoice::None};
+    ExistsPrompt m_existsPrompt;
+
+    // Probing runs on a worker thread. It is debounced (one probe per pause in typing) and its
+    // result is delivered on the GUI thread only if this dialog still exists and the URL has not
+    // changed since (the generation is shared, so the worker never touches `this`).
+    QTimer m_probeDebounce;
+    std::shared_ptr<std::atomic<int>> m_probeGen{std::make_shared<std::atomic<int>>(0)};
 };
 
 #endif // ADDDOWNLOADDIALOG_H

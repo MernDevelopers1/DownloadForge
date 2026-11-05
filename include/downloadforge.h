@@ -51,7 +51,8 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v6 (Phase 4): Live resolved filename in df_progress_data_t.
+ * v6 (Phase 4): live resolved filename and final_path in df_progress_data_t; per-job file-exists policy
+ * (df_download_set_file_exists_policy); df_download_redownload.
  */
 #define DF_ABI_VERSION         6
 
@@ -112,7 +113,11 @@ typedef struct df_progress_data {
     const char* error_code;             /**< Stable code when status is ERROR (e.g. "HTTP_404", "NET_TIMEOUT",
                                              "INTEGRITY", "IO_DISK_FULL"); NULL otherwise */
     const char* error_message;          /**< Human-readable error description when status is ERROR; NULL otherwise */
-    const char* filename;               /**< Resolved or current filename (ABI v6) */
+    const char* filename;               /**< ABI v6: the engine's current name for the file (resolved from
+                                             Content-Disposition, URL or MIME type when the job was added
+                                             without one); NULL when the event carries no name */
+    const char* final_path;             /**< ABI v6: absolute path of the finished file (after the file-exists
+                                             policy); set only when status is COMPLETE, NULL otherwise */
 } df_progress_data_t;
 
 /**
@@ -398,10 +403,32 @@ DF_API int32_t df_set_global_speed_limit(df_engine_handle_t handle, uint64_t kbp
  * Pass 0 for unlimited speed.
  * @param handle Engine handle.
  * @param job_id UUID of the download job.
+ * A limit set before the job starts (even while it is still probing) is applied when it runs.
+ * Held in memory only until Phase 5 persists it.
  * @param kbps Rate limit in kilobytes per second (0 = unlimited).
  * @return DF_OK on success, or DF_ERR_NOT_FOUND if the job does not exist.
  */
 DF_API int32_t df_set_job_speed_limit(df_engine_handle_t handle, const char* job_id, uint64_t kbps);
+
+/**
+ * @brief Overrides the file-exists policy for one job (ABI v6). Used when the user already
+ * answered the "ask" prompt before the download started: "overwrite" or "rename" then wins over
+ * the downloads.duplicate_policy setting. An empty string removes the override. In memory only.
+ * @param policy "rename", "overwrite", "ask" or "".
+ * @return DF_OK; DF_ERR_NOT_FOUND for an unknown job; DF_ERR_ENGINE for an unknown policy.
+ */
+DF_API int32_t df_download_set_file_exists_policy(df_engine_handle_t handle, const char* job_id, const char* policy);
+
+/**
+ * @brief Adds a fresh copy of an existing plain job (ABI v6): same URL, folder, requested name,
+ * connections and request context, including the browser-origin restriction to public
+ * destinations. The new job is probed in the background; call df_download_start to run it.
+ * The original job is left untouched.
+ * @return DF_OK and the new id in out_job_id; DF_ERR_NOT_FOUND; DF_ERR_ENGINE for an
+ *         adaptive or SABR job.
+ */
+DF_API int32_t df_download_redownload(df_engine_handle_t handle, const char* job_id,
+                                      char* out_job_id, uint32_t out_job_id_size);
 
 /* --- Download URL Refresh API --- */
 

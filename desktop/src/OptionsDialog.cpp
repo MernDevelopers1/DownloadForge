@@ -1,5 +1,6 @@
 #include "OptionsDialog.h"
 #include "SiteManagerDialog.h"
+#include "EngineSettings.h"
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QFormLayout>
@@ -7,6 +8,15 @@
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QScrollArea>
+
+namespace {
+// A control whose setting is stored now but used by a later phase: shown, disabled, and labelled.
+void laterPhase(QWidget* w, const QString& why)
+{
+    w->setEnabled(false);
+    w->setToolTip(why);
+}
+} // namespace
 
 OptionsDialog::OptionsDialog(df_engine_handle_t engineHandle, QWidget* parent)
     : QDialog(parent), m_engineHandle(engineHandle)
@@ -18,7 +28,9 @@ OptionsDialog::OptionsDialog(df_engine_handle_t engineHandle, QWidget* parent)
 void OptionsDialog::setupUi()
 {
     setWindowTitle(tr("Configuration Options - DownloadForge"));
-    resize(700, 560);
+    resize(880, 560);
+    // Nine tabs: let the bar scroll rather than clip on narrow screens.
+
 
     setStyleSheet(
         "QDialog { background-color: #0D1117; color: #E6EDF3; font-size: 13px; }"
@@ -42,6 +54,7 @@ void OptionsDialog::setupUi()
     auto* mainLayout = new QVBoxLayout(this);
 
     m_tabWidget = new QTabWidget(this);
+    m_tabWidget->setUsesScrollButtons(true);
     createGeneralTab();
     createFileTypesTab();
     createSaveToTab();
@@ -79,13 +92,21 @@ void OptionsDialog::createGeneralTab()
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
 
-    auto* groupIntegration = new QGroupBox(tr("Integration & Startup"), tab);
+    auto* groupIntegration = new QGroupBox(tr("Integration && Startup"), tab);
     auto* gLayout = new QVBoxLayout(groupIntegration);
 
     m_chkBrowserIntegration = new QCheckBox(tr("Use advanced browser integration (capture clicks from Chrome, Firefox, Edge, Brave)"), groupIntegration);
     m_chkStartOnLogin = new QCheckBox(tr("Launch DownloadForge on system startup"), groupIntegration);
     m_chkShowFileInfoDialog = new QCheckBox(tr("Show 'Download File Info' dialog before downloading"), groupIntegration);
     m_chkMonitorClipboard = new QCheckBox(tr("Monitor clipboard for downloadable URLs"), groupIntegration);
+
+    m_chkBrowserIntegration->setObjectName("chkBrowserIntegration");
+    m_chkStartOnLogin->setObjectName("chkStartOnLogin");
+    m_chkShowFileInfoDialog->setObjectName("chkShowFileInfoDialog");
+    m_chkMonitorClipboard->setObjectName("chkMonitorClipboard");
+    m_chkShowFileInfoDialog->setToolTip(tr("Browser downloads open the Download File Info dialog instead of starting at once"));
+    laterPhase(m_chkBrowserIntegration, tr("Turning browser capture off is handled by the extension (Phase 6)"));
+    laterPhase(m_chkMonitorClipboard, tr("Clipboard monitoring arrives in Phase 8 (P8-3)"));
 
     gLayout->addWidget(m_chkBrowserIntegration);
     gLayout->addWidget(m_chkStartOnLogin);
@@ -125,6 +146,17 @@ void OptionsDialog::createFileTypesTab()
     extLayout->addWidget(lblExcluded);
     extLayout->addWidget(m_editExcludedSites);
 
+    m_editMonitoredExtensions->setObjectName("editMonitoredExtensions");
+    m_spinMinFileSize->setObjectName("spinMinFileSize");
+    m_editExcludedSites->setObjectName("editExcludedSites");
+    auto* lblLater = new QLabel(tr("The browser extension applies these rules from Phase 6; they are stored now."), groupExt);
+    lblLater->setWordWrap(true);
+    lblLater->setStyleSheet("color: #8B949E;");
+    extLayout->addWidget(lblLater);
+    laterPhase(m_editMonitoredExtensions, lblLater->text());
+    laterPhase(m_spinMinFileSize, lblLater->text());
+    laterPhase(m_editExcludedSites, lblLater->text());
+
     layout->addWidget(groupExt);
     layout->addStretch(1);
 
@@ -154,6 +186,11 @@ void OptionsDialog::createSaveToTab()
     tempLayout->addWidget(m_editTempDir);
     tempLayout->addWidget(btnBrowseTemp);
     formLayout->addRow(tr("Temporary Directory:"), tempLayout);
+    m_editDefaultDir->setObjectName("editDefaultDir");
+    m_editTempDir->setObjectName("editTempDir");
+    // The engine keeps partial files next to its database; moving them needs a migration.
+    laterPhase(m_editTempDir, tr("Partial files stay in the app data folder for now (planned with Phase 11 hardening)"));
+    laterPhase(btnBrowseTemp, m_editTempDir->toolTip());
 
     layout->addWidget(groupFolders);
 
@@ -193,7 +230,8 @@ void OptionsDialog::createDownloadsTab()
     auto* groupBehavior = new QGroupBox(tr("Download Behavior"), tab);
     auto* bLayout = new QVBoxLayout(groupBehavior);
 
-    m_chkStartImmediately = new QCheckBox(tr("Start downloading immediately without asking"), groupBehavior);
+    m_chkStartImmediately = new QCheckBox(tr("Start browser downloads immediately (skip the Download File Info dialog)"), groupBehavior);
+    m_chkStartImmediately->setObjectName("chkStartImmediately");
     m_chkShowCompleteDialog = new QCheckBox(tr("Show 'Download Complete' dialog when download finishes"), groupBehavior);
     m_chkOpenFileOnComplete = new QCheckBox(tr("Open file when download completes"), groupBehavior);
     m_chkOpenFolderOnComplete = new QCheckBox(tr("Open containing folder when download completes"), groupBehavior);
@@ -201,6 +239,7 @@ void OptionsDialog::createDownloadsTab()
     auto* polLayout = new QHBoxLayout();
     polLayout->addWidget(new QLabel(tr("File already exists policy:"), groupBehavior));
     m_comboDuplicatePolicy = new QComboBox(groupBehavior);
+    m_comboDuplicatePolicy->setObjectName("comboDuplicatePolicy");
     m_comboDuplicatePolicy->addItem(tr("Rename (append numbering)"), "rename");
     m_comboDuplicatePolicy->addItem(tr("Overwrite existing file"), "overwrite");
     m_comboDuplicatePolicy->addItem(tr("Ask user what to do"), "ask");
@@ -244,10 +283,11 @@ void OptionsDialog::createConnectionTab()
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
 
-    auto* groupConn = new QGroupBox(tr("Connection & Network Throttling"), tab);
+    auto* groupConn = new QGroupBox(tr("Connection && Network Throttling"), tab);
     auto* formLayout = new QFormLayout(groupConn);
 
     m_spinMaxConnPerDownload = new QSpinBox(groupConn);
+    m_spinMaxConnPerDownload->setObjectName("spinMaxConnPerDownload");
     m_spinMaxConnPerDownload->setRange(1, 32);
     formLayout->addRow(tr("Max connections per download (1..32):"), m_spinMaxConnPerDownload);
 
@@ -256,18 +296,23 @@ void OptionsDialog::createConnectionTab()
     formLayout->addRow(tr("Max connections per server (1..64):"), m_spinMaxConnPerServer);
 
     m_spinGlobalSpeedLimit = new QSpinBox(groupConn);
+    m_spinGlobalSpeedLimit->setObjectName("spinGlobalSpeedLimit");
     m_spinGlobalSpeedLimit->setRange(0, 10000000);
     m_spinGlobalSpeedLimit->setSingleStep(50);
     m_spinGlobalSpeedLimit->setSuffix(tr(" KB/s (0 = unlimited)"));
     formLayout->addRow(tr("Global speed limiter:"), m_spinGlobalSpeedLimit);
 
     m_spinTimeoutSeconds = new QSpinBox(groupConn);
+    m_spinTimeoutSeconds->setObjectName("spinTimeoutSeconds");
     m_spinTimeoutSeconds->setRange(1, 3600);
     m_spinTimeoutSeconds->setSuffix(tr(" sec"));
-    formLayout->addRow(tr("Connection timeout:"), m_spinTimeoutSeconds);
+    m_spinTimeoutSeconds->setToolTip(tr("A connection that receives no data for this long is retried"));
+    formLayout->addRow(tr("Stall timeout:"), m_spinTimeoutSeconds);
 
     m_spinMaxRetries = new QSpinBox(groupConn);
+    m_spinMaxRetries->setObjectName("spinMaxRetries");
     m_spinMaxRetries->setRange(0, 100);
+    m_spinMaxRetries->setToolTip(tr("Retries per connection without progress before the download fails"));
     formLayout->addRow(tr("Max retries on error:"), m_spinMaxRetries);
 
     layout->addWidget(groupConn);
@@ -295,6 +340,7 @@ void OptionsDialog::createProxyTab()
     m_comboProxyMode->addItem(tr("No Proxy (Direct Connection)"), "direct");
     m_comboProxyMode->addItem(tr("Use System Proxy Settings"), "system");
     m_comboProxyMode->addItem(tr("Manual Proxy Configuration (Phase 7)"), "manual");
+    laterPhase(m_comboProxyMode, tr("Proxy support arrives in Phase 7 (P7-4)"));
     pLayout->addWidget(m_comboProxyMode);
 
     pLayout->addStretch(1);
@@ -309,7 +355,7 @@ void OptionsDialog::createSiteLoginsTab()
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
 
-    auto* groupSite = new QGroupBox(tr("Site Logins & Server Passwords"), tab);
+    auto* groupSite = new QGroupBox(tr("Site Logins && Server Passwords"), tab);
     auto* sLayout = new QVBoxLayout(groupSite);
 
     auto* lblDesc = new QLabel(
@@ -340,6 +386,7 @@ void OptionsDialog::createSoundsTab()
     auto* sForm = new QFormLayout(groupSounds);
 
     m_chkSoundsEnabled = new QCheckBox(tr("Enable event sounds"), groupSounds);
+    m_chkSoundsEnabled->setObjectName("chkSoundsEnabled");
     sForm->addRow(m_chkSoundsEnabled);
 
     auto addSoundRow = [&](const QString& label, QLineEdit*& edit) {
@@ -368,16 +415,21 @@ void OptionsDialog::createAppearanceTab()
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
 
-    auto* groupApp = new QGroupBox(tr("Appearance & Theme"), tab);
+    auto* groupApp = new QGroupBox(tr("Appearance && Theme"), tab);
     auto* form = new QFormLayout(groupApp);
 
+    // Only the dark theme and English exist so far; the controls show the stored value and are
+    // enabled once a second theme / translation ships.
     m_comboTheme = new QComboBox(groupApp);
+    m_comboTheme->setObjectName("comboTheme");
     m_comboTheme->addItem(tr("Dark (Cyber-Industrial)"), "dark");
-    m_comboTheme->addItem(tr("Light (Classic IDM)"), "light");
+    laterPhase(m_comboTheme, tr("A classic light theme is not built yet"));
     form->addRow(tr("Interface Theme:"), m_comboTheme);
 
     m_comboLanguage = new QComboBox(groupApp);
+    m_comboLanguage->setObjectName("comboLanguage");
     m_comboLanguage->addItem(tr("English (en)"), "en");
+    laterPhase(m_comboLanguage, tr("Translations are scaffolded (desktop/i18n) but none ship yet"));
     form->addRow(tr("Language:"), m_comboLanguage);
 
     layout->addWidget(groupApp);
@@ -388,18 +440,13 @@ void OptionsDialog::createAppearanceTab()
 
 QString OptionsDialog::readSetting(const char* key, const QString& defaultVal)
 {
-    if (!m_engineHandle) return defaultVal;
-    char buf[1024] = {0};
-    if (df_setting_get(m_engineHandle, key, buf, sizeof(buf)) == DF_OK) {
-        return QString::fromUtf8(buf);
-    }
-    return defaultVal;
+    return EngineSettings::get(m_engineHandle, key, defaultVal);
 }
 
 bool OptionsDialog::writeSetting(const char* key, const QString& val)
 {
     if (!m_engineHandle) return false;
-    int rc = df_setting_set(m_engineHandle, key, val.toUtf8().constData());
+    const int rc = EngineSettings::set(m_engineHandle, key, val);
     if (rc != DF_OK) {
         QMessageBox::warning(this, tr("Invalid Setting"),
             tr("Failed to save setting '%1' with value '%2' (error code: %3).")
@@ -516,9 +563,7 @@ bool OptionsDialog::saveSettings()
     if (!writeSetting("sounds.error", m_editSoundError->text().trimmed())) return false;
     if (!writeSetting("sounds.queue_finished", m_editSoundQueueFinished->text().trimmed())) return false;
 
-    // Appearance
-    if (!writeSetting("appearance.theme", m_comboTheme->currentData().toString())) return false;
-    if (!writeSetting("appearance.language", m_comboLanguage->currentData().toString())) return false;
+    // Appearance: read-only until a second theme / language exists (see createAppearanceTab).
 
     return true;
 }
@@ -526,13 +571,16 @@ bool OptionsDialog::saveSettings()
 void OptionsDialog::onAccept()
 {
     if (saveSettings()) {
+        emit settingsApplied();
         accept();
     }
 }
 
 void OptionsDialog::onApply()
 {
-    saveSettings();
+    if (saveSettings()) {
+        emit settingsApplied();
+    }
 }
 
 void OptionsDialog::onOpenSiteManager()

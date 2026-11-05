@@ -19,6 +19,10 @@ public:
 
     bool saveSettings();
 
+signals:
+    // Emitted after OK/Apply stored everything, so the main window can re-apply UI-side settings.
+    void settingsApplied();
+
 private slots:
     void onAccept();
     void onApply();

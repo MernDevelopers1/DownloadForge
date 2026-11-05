@@ -25,7 +25,7 @@ fn test_typed_settings_defaults_and_round_trip() {
     assert!(defaults.browser_integration);
     assert!(defaults.show_complete_dialog);
     assert_eq!(defaults.timeout_seconds, 30);
-    assert_eq!(defaults.max_retries, 5);
+    assert_eq!(defaults.max_retries, 8);
     assert_eq!(defaults.theme, "dark");
     assert_eq!(defaults.language, "en");
     assert!(defaults.monitored_extensions.contains("MP4"));

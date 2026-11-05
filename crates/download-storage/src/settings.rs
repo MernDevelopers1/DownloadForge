@@ -218,7 +218,7 @@ impl Default for TypedSettings {
             max_connections_per_server: 4,
             global_speed_limit_kbps: 0,
             timeout_seconds: 30,
-            max_retries: 5,
+            max_retries: 8,
             file_exists_policy: "rename".to_string(),
             default_download_directory: String::new(),
             temporary_directory: String::new(),

@@ -1,153 +1,168 @@
+// Screenshot harness for phase reports (not a test; run by hand from downloadforge/):
+//   desktop/build/capture_screenshots [output-dir]      (default: docs/reviews/media)
+//
+// Runs the app's real MainWindow with the app's theme and a real engine, in throw-away data,
+// config and runtime folders (never the user's), and adds real downloads through the real
+// "Add URL" dialog against a local HTTP server. Everything on the pictures is live state:
+// nothing is injected into the table. Rendering is offscreen, so window decorations are absent.
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QLineEdit>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <functional>
 #include <iostream>
 
+#include "AddDownloadDialog.h"
+#include "AppTheme.h"
+#include "DownloadCompleteDialog.h"
+#include "DownloadStatusDialog.h"
 #include "MainWindow.h"
 #include "OptionsDialog.h"
-#include "AddDownloadDialog.h"
-#include "DownloadStatusDialog.h"
-#include "DownloadCompleteDialog.h"
-#include <downloadforge.h>
+#include "TestHttpServer.h"
 
-int main(int argc, char *argv[])
+namespace {
+
+void pump(int ms)
 {
-    qputenv("QT_QPA_PLATFORM", "offscreen");
-    QApplication app(argc, argv);
-
-    QTemporaryDir tmpDir;
-    if (!tmpDir.isValid()) {
-        std::cerr << "Failed to create temp dir" << std::endl;
-        return 1;
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < ms) {
+        QApplication::processEvents(QEventLoop::AllEvents, 20);
     }
-
-    df_engine_handle_t engine = df_engine_create(tmpDir.path().toUtf8().constData());
-    if (!engine) {
-        std::cerr << "Failed to create engine handle" << std::endl;
-        return 1;
-    }
-
-    QString outDir = QDir::current().filePath("docs/reviews/media");
-    QDir().mkpath(outDir);
-
-    // 1. MainWindow Screenshot
-    {
-        MainWindow win;
-        win.resize(1100, 680);
-        win.show();
-
-        // Feed realistic entries into the table
-        TableDownloadEntry e1;
-        e1.jobId = "dl-001";
-        e1.filename = "ubuntu-24.04-desktop-amd64.iso";
-        e1.category = "Programs";
-        e1.totalBytes = 6012954214ULL;
-        e1.downloadedBytes = 3245892100ULL;
-        e1.speedBytesPerSec = 15728640; // ~15 MB/s
-        e1.percent = 53.98;
-        e1.status = 2; // Downloading
-        e1.lastTryDate = "2026-11-05 22:30:15";
-        e1.description = "https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso";
-
-        TableDownloadEntry e2;
-        e2.jobId = "dl-002";
-        e2.filename = "rust-1.85.0-x86_64-unknown-linux-gnu.tar.gz";
-        e2.category = "Compressed";
-        e2.totalBytes = 289412096ULL;
-        e2.downloadedBytes = 289412096ULL;
-        e2.speedBytesPerSec = 0;
-        e2.percent = 100.0;
-        e2.status = 5; // Complete
-        e2.lastTryDate = "2026-11-05 21:14:02";
-        e2.description = "https://static.rust-lang.org/dist/rust-1.85.0-x86_64-unknown-linux-gnu.tar.gz";
-
-        TableDownloadEntry e3;
-        e3.jobId = "dl-003";
-        e3.filename = "deepmind_gemini_technical_report.pdf";
-        e3.category = "Documents";
-        e3.totalBytes = 18452100ULL;
-        e3.downloadedBytes = 9226050ULL;
-        e3.speedBytesPerSec = 0;
-        e3.percent = 50.0;
-        e3.status = 3; // Paused
-        e3.lastTryDate = "2026-11-05 20:05:49";
-        e3.description = "https://storage.googleapis.com/deepmind-media/gemini/report.pdf";
-
-        auto *table = win.findChild<DownloadsTableView*>();
-        if (table) {
-            table->upsertDownload(e1);
-            table->upsertDownload(e2);
-            table->upsertDownload(e3);
-        }
-
-        app.processEvents();
-        QPixmap pix = win.grab();
-        pix.save(QDir(outDir).filePath("p4_mainwindow.png"));
-        std::cout << "Saved: p4_mainwindow.png" << std::endl;
-    }
-
-    // 2. OptionsDialog Screenshot
-    {
-        OptionsDialog dlg(engine);
-        dlg.resize(650, 520);
-        dlg.show();
-        app.processEvents();
-        QPixmap pix = dlg.grab();
-        pix.save(QDir(outDir).filePath("p4_options_dialog.png"));
-        std::cout << "Saved: p4_options_dialog.png" << std::endl;
-    }
-
-    // 3. AddDownloadDialog (Download File Info) Screenshot
-    {
-        AddDownloadDialog dlg(engine);
-        dlg.resize(520, 260);
-        dlg.show();
-        app.processEvents();
-        QPixmap pix = dlg.grab();
-        pix.save(QDir(outDir).filePath("p4_download_file_info.png"));
-        std::cout << "Saved: p4_download_file_info.png" << std::endl;
-    }
-
-    // 4. DownloadStatusDialog Screenshot
-    {
-        DownloadStatusDialog dlg(engine, "dl-001", "ubuntu-24.04-desktop-amd64.iso");
-        dlg.resize(560, 340);
-        std::vector<VisualizerSegment> segs;
-        for (int i = 0; i < 8; ++i) {
-            VisualizerSegment s;
-            s.start = i * 12500000;
-            s.end = (i + 1) * 12500000;
-            s.downloaded = 6000000;
-            segs.push_back(s);
-        }
-        dlg.updateProgress(100000000, 48000000, 15728640, 48.0, 2, 8, segs);
-        dlg.show();
-        app.processEvents();
-        QPixmap pix = dlg.grab();
-        pix.save(QDir(outDir).filePath("p4_progress_dialog.png"));
-        std::cout << "Saved: p4_progress_dialog.png" << std::endl;
-    }
-
-    // 5. DownloadCompleteDialog Screenshot
-    {
-        DownloadCompleteDialog dlg(
-            engine,
-            "/home/user/Downloads/rust-1.85.0-x86_64-unknown-linux-gnu.tar.gz",
-            "rust-1.85.0-x86_64-unknown-linux-gnu.tar.gz",
-            289412096ULL
-        );
-        dlg.resize(500, 240);
-        dlg.show();
-        app.processEvents();
-        QPixmap pix = dlg.grab();
-        pix.save(QDir(outDir).filePath("p4_download_complete.png"));
-        std::cout << "Saved: p4_download_complete.png" << std::endl;
-    }
-
-    df_engine_destroy(engine);
-    std::cout << "All screenshots successfully captured." << std::endl;
-    return 0;
 }
 
+template <typename T>
+T* visibleTopLevel(const std::function<bool(T*)>& pred = nullptr)
+{
+    for (QWidget* w : QApplication::topLevelWidgets()) {
+        if (auto* t = qobject_cast<T*>(w); t && t->isVisible() && (!pred || pred(t))) return t;
+    }
+    return nullptr;
+}
+
+bool save(QWidget* w, const QString& dir, const QString& name)
+{
+    if (!w) {
+        std::cerr << "MISSING: " << name.toStdString() << std::endl;
+        return false;
+    }
+    const bool ok = w->grab().save(QDir(dir).filePath(name));
+    std::cout << (ok ? "Saved: " : "FAILED: ") << name.toStdString() << std::endl;
+    return ok;
+}
+
+// Opens the real Add URL dialog through MainWindow and lets `fill` drive it while it is modal.
+void throughAddDialog(MainWindow& win, const std::function<void(AddDownloadDialog*)>& fill)
+{
+    QTimer::singleShot(0, [fill]() {
+        if (auto* dlg = qobject_cast<AddDownloadDialog*>(QApplication::activeModalWidget())) fill(dlg);
+    });
+    QMetaObject::invokeMethod(&win, "onAddUrl", Qt::DirectConnection);
+}
+
+} // namespace
+
+int main(int argc, char* argv[])
+{
+#if !defined(Q_OS_UNIX)
+    std::cerr << "capture_screenshots needs the POSIX test server" << std::endl;
+    return 1;
+#else
+    // Isolated folders before Qt reads any of them.
+    QTemporaryDir sandbox;
+    if (!sandbox.isValid()) return 1;
+    for (const char* sub : {"data", "config", "cache", "runtime", "Downloads"}) QDir(sandbox.path()).mkpath(sub);
+    QFile::setPermissions(sandbox.filePath("runtime"), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    qputenv("XDG_DATA_HOME", sandbox.filePath("data").toUtf8());
+    qputenv("XDG_CONFIG_HOME", sandbox.filePath("config").toUtf8());
+    qputenv("XDG_CACHE_HOME", sandbox.filePath("cache").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", sandbox.filePath("runtime").toUtf8());
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "offscreen");
+
+    QApplication app(argc, argv);
+    app.setApplicationName("DownloadForge");
+    app.setOrganizationName("DownloadForge");
+    app.setQuitOnLastWindowClosed(false);
+    applyAppTheme(app);
+
+    const QString outDir = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QDir::current().filePath("docs/reviews/media");
+    QDir().mkpath(outDir);
+    const QString downloads = sandbox.filePath("Downloads");
+
+    ThrottledServer slow(96 * 1024 * 1024, 40); // stays in progress for the pictures
+    ThrottledServer fast(3 * 1024 * 1024, 1);   // finishes within a second
+
+    MainWindow win;
+    win.resize(1180, 640);
+    win.show();
+    pump(300);
+
+    auto add = [&](const QString& url, int conns) {
+        throughAddDialog(win, [&, url, conns](AddDownloadDialog* dlg) {
+            dlg->findChild<QLineEdit*>("editUrl")->setText(url);
+            dlg->findChild<QLineEdit*>("editSaveTo")->setText(downloads);
+            dlg->findChild<QCheckBox*>("chkRememberCategory")->setChecked(false);
+            auto* conn = dlg->findChild<QComboBox*>("comboConnections");
+            conn->setCurrentText(QString::number(conns));
+            dlg->confirm(true);
+        });
+    };
+    add(slow.url("install-media-2026.iso"), 8);
+    add(slow.url("lecture-recording.mp4"), 4);
+    add(slow.url("dataset-archive.tar.gz"), 2);
+    add(fast.url("release-notes.pdf"), 4);
+    pump(3500);
+
+    bool ok = true;
+    // 1. Download complete dialog: opened by MainWindow when release-notes.pdf finished.
+    auto* complete = visibleTopLevel<DownloadCompleteDialog>();
+    ok &= save(complete, outDir, "p4_download_complete.png");
+    if (complete) complete->close();
+
+    // 2. Progress dialog of the 8-connection download (segments are live engine data).
+    auto* progress = visibleTopLevel<DownloadStatusDialog>([](DownloadStatusDialog* d) {
+        return d->windowTitle().contains("install-media");
+    });
+    ok &= save(progress, outDir, "p4_progress_dialog.png");
+    for (QWidget* w : QApplication::topLevelWidgets()) {
+        if (qobject_cast<DownloadStatusDialog*>(w)) w->hide();
+    }
+
+    // 3. Main window with the live table, category tree and status bar.
+    pump(400);
+    win.raise();
+    ok &= save(&win, outDir, "p4_mainwindow.png");
+
+    // 4. Download File Info dialog after its live probe of a new URL.
+    throughAddDialog(win, [&](AddDownloadDialog* dlg) {
+        dlg->findChild<QLineEdit*>("editUrl")->setText(slow.url("conference-keynote.mkv"));
+        dlg->findChild<QLineEdit*>("editSaveTo")->setText(downloads);
+        QTimer::singleShot(1800, dlg, [&, dlg]() {
+            ok &= save(dlg, outDir, "p4_download_file_info.png");
+            dlg->reject();
+        });
+    });
+
+    // 5. Options dialog (Connection tab), opened by MainWindow on the engine's settings.
+    QTimer::singleShot(0, [&]() {
+        if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
+            if (auto* tabs = dlg->findChild<QTabWidget*>()) tabs->setCurrentIndex(4);
+            QTimer::singleShot(300, dlg, [&, dlg]() {
+                ok &= save(dlg, outDir, "p4_options_dialog.png");
+                dlg->reject();
+            });
+        }
+    });
+    QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
+
+    slow.setDelay(0); // let the transfers finish so the engine shuts down quickly
+    std::cout << (ok ? "All screenshots captured." : "Some screenshots are missing.") << std::endl;
+    return ok ? 0 : 1;
+#endif
+}

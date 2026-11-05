@@ -7,6 +7,8 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <QProcess>
+#include <QDir>
+#include <QFileDialog>
 
 DownloadCompleteDialog::DownloadCompleteDialog(
     df_engine_handle_t engineHandle,
@@ -105,10 +107,14 @@ void DownloadCompleteDialog::onOpenWithClicked()
 {
     if (!m_filePath.isEmpty()) {
 #if defined(Q_OS_WIN)
-        QString cmd = QString("rundll32.exe shell32.dll,OpenAs_RunDLL \"%1\"").arg(m_filePath);
-        QProcess::startDetached(cmd);
+        // The system "Open with" chooser; arguments are passed as a list, never through a shell.
+        QProcess::startDetached("rundll32.exe", {"shell32.dll,OpenAs_RunDLL", QDir::toNativeSeparators(m_filePath)});
 #else
-        QDesktopServices::openUrl(QUrl::fromLocalFile(m_filePath));
+        // There is no portable "Open with" chooser on Linux: let the user pick the program.
+        const QString app = QFileDialog::getOpenFileName(this, tr("Open with..."),
+            QStringLiteral("/usr/bin"));
+        if (app.isEmpty()) return; // keep the dialog open
+        QProcess::startDetached(app, {m_filePath});
 #endif
     }
     onCloseClicked();

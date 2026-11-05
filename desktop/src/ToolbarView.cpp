@@ -31,7 +31,7 @@ void ToolbarView::setupActions()
 
     m_actionAddUrl = addAction(loadCustomIcon("toolbar/tb-add-url.png", QStyle::SP_FileDialogNewFolder, style), tr("Add URL"));
     m_actionAddUrl->setToolTip(tr("Add new download URL (Ctrl+N)"));
-    m_actionAddUrl->setShortcut(QKeySequence::New);
+    // Ctrl+N belongs to Tasks > Add new download; a second action with it makes it ambiguous.
     connect(m_actionAddUrl, &QAction::triggered, this, &ToolbarView::addUrlRequested);
 
     m_actionResume = addAction(loadCustomIcon("toolbar/tb-resume.png", QStyle::SP_MediaPlay, style), tr("Resume"));

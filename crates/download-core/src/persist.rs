@@ -310,6 +310,7 @@ impl JobStore {
                                             error_code: Some("ENGINE_DB".to_string()),
                                             error_message: Some(err_msg),
                                             filename: None,
+                                            final_path: None,
                                         };
                                         let _ = sink.try_send(evt);
                                     }
@@ -347,6 +348,7 @@ impl JobStore {
                                             error_code: Some("ENGINE_DB".to_string()),
                                             error_message: Some(err_msg),
                                             filename: None,
+                                            final_path: None,
                                         };
                                         let _ = sink.try_send(evt);
                                     }

@@ -1,4 +1,5 @@
 #include "CategoryTreeView.h"
+#include "EngineSettings.h"
 #include <QHeaderView>
 #include <QStyle>
 #include <QFile>
@@ -43,9 +44,10 @@ void CategoryTreeView::setEngineHandle(df_engine_handle_t engine)
 void CategoryTreeView::reloadCategories()
 {
     if (m_engineHandle) {
-        char buf[8192] = {0};
-        if (df_setting_get(m_engineHandle, "categories.custom", buf, sizeof(buf)) == DF_OK && strlen(buf) > 0) {
-            CategoryManager::instance().loadFromJson(QString::fromUtf8(buf));
+        // A failed read must not leave an empty list that the next save would write back.
+        const QString json = EngineSettings::get(m_engineHandle, "categories.custom", QString());
+        if (!json.isNull()) {
+            CategoryManager::instance().loadFromJson(json);
         }
     }
     populateTree();

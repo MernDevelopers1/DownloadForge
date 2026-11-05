@@ -19,6 +19,9 @@ if (Qt6_FOUND)
         message(STATUS "Found Qt6::Multimedia - enabling native QSoundEffect")
         add_compile_definitions(HAVE_QT_MULTIMEDIA)
         list(APPEND QT_LIBRARIES Qt6::Multimedia)
+    elseif (NOT WIN32)
+        message(WARNING "Qt6 Multimedia not found: event sounds are silent on this build. "
+                        "Install it (Ubuntu/Debian: qt6-multimedia-dev) and re-run CMake.")
     endif()
 else()
     find_package(Qt5 COMPONENTS Widgets Core Gui Network QUIET)
@@ -50,6 +53,8 @@ set(CORE_SOURCES
     src/IpcProtocol.cpp
     src/DownloadsTableModel.cpp
     src/SoundManager.cpp
+    src/EngineSettings.cpp
+    src/Autostart.cpp
 )
 
 set(CORE_HEADERS
@@ -58,6 +63,8 @@ set(CORE_HEADERS
     include/IpcProtocol.h
     include/DownloadsTableModel.h
     include/SoundManager.h
+    include/EngineSettings.h
+    include/Autostart.h
 )
 
 set(APP_SOURCES
@@ -72,6 +79,8 @@ set(APP_SOURCES
     src/SiteManagerDialog.cpp
     src/OptionsDialog.cpp
     src/DownloadCompleteDialog.cpp
+    src/DownloadSubmit.cpp
+    src/AppTheme.cpp
 )
 
 set(SOURCES
@@ -97,6 +106,8 @@ set(HEADERS
     include/OptionsDialog.h
     include/DownloadCompleteDialog.h
     include/SoundManager.h
+    include/DownloadSubmit.h
+    include/AppTheme.h
 )
 
 # Desktop executable
@@ -152,10 +163,12 @@ add_dependencies(capture_screenshots download_ffi_rust)
 
 find_package(Qt6 COMPONENTS Test QUIET)
 if (Qt6Test_FOUND)
-    add_executable(test_desktop_units tests/test_desktop_units.cpp ${CORE_SOURCES} ${CORE_HEADERS})
+    # Widgets are tested for real (offscreen): dialogs, the table view and the add/focus path.
+    add_executable(test_desktop_units tests/test_desktop_units.cpp ${CORE_SOURCES} ${APP_SOURCES} ${HEADERS} resources.qrc)
     target_link_directories(test_desktop_units PRIVATE ${DOWNLOADFORGE_LIB_DIR})
     target_link_libraries(test_desktop_units PRIVATE ${QT_LIBRARIES} Qt6::Test download_ffi pthread dl m)
     set_target_properties(test_desktop_units PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
     add_dependencies(test_desktop_units download_ffi_rust)
     add_test(NAME desktop_units COMMAND test_desktop_units)
+    set_tests_properties(desktop_units PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
 endif()

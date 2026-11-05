@@ -113,6 +113,10 @@ pub struct ProgressEvent {
     pub error_message: Option<String>,
     #[serde(default)]
     pub filename: Option<String>,
+    /// Set on the `Complete` event only: where the finished file was written (after the
+    /// file-exists policy, so it may differ from `directory/filename`).
+    #[serde(default)]
+    pub final_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +136,9 @@ pub struct DownloadJob {
     pub speed_limit: u64,
     pub limiter: Arc<crate::limiter::RateLimiter>,
     pub expected_checksum: Option<download_files::ExpectedChecksum>,
+    /// Per-job override of the engine's file-exists policy (set when the user already answered
+    /// the `Ask` prompt before the download started). `None` uses the engine-wide policy.
+    pub file_exists_policy: Option<FileExistsPolicy>,
 }
 
 /// Metadata and state for a job recovered across restarts.
@@ -175,7 +182,8 @@ pub struct DownloadEngine {
     http_client: HttpClient,
     file_manager: FileManager,
     jobs: Arc<RwLock<Vec<DownloadJob>>>,
-    config: EngineConfig,
+    /// Read at the start of every transfer pass, so runtime changes apply to the next pass.
+    config: Arc<std::sync::RwLock<EngineConfig>>,
     store: Option<crate::persist::JobStoreHandle>,
     global_limiter: Arc<crate::limiter::RateLimiter>,
     host_limiter: Arc<crate::host_limiter::HostLimiter>,
@@ -256,13 +264,41 @@ impl DownloadEngine {
             http_client: HttpClient::new()?,
             file_manager: FileManager::new(parts_dir),
             jobs: Arc::new(RwLock::new(Vec::new())),
-            config,
+            config: Arc::new(std::sync::RwLock::new(config)),
             store: None,
             global_limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
             host_limiter: Arc::new(crate::host_limiter::HostLimiter::new(host_limit)),
             file_exists_policy: Arc::new(std::sync::atomic::AtomicU8::new(policy_u8)),
             post_download: Arc::new(std::sync::RwLock::new(Default::default())),
         })
+    }
+
+    fn config(&self) -> EngineConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// A connection that delivers no bytes for this long is treated as stalled and retried.
+    /// Applies from the next transfer pass.
+    pub fn set_idle_timeout(&self, timeout: Duration) {
+        let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+        c.idle_timeout = timeout.max(Duration::from_secs(1));
+    }
+
+    pub fn idle_timeout(&self) -> Duration {
+        self.config().idle_timeout
+    }
+
+    /// Retries per segment without progress before the job fails. Applies from the next pass.
+    pub fn set_max_retries(&self, attempts: u32) {
+        let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
+        c.retry.max_attempts = attempts;
+    }
+
+    pub fn max_retries(&self) -> u32 {
+        self.config().retry.max_attempts
     }
 
     pub fn set_file_exists_policy(&self, policy: FileExistsPolicy) {
@@ -451,6 +487,7 @@ impl DownloadEngine {
                 speed_limit: 0,
                 limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
                 expected_checksum: None,
+                file_exists_policy: None,
             };
 
             // If status changed or SABR expired, update store
@@ -546,6 +583,22 @@ impl DownloadEngine {
         }
     }
 
+    /// Overrides the file-exists policy for one job (`None` returns it to the engine-wide policy).
+    /// Returns false when the job does not exist.
+    pub async fn set_job_file_exists_policy(
+        &self,
+        job_id: &str,
+        policy: Option<FileExistsPolicy>,
+    ) -> bool {
+        let mut jobs = self.jobs.write().await;
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
+            j.file_exists_policy = policy;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Returns the speed limit for a specific download job in KB/s (None if job not found).
     pub async fn get_job_speed_limit(&self, job_id: &str) -> Option<u64> {
         let jobs = self.jobs.read().await;
@@ -592,7 +645,7 @@ impl DownloadEngine {
                 Ok(p) => return Ok(p),
                 Err(e) if e.is_transient() => {
                     attempt += 1;
-                    match self.config.retry.delay(attempt, e.retry_after()) {
+                    match self.config().retry.delay(attempt, e.retry_after()) {
                         Some(d) if attempt <= 3 => tokio::time::sleep(d).await,
                         _ => return Err(e.into()),
                     }
@@ -658,6 +711,7 @@ impl DownloadEngine {
             speed_limit: 0,
             limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
             expected_checksum: None,
+            file_exists_policy: None,
         };
 
         let mut jobs = self.jobs.write().await;
@@ -759,6 +813,7 @@ impl DownloadEngine {
             error_code: None,
             error_message: None,
             filename: Some(job.filename.clone()),
+            final_path: None,
         }
     }
 
@@ -962,9 +1017,13 @@ impl DownloadEngine {
             .send(Self::event(job, chunker, DownloadStatus::Assembling, 0, 0))
             .await;
 
-        let dest_path =
-            resolve_destination_path(&job.directory, &job.filename, self.file_exists_policy())
-                .await?;
+        let dest_path = resolve_destination_path(
+            &job.directory,
+            &job.filename,
+            job.file_exists_policy
+                .unwrap_or_else(|| self.file_exists_policy()),
+        )
+        .await?;
         if let Some(parent) = dest_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -1032,6 +1091,10 @@ impl DownloadEngine {
         final_evt.total_bytes = Some(written);
         final_evt.downloaded_bytes = written;
         final_evt.percent = 100.0;
+        if let Some(name) = dest_path.file_name() {
+            final_evt.filename = Some(name.to_string_lossy().into_owned());
+        }
+        final_evt.final_path = Some(dest_path.to_string_lossy().into_owned());
         let _ = progress_tx.send(final_evt).await;
         Ok(dest_path)
     }
@@ -1086,7 +1149,7 @@ impl DownloadEngine {
             owned: std::sync::Mutex::new(unfinished.iter().copied().collect()),
             session_bytes: AtomicU64::new(0),
             active: AtomicUsize::new(0),
-            config: self.config.clone(),
+            config: self.config(),
             token: cancel_token.child_token(),
             store: self.store.clone(),
             progress_tx: progress_tx.clone(),
@@ -1374,6 +1437,7 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
             error_code: Some(err.code()),
             error_message: Some(err.to_string()),
             filename: None,
+            final_path: None,
         });
         tokio::select! {
             _ = t.token.cancelled() => return Ok(()),

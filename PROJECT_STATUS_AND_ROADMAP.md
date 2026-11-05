@@ -3,7 +3,7 @@
 > **Document Version:** 1.0.0  
 > **Workspace:** `/run/media/.../IDM CLONE IN NATIVE/downloadforge/`  
 > **Target Audience:** Core Developer (with MERN Stack context & analogies)  
-> **Status Summary (verified 2026-11-05, branch `phase-4-desktop-ui`):** Phase 4 Desktop UI Parity complete; all 10 tasks P4-1..P4-10 verified; see §0. Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
+> **Status Summary (verified 2026-11-06, after the Phase 4 review):** Phase 4 Desktop UI Parity merged with 20 review fixes; P4-1, P4-2, P4-9 and P4-10 are 🟡 (see §0). Next: Phase 5 (queues and scheduler). Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
 
 ---
 
@@ -15,29 +15,31 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **148 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (103.04 s) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **156 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (98.74 s) |
 | 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.17 s** on this machine |
 | Browser extension (single shared source) | `cd extension && npm test` | **42 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (Qt checks; ABI v6 program; CMake builds `download-ffi` first) |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 34 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event loop never stalling > 16 ms (measured 14–15 ms) |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean, both run with the exact commands shown |
 
-Before Phase 4 the counts were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_4_REPORT.md](docs/reviews/PHASE_4_REPORT.md). DF_ABI_VERSION is 6.
+Before the Phase 4 review the counts were 148 Rust tests (the review added 8); before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_4_REPORT.md](docs/reviews/PHASE_4_REPORT.md). DF_ABI_VERSION is 6.
 
 ### Phase 4 task status (Desktop UI Parity)
 
+Reviewed and fixed on 2026-11-06 (20 findings, [PHASE_4_REPORT.md §9](docs/reviews/PHASE_4_REPORT.md)).
+
 | Package | Status | Notes |
 |---|---|---|
-| P4-1 Options dialog | ✅ | 9 tabs (General, File types, Save To, Downloads, Connection, Proxy, Site Logins, Sounds, Appearance) routing strictly to `SCHEMA` keys. Zero new QSettings keys. |
-| P4-2 Download File Info dialog | ✅ | Live URL probing via `df_probe_url`, pre-start duplicate Ask policy check, auto-category folder memory, ABI v6 bumped. |
-| P4-3 Download progress dialog | ✅ | Tabbed progress dialog: Multi-connection segment visualizer, per-job speed limiter slider calling `df_set_job_speed_limit` directly, post-completion actions. |
-| P4-4 Download Complete dialog | ✅ | Open, Open with, Open folder, "Don't show again" check updating `downloads.show_complete_dialog`. |
-| P4-5 Main table virtualization | ✅ | Virtualized `DownloadsTableModel` + `DownloadsFilterProxyModel`, numeric sorting, multi-select, search (Ctrl+F), context menu (Open, Open folder, Copy URL, Redownload, Refresh address, Move to queue, Properties, Delete), header layout state saved. |
-| P4-6 Categories tree | ✅ | User-defined custom categories (name, extensions, folder) with auto-assignment, context menu (Add, Edit, Delete), persistent schema setting `categories.custom`. |
-| P4-7 Status bar | ✅ | Total speed aggregation across active jobs, active download counter, quick speed-limiter toggle button with popup presets menu. |
-| P4-8 System tray & notifications | ✅ | System tray menu: Show, Pause all, Resume all, Speed limit submenu, Exit. Native completion and error notifications via `QSystemTrayIcon::showMessage`. |
-| P4-9 Accessibility & i18n | ✅ | Accessible names, tooltips, keyboard shortcuts across all controls, `tr()` everywhere, `.ts` translation scaffold (`desktop/i18n/downloadforge_en.ts`, 256 strings extracted). |
-| P4-10 Sounds via Qt Multimedia | ✅ | `SoundManager` singleton managing Complete, Error, and QueueFinished events; CMake integrates `Qt6::Multimedia` (`QSoundEffect`); removed `paplay` and `powershell` subprocesses. |
+| P4-1 Options dialog | 🟡 | 9 tabs on the settings service; every enabled control is consumed: timeout and retries in the engine, start on login through XDG autostart, show File Info and start immediately on the browser path, folders. Disabled until their phase: theme and language (no second theme or translation), file types and browser switch (6), clipboard (8), proxy (7), temp folder (11). |
+| P4-2 Download File Info | 🟡 | Debounced probe (the use-after-free is fixed). Ask before start, honoured by a per-job policy. Remember-folder for built-in and user categories. A running duplicate is focused. No queue picker for "Download Later" (Phase 5). |
+| P4-3 Progress dialog | ✅ | Visualizer; per-job limit applied before the run (in memory until Phase 5); per-job completion actions wired |
+| P4-4 Download Complete dialog | ✅ | Fires on the Complete transition (it never fired before the review), with the engine's final path (ABI v6 `final_path`) |
+| P4-5 Main table | ✅ | Model + proxy, numeric sort, multi-select, Ctrl+F, movable/hideable columns saved. Context menu: Redownload through `df_download_redownload` (keeps `public_only`), Refresh with catalogue text; "Move to queue" disabled until Phase 5 |
+| P4-6 Categories | ✅ | User categories with auto-assignment and their own folder (also on the browser path); long JSON read in full |
+| P4-7 Status bar | ✅ | Total speed, active count, limiter toggle that remembers the last limit |
+| P4-8 Tray & notifications | ✅ | Show, Pause all, Resume all, Speed limit, Exit; completion and error notifications fire |
+| P4-9 Accessibility & i18n | 🟡 | Main widgets and dialog fields named; duplicate Ctrl+N removed; `.ts` scaffold only (no translator, empty `.qm`, some strings outside `tr()`) |
+| P4-10 Sounds | 🟡 | `QSoundEffect` path; **silent here until `qt6-multimedia-dev` is installed**; error and queue-finished sounds have no asset |
 
 ### Phase 3 task status (Core IDM Engine Features)
 

@@ -30,11 +30,16 @@ DownloadsTableView::DownloadsTableView(QWidget *parent)
 void DownloadsTableView::setupColumns()
 {
     horizontalHeader()->setStretchLastSection(true);
+    // Columns can be reordered by dragging and hidden from the header's context menu; both are
+    // part of the header state saved in saveLayoutState() (UI layout, not a SCHEMA setting).
+    horizontalHeader()->setSectionsMovable(true);
+    horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(horizontalHeader(), &QHeaderView::customContextMenuRequested, this, &DownloadsTableView::onHeaderContextMenu);
     horizontalHeader()->setSectionResizeMode(Column::ColFileName, QHeaderView::Interactive);
     horizontalHeader()->resizeSection(Column::ColFileName, 220);
     horizontalHeader()->resizeSection(Column::ColSize, 90);
     horizontalHeader()->resizeSection(Column::ColDownloaded, 95);
-    horizontalHeader()->resizeSection(Column::ColStatus, 115);
+    horizontalHeader()->resizeSection(Column::ColStatus, 150);
     horizontalHeader()->resizeSection(Column::ColTimeLeft, 90);
     horizontalHeader()->resizeSection(Column::ColTransferRate, 105);
     horizontalHeader()->resizeSection(Column::ColLastTryDate, 140);
@@ -138,6 +143,43 @@ void DownloadsTableView::selectRowByJobId(const QString& jobId)
     }
 }
 
+bool DownloadsTableView::focusJob(const QString& jobId)
+{
+    if (jobId.isEmpty() || m_sourceModel->findRow(jobId) < 0) return false;
+    // A search or category filter may hide the row; clear them so the row can be shown.
+    QModelIndex proxyIdx = m_proxyModel->mapFromSource(m_sourceModel->index(m_sourceModel->findRow(jobId), 0));
+    if (!proxyIdx.isValid()) {
+        m_proxyModel->setSearchFilter(QString());
+        m_proxyModel->setCategoryFilter("all");
+        emit filtersReset();
+        proxyIdx = m_proxyModel->mapFromSource(m_sourceModel->index(m_sourceModel->findRow(jobId), 0));
+    }
+    if (!proxyIdx.isValid()) return false;
+    selectionModel()->setCurrentIndex(proxyIdx, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    scrollTo(proxyIdx);
+    setFocus(Qt::OtherFocusReason);
+    return true;
+}
+
+void DownloadsTableView::onHeaderContextMenu(const QPoint& pos)
+{
+    QMenu menu(this);
+    auto* header = horizontalHeader();
+    int visible = 0;
+    for (int col = 0; col < m_sourceModel->columnCount(); ++col) {
+        if (!header->isSectionHidden(col)) ++visible;
+    }
+    for (int col = 0; col < m_sourceModel->columnCount(); ++col) {
+        QAction* a = menu.addAction(m_sourceModel->headerData(col, Qt::Horizontal).toString());
+        a->setCheckable(true);
+        a->setChecked(!header->isSectionHidden(col));
+        // The file name column and the last visible column cannot be hidden.
+        a->setEnabled(col != Column::ColFileName && !(visible == 1 && !header->isSectionHidden(col)));
+        connect(a, &QAction::toggled, this, [header, col](bool on) { header->setSectionHidden(col, !on); });
+    }
+    menu.exec(header->mapToGlobal(pos));
+}
+
 void DownloadsTableView::filterByCategory(const QString& category)
 {
     m_proxyModel->setCategoryFilter(category);
@@ -201,7 +243,10 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
     QAction* redownloadAction = menu.addAction(tr("Redownload"));
     QAction* refreshAddressAction = menu.addAction(tr("Refresh address..."));
 
+    // Queues are scheduled and persisted in Phase 5; until then the entry is shown but disabled.
     QMenu* queueMenu = menu.addMenu(tr("Move to queue"));
+    queueMenu->setEnabled(false);
+    queueMenu->setToolTip(tr("Queues arrive in Phase 5"));
     QAction* qMainAction = queueMenu->addAction(tr("Main download queue"));
     QAction* qSyncAction = queueMenu->addAction(tr("Synchronization queue"));
 
@@ -214,8 +259,9 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
     openAction->setEnabled(entry->status == 5 && fileExists);
     openFolderAction->setEnabled(entry->status == 5 && hasFinalPath);
 
-    bool isRunning = (entry->status == 1 || entry->status == 2 || entry->status == 4);
-    refreshAddressAction->setEnabled(!isRunning);
+    bool isRunning = (entry->status == 1 || entry->status == 2 || entry->status == 4
+                      || entry->status == 8 || entry->status == 9);
+    refreshAddressAction->setEnabled(!isRunning && entry->status != 5);
 
     QAction* selected = menu.exec(viewport()->mapToGlobal(pos));
     if (!selected) return;
@@ -247,7 +293,7 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
     const TableDownloadEntry* entry = m_sourceModel->findEntry(jobId);
     if (!entry) return;
 
-    if (entry->status == 1 || entry->status == 2 || entry->status == 4) {
+    if (entry->status == 1 || entry->status == 2 || entry->status == 4 || entry->status == 8 || entry->status == 9) {
         QMessageBox::warning(this, tr("Download Active"),
             tr("The download is currently active. Please pause the download before refreshing its address."));
         return;
@@ -279,14 +325,22 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
     );
 
     if (rc == DF_OK) {
+        // Keep the table's address in step with the engine's.
+        TableDownloadEntry updated = *entry;
+        updated.description = newUrl;
+        updated.status = 0; // DF_STATUS_QUEUED
+        m_sourceModel->upsertDownload(updated);
         QMessageBox::information(this, tr("Address Refreshed"),
             tr("Download address was successfully refreshed. You can now resume the download."));
     } else if (rc == DF_ERR_ALREADY_RUNNING) {
         QMessageBox::warning(this, tr("Download Active"),
             tr("Cannot refresh address while the download is running. Please pause the job first."));
     } else if (rc == DF_ERR_ENGINE) {
+        // Catalogue text (A5.14); the FFI owns the user-facing wording.
+        const char* msg = df_error_catalog_message("REFRESH_MISMATCH");
         QMessageBox::critical(this, tr("Refresh Mismatch"),
-            tr("The refreshed link points to a different file or size and cannot be used."));
+            msg && *msg ? QString::fromUtf8(msg)
+                        : tr("The refreshed link points to a different file or size and cannot be used."));
     } else {
         QMessageBox::warning(this, tr("Refresh Failed"),
             tr("Failed to refresh download address (code %1).").arg(rc));

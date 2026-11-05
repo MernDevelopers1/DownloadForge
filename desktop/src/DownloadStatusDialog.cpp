@@ -205,6 +205,21 @@ void DownloadStatusDialog::applySpeedLimit()
     df_set_job_speed_limit(m_engineHandle, m_jobId.toUtf8().constData(), limit);
 }
 
+void DownloadStatusDialog::setGlobalCompletionActions(bool openFile, bool openFolder)
+{
+    const QString why = tr("Enabled for every download in Options > Downloads");
+    if (openFile) {
+        m_chkOpenFileOnDone->setChecked(true);
+        m_chkOpenFileOnDone->setEnabled(false);
+        m_chkOpenFileOnDone->setToolTip(why);
+    }
+    if (openFolder) {
+        m_chkOpenFolderOnDone->setChecked(true);
+        m_chkOpenFolderOnDone->setEnabled(false);
+        m_chkOpenFolderOnDone->setToolTip(why);
+    }
+}
+
 bool DownloadStatusDialog::openFileOnComplete() const
 {
     return m_chkOpenFileOnDone && m_chkOpenFileOnDone->isChecked();
