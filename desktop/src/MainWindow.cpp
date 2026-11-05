@@ -244,6 +244,7 @@ void MainWindow::setupEngine()
     m_engineHandle = df_engine_create(partsDir.toUtf8().constData());
     if (m_engineHandle) {
         m_downloadsTable->setEngineHandle(m_engineHandle);
+        m_categoryTree->setEngineHandle(m_engineHandle);
         df_set_progress_callback(m_engineHandle, MainWindow::ffiProgressCallback, this);
         m_statusEngineState->setText("Engine: Connected (Tokio Runtime)");
 

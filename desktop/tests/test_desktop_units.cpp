@@ -436,6 +436,44 @@ private slots:
 
         QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColFileName)).toString(), QString("actual-package-v1.0.tar.gz"));
     }
+
+    void userDefinedCategoriesAndAutoAssignment()
+    {
+        CategoryManager& mgr = CategoryManager::instance();
+        mgr.clear();
+
+        CustomCategory cat;
+        cat.name = "Code";
+        cat.extensions = {"rs", "py", "cpp", "go"};
+        cat.folder = "/home/test/Code";
+
+        mgr.addCategory(cat);
+
+        // Custom category matches take precedence
+        QCOMPARE(categoryForFilename("engine.rs"), QString("Code"));
+        QCOMPARE(categoryForFilename("SCRIPT.PY"), QString("Code"));
+        QCOMPARE(categoryForFilename("server.go"), QString("Code"));
+
+        // Built-ins still work as fallbacks
+        QCOMPARE(categoryForFilename("song.mp3"), QString("Music"));
+        QCOMPARE(categoryForFilename("archive.zip"), QString("Compressed"));
+
+        // JSON serialization round-trip
+        QString json = mgr.saveToJson();
+        QVERIFY(json.contains("\"name\":\"Code\""));
+        QVERIFY(json.contains("\"extensions\":[\"rs\",\"py\",\"cpp\",\"go\"]"));
+
+        mgr.clear();
+        QCOMPARE(categoryForFilename("engine.rs"), QString("Other"));
+
+        mgr.loadFromJson(json);
+        QCOMPARE(categoryForFilename("engine.rs"), QString("Code"));
+        QCOMPARE(mgr.defaultFolderForCategory("Code"), QString("/home/test/Code"));
+
+        // Remove category
+        QVERIFY(mgr.removeCategoryByName("Code"));
+        QCOMPARE(categoryForFilename("engine.rs"), QString("Other"));
+    }
 };
 
 QTEST_GUILESS_MAIN(DesktopUnits)

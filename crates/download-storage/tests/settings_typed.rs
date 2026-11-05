@@ -53,6 +53,8 @@ fn test_typed_settings_defaults_and_round_trip() {
     modified.timeout_seconds = 45;
     modified.max_retries = 10;
     modified.category_video_path = "/downloads/video".to_string();
+    modified.custom_categories =
+        r#"[{"name":"Dev","extensions":["rs","toml"],"folder":"/dev"}]"#.to_string();
 
     storage
         .save_typed_settings(&modified)
