@@ -101,6 +101,7 @@ pub struct ProgressEvent {
 #[derive(Debug, Clone)]
 pub struct DownloadJob {
     pub id: String,
+    pub parent_id: Option<String>,
     pub url: String,
     pub filename: String,
     pub directory: PathBuf,
@@ -322,6 +323,7 @@ impl DownloadEngine {
 
             let job = DownloadJob {
                 id: record.id.clone(),
+                parent_id: record.parent_id.clone(),
                 url: record.url.clone(),
                 filename: record.filename.clone(),
                 directory: PathBuf::from(record.directory.clone()),
@@ -336,6 +338,7 @@ impl DownloadEngine {
             // If status changed or SABR expired, update store
             if let Some(store) = &self.store {
                 let mut snap = crate::persist::JobSnapshot::from_job(&job);
+                snap.kind = record.kind;
                 snap.status = status;
                 snap.error_code = error_code.clone();
                 snap.error_message = error_message.clone();
@@ -344,8 +347,10 @@ impl DownloadEngine {
                 store.replace_segments(job.id.clone(), job.chunker.segments.clone());
             }
 
-            jobs_guard.retain(|j| j.id != job.id);
-            jobs_guard.push(job.clone());
+            if record.kind == download_storage::DownloadKind::Plain {
+                jobs_guard.retain(|j| j.id != job.id);
+                jobs_guard.push(job.clone());
+            }
 
             recovered.push(RecoveredJob {
                 job,
@@ -432,9 +437,26 @@ impl DownloadEngine {
         connections: usize,
         auth: Option<RequestAuth>,
     ) -> Result<DownloadJob, EngineError> {
+        self.prepare_job_with_parent_auth(id, None, url, filename, directory, connections, auth)
+            .await
+    }
+
+    /// Prepares a new download job with optional parent_id (for adaptive child jobs) and authentication.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_job_with_parent_auth(
+        &self,
+        id: &str,
+        parent_id: Option<String>,
+        url: &str,
+        filename: &str,
+        directory: PathBuf,
+        connections: usize,
+        auth: Option<RequestAuth>,
+    ) -> Result<DownloadJob, EngineError> {
         let probe = self.probe_with_retry(url, auth.as_ref()).await?;
         let job = DownloadJob {
             id: id.to_string(),
+            parent_id,
             url: url.to_string(),
             filename: sanitize_filename(filename),
             directory,

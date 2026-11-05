@@ -358,3 +358,244 @@ fn test_df_download_list_and_restart() {
         df_engine_destroy(handle2);
     }
 }
+
+fn media_fixtures() -> (Vec<u8>, Vec<u8>) {
+    let tmp = std::env::temp_dir().join(format!("df_media_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let v_path = tmp.join("v.mp4");
+    let a_path = tmp.join("a.m4a");
+
+    let _ = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=10:size=1280x720:rate=30",
+            "-c:v",
+            "libx264",
+            v_path.to_str().unwrap(),
+        ])
+        .output();
+    let _ = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1000:duration=10",
+            "-c:a",
+            "aac",
+            a_path.to_str().unwrap(),
+        ])
+        .output();
+
+    let v = std::fs::read(&v_path).expect("read v.mp4");
+    let a = std::fs::read(&a_path).expect("read a.m4a");
+    let _ = std::fs::remove_dir_all(&tmp);
+    (v, a)
+}
+
+#[test]
+fn test_adaptive_persistence_recovery_and_mux() {
+    let (v_data, a_data) = media_fixtures();
+    let v_srv = server(
+        v_data,
+        Faults {
+            throttle_per_64k: Some(Duration::from_millis(500)),
+            ..Default::default()
+        },
+    );
+    let a_srv = server(
+        a_data,
+        Faults {
+            throttle_per_64k: Some(Duration::from_millis(500)),
+            ..Default::default()
+        },
+    );
+
+    let f = Fixture::new("adaptive_rec");
+    let c_vurl = CString::new(v_srv.url.as_str()).unwrap();
+    let c_aurl = CString::new(a_srv.url.as_str()).unwrap();
+    let c_fname = CString::new("muxed_output.mp4").unwrap();
+    let c_dest = CString::new(f.out.to_str().unwrap()).unwrap();
+    let mut job_id_buf = [0 as c_char; 64];
+
+    unsafe {
+        assert_eq!(
+            df_download_add_adaptive(
+                f.handle,
+                c_vurl.as_ptr(),
+                c_aurl.as_ptr(),
+                c_fname.as_ptr(),
+                c_dest.as_ptr(),
+                2,
+                job_id_buf.as_mut_ptr(),
+                job_id_buf.len() as u32,
+            ),
+            DF_OK
+        );
+    }
+    let job_id = unsafe { CStr::from_ptr(job_id_buf.as_ptr()).to_str().unwrap() }.to_string();
+
+    // Start downloading and wait until in-flight
+    f.call(df_download_start, &job_id);
+    f.wait_for(&job_id, DF_STATUS_DOWNLOADING, Duration::from_secs(10));
+
+    let parts_path = f.out.parent().unwrap().join("parts");
+    let c_parts = CString::new(parts_path.to_str().unwrap()).unwrap();
+
+    // Simulate crash / restart mid-transfer
+    let handle1 = f.handle;
+    let out_dir = f.out.clone();
+    unsafe { df_engine_destroy(handle1) };
+    std::mem::forget(f);
+
+    // Recreate engine: recovery must rebuild JobKind::Adaptive
+    let handle2 = unsafe { df_engine_create(c_parts.as_ptr()) };
+    assert!(!handle2.is_null());
+
+    // df_download_list must return the parent adaptive download, not child rows!
+    let mut list: *mut DfJobInfo = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    unsafe {
+        assert_eq!(df_download_list(handle2, &mut list, &mut count), DF_OK);
+        assert_eq!(
+            count, 1,
+            "Expected only 1 parent download in df_download_list"
+        );
+        let item = &*list;
+        let item_id = CStr::from_ptr(item.id).to_str().unwrap();
+        assert_eq!(item_id, job_id);
+        df_download_list_free(list, count);
+    }
+
+    // Set callback on handle2
+    let log: &'static Log = Box::leak(Box::new(Mutex::new(Vec::new())));
+    unsafe {
+        df_set_progress_callback(handle2, Some(on_progress), log as *const Log as *mut c_void);
+    }
+
+    // Resume the download on handle2
+    let c_jid = CString::new(job_id.clone()).unwrap();
+    unsafe {
+        assert_eq!(df_download_start(handle2, c_jid.as_ptr()), DF_OK);
+    }
+
+    // Wait for completion (which includes muxing)
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if Instant::now() >= deadline {
+            let entries = log.lock().unwrap().clone();
+            panic!(
+                "Adaptive resume timed out waiting for complete; logged entries: {:?}",
+                entries
+            );
+        }
+        let has_complete = log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.job == job_id && e.status == DF_STATUS_COMPLETE);
+        if has_complete {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Exactly one muxed output file must exist in out_dir
+    let final_files: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "mp4"))
+        .collect();
+    assert_eq!(
+        final_files.len(),
+        1,
+        "Expected exactly 1 muxed mp4 output file"
+    );
+
+    unsafe {
+        df_engine_destroy(handle2);
+    }
+}
+
+#[test]
+fn test_sabr_persistence_recovers_as_session_expired() {
+    let f = Fixture::new("sabr_rec");
+    let valid_sabr_json = r#"{
+        "videoId": "dQw4w9WgXcQ",
+        "serverAbrStreamingUrl": "https://rr1---sn-dummy.googlevideo.com/videoplayback?sabr=1",
+        "videoPlaybackUstreamerConfig": "ZHVtbXlfdXN0cmVhbWVyX2NvbmZpZ3VyYXRpb25fcGF5bG9hZA==",
+        "audioItag": 140,
+        "videoItag": 137,
+        "formats": [
+            {
+                "itag": 140,
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "contentLength": "3456789",
+                "approxDurationMs": "212000"
+            },
+            {
+                "itag": 137,
+                "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                "contentLength": "12345678",
+                "approxDurationMs": "212000",
+                "width": 1920,
+                "height": 1080,
+                "fps": 30
+            }
+        ]
+    }"#;
+    let c_sabr = CString::new(valid_sabr_json).unwrap();
+    let c_fname = CString::new("sabr_video.mp4").unwrap();
+    let c_dest = CString::new(f.out.to_str().unwrap()).unwrap();
+    let mut job_id_buf = [0 as c_char; 64];
+
+    unsafe {
+        assert_eq!(
+            df_download_add_sabr(
+                f.handle,
+                c_sabr.as_ptr(),
+                c_fname.as_ptr(),
+                c_dest.as_ptr(),
+                std::ptr::null(),
+                job_id_buf.as_mut_ptr(),
+                job_id_buf.len() as u32,
+            ),
+            DF_OK
+        );
+    }
+    let job_id = unsafe { CStr::from_ptr(job_id_buf.as_ptr()).to_str().unwrap() }.to_string();
+
+    let parts_path = f.out.parent().unwrap().join("parts");
+    let c_parts = CString::new(parts_path.to_str().unwrap()).unwrap();
+
+    // Destroy engine, simulate restart
+    let handle1 = f.handle;
+    unsafe { df_engine_destroy(handle1) };
+    std::mem::forget(f);
+
+    // Recreate engine: recovery must load SABR as SESSION_EXPIRED
+    let handle2 = unsafe { df_engine_create(c_parts.as_ptr()) };
+    assert!(!handle2.is_null());
+
+    let mut list: *mut DfJobInfo = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    unsafe {
+        assert_eq!(df_download_list(handle2, &mut list, &mut count), DF_OK);
+        assert_eq!(count, 1);
+        let item = &*list;
+        let item_id = CStr::from_ptr(item.id).to_str().unwrap();
+        assert_eq!(item_id, job_id);
+        assert_eq!(item.status, DF_STATUS_ERROR);
+        assert!(!item.error_code.is_null());
+        assert_eq!(
+            CStr::from_ptr(item.error_code).to_str().unwrap(),
+            "SESSION_EXPIRED"
+        );
+        df_download_list_free(list, count);
+
+        df_engine_destroy(handle2);
+    }
+}

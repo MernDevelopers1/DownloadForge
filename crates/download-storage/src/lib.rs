@@ -304,6 +304,63 @@ impl Storage {
         Ok(affected > 0)
     }
 
+    /// Deletes all child download records of a given parent ID.
+    pub fn delete_children_of(&self, parent_id: &str) -> Result<usize, StorageError> {
+        let affected = self.conn.execute(
+            "DELETE FROM downloads WHERE parent_id = ?1;",
+            params![parent_id],
+        )?;
+        Ok(affected)
+    }
+
+    /// Loads a single download record by ID.
+    pub fn get_download(&self, id: &str) -> Result<Option<DownloadRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, parent_id, url, filename, directory, category,
+                    connections, total_bytes, status, validator, ranges,
+                    safe_headers_json, public_only, error_code, error_message,
+                    final_path, created_at, updated_at, completed_at
+             FROM downloads WHERE id = ?1;",
+        )?;
+
+        let mut rows = stmt.query_map(params![id], |row| {
+            let kind_str: String = row.get(1)?;
+            let kind = DownloadKind::from_str_opt(&kind_str).unwrap_or(DownloadKind::Plain);
+            let conn_num: i64 = row.get(7)?;
+            let total_opt: Option<i64> = row.get(8)?;
+            let ranges_num: i64 = row.get(11)?;
+            let pub_num: i64 = row.get(13)?;
+
+            Ok(DownloadRecord {
+                id: row.get(0)?,
+                kind,
+                parent_id: row.get(2)?,
+                url: row.get(3)?,
+                filename: row.get(4)?,
+                directory: row.get(5)?,
+                category: row.get(6)?,
+                connections: conn_num as u32,
+                total_bytes: total_opt.map(|v| v as u64),
+                status: row.get(9)?,
+                validator: row.get(10)?,
+                ranges: ranges_num != 0,
+                safe_headers_json: row.get(12)?,
+                public_only: pub_num != 0,
+                error_code: row.get(14)?,
+                error_message: row.get(15)?,
+                final_path: row.get(16)?,
+                created_at: row.get(17)?,
+                updated_at: row.get(18)?,
+                completed_at: row.get(19)?,
+            })
+        })?;
+
+        match rows.next() {
+            Some(res) => Ok(Some(res?)),
+            None => Ok(None),
+        }
+    }
+
     /// Updates the category for a download.
     pub fn set_category(&self, id: &str, category: &str) -> Result<bool, StorageError> {
         let affected = self.conn.execute(
