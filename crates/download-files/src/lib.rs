@@ -104,10 +104,21 @@ pub enum FileError {
     Io(#[from] std::io::Error),
     #[error("Destination collision: {0}")]
     Collision(String),
+    #[error("File already exists: {0:?}")]
+    AlreadyExists(PathBuf),
     #[error("Invalid filename: {0}")]
     InvalidFilename(String),
     #[error("Integrity check failed: {0}")]
     Integrity(String),
+}
+
+/// Action to take when a file with the target name already exists in the destination folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileExistsPolicy {
+    #[default]
+    Rename,
+    Overwrite,
+    Ask,
 }
 
 /// Sanitizes a filename, stripping directory traversal and illegal characters.
@@ -190,6 +201,25 @@ pub async fn resolve_unique_path(dir: &Path, filename: &str) -> PathBuf {
             return candidate;
         }
         counter += 1;
+    }
+}
+
+/// Resolves the destination file path according to the configured [`FileExistsPolicy`].
+pub async fn resolve_destination_path(
+    dir: &Path,
+    filename: &str,
+    policy: FileExistsPolicy,
+) -> Result<PathBuf, FileError> {
+    let sanitized = sanitize_filename(filename);
+    let initial = dir.join(&sanitized);
+    let exists = fs::try_exists(&initial).await.unwrap_or(false);
+    if !exists {
+        return Ok(initial);
+    }
+    match policy {
+        FileExistsPolicy::Rename => Ok(resolve_unique_path(dir, &sanitized).await),
+        FileExistsPolicy::Overwrite => Ok(initial),
+        FileExistsPolicy::Ask => Err(FileError::AlreadyExists(initial)),
     }
 }
 

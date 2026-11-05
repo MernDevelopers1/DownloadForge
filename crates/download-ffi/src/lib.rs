@@ -1381,6 +1381,31 @@ pub unsafe extern "C" fn df_download_add_with_headers(
             _ => return DF_ERR_INVALID_UTF8,
         };
     let ctx = &*(handle as *const EngineContext);
+
+    // P3-4: If same URL is already actively downloading, return its existing ID and focus it
+    {
+        let active_ids: Vec<String> = {
+            let active = ctx.active_jobs.lock().unwrap();
+            active.keys().cloned().collect()
+        };
+        if !active_ids.is_empty() {
+            let jobs = ctx.jobs.lock().unwrap();
+            for id in active_ids {
+                if let Some(entry) = jobs.get(&id) {
+                    let matches_url = match &entry.kind {
+                        JobKind::Plain(s) => s.url == url_str,
+                        JobKind::Adaptive { video, .. } => video.url == url_str,
+                        _ => false,
+                    };
+                    if matches_url {
+                        write_job_id(&id, out_job_id, out_job_id_size);
+                        return DF_OK;
+                    }
+                }
+            }
+        }
+    }
+
     let job_id = Uuid::new_v4().to_string();
     let spec = PlainSpec {
         url: url_str.to_string(),

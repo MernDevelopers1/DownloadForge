@@ -29,6 +29,11 @@ impl DownloadStatus {
     pub const STOPPED: DownloadStatus = DownloadStatus::Cancelled;
     pub const CANCELLED: DownloadStatus = DownloadStatus::Cancelled;
 
+    /// Returns true if this job is actively downloading, queued, paused, or in-flight (not Complete or Removed).
+    pub fn is_active(&self) -> bool {
+        !matches!(self, DownloadStatus::Complete | DownloadStatus::Removed)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             DownloadStatus::Created => "created",

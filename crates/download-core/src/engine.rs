@@ -12,7 +12,8 @@ use crate::retry::RetryPolicy;
 use crate::segment::Segment;
 use crate::state::DownloadStatus;
 use download_files::{
-    resolve_download_filename, resolve_unique_path, FileError, FileManager, PositionalWriter,
+    resolve_destination_path, resolve_download_filename, FileError, FileExistsPolicy, FileManager,
+    PositionalWriter,
 };
 use download_http::{HttpClient, HttpError, ProbeInfo, RequestAuth};
 use futures_util::StreamExt;
@@ -56,6 +57,12 @@ pub enum EngineError {
     Database(String),
     #[error(transparent)]
     InvalidState(#[from] crate::state::StateTransitionError),
+    #[error("File already exists: {0:?}")]
+    FileAlreadyExists(PathBuf),
+    #[error("URL refresh mismatch: {0}")]
+    RefreshMismatch(String),
+    #[error("Checksum verification mismatch (expected {expected}, got {actual})")]
+    ChecksumMismatch { expected: String, actual: String },
 }
 
 impl EngineError {
@@ -75,6 +82,11 @@ impl EngineError {
             EngineError::File(FileError::Integrity(_)) | EngineError::Integrity(_) => {
                 "INTEGRITY".into()
             }
+            EngineError::FileAlreadyExists(_) | EngineError::File(FileError::AlreadyExists(_)) => {
+                "FILE_ALREADY_EXISTS".into()
+            }
+            EngineError::RefreshMismatch(_) => "REFRESH_MISMATCH".into(),
+            EngineError::ChecksumMismatch { .. } => "CHECKSUM_MISMATCH".into(),
             EngineError::File(_) => "IO".into(),
             EngineError::Cancelled => "CANCELLED".into(),
             EngineError::NotFound(_) => "NOT_FOUND".into(),
@@ -139,6 +151,8 @@ pub struct EngineConfig {
     pub progress_interval: Duration,
     /// Maximum simultaneous connections to the same host/server across all jobs (0 = unlimited).
     pub max_connections_per_host: usize,
+    /// Action to take when target file already exists in the destination folder.
+    pub file_exists_policy: FileExistsPolicy,
 }
 
 impl Default for EngineConfig {
@@ -148,6 +162,7 @@ impl Default for EngineConfig {
             retry: RetryPolicy::default(),
             progress_interval: Duration::from_millis(200),
             max_connections_per_host: 32,
+            file_exists_policy: FileExistsPolicy::Rename,
         }
     }
 }
@@ -161,6 +176,23 @@ pub struct DownloadEngine {
     store: Option<crate::persist::JobStoreHandle>,
     global_limiter: Arc<crate::limiter::RateLimiter>,
     host_limiter: Arc<crate::host_limiter::HostLimiter>,
+    file_exists_policy: Arc<std::sync::atomic::AtomicU8>,
+}
+
+fn policy_to_u8(p: FileExistsPolicy) -> u8 {
+    match p {
+        FileExistsPolicy::Rename => 0,
+        FileExistsPolicy::Overwrite => 1,
+        FileExistsPolicy::Ask => 2,
+    }
+}
+
+fn u8_to_policy(u: u8) -> FileExistsPolicy {
+    match u {
+        1 => FileExistsPolicy::Overwrite,
+        2 => FileExistsPolicy::Ask,
+        _ => FileExistsPolicy::Rename,
+    }
 }
 
 /// Why a single transfer pass stopped without completing.
@@ -215,6 +247,7 @@ impl DownloadEngine {
         config: EngineConfig,
     ) -> Result<Self, EngineError> {
         let host_limit = config.max_connections_per_host;
+        let policy_u8 = policy_to_u8(config.file_exists_policy);
         Ok(Self {
             http_client: HttpClient::new()?,
             file_manager: FileManager::new(parts_dir),
@@ -223,7 +256,24 @@ impl DownloadEngine {
             store: None,
             global_limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
             host_limiter: Arc::new(crate::host_limiter::HostLimiter::new(host_limit)),
+            file_exists_policy: Arc::new(std::sync::atomic::AtomicU8::new(policy_u8)),
         })
+    }
+
+    pub fn set_file_exists_policy(&self, policy: FileExistsPolicy) {
+        self.file_exists_policy
+            .store(policy_to_u8(policy), Ordering::SeqCst);
+    }
+
+    pub fn file_exists_policy(&self) -> FileExistsPolicy {
+        u8_to_policy(self.file_exists_policy.load(Ordering::Relaxed))
+    }
+
+    pub async fn find_active_job_by_url(&self, url: &str) -> Option<String> {
+        let jobs = self.jobs.read().await;
+        jobs.iter()
+            .find(|j| j.url == url && j.status.is_active())
+            .map(|j| j.id.clone())
     }
 
     pub fn set_max_connections_per_host(&self, limit: usize) {
@@ -787,7 +837,9 @@ impl DownloadEngine {
             .send(Self::event(job, chunker, DownloadStatus::Assembling, 0, 0))
             .await;
 
-        let dest_path = resolve_unique_path(&job.directory, &job.filename).await;
+        let dest_path =
+            resolve_destination_path(&job.directory, &job.filename, self.file_exists_policy())
+                .await?;
         if let Some(parent) = dest_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
