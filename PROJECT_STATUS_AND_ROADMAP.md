@@ -15,12 +15,27 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. SHA-256 integrity matrix and fault injection) | `cargo test --workspace` | **72 passed, 0 failed, 1 ignored** (`large_256mib_32_connections`, passes with `-- --ignored`) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **84 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** |
+| 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | **82.85 MB/s (3.09s)** (+33.6% over v1) |
 | Browser extension (single shared source) | `cd extension && npm test` | **42 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (15 Qt checks; ABI program) |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (15 Qt checks; ABI v3 program) |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean |
 
-Before Phase 0 the counts were 26 Rust tests and the same 39 extension tests run twice (on two copied trees).
+Before Phase 1 the counts were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_1_REPORT.md](docs/reviews/PHASE_1_REPORT.md).
+
+### Phase 1 task status (Persistence and Crash Recovery)
+
+| Package | Status | Notes |
+|---|---|---|
+| P1-1 Schema v1 & migrations | ✅ | `PRAGMA user_version = 1`, typed Storage APIs, cascade delete |
+| P1-2 Job store (single writer) | ✅ | Dedicated OS writer thread (`df-store`), batching, throttled writes, no secrets |
+| P1-3 Startup recovery | ✅ | Reconciles states to Paused, expires SABR, reconciles on-disk part sizes |
+| P1-4 Storage format v2 | ✅ | Preallocation + positional writes (`data.dfpart`), zero assembly copy |
+| P1-5 FFI startup job list | ✅ | ABI v3 (`DF_ABI_VERSION = 3`), `df_download_list`, `df_download_set_category` |
+| P1-6 Desktop history | ✅ | Loads history at launch, tracks `final_path`, context menu open/locate |
+| P1-7 Error persistence | ✅ | Database write failures surfaced as `ENGINE_DB` progress events |
+| P1-8 Crash test exit gate | ✅ | SIGKILL stress test passing 10/10 default and 50/50 release iterations |
 
 ### Phase 0 task status
 
@@ -36,7 +51,6 @@ Before Phase 0 the counts were 26 Rust tests and the same 39 extension tests run
 | 0-H docs | ✅ | this section; skills and governance files corrected |
 
 ### Known gaps carried into later phases
-- No persistence: the download list is lost on restart (Phase 1).
 - Scheduler times and power actions are stored but never triggered (Phase 5).
 - No speed limiter, Options dialog is a folder picker only (Phases 3–4).
 - HLS uses an FFmpeg subprocess and cannot pause/resume (Phase 7).

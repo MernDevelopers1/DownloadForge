@@ -134,9 +134,7 @@ async fn run_crash_iteration(iter: usize, bin: &PathBuf) {
 
         // Resume transfer to completion
         let (tx, mut rx) = tokio::sync::mpsc::channel(100);
-        tokio::spawn(async move {
-            while let Some(_evt) = rx.recv().await {}
-        });
+        tokio::spawn(async move { while let Some(_evt) = rx.recv().await {} });
 
         let cancel = CancellationToken::new();
         let path = engine

@@ -41,3 +41,4 @@ inline TableDownloadEntry tableEntryFromJobInfo(const df_job_info_t& info) {
 }
 
 #endif // DOWNLOADENTRYMAPPER_H
+
