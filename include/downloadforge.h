@@ -171,6 +171,15 @@ DF_API int32_t df_engine_storage_error(
 );
 
 /**
+ * Resolves a standardized error code string (e.g. "SESSION_EXPIRED", "DATABASE", "NOT_FOUND")
+ * to its human-readable catalogue message from download-api.
+ *
+ * @param error_code NUL-terminated error code string.
+ * @return Static pointer to NUL-terminated message, or NULL if unknown.
+ */
+DF_API const char* df_error_catalog_message(const char* error_code);
+
+/**
  * @brief Registers a global callback for download progress and segment visualizer updates.
  * @param handle Engine handle.
  * @param callback Function pointer to receive progress events.

@@ -51,6 +51,13 @@ int main() {
     CHECK(storage_rc >= 0);
     std::cout << "[Test C-ABI] Storage status check verified (rc=" << storage_rc << ")." << std::endl;
 
+    // Verify Error Code Catalogue Message Lookup
+    const char* cat_msg = df_error_catalog_message("SESSION_EXPIRED");
+    CHECK(cat_msg != nullptr);
+    CHECK(std::strstr(cat_msg, "expired") != nullptr);
+    CHECK(df_error_catalog_message("INVALID_NONEXISTENT_CODE") == nullptr);
+    std::cout << "[Test C-ABI] Error catalogue resolution verified: " << cat_msg << std::endl;
+
     // 3. Verify Progress Callback Registration (like app.on("progress", callback))
     CallbackLog log;
     int32_t rc = df_set_progress_callback(engine, test_progress_callback, &log);

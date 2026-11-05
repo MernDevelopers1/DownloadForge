@@ -62,7 +62,7 @@ impl ErrorCode {
             "RANGE_NOT_SUPPORTED" => Some(ErrorCode::RangeNotSupported),
             "INTEGRITY" => Some(ErrorCode::Integrity),
             "IO" => Some(ErrorCode::Io),
-            "DATABASE" => Some(ErrorCode::Database),
+            "DATABASE" | "ENGINE_DB" | "STORAGE_FAILED" => Some(ErrorCode::Database),
             "NOT_FOUND" => Some(ErrorCode::NotFound),
             "ALREADY_RUNNING" => Some(ErrorCode::AlreadyRunning),
             "CANCELLED" => Some(ErrorCode::Cancelled),

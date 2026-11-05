@@ -280,7 +280,18 @@ void MainWindow::onProgressEvent(
     entry.status = status;
     entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
     if (status == 6 /* DF_STATUS_ERROR */) {
-        entry.errorMessage = errorMessage.isEmpty() ? QString("Download failed") : errorMessage;
+        const char* catalogMsg = nullptr;
+        if (!errorCode.isEmpty()) {
+            QByteArray errBytes = errorCode.toUtf8();
+            catalogMsg = df_error_catalog_message(errBytes.constData());
+        }
+        if (catalogMsg) {
+            entry.errorMessage = QString::fromUtf8(catalogMsg);
+        } else if (!errorMessage.isEmpty()) {
+            entry.errorMessage = errorMessage;
+        } else {
+            entry.errorMessage = "Download failed";
+        }
         if (!errorCode.isEmpty()) entry.errorMessage += QString(" [%1]").arg(errorCode);
         m_statusEngineState->setText("Engine: Download Error");
     } else if (status == 3 /* DF_STATUS_PAUSED */) {

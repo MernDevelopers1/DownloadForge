@@ -637,3 +637,35 @@ fn test_storage_failure_surfaces_via_api() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_error_catalogue_messages() {
+    use std::ffi::CStr;
+    use std::ffi::CString;
+
+    let codes = [
+        ("SESSION_EXPIRED", "expired"),
+        ("DATABASE", "database"),
+        ("ENGINE_DB", "database"),
+        ("NOT_FOUND", "not found"),
+        ("INTEGRITY", "checksum"),
+    ];
+
+    for (code, expected_substr) in codes {
+        let c_code = CString::new(code).unwrap();
+        let ptr = unsafe { df_error_catalog_message(c_code.as_ptr()) };
+        assert!(!ptr.is_null(), "Expected catalog message for {}", code);
+        let msg = unsafe { CStr::from_ptr(ptr).to_str().unwrap() };
+        assert!(
+            msg.to_lowercase().contains(expected_substr),
+            "Message for {} was '{}', expected to contain '{}'",
+            code,
+            msg,
+            expected_substr
+        );
+    }
+
+    let invalid = CString::new("NON_EXISTENT_CODE").unwrap();
+    let ptr = unsafe { df_error_catalog_message(invalid.as_ptr()) };
+    assert!(ptr.is_null(), "Expected NULL for unknown error code");
+}

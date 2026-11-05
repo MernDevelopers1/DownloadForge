@@ -1092,6 +1092,73 @@ pub unsafe extern "C" fn df_engine_storage_error(
     }
 }
 
+/// Resolves a standardized error code string to its user-friendly catalogue message.
+///
+/// # Safety
+/// `code` must be NULL or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn df_error_catalog_message(code: *const c_char) -> *const c_char {
+    if code.is_null() {
+        return std::ptr::null();
+    }
+    let c_str = CStr::from_ptr(code);
+    let Ok(code_str) = c_str.to_str() else {
+        return std::ptr::null();
+    };
+    if let Some(err) = download_api::ErrorCode::from_code_str(code_str) {
+        match err {
+            download_api::ErrorCode::UrlInvalid => {
+                c"The provided URL is invalid or malformed.".as_ptr()
+            }
+            download_api::ErrorCode::PathInvalid => {
+                c"Destination directory path is invalid or unwritable.".as_ptr()
+            }
+            download_api::ErrorCode::Network => {
+                c"Network connection lost or server unreachable.".as_ptr()
+            }
+            download_api::ErrorCode::HttpNotOk => {
+                c"Remote server returned an HTTP error status code.".as_ptr()
+            }
+            download_api::ErrorCode::RangeNotSupported => {
+                c"Server does not support HTTP byte-range segmentation.".as_ptr()
+            }
+            download_api::ErrorCode::Integrity => {
+                c"Downloaded data length or checksum does not match expected size.".as_ptr()
+            }
+            download_api::ErrorCode::Io => {
+                c"A local filesystem read or write operation failed.".as_ptr()
+            }
+            download_api::ErrorCode::Database => {
+                c"Download database persistence operation failed.".as_ptr()
+            }
+            download_api::ErrorCode::NotFound => {
+                c"The requested download task was not found.".as_ptr()
+            }
+            download_api::ErrorCode::AlreadyRunning => {
+                c"Download task is already running.".as_ptr()
+            }
+            download_api::ErrorCode::Cancelled => {
+                c"The download was cancelled or stopped by user request.".as_ptr()
+            }
+            download_api::ErrorCode::MuxFailed => {
+                c"FFmpeg failed to assemble or mux video and audio tracks.".as_ptr()
+            }
+            download_api::ErrorCode::SessionExpired => {
+                c"The media streaming session has expired; please refresh the video in your browser."
+                    .as_ptr()
+            }
+            download_api::ErrorCode::ProbeFailed => {
+                c"Failed to probe the remote server for file details.".as_ptr()
+            }
+            download_api::ErrorCode::Internal => {
+                c"An unexpected internal engine error occurred.".as_ptr()
+            }
+        }
+    } else {
+        std::ptr::null()
+    }
+}
+
 /// Registers a progress callback for real-time progress events and segment visualization.
 ///
 /// # Safety
