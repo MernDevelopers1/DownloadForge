@@ -1449,10 +1449,8 @@ pub unsafe extern "C" fn df_download_add_with_headers(
         let active = ctx.active_jobs.lock().unwrap();
         let jobs = ctx.jobs.lock().unwrap();
         for (id, entry) in jobs.iter() {
-            let is_active_or_prep = active.contains_key(id)
-                || entry.phase == Phase::Preparing
-                || entry.start_when_ready;
-            if is_active_or_prep {
+            let is_active = active.contains_key(id) || entry.start_when_ready;
+            if is_active {
                 let matches_url = match &entry.kind {
                     JobKind::Plain(s) => s.url == url_str,
                     JobKind::Adaptive { video, .. } => video.url == url_str,
