@@ -12,6 +12,8 @@
 #include "Categories.h"
 #include "IpcProtocol.h"
 #include "DownloadEntryMapper.h"
+#include <downloadforge.h>
+#include <QSettings>
 
 class DesktopUnits : public QObject {
     Q_OBJECT
@@ -146,6 +148,42 @@ private slots:
         const QString bannerText = QString("History is not being saved: %1").arg(reason);
         QVERIFY(bannerText.startsWith("History is not being saved: "));
         QVERIFY(bannerText.contains("permission denied"));
+    }
+
+    void optionsSettingsRoundTripAndValidation()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        df_engine_handle_t engine = df_engine_create(tmp.path().toUtf8().constData());
+        QVERIFY(engine != nullptr);
+
+        char buf[256] = {0};
+        // 1. Check default theme is dark
+        QCOMPARE(df_setting_get(engine, "appearance.theme", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("dark"));
+
+        // 2. Set theme to light
+        QCOMPARE(df_setting_set(engine, "appearance.theme", "light"), DF_OK);
+        QCOMPARE(df_setting_get(engine, "appearance.theme", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("light"));
+
+        // 3. Reject invalid theme
+        QCOMPARE(df_setting_set(engine, "appearance.theme", "neon_pink"), DF_ERR_ENGINE);
+
+        // 4. Test connection timeout
+        QCOMPARE(df_setting_get(engine, "connection.timeout_seconds", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("30"));
+        QCOMPARE(df_setting_set(engine, "connection.timeout_seconds", "0"), DF_ERR_ENGINE);
+        QCOMPARE(df_setting_set(engine, "connection.timeout_seconds", "45"), DF_OK);
+        QCOMPARE(df_setting_get(engine, "connection.timeout_seconds", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("45"));
+
+        // 5. Test category paths
+        QCOMPARE(df_setting_set(engine, "paths.category.video", "/custom/videos"), DF_OK);
+        QCOMPARE(df_setting_get(engine, "paths.category.video", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("/custom/videos"));
+
+        df_engine_destroy(engine);
     }
 };
 

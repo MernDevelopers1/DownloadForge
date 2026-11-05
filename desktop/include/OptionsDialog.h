@@ -1,0 +1,105 @@
+#pragma once
+
+#include <QDialog>
+#include <QTabWidget>
+#include <QCheckBox>
+#include <QSpinBox>
+#include <QLineEdit>
+#include <QComboBox>
+#include <QPushButton>
+#include <QLabel>
+#include <downloadforge.h>
+
+class OptionsDialog : public QDialog {
+    Q_OBJECT
+
+public:
+    explicit OptionsDialog(df_engine_handle_t engineHandle, QWidget* parent = nullptr);
+    ~OptionsDialog() override = default;
+
+    bool saveSettings();
+
+private slots:
+    void onAccept();
+    void onApply();
+    void onOpenSiteManager();
+    void onBrowseDefaultDir();
+    void onBrowseTempDir();
+    void onBrowseCategoryDir(QLineEdit* edit);
+    void onBrowseAntivirusCommand();
+    void onBrowseSound(QLineEdit* edit);
+
+private:
+    void setupUi();
+    void createGeneralTab();
+    void createFileTypesTab();
+    void createSaveToTab();
+    void createDownloadsTab();
+    void createConnectionTab();
+    void createProxyTab();
+    void createSiteLoginsTab();
+    void createSoundsTab();
+    void createAppearanceTab();
+
+    void loadSettings();
+    QString readSetting(const char* key, const QString& defaultVal = QString());
+    bool writeSetting(const char* key, const QString& val);
+
+    df_engine_handle_t m_engineHandle{nullptr};
+    QTabWidget* m_tabWidget{nullptr};
+
+    // General
+    QCheckBox* m_chkBrowserIntegration{nullptr};
+    QCheckBox* m_chkStartOnLogin{nullptr};
+    QCheckBox* m_chkShowFileInfoDialog{nullptr};
+    QCheckBox* m_chkMonitorClipboard{nullptr};
+
+    // File Types
+    QLineEdit* m_editMonitoredExtensions{nullptr};
+    QSpinBox* m_spinMinFileSize{nullptr};
+    QLineEdit* m_editExcludedSites{nullptr};
+
+    // Save To
+    QLineEdit* m_editDefaultDir{nullptr};
+    QLineEdit* m_editTempDir{nullptr};
+    QLineEdit* m_editCatCompressed{nullptr};
+    QLineEdit* m_editCatDocuments{nullptr};
+    QLineEdit* m_editCatMusic{nullptr};
+    QLineEdit* m_editCatPrograms{nullptr};
+    QLineEdit* m_editCatVideo{nullptr};
+    QCheckBox* m_chkRememberCatFolder{nullptr};
+
+    // Downloads
+    QCheckBox* m_chkStartImmediately{nullptr};
+    QCheckBox* m_chkShowCompleteDialog{nullptr};
+    QCheckBox* m_chkOpenFileOnComplete{nullptr};
+    QCheckBox* m_chkOpenFolderOnComplete{nullptr};
+    QComboBox* m_comboDuplicatePolicy{nullptr};
+    QCheckBox* m_chkAntivirusEnabled{nullptr};
+    QLineEdit* m_editAntivirusCommand{nullptr};
+    QLineEdit* m_editAntivirusArgs{nullptr};
+
+    // Connection
+    QSpinBox* m_spinMaxConnPerDownload{nullptr};
+    QSpinBox* m_spinMaxConnPerServer{nullptr};
+    QSpinBox* m_spinGlobalSpeedLimit{nullptr};
+    QSpinBox* m_spinTimeoutSeconds{nullptr};
+    QSpinBox* m_spinMaxRetries{nullptr};
+
+    // Proxy (placeholder)
+    QComboBox* m_comboProxyMode{nullptr};
+
+    // Site Logins
+    QPushButton* m_btnSiteManager{nullptr};
+
+    // Sounds
+    QCheckBox* m_chkSoundsEnabled{nullptr};
+    QLineEdit* m_editSoundComplete{nullptr};
+    QLineEdit* m_editSoundError{nullptr};
+    QLineEdit* m_editSoundQueueFinished{nullptr};
+
+    // Appearance
+    QComboBox* m_comboTheme{nullptr};
+    QComboBox* m_comboLanguage{nullptr};
+};
+

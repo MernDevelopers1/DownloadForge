@@ -22,12 +22,25 @@ fn test_typed_settings_defaults_and_round_trip() {
     assert_eq!(defaults.global_speed_limit_kbps, 0);
     assert_eq!(defaults.file_exists_policy, "rename");
     assert!(defaults.monitor_clipboard);
+    assert!(defaults.browser_integration);
+    assert!(defaults.show_complete_dialog);
+    assert_eq!(defaults.timeout_seconds, 30);
+    assert_eq!(defaults.max_retries, 5);
+    assert_eq!(defaults.theme, "dark");
+    assert_eq!(defaults.language, "en");
+    assert!(defaults.monitored_extensions.contains("MP4"));
 
     // 2. Default fallback for individual key
     let val = storage
         .get_setting_or_default("connection.max_connections_per_server")
         .expect("get default key");
     assert_eq!(val, "4");
+    assert_eq!(
+        storage
+            .get_setting_or_default("appearance.theme")
+            .expect("get theme default"),
+        "dark"
+    );
 
     // 3. Save modified typed settings
     let mut modified = defaults.clone();
@@ -36,6 +49,10 @@ fn test_typed_settings_defaults_and_round_trip() {
     modified.file_exists_policy = "overwrite".to_string();
     modified.antivirus_enabled = true;
     modified.antivirus_command = "/usr/bin/clamscan".to_string();
+    modified.theme = "light".to_string();
+    modified.timeout_seconds = 45;
+    modified.max_retries = 10;
+    modified.category_video_path = "/downloads/video".to_string();
 
     storage
         .save_typed_settings(&modified)
@@ -50,10 +67,40 @@ fn test_typed_settings_defaults_and_round_trip() {
         .get_setting_or_default("connection.max_connections_per_server")
         .expect("get updated key");
     assert_eq!(key_val, "6");
+    assert_eq!(
+        storage
+            .get_setting_or_default("appearance.theme")
+            .expect("get theme"),
+        "light"
+    );
+    assert_eq!(
+        storage
+            .get_setting_or_default("paths.category.video")
+            .expect("get video path"),
+        "/downloads/video"
+    );
 
     // 6. Unknown key returns None / not found
     let unknown = storage
         .get_setting("non_existent_key")
         .expect("get unknown");
     assert_eq!(unknown, None);
+
+    // 7. Validation of new keys
+    assert!(storage
+        .set_typed_setting("appearance.theme", "light")
+        .unwrap()
+        .is_ok());
+    assert!(storage
+        .set_typed_setting("appearance.theme", "invalid_theme")
+        .unwrap()
+        .is_err());
+    assert!(storage
+        .set_typed_setting("connection.timeout_seconds", "60")
+        .unwrap()
+        .is_ok());
+    assert!(storage
+        .set_typed_setting("connection.timeout_seconds", "0")
+        .unwrap()
+        .is_err());
 }

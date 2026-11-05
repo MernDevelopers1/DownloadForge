@@ -2,6 +2,8 @@
 #include "AddDownloadDialog.h"
 #include "SchedulerDialog.h"
 #include "SiteManagerDialog.h"
+#include "OptionsDialog.h"
+#include <QSettings>
 #include <QMenuBar>
 #include <QMenu>
 #include <QMessageBox>
@@ -205,6 +207,20 @@ void MainWindow::setupEngine()
     if (m_engineHandle) {
         df_set_progress_callback(m_engineHandle, MainWindow::ffiProgressCallback, this);
         m_statusEngineState->setText("Engine: Connected (Tokio Runtime)");
+
+        // Migrate legacy QSettings (paths/downloads) once on start
+        QSettings settings;
+        if (settings.contains("paths/downloads")) {
+            QString legacyDl = settings.value("paths/downloads").toString();
+            if (!legacyDl.isEmpty()) {
+                char currentDir[1024] = {0};
+                df_setting_get(m_engineHandle, "downloads.default_directory", currentDir, sizeof(currentDir));
+                if (strlen(currentDir) == 0) {
+                    df_setting_set(m_engineHandle, "downloads.default_directory", legacyDl.toUtf8().constData());
+                }
+            }
+            settings.remove("paths/downloads");
+        }
 
         // Check for persistent storage failures
         char storageErr[512] = {0};
@@ -499,13 +515,9 @@ void MainWindow::onDeleteCompleted()
 
 void MainWindow::onOptions()
 {
-    // Minimal settings until the full Options dialog (Master Plan P4-1): the download folder.
-    const QString current = AppPaths::downloadsDir();
-    const QString chosen = QFileDialog::getExistingDirectory(this, "Default download folder", current);
-    if (!chosen.isEmpty() && chosen != current) {
-        AppPaths::setDownloadsDir(chosen);
-        statusBar()->showMessage(QString("Downloads will be saved to %1").arg(chosen), 5000);
-    }
+    // Full tabbed options dialog driven by the engine settings service (P4-1)
+    OptionsDialog dlg(m_engineHandle, this);
+    dlg.exec();
 }
 
 // In React terms: When the user clicks the "Scheduler" toolbar icon (onClick handler)

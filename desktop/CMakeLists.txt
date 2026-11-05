@@ -56,6 +56,7 @@ set(SOURCES
     src/DownloadStatusDialog.cpp
     src/SchedulerDialog.cpp
     src/SiteManagerDialog.cpp
+    src/OptionsDialog.cpp
 )
 
 set(HEADERS
@@ -71,6 +72,7 @@ set(HEADERS
     include/DownloadStatusDialog.h
     include/SchedulerDialog.h
     include/SiteManagerDialog.h
+    include/OptionsDialog.h
 )
 
 # Desktop executable
@@ -121,6 +123,9 @@ add_test(NAME c_abi COMMAND test_c_abi)
 find_package(Qt6 COMPONENTS Test QUIET)
 if (Qt6Test_FOUND)
     add_executable(test_desktop_units tests/test_desktop_units.cpp ${CORE_SOURCES})
-    target_link_libraries(test_desktop_units PRIVATE ${QT_LIBRARIES} Qt6::Test)
+    target_link_directories(test_desktop_units PRIVATE ${DOWNLOADFORGE_LIB_DIR})
+    target_link_libraries(test_desktop_units PRIVATE ${QT_LIBRARIES} Qt6::Test download_ffi pthread dl m)
+    set_target_properties(test_desktop_units PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
+    add_dependencies(test_desktop_units download_ffi_rust)
     add_test(NAME desktop_units COMMAND test_desktop_units)
 endif()

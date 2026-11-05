@@ -58,9 +58,6 @@ QString downloadsDir()
 void setDownloadsDir(const QString& dir)
 {
     s_overrideDownloadsDir = dir;
-    QSettings settings;
-    settings.setValue("paths/downloads", dir);
-    settings.sync();
 }
 
 QString ipcSocket()
