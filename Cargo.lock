@@ -148,6 +148,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "download-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "download-bridge"
 version = "0.1.0"
 dependencies = [
@@ -191,6 +199,7 @@ dependencies = [
 name = "download-ffi"
 version = "0.1.0"
 dependencies = [
+ "download-api",
  "download-core",
  "download-files",
  "download-http",

@@ -182,6 +182,7 @@ struct Transfer {
     config: EngineConfig,
     token: CancellationToken,
     store: Option<crate::persist::JobStoreHandle>,
+    progress_tx: mpsc::Sender<ProgressEvent>,
 }
 
 enum StreamEnd {
@@ -713,6 +714,9 @@ impl DownloadEngine {
                 .assemble_parts_checked(&job.id, &parts, &dest_path)
                 .await?
         };
+        let _ = progress_tx
+            .send(Self::event(job, chunker, DownloadStatus::Verifying, 0, 0))
+            .await;
         if let Some(total) = job.total_bytes {
             if written != total {
                 let _ = tokio::fs::remove_file(&dest_path).await;
@@ -799,6 +803,7 @@ impl DownloadEngine {
             config: self.config.clone(),
             token: cancel_token.child_token(),
             store: self.store.clone(),
+            progress_tx: progress_tx.clone(),
         });
 
         let mut workers = JoinSet::new();
@@ -1050,6 +1055,32 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
             "[DownloadForge Engine] job {} segment {} retry {} in {:?}: {}",
             t.job_id, idx, attempt, delay, err
         );
+        let chunker_snap = {
+            let ch = t.chunker.lock().await;
+            ch.clone()
+        };
+        let downloaded = chunker_snap.total_downloaded();
+        let total = chunker_snap.total_bytes;
+        let percent = match total {
+            Some(0) => 100.0,
+            Some(tot) if tot > 0 => downloaded as f64 / tot as f64 * 100.0,
+            _ => 0.0,
+        };
+        let _ = t
+            .progress_tx
+            .send(ProgressEvent {
+                job_id: t.job_id.clone(),
+                total_bytes: total,
+                downloaded_bytes: downloaded,
+                speed_bytes_per_sec: 0,
+                percent,
+                status: DownloadStatus::RetryWait,
+                active_connections: t.active.load(Ordering::Relaxed),
+                segments: chunker_snap.segments.clone(),
+                error_code: Some(err.code()),
+                error_message: Some(err.to_string()),
+            })
+            .await;
         tokio::select! {
             _ = t.token.cancelled() => return Ok(()),
             _ = tokio::time::sleep(delay) => {}

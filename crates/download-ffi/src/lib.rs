@@ -50,18 +50,26 @@ pub const DF_STATUS_ASSEMBLING: c_int = 4;
 pub const DF_STATUS_COMPLETE: c_int = 5;
 pub const DF_STATUS_ERROR: c_int = 6;
 pub const DF_STATUS_CANCELLED: c_int = 7;
+pub const DF_STATUS_RETRY_WAIT: c_int = 8;
+pub const DF_STATUS_VERIFYING: c_int = 9;
+pub const DF_STATUS_CREATED: c_int = 10;
+pub const DF_STATUS_REMOVED: c_int = 11;
 
 /// The single mapping from engine states to C status codes.
 pub fn status_code(s: DownloadStatus) -> c_int {
     match s {
+        DownloadStatus::Created => DF_STATUS_CREATED,
         DownloadStatus::Queued => DF_STATUS_QUEUED,
         DownloadStatus::Probing => DF_STATUS_PROBING,
         DownloadStatus::Downloading => DF_STATUS_DOWNLOADING,
-        DownloadStatus::Paused => DF_STATUS_PAUSED,
+        DownloadStatus::RetryWait => DF_STATUS_RETRY_WAIT,
         DownloadStatus::Assembling => DF_STATUS_ASSEMBLING,
+        DownloadStatus::Verifying => DF_STATUS_VERIFYING,
         DownloadStatus::Complete => DF_STATUS_COMPLETE,
-        DownloadStatus::Error => DF_STATUS_ERROR,
+        DownloadStatus::Paused => DF_STATUS_PAUSED,
         DownloadStatus::Cancelled => DF_STATUS_CANCELLED,
+        DownloadStatus::Error => DF_STATUS_ERROR,
+        DownloadStatus::Removed => DF_STATUS_REMOVED,
     }
 }
 

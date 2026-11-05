@@ -17,4 +17,4 @@ pub use muxer::{extract_audio_to_mp3, find_ffmpeg, mux_video_and_audio, MuxerErr
 pub use retry::RetryPolicy;
 pub use scheduler::{NamedQueue, PowerAction, QueueScheduler};
 pub use segment::Segment;
-pub use state::DownloadStatus;
+pub use state::{transition, DownloadStatus, StateTransitionError};

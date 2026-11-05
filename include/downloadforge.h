@@ -61,7 +61,11 @@ typedef enum df_download_status {
     DF_STATUS_ASSEMBLING   = 4,
     DF_STATUS_COMPLETE     = 5,
     DF_STATUS_ERROR        = 6,
-    DF_STATUS_CANCELLED    = 7
+    DF_STATUS_CANCELLED    = 7,
+    DF_STATUS_RETRY_WAIT   = 8,
+    DF_STATUS_VERIFYING    = 9,
+    DF_STATUS_CREATED      = 10,
+    DF_STATUS_REMOVED      = 11
 } df_download_status_t;
 
 /* --- Download Job Info Snapshot --- */
