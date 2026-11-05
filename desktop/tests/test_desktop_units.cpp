@@ -11,6 +11,7 @@
 #include "AppPaths.h"
 #include "Categories.h"
 #include "IpcProtocol.h"
+#include "DownloadEntryMapper.h"
 
 class DesktopUnits : public QObject {
     Q_OBJECT
@@ -110,6 +111,33 @@ private slots:
         QVERIFY(AppPaths::partsDir().startsWith(AppPaths::dataDir()));
         AppPaths::setDownloadsDir(QDir::tempPath() + "/df-dl-test");
         QCOMPARE(AppPaths::downloadsDir(), QDir::cleanPath(QDir::tempPath() + "/df-dl-test"));
+    }
+
+    void jobInfoMappingPreservesAllFields()
+    {
+        df_job_info_t info{};
+        info.id = "job-uuid-123";
+        info.url = "https://example.com/archive.zip";
+        info.filename = "archive.zip";
+        info.directory = "/home/user/Downloads";
+        info.final_path = "/home/user/Downloads/archive.zip";
+        info.total_bytes = 1048576;
+        info.downloaded_bytes = 1048576;
+        info.status = 5; // DF_STATUS_COMPLETE
+        info.error_code = nullptr;
+        info.error_message = nullptr;
+        info.category = "Compressed";
+
+        TableDownloadEntry entry = tableEntryFromJobInfo(info);
+        QCOMPARE(entry.jobId, QString("job-uuid-123"));
+        QCOMPARE(entry.filename, QString("archive.zip"));
+        QCOMPARE(entry.description, QString("https://example.com/archive.zip"));
+        QCOMPARE(entry.totalBytes, 1048576ULL);
+        QCOMPARE(entry.downloadedBytes, 1048576ULL);
+        QCOMPARE(entry.status, 5);
+        QCOMPARE(entry.finalPath, QString("/home/user/Downloads/archive.zip"));
+        QCOMPARE(entry.category, QString("Compressed"));
+        QCOMPARE(entry.percent, 100.0);
     }
 };
 

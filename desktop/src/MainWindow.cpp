@@ -191,6 +191,17 @@ void MainWindow::setupEngine()
     if (m_engineHandle) {
         df_set_progress_callback(m_engineHandle, MainWindow::ffiProgressCallback, this);
         m_statusEngineState->setText("Engine: Connected (Tokio Runtime)");
+
+        // Populate table from persistent storage (ABI v3)
+        df_job_info_t* jobList = nullptr;
+        uint32_t jobCount = 0;
+        if (df_download_list(m_engineHandle, &jobList, &jobCount) == DF_OK) {
+            for (uint32_t i = 0; i < jobCount; ++i) {
+                m_downloadsTable->upsertDownload(tableEntryFromJobInfo(jobList[i]));
+            }
+            df_download_list_free(jobList, jobCount);
+        }
+        updateStatusBarCounts();
     } else {
         m_statusEngineState->setText("Engine: Initialization Failed");
         QMessageBox::critical(this, "Engine Error", "Failed to initialize DownloadForge Tokio engine.\nPlease verify filesystem permissions.");
@@ -274,6 +285,11 @@ void MainWindow::onProgressEvent(
             activeConnections,
             segments
         );
+    }
+
+    const TableDownloadEntry* existing = m_downloadsTable->findEntry(jobId);
+    if (existing && !existing->finalPath.isEmpty()) {
+        entry.finalPath = existing->finalPath;
     }
 
     m_downloadsTable->upsertDownload(entry);

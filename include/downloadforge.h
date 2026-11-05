@@ -50,7 +50,7 @@ extern "C" {
 #define DF_ERR_ALREADY_RUNNING -6  /**< df_download_start on a job that is already downloading */
 
 /** Version of this C contract; compare with df_abi_version() at startup. */
-#define DF_ABI_VERSION         2
+#define DF_ABI_VERSION         3
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -63,6 +63,21 @@ typedef enum df_download_status {
     DF_STATUS_ERROR        = 6,
     DF_STATUS_CANCELLED    = 7
 } df_download_status_t;
+
+/* --- Download Job Info Snapshot --- */
+typedef struct df_job_info {
+    const char* id;
+    const char* url;
+    const char* filename;
+    const char* directory;
+    const char* final_path;
+    uint64_t total_bytes;
+    uint64_t downloaded_bytes;
+    int32_t status;
+    const char* error_code;
+    const char* error_message;
+    const char* category;
+} df_job_info_t;
 
 /* --- Opaque Engine Handle --- */
 typedef void* df_engine_handle_t;
@@ -303,6 +318,39 @@ DF_API int32_t df_download_stop_all(df_engine_handle_t handle);
  * @return DF_OK on success, or DF_ERR_NOT_FOUND.
  */
 DF_API int32_t df_download_remove(df_engine_handle_t handle, const char* job_id);
+
+/**
+ * @brief Returns an array of snapshots for all downloads (both active and persisted).
+ * @param handle Engine handle.
+ * @param out_list Output pointer to receive the allocated array of df_job_info_t. Free with df_download_list_free.
+ * @param out_count Output pointer to receive the number of items in out_list.
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_list(
+    df_engine_handle_t handle,
+    df_job_info_t** out_list,
+    uint32_t* out_count
+);
+
+/**
+ * @brief Frees a download list allocated by df_download_list.
+ * @param list Pointer to array of df_job_info_t.
+ * @param count Number of items in list.
+ */
+DF_API void df_download_list_free(df_job_info_t* list, uint32_t count);
+
+/**
+ * @brief Updates the category of a download job in database storage.
+ * @param handle Engine handle.
+ * @param job_id Job UUID.
+ * @param category Category name (e.g. "Compressed", "Video", "Documents").
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_set_category(
+    df_engine_handle_t handle,
+    const char* job_id,
+    const char* category
+);
 
 /* --- Queue Scheduler API --- */
 

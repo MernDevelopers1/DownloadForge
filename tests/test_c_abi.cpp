@@ -110,6 +110,14 @@ int main() {
         std::cout << "[Test C-ABI] Probe failure reported asynchronously: " << log.last_error_code << std::endl;
     }
     CHECK(df_download_start(engine, "no-such-job") == DF_ERR_NOT_FOUND);
+
+    // Verify df_download_list and df_download_set_category (ABI v3)
+    df_job_info_t* job_list = nullptr;
+    uint32_t job_count = 0;
+    CHECK(df_download_list(engine, &job_list, &job_count) == DF_OK);
+    df_download_list_free(job_list, job_count);
+    CHECK(df_download_set_category(engine, job_id, "Video") == DF_OK || df_download_set_category(engine, job_id, "Video") == DF_ERR_NOT_FOUND);
+
     CHECK(df_download_remove(engine, job_id) == DF_OK);
     CHECK(df_download_stop_all(engine) >= 0);
 

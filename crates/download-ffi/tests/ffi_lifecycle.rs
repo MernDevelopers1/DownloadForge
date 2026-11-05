@@ -147,8 +147,8 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn abi_version_is_2() {
-    assert_eq!(df_abi_version(), 2);
+fn abi_version_is_3() {
+    assert_eq!(df_abi_version(), 3);
 }
 
 /// D1: `add` must return immediately even when the server never answers the probe.
@@ -289,4 +289,72 @@ fn stop_all_and_remove() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(f.call(df_download_start, &a), DF_ERR_NOT_FOUND);
+}
+
+#[test]
+fn test_df_download_list_and_restart() {
+    let payload = fixture(256 * 1024);
+    let srv = server(payload, Faults::default());
+    let f = Fixture::new("list_restart");
+
+    let job_id = f.add(&srv.url, 4);
+    f.wait_for(&job_id, DF_STATUS_QUEUED, Duration::from_secs(5));
+
+    // Set category
+    let cat = CString::new("Music").unwrap();
+    let c_id = CString::new(job_id.clone()).unwrap();
+    unsafe {
+        assert_eq!(
+            df_download_set_category(f.handle, c_id.as_ptr(), cat.as_ptr()),
+            DF_OK
+        );
+    }
+
+    // List downloads
+    let mut list: *mut DfJobInfo = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    unsafe {
+        assert_eq!(df_download_list(f.handle, &mut list, &mut count), DF_OK);
+        assert_eq!(count, 1);
+        let item = &*list;
+        let item_id = CStr::from_ptr(item.id).to_str().unwrap();
+        let item_cat = CStr::from_ptr(item.category).to_str().unwrap();
+        assert_eq!(item_id, job_id);
+        assert_eq!(item_cat, "Music");
+        df_download_list_free(list, count);
+    }
+
+    let parts_path = f.out.parent().unwrap().join("parts");
+    let c_parts = CString::new(parts_path.to_str().unwrap()).unwrap();
+
+    // Destroy engine, simulate restart
+    let handle1 = f.handle;
+    let _ = f.out.clone(); // keep out alive
+    unsafe { df_engine_destroy(handle1) };
+    std::mem::forget(f);
+
+    // Second engine instance on same parts dir -> recovery loads the job
+    let handle2 = unsafe { df_engine_create(c_parts.as_ptr()) };
+    assert!(!handle2.is_null());
+
+    let mut list2: *mut DfJobInfo = std::ptr::null_mut();
+    let mut count2: u32 = 0;
+    unsafe {
+        assert_eq!(df_download_list(handle2, &mut list2, &mut count2), DF_OK);
+        assert_eq!(count2, 1);
+        let item = &*list2;
+        let item_id = CStr::from_ptr(item.id).to_str().unwrap();
+        assert_eq!(item_id, job_id);
+        df_download_list_free(list2, count2);
+
+        // Remove download and verify list is empty
+        assert_eq!(df_download_remove(handle2, c_id.as_ptr()), DF_OK);
+        let mut list3: *mut DfJobInfo = std::ptr::null_mut();
+        let mut count3: u32 = 0;
+        assert_eq!(df_download_list(handle2, &mut list3, &mut count3), DF_OK);
+        assert_eq!(count3, 0);
+        df_download_list_free(list3, count3);
+
+        df_engine_destroy(handle2);
+    }
 }

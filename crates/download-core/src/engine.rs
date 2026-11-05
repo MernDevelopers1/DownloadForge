@@ -11,17 +11,18 @@ use crate::dynamic_chunker::DynamicChunker;
 use crate::retry::RetryPolicy;
 use crate::segment::Segment;
 use crate::state::DownloadStatus;
-use download_files::{resolve_unique_path, sanitize_filename, FileError, FileManager};
+use download_files::{
+    resolve_unique_path, sanitize_filename, FileError, FileManager, PositionalWriter,
+};
 use download_http::{HttpClient, HttpError, ProbeInfo, RequestAuth};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -51,6 +52,8 @@ pub enum EngineError {
     },
     #[error("Integrity check failed: {0}")]
     Integrity(String),
+    #[error("Database error: {0}")]
+    Database(String),
 }
 
 impl EngineError {
@@ -74,6 +77,7 @@ impl EngineError {
             EngineError::Cancelled => "CANCELLED".into(),
             EngineError::NotFound(_) => "NOT_FOUND".into(),
             EngineError::RetriesExhausted { code, .. } => code.clone(),
+            EngineError::Database(_) => "ENGINE_DB".into(),
         }
     }
 }
@@ -88,6 +92,10 @@ pub struct ProgressEvent {
     pub status: DownloadStatus,
     pub active_connections: usize,
     pub segments: Vec<Segment>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +111,16 @@ pub struct DownloadJob {
     pub ranges: bool,
     pub chunker: DynamicChunker,
     pub auth: Option<RequestAuth>,
+}
+
+/// Metadata and state for a job recovered across restarts.
+#[derive(Debug, Clone)]
+pub struct RecoveredJob {
+    pub job: DownloadJob,
+    pub kind: download_storage::DownloadKind,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub final_path: Option<PathBuf>,
 }
 
 /// Tunables for the transfer engine.
@@ -131,6 +149,7 @@ pub struct DownloadEngine {
     file_manager: FileManager,
     jobs: Arc<RwLock<Vec<DownloadJob>>>,
     config: EngineConfig,
+    store: Option<crate::persist::JobStoreHandle>,
 }
 
 /// Why a single transfer pass stopped without completing.
@@ -149,6 +168,10 @@ struct Transfer {
     ranges: bool,
     http: HttpClient,
     fm: FileManager,
+    writer: PositionalWriter,
+    /// Held shared by a worker from `claim` until its `write_at` returns; taken exclusively by the
+    /// reporter to snapshot progress that is fully written. Order: `write_gate` before `chunker`.
+    write_gate: RwLock<()>,
     chunker: Mutex<DynamicChunker>,
     /// Segments currently assigned to a worker. Only mutated while `chunker` is locked.
     owned: std::sync::Mutex<HashSet<usize>>,
@@ -157,6 +180,7 @@ struct Transfer {
     active: AtomicUsize,
     config: EngineConfig,
     token: CancellationToken,
+    store: Option<crate::persist::JobStoreHandle>,
 }
 
 enum StreamEnd {
@@ -179,7 +203,160 @@ impl DownloadEngine {
             file_manager: FileManager::new(parts_dir),
             jobs: Arc::new(RwLock::new(Vec::new())),
             config,
+            store: None,
         })
+    }
+
+    pub fn with_store(mut self, store: crate::persist::JobStoreHandle) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn store(&self) -> Option<&crate::persist::JobStoreHandle> {
+        self.store.as_ref()
+    }
+
+    /// Loads persisted download jobs and their segment states across app restarts and crashes.
+    ///
+    /// Reconciles on-disk part files against recorded segment bytes, rewinds segments if files
+    /// were truncated or corrupted, and resets any in-flight transfer state to `Paused`.
+    pub async fn recover<P: AsRef<Path>>(
+        &self,
+        db_path: P,
+    ) -> Result<Vec<RecoveredJob>, EngineError> {
+        let storage = download_storage::Storage::open(db_path)
+            .map_err(|e| EngineError::Database(e.to_string()))?;
+        let all_rows = storage
+            .load_all()
+            .map_err(|e| EngineError::Database(e.to_string()))?;
+
+        let mut recovered = Vec::new();
+        let mut jobs_guard = self.jobs.write().await;
+
+        for (record, seg_records) in all_rows {
+            let mut status = match record.status.as_str() {
+                "downloading" | "probing" | "assembling" => DownloadStatus::Paused,
+                other => DownloadStatus::from_str_opt(other).unwrap_or(DownloadStatus::Paused),
+            };
+
+            let mut error_code = record.error_code.clone();
+            let mut error_message = record.error_message.clone();
+
+            // D4. SABR jobs are not resumable after a restart (their session expires).
+            // Load them as Error with code SESSION_EXPIRED.
+            if record.kind == download_storage::DownloadKind::Sabr {
+                status = DownloadStatus::Error;
+                error_code = Some("SESSION_EXPIRED".to_string());
+                error_message = Some("YouTube SABR session expired across restart".to_string());
+            }
+
+            let has_data_part = self.file_manager.data_part_path(&record.id).exists();
+            let data_part_len = if has_data_part {
+                self.file_manager
+                    .data_part_len(&record.id)
+                    .await
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+
+            // Reconstruct segments and reconcile with on-disk files
+            let mut segments = Vec::new();
+            for s in &seg_records {
+                let mut seg = Segment::new(s.idx as usize, s.start, s.end);
+                seg.downloaded = s.downloaded;
+                seg.done = s.done;
+
+                if has_data_part {
+                    if data_part_len < seg.start + seg.downloaded {
+                        seg.downloaded = data_part_len.saturating_sub(seg.start);
+                        seg.done = false;
+                    }
+                } else {
+                    // Legacy part file reconciliation:
+                    let on_disk = self.file_manager.part_len(&record.id, seg.index).await?;
+                    if on_disk < seg.downloaded {
+                        seg.downloaded = on_disk;
+                        seg.done = false;
+                    } else if on_disk > seg.downloaded {
+                        let _ = self
+                            .file_manager
+                            .truncate_part(&record.id, seg.index, seg.downloaded)
+                            .await;
+                    }
+                }
+                segments.push(seg);
+            }
+
+            let mut chunker = if record.ranges && record.total_bytes.is_some() {
+                DynamicChunker::new(
+                    record.total_bytes,
+                    record.connections as usize,
+                    record.connections as usize,
+                )
+            } else {
+                DynamicChunker::new(record.total_bytes, 1, 1)
+            };
+
+            if !segments.is_empty() {
+                chunker.segments = segments;
+            }
+
+            // Parse safe headers into RequestAuth
+            let mut custom_headers = HashMap::new();
+            if let Ok(parsed) =
+                serde_json::from_str::<HashMap<String, String>>(&record.safe_headers_json)
+            {
+                custom_headers = parsed;
+            }
+            let auth = if !custom_headers.is_empty() || record.public_only {
+                Some(RequestAuth {
+                    username: None,
+                    password: None,
+                    custom_headers,
+                    public_only: record.public_only,
+                })
+            } else {
+                None
+            };
+
+            let job = DownloadJob {
+                id: record.id.clone(),
+                url: record.url.clone(),
+                filename: record.filename.clone(),
+                directory: PathBuf::from(record.directory.clone()),
+                total_bytes: record.total_bytes,
+                status,
+                validator: record.validator.clone(),
+                ranges: record.ranges,
+                chunker,
+                auth,
+            };
+
+            // If status changed or SABR expired, update store
+            if let Some(store) = &self.store {
+                let mut snap = crate::persist::JobSnapshot::from_job(&job);
+                snap.status = status;
+                snap.error_code = error_code.clone();
+                snap.error_message = error_message.clone();
+                snap.final_path = record.final_path.as_ref().map(PathBuf::from);
+                store.upsert(snap);
+                store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+            }
+
+            jobs_guard.retain(|j| j.id != job.id);
+            jobs_guard.push(job.clone());
+
+            recovered.push(RecoveredJob {
+                job,
+                kind: record.kind,
+                error_code,
+                error_message,
+                final_path: record.final_path.map(PathBuf::from),
+            });
+        }
+
+        Ok(recovered)
     }
 
     pub fn file_manager(&self) -> &FileManager {
@@ -272,6 +449,12 @@ impl DownloadEngine {
         let mut jobs = self.jobs.write().await;
         jobs.retain(|j| j.id != id); // re-preparing an id replaces the stale record
         jobs.push(job.clone());
+
+        if let Some(store) = &self.store {
+            store.upsert(crate::persist::JobSnapshot::from_job(&job));
+            store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+        }
+
         Ok(job)
     }
 
@@ -284,6 +467,9 @@ impl DownloadEngine {
             jobs.len() != before
         };
         self.file_manager.cleanup_job_parts(job_id).await?;
+        if let Some(store) = &self.store {
+            store.delete(job_id.to_string());
+        }
         Ok(existed)
     }
 
@@ -309,6 +495,8 @@ impl DownloadEngine {
             status,
             active_connections: active,
             segments: chunker.segments.clone(),
+            error_code: None,
+            error_message: None,
         }
     }
 
@@ -329,6 +517,21 @@ impl DownloadEngine {
         self.file_manager.ensure_job_dir(&job.id).await?;
         self.update_job(job_id, |j| j.status = DownloadStatus::Downloading)
             .await;
+        if let Some(store) = &self.store {
+            // A new attempt starts clean; a failure from an earlier attempt must not block it.
+            store.clear_job_error(&job.id);
+            store.register_sink(&job.id, progress_tx.clone());
+            let mut snap = crate::persist::JobSnapshot::from_job(&job);
+            snap.status = DownloadStatus::Downloading;
+            store.upsert(snap);
+            store.flush().await;
+            if let Some(err) = store.get_job_error(&job.id) {
+                self.update_job(job_id, |j| j.status = DownloadStatus::Error)
+                    .await;
+                store.unregister_sink(&job.id);
+                return Err(EngineError::Database(err));
+            }
+        }
 
         let mut restarts = 0;
         loop {
@@ -337,9 +540,25 @@ impl DownloadEngine {
             let snapshot = job.chunker.clone();
             self.update_job(job_id, |j| j.chunker = snapshot).await;
 
+            if let Some(store) = &self.store {
+                if let Some(err) = store.get_job_error(&job.id) {
+                    self.update_job(job_id, |j| j.status = DownloadStatus::Error)
+                        .await;
+                    store.unregister_sink(&job.id);
+                    return Err(EngineError::Database(err));
+                }
+            }
+
             if cancel_token.is_cancelled() {
                 self.update_job(job_id, |j| j.status = DownloadStatus::Paused)
                     .await;
+                if let Some(store) = &self.store {
+                    let mut snap = crate::persist::JobSnapshot::from_job(&job);
+                    snap.status = DownloadStatus::Paused;
+                    store.upsert(snap);
+                    store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+                    store.unregister_sink(&job.id);
+                }
                 let _ = progress_tx
                     .send(Self::event(
                         &job,
@@ -367,6 +586,15 @@ impl DownloadEngine {
             };
             self.update_job(job_id, |j| j.status = DownloadStatus::Error)
                 .await;
+            if let Some(store) = &self.store {
+                let mut snap = crate::persist::JobSnapshot::from_job(&job);
+                snap.status = DownloadStatus::Error;
+                snap.error_code = Some(failure.code());
+                snap.error_message = Some(failure.to_string());
+                store.upsert(snap);
+                store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+                store.unregister_sink(&job.id);
+            }
             let _ = progress_tx
                 .send(Self::event(&job, &job.chunker, DownloadStatus::Error, 0, 0))
                 .await;
@@ -374,9 +602,20 @@ impl DownloadEngine {
         }
 
         let result = self.finalize(&job, &progress_tx).await;
-        if result.is_err() {
+        if let Some(store) = &self.store {
+            store.unregister_sink(&job.id);
+        }
+        if let Err(ref e) = result {
             self.update_job(job_id, |j| j.status = DownloadStatus::Error)
                 .await;
+            if let Some(store) = &self.store {
+                let mut snap = crate::persist::JobSnapshot::from_job(&job);
+                snap.status = DownloadStatus::Error;
+                snap.error_code = Some(e.code());
+                snap.error_message = Some(e.to_string());
+                store.upsert(snap);
+                store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+            }
             let _ = progress_tx
                 .send(Self::event(&job, &job.chunker, DownloadStatus::Error, 0, 0))
                 .await;
@@ -434,18 +673,24 @@ impl DownloadEngine {
             .send(Self::event(job, chunker, DownloadStatus::Assembling, 0, 0))
             .await;
 
-        let mut ordered: Vec<&Segment> = chunker.segments.iter().collect();
-        ordered.sort_by_key(|s| s.start);
-        let parts: Vec<(usize, u64)> = ordered.iter().map(|s| (s.index, s.downloaded)).collect();
-
         let dest_path = resolve_unique_path(&job.directory, &job.filename).await;
         if let Some(parent) = dest_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let written = self
-            .file_manager
-            .assemble_parts_checked(&job.id, &parts, &dest_path)
-            .await?;
+
+        let written = if self.file_manager.data_part_path(&job.id).exists() {
+            self.file_manager
+                .finalize_data_file(&job.id, &dest_path, job.total_bytes)
+                .await?
+        } else {
+            let mut ordered: Vec<&Segment> = chunker.segments.iter().collect();
+            ordered.sort_by_key(|s| s.start);
+            let parts: Vec<(usize, u64)> =
+                ordered.iter().map(|s| (s.index, s.downloaded)).collect();
+            self.file_manager
+                .assemble_parts_checked(&job.id, &parts, &dest_path)
+                .await?
+        };
         if let Some(total) = job.total_bytes {
             if written != total {
                 let _ = tokio::fs::remove_file(&dest_path).await;
@@ -458,6 +703,20 @@ impl DownloadEngine {
         self.file_manager.cleanup_job_parts(&job.id).await?;
         self.update_job(&job.id, |j| j.status = DownloadStatus::Complete)
             .await;
+
+        if let Some(store) = &self.store {
+            let mut snap = crate::persist::JobSnapshot::from_job(job);
+            snap.status = DownloadStatus::Complete;
+            snap.total_bytes = Some(written);
+            snap.final_path = Some(dest_path.clone());
+            snap.completed_at = Some(crate::persist::iso8601_now());
+            store.upsert(snap);
+            store.replace_segments(job.id.clone(), chunker.segments.clone());
+            store.flush().await;
+            if let Some(err) = store.get_job_error(&job.id) {
+                return Err(EngineError::Database(err));
+            }
+        }
 
         let mut final_evt = Self::event(job, chunker, DownloadStatus::Complete, 0, 0);
         final_evt.total_bytes = Some(written);
@@ -484,6 +743,23 @@ impl DownloadEngine {
             .take(max_workers)
             .collect();
 
+        let writer = match self
+            .file_manager
+            .open_positional_writer(&job.id, job.total_bytes)
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => {
+                return (
+                    Err(Failure::Fatal(EngineError::Io(match e {
+                        FileError::Io(io_err) => io_err,
+                        _ => std::io::Error::other(e.to_string()),
+                    }))),
+                    job.chunker.clone(),
+                );
+            }
+        };
+
         let t = Arc::new(Transfer {
             job_id: job.id.clone(),
             url: job.url.clone(),
@@ -492,12 +768,15 @@ impl DownloadEngine {
             ranges: job.ranges,
             http: self.http_client.clone(),
             fm: self.file_manager.clone(),
+            writer,
+            write_gate: RwLock::new(()),
             chunker: Mutex::new(job.chunker.clone()),
             owned: std::sync::Mutex::new(unfinished.iter().copied().collect()),
             session_bytes: AtomicU64::new(0),
             active: AtomicUsize::new(0),
             config: self.config.clone(),
             token: cancel_token.child_token(),
+            store: self.store.clone(),
         });
 
         let mut workers = JoinSet::new();
@@ -529,6 +808,7 @@ impl DownloadEngine {
         }
         stop_reporter.cancel();
         let _ = reporter.await;
+        let _ = t.writer.sync_all();
 
         let chunker = t.chunker.lock().await.clone();
         (first_failure.map_or(Ok(()), Err), chunker)
@@ -543,6 +823,7 @@ async fn reporter(
     stop: CancellationToken,
 ) {
     let mut samples: VecDeque<(Instant, u64)> = VecDeque::from([(Instant::now(), 0)]);
+    let mut last_segment_persist = Instant::now();
     loop {
         let snapshot = t.chunker.lock().await.clone();
         let now = Instant::now();
@@ -566,6 +847,26 @@ async fn reporter(
             speed,
             active,
         ));
+
+        if let Some(store) = &t.store {
+            if now.duration_since(last_segment_persist) >= Duration::from_secs(2) {
+                // Persisted progress must never lead the data on disk: snapshot only while no
+                // claim is unwritten, make those bytes durable, then commit the rows.
+                let durable = {
+                    let _quiesced = t.write_gate.write().await;
+                    t.chunker.lock().await.segments.clone()
+                };
+                let w = t.writer.clone();
+                if let Ok(Ok(())) = tokio::task::spawn_blocking(move || w.sync_all()).await {
+                    store.replace_segments(job.id.clone(), durable);
+                }
+                last_segment_persist = now;
+            }
+            if store.get_job_error(&job.id).is_some() {
+                t.token.cancel();
+                return;
+            }
+        }
 
         tokio::select! {
             _ = stop.cancelled() => return,
@@ -615,6 +916,19 @@ async fn worker(t: Arc<Transfer>, first: usize) -> Result<(), Failure> {
 
 /// Makes the part file and the segment's `downloaded` counter agree before (re)requesting data.
 async fn reconcile_part(t: &Transfer, idx: usize) -> Result<(), EngineError> {
+    if t.fm.data_part_path(&t.job_id).exists() {
+        let total_on_disk = t.fm.data_part_len(&t.job_id).await?;
+        let mut c = t.chunker.lock().await;
+        let Some(seg) = c.segments.iter_mut().find(|s| s.index == idx) else {
+            return Ok(());
+        };
+        if total_on_disk < seg.start + seg.downloaded {
+            seg.downloaded = total_on_disk.saturating_sub(seg.start);
+            seg.done = false;
+        }
+        return Ok(());
+    }
+
     let on_disk = t.fm.part_len(&t.job_id, idx).await?;
     let mut c = t.chunker.lock().await;
     let Some(seg) = c.segments.iter_mut().find(|s| s.index == idx) else {
@@ -653,9 +967,19 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
                 // No range support: a broken connection can only be recovered from byte 0.
                 c.reset_segment(idx);
                 drop(c);
-                t.fm.truncate_part(&t.job_id, idx, 0)
-                    .await
-                    .map_err(|e| Failure::Fatal(e.into()))?;
+                if t.fm.data_part_path(&t.job_id).exists() {
+                    // A preallocated file is simply overwritten from 0. A file of unknown length
+                    // must be truncated, or a shorter second response leaves a stale tail.
+                    if seg.is_open_ended() {
+                        t.writer
+                            .set_len(0)
+                            .map_err(|e| Failure::Fatal(EngineError::File(e)))?;
+                    }
+                } else {
+                    t.fm.truncate_part(&t.job_id, idx, 0)
+                        .await
+                        .map_err(|e| Failure::Fatal(e.into()))?;
+                }
                 (seg.start, seg.end, seg.is_open_ended())
             } else {
                 (seg.current_offset(), seg.end, seg.is_open_ended())
@@ -717,35 +1041,34 @@ async fn stream_body(
     idx: usize,
     resp: reqwest::Response,
 ) -> Result<StreamEnd, EngineError> {
-    let mut file = t.fm.open_part_append(&t.job_id, idx).await?;
     let mut stream = resp.bytes_stream();
     let mut progressed = false;
     loop {
         let next = tokio::select! {
             biased;
             _ = t.token.cancelled() => {
-                file.flush().await?;
+                let _ = t.writer.sync_all();
                 return Ok(StreamEnd::Cancelled);
             }
             r = tokio::time::timeout(t.config.idle_timeout, stream.next()) => r,
         };
         let chunk = match next {
             Err(_) => {
-                file.flush().await?;
+                let _ = t.writer.sync_all();
                 return Ok(StreamEnd::Interrupted {
                     progressed,
                     err: HttpError::Stalled(t.config.idle_timeout),
                 });
             }
             Ok(Some(Err(e))) => {
-                file.flush().await?;
+                let _ = t.writer.sync_all();
                 return Ok(StreamEnd::Interrupted {
                     progressed,
                     err: HttpClient::net_error(e),
                 });
             }
             Ok(None) => {
-                file.flush().await?;
+                let _ = t.writer.sync_all();
                 let mut c = t.chunker.lock().await;
                 let Some(seg) = c.segment(idx).cloned() else {
                     return Ok(StreamEnd::Complete);
@@ -766,23 +1089,35 @@ async fn stream_body(
         };
 
         // Claim under the lock; the segment's end may have moved since the request was sent.
-        let (take, seg_done) = {
+        // The gate stays held until the claimed bytes are written (see `Transfer::write_gate`).
+        let gate = t.write_gate.read().await;
+        let (take, seg_done, write_offset) = {
             let mut c = t.chunker.lock().await;
+            let Some(seg) = c.segment(idx) else {
+                return Ok(StreamEnd::Complete);
+            };
+            let write_offset = seg.start + seg.downloaded;
             let take = c.claim(idx, chunk.len() as u64);
-            (take, c.segment(idx).map(|s| s.done).unwrap_or(true))
+            (
+                take,
+                c.segment(idx).map(|s| s.done).unwrap_or(true),
+                write_offset,
+            )
         };
         if take > 0 {
-            if let Err(e) = file.write_all(&chunk[..take as usize]).await {
+            if let Err(e) = t.writer.write_at(write_offset, &chunk[..take as usize]) {
                 t.chunker.lock().await.unclaim(idx, take);
-                return Err(EngineError::Io(e));
+                return Err(EngineError::Io(match e {
+                    FileError::Io(io_err) => io_err,
+                    _ => std::io::Error::other(e.to_string()),
+                }));
             }
             t.session_bytes.fetch_add(take, Ordering::Relaxed);
             progressed = true;
         }
+        drop(gate);
         if seg_done || take < chunk.len() as u64 {
-            // Our range is complete; anything further belongs to another segment. Dropping the
-            // stream closes the connection instead of waiting on a keep-alive socket.
-            file.flush().await?;
+            let _ = t.writer.sync_all();
             return Ok(StreamEnd::Complete);
         }
     }

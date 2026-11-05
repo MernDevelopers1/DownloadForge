@@ -1,9 +1,97 @@
 //! DownloadForge Files: Safe chunk writes, sparse allocation, and segment assembly.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileStorageFormat {
+    #[default]
+    PreallocatedPositional,
+    SegmentParts,
+}
+
+/// Positional thread-safe writer for preallocated/single-file chunk writing.
+#[derive(Clone, Debug)]
+pub struct PositionalWriter {
+    path: PathBuf,
+    file: Arc<std::fs::File>,
+}
+
+impl PositionalWriter {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, FileError> {
+        let path = path.as_ref().to_path_buf();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        Ok(Self {
+            path,
+            file: Arc::new(file),
+        })
+    }
+
+    pub fn write_at(&self, offset: u64, buf: &[u8]) -> Result<(), FileError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.write_all_at(buf, offset)?;
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut written = 0;
+            while written < buf.len() {
+                let n = self
+                    .file
+                    .seek_write(&buf[written..], offset + written as u64)?;
+                if n == 0 {
+                    return Err(FileError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    )));
+                }
+                written += n;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut clone = self.file.try_clone()?;
+            clone.seek(SeekFrom::Start(offset))?;
+            clone.write_all(buf)?;
+            Ok(())
+        }
+    }
+
+    pub fn set_len(&self, len: u64) -> Result<(), FileError> {
+        self.file.set_len(len)?;
+        Ok(())
+    }
+
+    pub fn sync_all(&self) -> Result<(), FileError> {
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    pub fn len(&self) -> Result<u64, FileError> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    pub fn is_empty(&self) -> Result<bool, FileError> {
+        Ok(self.len()? == 0)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
 
 #[derive(Error, Debug)]
 pub enum FileError {
@@ -103,13 +191,24 @@ pub async fn resolve_unique_path(dir: &Path, filename: &str) -> PathBuf {
 #[derive(Clone, Debug)]
 pub struct FileManager {
     parts_directory: PathBuf,
+    format: FileStorageFormat,
 }
 
 impl FileManager {
     pub fn new<P: Into<PathBuf>>(parts_directory: P) -> Self {
         Self {
             parts_directory: parts_directory.into(),
+            format: FileStorageFormat::PreallocatedPositional,
         }
+    }
+
+    pub fn with_format(mut self, format: FileStorageFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    pub fn format(&self) -> FileStorageFormat {
+        self.format
     }
 
     pub async fn init(&self) -> Result<(), FileError> {
@@ -125,6 +224,121 @@ impl FileManager {
         let dir = self.job_parts_dir(job_id);
         fs::create_dir_all(&dir).await?;
         Ok(dir)
+    }
+
+    pub fn data_part_path(&self, job_id: &str) -> PathBuf {
+        self.parts_directory.join(job_id).join("data.dfpart")
+    }
+
+    pub async fn data_part_len(&self, job_id: &str) -> Result<u64, FileError> {
+        match fs::metadata(self.data_part_path(job_id)).await {
+            Ok(m) => Ok(m.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub async fn preallocate_data_file(
+        &self,
+        job_id: &str,
+        total_bytes: u64,
+    ) -> Result<(), FileError> {
+        self.ensure_job_dir(job_id).await?;
+        let path = self.data_part_path(job_id);
+        tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+
+            // Reserve real blocks so a full disk fails here (ENOSPC -> IO_DISK_FULL) instead of
+            // midway through the transfer. `set_len` alone only makes a sparse file.
+            #[cfg(target_os = "linux")]
+            if total_bytes > 0 {
+                use std::os::unix::io::AsRawFd;
+                // SAFETY: `file` is open for writing for the duration of the call.
+                let rc =
+                    unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, total_bytes as libc::off_t) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    match err.raw_os_error() {
+                        // Filesystem cannot preallocate (e.g. some FUSE/NFS mounts): sparse is fine.
+                        Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => {}
+                        _ => return Err(err),
+                    }
+                }
+            }
+
+            file.set_len(total_bytes)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| FileError::Io(std::io::Error::other(e)))?
+        .map_err(FileError::Io)?;
+        Ok(())
+    }
+
+    pub async fn open_positional_writer(
+        &self,
+        job_id: &str,
+        total_bytes: Option<u64>,
+    ) -> Result<PositionalWriter, FileError> {
+        self.ensure_job_dir(job_id).await?;
+        if let Some(total) = total_bytes {
+            self.preallocate_data_file(job_id, total).await?;
+        }
+        let path = self.data_part_path(job_id);
+        PositionalWriter::open(&path)
+    }
+
+    pub async fn finalize_data_file(
+        &self,
+        job_id: &str,
+        destination: &Path,
+        expected_total: Option<u64>,
+    ) -> Result<u64, FileError> {
+        let data_path = self.data_part_path(job_id);
+        if !fs::try_exists(&data_path).await.unwrap_or(false) {
+            return Err(FileError::Integrity(format!(
+                "missing data file: {}",
+                data_path.display()
+            )));
+        }
+
+        let meta = fs::metadata(&data_path).await?;
+        let actual_len = meta.len();
+
+        if let Some(expected) = expected_total {
+            if actual_len != expected {
+                return Err(FileError::Integrity(format!(
+                    "data file length mismatch: {} bytes on disk, expected {}",
+                    actual_len, expected
+                )));
+            }
+        }
+
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+
+        // Attempt atomic rename first
+        if let Err(e) = fs::rename(&data_path, destination).await {
+            #[cfg(unix)]
+            let is_cross_device = e.raw_os_error() == Some(libc::EXDEV);
+            #[cfg(not(unix))]
+            let is_cross_device = false;
+
+            if is_cross_device || e.kind() == std::io::ErrorKind::CrossesDevices {
+                fs::copy(&data_path, destination).await?;
+                let _ = fs::remove_file(&data_path).await;
+            } else {
+                return Err(FileError::Io(e));
+            }
+        }
+
+        Ok(actual_len)
     }
 
     pub fn part_path(&self, job_id: &str, index: usize) -> PathBuf {
@@ -374,6 +588,33 @@ mod tests {
             .assemble_parts_checked(job, &[(0, 4), (7, 3)], &temp_dir.join("x"))
             .await;
         assert!(matches!(missing, Err(FileError::Integrity(_))));
+        let _ = fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_positional_writer_and_finalize() {
+        let temp_dir = std::env::temp_dir().join(format!("df_pos_{}", std::process::id()));
+        let fm = FileManager::new(&temp_dir);
+        let job = "job_pos_test";
+
+        let writer = fm.open_positional_writer(job, Some(16)).await.unwrap();
+        assert_eq!(writer.len().unwrap(), 16);
+
+        // Concurrently write two slices out of order
+        writer.write_at(8, b"12345678").unwrap();
+        writer.write_at(0, b"ABCDEFGH").unwrap();
+        writer.sync_all().unwrap();
+
+        let dest = temp_dir.join("final.bin");
+        let written = fm.finalize_data_file(job, &dest, Some(16)).await.unwrap();
+        assert_eq!(written, 16);
+
+        let data = fs::read(&dest).await.unwrap();
+        assert_eq!(data, b"ABCDEFGH12345678");
+
+        // Verify data.dfpart was moved/renamed, not duplicated
+        assert!(!fs::try_exists(fm.data_part_path(job)).await.unwrap());
+
         let _ = fs::remove_dir_all(&temp_dir).await;
     }
 }

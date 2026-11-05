@@ -22,3 +22,8 @@ reqwest.workspace = true
 
 [dev-dependencies]
 download-testkit = { path = "../download-testkit" }
+libc = "0.2"
+
+[[example]]
+name = "crash_child"
+path = "examples/crash_child.rs"
