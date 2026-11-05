@@ -9,12 +9,13 @@
 
 use download_core::engine::{DownloadEngine, ProgressEvent};
 use download_core::muxer::{extract_audio_to_mp3, mux_video_and_audio};
+use download_core::persist::iso8601_now;
 use download_core::scheduler::{PowerAction, QueueScheduler};
 use download_core::segment::Segment;
 use download_core::state::DownloadStatus;
 use download_core::EngineError;
 use download_http::{is_blocked_forward_header, HttpClient, RequestAuth};
-use download_storage::{SiteCredential, Storage};
+use download_storage::{DownloadKind, DownloadRecord, SegmentRecord, SiteCredential, Storage};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::ops::Deref;
@@ -38,7 +39,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 3;
+pub const DF_ABI_VERSION: u32 = 4;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -49,18 +50,26 @@ pub const DF_STATUS_ASSEMBLING: c_int = 4;
 pub const DF_STATUS_COMPLETE: c_int = 5;
 pub const DF_STATUS_ERROR: c_int = 6;
 pub const DF_STATUS_CANCELLED: c_int = 7;
+pub const DF_STATUS_RETRY_WAIT: c_int = 8;
+pub const DF_STATUS_VERIFYING: c_int = 9;
+pub const DF_STATUS_CREATED: c_int = 10;
+pub const DF_STATUS_REMOVED: c_int = 11;
 
 /// The single mapping from engine states to C status codes.
 pub fn status_code(s: DownloadStatus) -> c_int {
     match s {
+        DownloadStatus::Created => DF_STATUS_CREATED,
         DownloadStatus::Queued => DF_STATUS_QUEUED,
         DownloadStatus::Probing => DF_STATUS_PROBING,
         DownloadStatus::Downloading => DF_STATUS_DOWNLOADING,
-        DownloadStatus::Paused => DF_STATUS_PAUSED,
+        DownloadStatus::RetryWait => DF_STATUS_RETRY_WAIT,
         DownloadStatus::Assembling => DF_STATUS_ASSEMBLING,
+        DownloadStatus::Verifying => DF_STATUS_VERIFYING,
         DownloadStatus::Complete => DF_STATUS_COMPLETE,
-        DownloadStatus::Error => DF_STATUS_ERROR,
+        DownloadStatus::Paused => DF_STATUS_PAUSED,
         DownloadStatus::Cancelled => DF_STATUS_CANCELLED,
+        DownloadStatus::Error => DF_STATUS_ERROR,
+        DownloadStatus::Removed => DF_STATUS_REMOVED,
     }
 }
 
@@ -152,7 +161,7 @@ enum JobKind {
         output_dir: PathBuf,
         output_name: String,
     },
-    Sabr(Arc<download_sabr::SabrDownloader>),
+    Sabr(Option<Arc<download_sabr::SabrDownloader>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,6 +183,7 @@ struct Shared {
     http_client: HttpClient,
     scheduler: QueueScheduler,
     storage: Arc<Mutex<Storage>>,
+    storage_error: Mutex<Option<String>>,
     /// Lock order: `active_jobs` before `jobs`.
     active_jobs: Mutex<HashMap<String, Arc<ActiveJob>>>,
     jobs: Mutex<HashMap<String, JobEntry>>,
@@ -352,18 +362,35 @@ fn engine_failure(e: &EngineError) -> Outcome {
     }
 }
 
+fn spec_job_with_parent(
+    engine: &DownloadEngine,
+    id: &str,
+    parent_id: Option<String>,
+    s: &PlainSpec,
+) -> impl std::future::Future<Output = Result<(), EngineError>> {
+    let (engine, id, parent_id, s) = (engine.clone(), id.to_string(), parent_id, s.clone());
+    async move {
+        engine
+            .prepare_job_with_parent_auth(
+                &id,
+                parent_id,
+                &s.url,
+                &s.filename,
+                s.dir,
+                s.connections,
+                s.auth,
+            )
+            .await
+            .map(|_| ())
+    }
+}
+
 fn spec_job(
     engine: &DownloadEngine,
     id: &str,
     s: &PlainSpec,
 ) -> impl std::future::Future<Output = Result<(), EngineError>> {
-    let (engine, id, s) = (engine.clone(), id.to_string(), s.clone());
-    async move {
-        engine
-            .prepare_job_with_auth(&id, &s.url, &s.filename, s.dir, s.connections, s.auth)
-            .await
-            .map(|_| ())
-    }
+    spec_job_with_parent(engine, id, None, s)
 }
 
 /// Probes in the background, then starts the job if `start` was requested meanwhile.
@@ -396,8 +423,8 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
                 ..
             } => {
                 let (v, a) = tokio::join!(
-                    spec_job(&shared.engine, video_job_id, video),
-                    spec_job(&shared.engine, audio_job_id, audio)
+                    spec_job_with_parent(&shared.engine, video_job_id, Some(job_id.clone()), video),
+                    spec_job_with_parent(&shared.engine, audio_job_id, Some(job_id.clone()), audio)
                 );
                 v.and(a)
             }
@@ -415,6 +442,22 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             };
             std::mem::take(&mut entry.start_when_ready)
         };
+        if let Ok(storage) = shared.storage.lock() {
+            if let Ok(Some(mut r)) = storage.get_download(&job_id) {
+                if res.is_ok() {
+                    r.status = if start {
+                        "downloading".to_string()
+                    } else {
+                        "queued".to_string()
+                    };
+                } else {
+                    r.status = "error".to_string();
+                    r.error_code = Some("PROBE_FAILED".to_string());
+                }
+                r.updated_at = iso8601_now();
+                let _ = storage.upsert_download(&r);
+            }
+        }
         match res {
             Ok(()) if start => spawn_run(shared, &rt2, job_id),
             Ok(()) => emit_status(
@@ -495,7 +538,14 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
                 )
                 .await
             }
-            JobKind::Sabr(d) => run_sabr(&shared, &job_id, d, token.clone()).await,
+            JobKind::Sabr(Some(d)) => run_sabr(&shared, &job_id, d, token.clone()).await,
+            JobKind::Sabr(None) => (
+                Outcome::Failed(
+                    "SESSION_EXPIRED".into(),
+                    "SABR streaming sessions cannot be resumed after restart".into(),
+                ),
+                Snapshot::default(),
+            ),
         };
         let cancelled = token.is_cancelled() || matches!(outcome, Outcome::Cancelled);
         match outcome {
@@ -551,6 +601,13 @@ async fn run_adaptive(
     output: Output,
     token: CancellationToken,
 ) -> (Outcome, Snapshot) {
+    if let Ok(storage) = shared.storage.lock() {
+        if let Ok(Some(mut r)) = storage.get_download(job_id) {
+            r.status = "downloading".to_string();
+            r.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&r);
+        }
+    }
     // One child token for the pair: if either track fails, the other stops too.
     let pair = token.child_token();
     let (v_tx, mut v_rx) = mpsc::channel::<ProgressEvent>(256);
@@ -620,6 +677,13 @@ async fn run_adaptive(
         (Ok(v), Ok(a)) => (v, a),
         (v, a) => {
             if token.is_cancelled() {
+                if let Ok(storage) = shared.storage.lock() {
+                    if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                        r.status = "paused".to_string();
+                        r.updated_at = iso8601_now();
+                        let _ = storage.upsert_download(&r);
+                    }
+                }
                 return (Outcome::Cancelled, last);
             }
             // Report the first real failure (not the sibling's induced cancellation).
@@ -627,7 +691,19 @@ async fn run_adaptive(
                 .into_iter()
                 .flatten()
                 .find(|e| !matches!(e, EngineError::Cancelled));
-            return (err.map_or(Outcome::Cancelled, |e| engine_failure(&e)), last);
+            let outcome = err.map_or(Outcome::Cancelled, |e| engine_failure(&e));
+            if let Outcome::Failed(ref code, ref msg) = outcome {
+                if let Ok(storage) = shared.storage.lock() {
+                    if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                        r.status = "error".to_string();
+                        r.error_code = Some(code.clone());
+                        r.error_message = Some(msg.clone());
+                        r.updated_at = iso8601_now();
+                        let _ = storage.upsert_download(&r);
+                    }
+                }
+            }
+            return (outcome, last);
         }
     };
 
@@ -653,10 +729,42 @@ async fn run_adaptive(
                 segments: last.segments.clone(),
             };
             emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "complete".to_string();
+                    r.final_path = Some(output.to_string_lossy().to_string());
+                    r.total_bytes = Some(size);
+                    r.completed_at = Some(iso8601_now());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
             (Outcome::Done, done)
         }
-        Ok(Err(e)) => (Outcome::Failed("MUX_FAILED".into(), e.to_string()), last),
-        Err(e) => (Outcome::Failed("MUX_FAILED".into(), e.to_string()), last),
+        Ok(Err(e)) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "error".to_string();
+                    r.error_code = Some("MUX_FAILED".to_string());
+                    r.error_message = Some(e.to_string());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            (Outcome::Failed("MUX_FAILED".into(), e.to_string()), last)
+        }
+        Err(e) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "error".to_string();
+                    r.error_code = Some("MUX_FAILED".to_string());
+                    r.error_message = Some(e.to_string());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            (Outcome::Failed("MUX_FAILED".into(), e.to_string()), last)
+        }
     }
 }
 
@@ -666,14 +774,51 @@ async fn run_sabr(
     d: Arc<download_sabr::SabrDownloader>,
     token: CancellationToken,
 ) -> (Outcome, Snapshot) {
+    if let Ok(storage) = shared.storage.lock() {
+        if let Ok(Some(mut r)) = storage.get_download(job_id) {
+            r.status = "downloading".to_string();
+            r.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&r);
+        }
+    }
     let (tx, rx) = mpsc::channel(256);
     let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
     let res = d.execute(job_id, token, tx).await;
     let last = fwd.await.unwrap_or_default();
     let outcome = match res {
-        Ok(_) => Outcome::Done,
-        Err(download_sabr::SabrStreamError::Cancelled) => Outcome::Cancelled,
-        Err(e) => Outcome::Failed("SABR_ERROR".into(), e.to_string()),
+        Ok(_) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "complete".to_string();
+                    r.completed_at = Some(iso8601_now());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Done
+        }
+        Err(download_sabr::SabrStreamError::Cancelled) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "paused".to_string();
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Cancelled
+        }
+        Err(e) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "error".to_string();
+                    r.error_code = Some("SABR_ERROR".to_string());
+                    r.error_message = Some(e.to_string());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Failed("SABR_ERROR".into(), e.to_string())
+        }
     };
     (outcome, last)
 }
@@ -727,18 +872,33 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
         let parts_path = PathBuf::from(parts_path_str);
         let _ = std::fs::create_dir_all(&parts_path);
         let db_path = parts_path.join("downloads.db");
-        let storage = match Storage::open(&db_path).or_else(|_| Storage::open(":memory:")) {
+        let mut storage_error: Option<String> = None;
+        let storage = match Storage::open(&db_path) {
             Ok(s) => Arc::new(Mutex::new(s)),
-            Err(_) => return std::ptr::null_mut(),
+            Err(e) => {
+                let err_msg = format!(
+                    "Database cannot open {}: {e}; persistence disabled",
+                    db_path.display()
+                );
+                eprintln!("[DownloadForge Storage] {err_msg}");
+                storage_error = Some(err_msg);
+                match Storage::open(":memory:") {
+                    Ok(s) => Arc::new(Mutex::new(s)),
+                    Err(_) => return std::ptr::null_mut(),
+                }
+            }
         };
         let store = match download_core::persist::JobStore::spawn(&db_path) {
             Ok(s) => Some(s),
             Err(e) => {
-                // Downloads still work, but nothing survives a restart: say so loudly.
-                eprintln!(
-                    "[DownloadForge Storage] ENGINE_DB cannot open {}: {e}; persistence disabled",
+                let err_msg = format!(
+                    "ENGINE_DB cannot open {}: {e}; persistence disabled",
                     db_path.display()
                 );
+                eprintln!("[DownloadForge Storage] {err_msg}");
+                if storage_error.is_none() {
+                    storage_error = Some(err_msg);
+                }
                 None
             }
         };
@@ -752,33 +912,115 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
 
         // Run recovery and populate Shared.jobs
         let recovered = runtime
-            .block_on(async { engine.recover(&db_path).await })
+            .block_on(async {
+                let r = engine.recover(&db_path).await;
+                // Recovery rewrites statuses (e.g. SABR -> SESSION_EXPIRED) through the store;
+                // they must be committed before the rows are read back below.
+                if let Some(store) = engine.store() {
+                    store.flush().await;
+                }
+                r
+            })
             .unwrap_or_else(|e| {
                 eprintln!("[DownloadForge Storage] ENGINE_DB recovery failed: {e}");
                 Vec::new()
             });
+        // Recovered request context per job: non-secret headers and, crucially, `public_only`
+        // for browser-originated jobs. A re-probe after restart must keep the SSRF policy.
+        let recovered_auth: HashMap<String, Option<RequestAuth>> = recovered
+            .into_iter()
+            .map(|r| (r.job.id, r.job.auth))
+            .collect();
+        let auth_of = |id: &str| recovered_auth.get(id).cloned().flatten();
+
+        let all_db_rows = storage
+            .lock()
+            .ok()
+            .and_then(|s| s.load_all().ok())
+            .unwrap_or_default();
+        let records_by_id: HashMap<String, (DownloadRecord, Vec<SegmentRecord>)> = all_db_rows
+            .into_iter()
+            .map(|(r, s)| (r.id.clone(), (r, s)))
+            .collect();
 
         let mut initial_jobs = HashMap::new();
-        for rec in recovered {
-            let spec = PlainSpec {
-                url: rec.job.url.clone(),
-                filename: rec.job.filename.clone(),
-                dir: rec.job.directory.clone(),
-                connections: rec.job.chunker.max_connections,
-                auth: rec.job.auth.clone(),
-            };
-            let phase = match rec.job.status {
-                DownloadStatus::Error => Phase::Failed,
-                _ => Phase::Ready,
-            };
-            initial_jobs.insert(
-                rec.job.id.clone(),
-                JobEntry {
-                    kind: JobKind::Plain(spec),
-                    phase,
-                    start_when_ready: false,
-                },
-            );
+        for (id, (rec, _)) in &records_by_id {
+            if rec.parent_id.is_some() {
+                continue;
+            }
+            match rec.kind {
+                DownloadKind::Adaptive => {
+                    let v_id = format!("{}-v", id);
+                    let a_id = format!("{}-a", id);
+                    let v_rec = records_by_id.get(&v_id).map(|(r, _)| r);
+                    let a_rec = records_by_id.get(&a_id).map(|(r, _)| r);
+                    if let (Some(vr), Some(ar)) = (v_rec, a_rec) {
+                        let kind = JobKind::Adaptive {
+                            video: PlainSpec {
+                                url: vr.url.clone(),
+                                filename: vr.filename.clone(),
+                                dir: PathBuf::from(&vr.directory),
+                                connections: vr.connections as usize,
+                                auth: auth_of(&v_id),
+                            },
+                            audio: PlainSpec {
+                                url: ar.url.clone(),
+                                filename: ar.filename.clone(),
+                                dir: PathBuf::from(&ar.directory),
+                                connections: ar.connections as usize,
+                                auth: auth_of(&a_id),
+                            },
+                            video_job_id: v_id,
+                            audio_job_id: a_id,
+                            output_dir: PathBuf::from(&rec.directory),
+                            output_name: rec.filename.clone(),
+                        };
+                        let phase = match rec.status.as_str() {
+                            "error" => Phase::Failed,
+                            _ => Phase::Ready,
+                        };
+                        initial_jobs.insert(
+                            id.clone(),
+                            JobEntry {
+                                kind,
+                                phase,
+                                start_when_ready: false,
+                            },
+                        );
+                    }
+                }
+                DownloadKind::Sabr => {
+                    initial_jobs.insert(
+                        id.clone(),
+                        JobEntry {
+                            kind: JobKind::Sabr(None),
+                            phase: Phase::Failed,
+                            start_when_ready: false,
+                        },
+                    );
+                }
+                DownloadKind::Plain => {
+                    let spec = PlainSpec {
+                        url: rec.url.clone(),
+                        filename: rec.filename.clone(),
+                        dir: PathBuf::from(&rec.directory),
+                        connections: rec.connections as usize,
+                        auth: auth_of(id),
+                    };
+                    let phase = match rec.status.as_str() {
+                        "error" => Phase::Failed,
+                        _ => Phase::Ready,
+                    };
+                    initial_jobs.insert(
+                        id.clone(),
+                        JobEntry {
+                            kind: JobKind::Plain(spec),
+                            phase,
+                            start_when_ready: false,
+                        },
+                    );
+                }
+            }
         }
 
         let http_client = match HttpClient::new() {
@@ -793,6 +1035,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                 http_client,
                 scheduler: QueueScheduler::new(),
                 storage,
+                storage_error: Mutex::new(storage_error),
                 active_jobs: Mutex::new(HashMap::new()),
                 jobs: Mutex::new(initial_jobs),
                 callback: Mutex::new(None),
@@ -827,6 +1070,72 @@ pub unsafe extern "C" fn df_engine_destroy(handle: DfEngineHandle) {
         runtime.shutdown_timeout(std::time::Duration::from_secs(2));
         drop(shared);
     });
+}
+
+/// Returns whether the engine encountered a persistent storage initialization failure.
+///
+/// If a storage error occurred, writes the error message to `out_buf` (up to `out_size` bytes,
+/// NUL-terminated) and returns 1. If storage initialized cleanly, returns 0.
+///
+/// # Safety
+/// `handle` must be a live engine handle. `out_buf` must be NULL or point to at least `out_size` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn df_engine_storage_error(
+    handle: DfEngineHandle,
+    out_buf: *mut c_char,
+    out_size: u32,
+) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let guard = match ctx.storage_error.lock() {
+        Ok(g) => g,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    match guard.as_deref() {
+        Some(msg) => {
+            write_c_string(msg, out_buf, out_size);
+            1
+        }
+        None => {
+            if !out_buf.is_null() && out_size > 0 {
+                *out_buf = 0;
+            }
+            0
+        }
+    }
+}
+
+/// Resolves a standardized error code string to its user-friendly catalogue message.
+///
+/// # Safety
+/// `code` must be NULL or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn df_error_catalog_message(code: *const c_char) -> *const c_char {
+    if code.is_null() {
+        return std::ptr::null();
+    }
+    let c_str = CStr::from_ptr(code);
+    let Ok(code_str) = c_str.to_str() else {
+        return std::ptr::null();
+    };
+    // One NUL-terminated copy of each download-api message, built once and kept for the
+    // process lifetime so the returned pointer stays valid (download-api is the only source).
+    static MESSAGES: std::sync::OnceLock<HashMap<download_api::ErrorCode, CString>> =
+        std::sync::OnceLock::new();
+    let table = MESSAGES.get_or_init(|| {
+        download_api::ErrorCode::ALL
+            .iter()
+            .map(|c| {
+                let m = CString::new(c.user_facing_message()).expect("no NUL in catalogue");
+                (*c, m)
+            })
+            .collect()
+    });
+    download_api::ErrorCode::from_code_str(code_str)
+        .and_then(|c| table.get(&c))
+        .map_or(std::ptr::null(), |m| m.as_ptr())
 }
 
 /// Registers a progress callback for real-time progress events and segment visualization.
@@ -1004,13 +1313,17 @@ unsafe fn req_str<'a>(p: *const c_char) -> Result<&'a str, c_int> {
     opt_str(p)?.ok_or(DF_ERR_NULL_PTR)
 }
 
-unsafe fn write_job_id(id: &str, out: *mut c_char, size: u32) {
+unsafe fn write_c_string(s: &str, out: *mut c_char, size: u32) {
     if !out.is_null() && size > 0 {
-        let bytes = id.as_bytes();
+        let bytes = s.as_bytes();
         let n = bytes.len().min((size - 1) as usize);
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, n);
         *out.add(n) = 0;
     }
+}
+
+unsafe fn write_job_id(id: &str, out: *mut c_char, size: u32) {
+    write_c_string(id, out, size);
 }
 
 fn media_filename(name: &str, url: &str) -> String {
@@ -1161,6 +1474,31 @@ pub unsafe extern "C" fn df_download_add_adaptive_with_headers(
         output_dir: dir.clone(),
         output_name: clean_name.clone(),
     };
+    let parent_rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Adaptive,
+        parent_id: None,
+        url: format!("{} | {}", v_url, a_url),
+        filename: clean_name.clone(),
+        directory: dir.to_string_lossy().to_string(),
+        category: "Video".to_string(),
+        connections: conns as u32,
+        total_bytes: None,
+        status: "probing".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json: String::new(),
+        public_only: false,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+    };
+    if let Ok(storage) = ctx.storage.lock() {
+        let _ = storage.upsert_download(&parent_rec);
+    }
     register(ctx, &job_id, kind, Phase::Preparing);
     spawn_prepare(
         Arc::clone(&ctx.shared),
@@ -1239,13 +1577,43 @@ pub unsafe extern "C" fn df_download_add_sabr(
 
     let ctx = &*(handle as *const EngineContext);
     let job_id = Uuid::new_v4().to_string();
+    let clean_fname = if fname.is_empty() {
+        format!("{}.mp4", session.video_id)
+    } else {
+        fname.clone()
+    };
+    let sabr_rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Sabr,
+        parent_id: None,
+        url: format!("https://www.youtube.com/watch?v={}", session.video_id),
+        filename: clean_fname,
+        directory: dest.to_string(),
+        category: "Video".to_string(),
+        connections: 1,
+        total_bytes: None,
+        status: "queued".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json: String::new(),
+        public_only: false,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+    };
+    if let Ok(storage) = ctx.storage.lock() {
+        let _ = storage.upsert_download(&sabr_rec);
+    }
     let downloader = Arc::new(download_sabr::SabrDownloader::new(
         session,
         PathBuf::from(dest),
         fname,
         headers,
     ));
-    register(ctx, &job_id, JobKind::Sabr(downloader), Phase::Ready);
+    register(ctx, &job_id, JobKind::Sabr(Some(downloader)), Phase::Ready);
     write_job_id(&job_id, out_job_id, out_job_id_size);
     DF_OK
 }
@@ -1436,6 +1804,7 @@ pub unsafe extern "C" fn df_download_remove(
             a.cancel_token.cancel();
         });
     let _ = ctx.storage.lock().unwrap().delete_download(id);
+    let _ = ctx.storage.lock().unwrap().delete_children_of(id);
     let Some(entry) = ctx.jobs.lock().expect("jobs lock").remove(id) else {
         return if running.is_some() {
             DF_OK
@@ -1496,10 +1865,66 @@ pub unsafe extern "C" fn df_download_list(
         Err(_) => return DF_ERR_ENGINE,
     };
 
+    let children: HashMap<String, Vec<(DownloadRecord, Vec<SegmentRecord>)>> = {
+        let mut map: HashMap<String, Vec<_>> = HashMap::new();
+        for (r, s) in &rows {
+            if let Some(pid) = &r.parent_id {
+                map.entry(pid.clone())
+                    .or_default()
+                    .push((r.clone(), s.clone()));
+            }
+        }
+        map
+    };
+
     let mut list = Vec::with_capacity(rows.len());
     for (rec, segs) in rows {
-        let total = rec.total_bytes.unwrap_or(0);
-        let downloaded: u64 = segs.iter().map(|s| s.downloaded).sum();
+        if rec.parent_id.is_some() {
+            continue;
+        }
+
+        let (total, downloaded) = if rec.kind == DownloadKind::Adaptive {
+            if let Some(child_list) = children.get(&rec.id) {
+                let mut sum_tot = 0u64;
+                let mut sum_dl = 0u64;
+                let mut has_tot = true;
+                for (cr, csegs) in child_list {
+                    if let Some(tb) = cr.total_bytes {
+                        sum_tot += tb;
+                    } else {
+                        has_tot = false;
+                    }
+                    sum_dl += csegs.iter().map(|s| s.downloaded).sum::<u64>();
+                }
+                let tot = if let Some(tb) = rec.total_bytes {
+                    tb
+                } else if has_tot && sum_tot > 0 {
+                    sum_tot
+                } else {
+                    0
+                };
+                let dl = if rec.status == "complete" && tot > 0 {
+                    tot
+                } else {
+                    sum_dl
+                };
+                (tot, dl)
+            } else {
+                (
+                    rec.total_bytes.unwrap_or(0),
+                    if rec.status == "complete" {
+                        rec.total_bytes.unwrap_or(0)
+                    } else {
+                        0
+                    },
+                )
+            }
+        } else {
+            let tot = rec.total_bytes.unwrap_or(0);
+            let dl = segs.iter().map(|s| s.downloaded).sum();
+            (tot, dl)
+        };
+
         let status = status_code(
             DownloadStatus::from_str_opt(&rec.status).unwrap_or(DownloadStatus::Paused),
         );

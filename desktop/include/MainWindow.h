@@ -25,6 +25,7 @@ public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override;
     void quitApplication();
+    QLabel* storageWarningBanner() const { return m_storageWarningBanner; }
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -135,6 +136,7 @@ private:
     QSplitter *m_splitter{nullptr};
     CategoryTreeView *m_categoryTree{nullptr};
     DownloadsTableView *m_downloadsTable{nullptr};
+    QLabel *m_storageWarningBanner{nullptr};
 
     QLabel *m_statusActiveCount{nullptr};
     QLabel *m_statusTotalSpeed{nullptr};

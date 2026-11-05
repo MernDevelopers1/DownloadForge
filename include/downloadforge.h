@@ -49,8 +49,12 @@ extern "C" {
 #define DF_ERR_PANIC          -5
 #define DF_ERR_ALREADY_RUNNING -6  /**< df_download_start on a job that is already downloading */
 
-/** Version of this C contract; compare with df_abi_version() at startup. */
-#define DF_ABI_VERSION         3
+/**
+ * Version of this C contract; compare with df_abi_version() at startup.
+ * v4 (Phase 2): status codes 8-11 (RETRY_WAIT, VERIFYING, CREATED, REMOVED),
+ * df_engine_storage_error and df_error_catalog_message.
+ */
+#define DF_ABI_VERSION         4
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -61,7 +65,11 @@ typedef enum df_download_status {
     DF_STATUS_ASSEMBLING   = 4,
     DF_STATUS_COMPLETE     = 5,
     DF_STATUS_ERROR        = 6,
-    DF_STATUS_CANCELLED    = 7
+    DF_STATUS_CANCELLED    = 7,
+    DF_STATUS_RETRY_WAIT   = 8,
+    DF_STATUS_VERIFYING    = 9,
+    DF_STATUS_CREATED      = 10,
+    DF_STATUS_REMOVED      = 11
 } df_download_status_t;
 
 /* --- Download Job Info Snapshot --- */
@@ -152,6 +160,28 @@ DF_API df_engine_handle_t df_engine_create(const char* parts_dir);
  * @param handle Opaque handle returned by df_engine_create.
  */
 DF_API void df_engine_destroy(df_engine_handle_t handle);
+
+/**
+ * @brief Checks if the engine encountered a persistent storage / database initialization failure.
+ * @param handle Engine handle.
+ * @param out_buf Buffer to receive the error message string (NUL-terminated).
+ * @param out_size Size of out_buf in bytes.
+ * @return 1 if a storage failure is present, 0 if healthy, or a negative error code.
+ */
+DF_API int32_t df_engine_storage_error(
+    df_engine_handle_t handle,
+    char* out_buf,
+    uint32_t out_size
+);
+
+/**
+ * Resolves a standardized error code string (e.g. "SESSION_EXPIRED", "DATABASE", "NOT_FOUND")
+ * to its human-readable catalogue message from download-api.
+ *
+ * @param error_code NUL-terminated error code string.
+ * @return Static pointer to NUL-terminated message, or NULL if unknown.
+ */
+DF_API const char* df_error_catalog_message(const char* error_code);
 
 /**
  * @brief Registers a global callback for download progress and segment visualizer updates.

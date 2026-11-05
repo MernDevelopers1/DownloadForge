@@ -263,6 +263,10 @@ QString DownloadsTableView::formatStatus(int status, double percent) const
         case 5: return "Complete";
         case 6: return "Error";
         case 7: return percent > 0.0 ? QString::asprintf("Stopped (%.1f%%)", percent) : "Stopped";
+        case 8: return "Retrying...";
+        case 9: return "Verifying...";
+        case 10: return "Created";
+        case 11: return "Removed";
         default: return "Unknown";
     }
 }

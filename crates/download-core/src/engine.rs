@@ -54,6 +54,8 @@ pub enum EngineError {
     Integrity(String),
     #[error("Database error: {0}")]
     Database(String),
+    #[error(transparent)]
+    InvalidState(#[from] crate::state::StateTransitionError),
 }
 
 impl EngineError {
@@ -78,6 +80,7 @@ impl EngineError {
             EngineError::NotFound(_) => "NOT_FOUND".into(),
             EngineError::RetriesExhausted { code, .. } => code.clone(),
             EngineError::Database(_) => "ENGINE_DB".into(),
+            EngineError::InvalidState(_) => "INVALID_STATE".into(),
         }
     }
 }
@@ -101,6 +104,7 @@ pub struct ProgressEvent {
 #[derive(Debug, Clone)]
 pub struct DownloadJob {
     pub id: String,
+    pub parent_id: Option<String>,
     pub url: String,
     pub filename: String,
     pub directory: PathBuf,
@@ -181,6 +185,7 @@ struct Transfer {
     config: EngineConfig,
     token: CancellationToken,
     store: Option<crate::persist::JobStoreHandle>,
+    progress_tx: mpsc::Sender<ProgressEvent>,
 }
 
 enum StreamEnd {
@@ -322,6 +327,7 @@ impl DownloadEngine {
 
             let job = DownloadJob {
                 id: record.id.clone(),
+                parent_id: record.parent_id.clone(),
                 url: record.url.clone(),
                 filename: record.filename.clone(),
                 directory: PathBuf::from(record.directory.clone()),
@@ -336,6 +342,7 @@ impl DownloadEngine {
             // If status changed or SABR expired, update store
             if let Some(store) = &self.store {
                 let mut snap = crate::persist::JobSnapshot::from_job(&job);
+                snap.kind = record.kind;
                 snap.status = status;
                 snap.error_code = error_code.clone();
                 snap.error_message = error_message.clone();
@@ -344,8 +351,10 @@ impl DownloadEngine {
                 store.replace_segments(job.id.clone(), job.chunker.segments.clone());
             }
 
-            jobs_guard.retain(|j| j.id != job.id);
-            jobs_guard.push(job.clone());
+            if record.kind == download_storage::DownloadKind::Plain {
+                jobs_guard.retain(|j| j.id != job.id);
+                jobs_guard.push(job.clone());
+            }
 
             recovered.push(RecoveredJob {
                 job,
@@ -371,6 +380,28 @@ impl DownloadEngine {
     pub async fn get_job(&self, job_id: &str) -> Option<DownloadJob> {
         let jobs_guard = self.jobs.read().await;
         jobs_guard.iter().find(|j| j.id == job_id).cloned()
+    }
+
+    /// The only way a job's status changes (P2-2): every change is checked by
+    /// [`crate::state::transition`], and a forbidden one is rejected without changing anything.
+    async fn set_status(&self, job_id: &str, to: DownloadStatus) -> Result<(), EngineError> {
+        let mut jobs = self.jobs.write().await;
+        let job = jobs
+            .iter_mut()
+            .find(|j| j.id == job_id)
+            .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
+        crate::state::transition(job.status, to)?;
+        job.status = to;
+        Ok(())
+    }
+
+    /// `set_status` for paths that are already failing or stopping: an illegal transition here
+    /// is an engine bug, so it is logged (and fails debug builds) instead of masking the cause.
+    async fn force_status(&self, job_id: &str, to: DownloadStatus) {
+        if let Err(e) = self.set_status(job_id, to).await {
+            eprintln!("[DownloadForge Engine] job {job_id}: {e}");
+            debug_assert!(matches!(e, EngineError::NotFound(_)), "{e}");
+        }
     }
 
     async fn update_job(&self, job_id: &str, f: impl FnOnce(&mut DownloadJob)) {
@@ -432,9 +463,26 @@ impl DownloadEngine {
         connections: usize,
         auth: Option<RequestAuth>,
     ) -> Result<DownloadJob, EngineError> {
+        self.prepare_job_with_parent_auth(id, None, url, filename, directory, connections, auth)
+            .await
+    }
+
+    /// Prepares a new download job with optional parent_id (for adaptive child jobs) and authentication.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_job_with_parent_auth(
+        &self,
+        id: &str,
+        parent_id: Option<String>,
+        url: &str,
+        filename: &str,
+        directory: PathBuf,
+        connections: usize,
+        auth: Option<RequestAuth>,
+    ) -> Result<DownloadJob, EngineError> {
         let probe = self.probe_with_retry(url, auth.as_ref()).await?;
         let job = DownloadJob {
             id: id.to_string(),
+            parent_id,
             url: url.to_string(),
             filename: sanitize_filename(filename),
             directory,
@@ -514,8 +562,18 @@ impl DownloadEngine {
             .get_job(job_id)
             .await
             .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
+        // Rejects starting a job that is Complete or Removed (state machine, P2-2).
+        self.set_status(job_id, DownloadStatus::Downloading).await?;
+        job.status = DownloadStatus::Downloading;
         self.file_manager.ensure_job_dir(&job.id).await?;
-        self.update_job(job_id, |j| j.status = DownloadStatus::Downloading)
+        let _ = progress_tx
+            .send(Self::event(
+                &job,
+                &job.chunker,
+                DownloadStatus::Downloading,
+                0,
+                0,
+            ))
             .await;
         if let Some(store) = &self.store {
             // A new attempt starts clean; a failure from an earlier attempt must not block it.
@@ -526,8 +584,7 @@ impl DownloadEngine {
             store.upsert(snap);
             store.flush().await;
             if let Some(err) = store.get_job_error(&job.id) {
-                self.update_job(job_id, |j| j.status = DownloadStatus::Error)
-                    .await;
+                self.force_status(job_id, DownloadStatus::Error).await;
                 store.unregister_sink(&job.id);
                 return Err(EngineError::Database(err));
             }
@@ -542,16 +599,14 @@ impl DownloadEngine {
 
             if let Some(store) = &self.store {
                 if let Some(err) = store.get_job_error(&job.id) {
-                    self.update_job(job_id, |j| j.status = DownloadStatus::Error)
-                        .await;
+                    self.force_status(job_id, DownloadStatus::Error).await;
                     store.unregister_sink(&job.id);
                     return Err(EngineError::Database(err));
                 }
             }
 
             if cancel_token.is_cancelled() {
-                self.update_job(job_id, |j| j.status = DownloadStatus::Paused)
-                    .await;
+                self.force_status(job_id, DownloadStatus::Paused).await;
                 if let Some(store) = &self.store {
                     let mut snap = crate::persist::JobSnapshot::from_job(&job);
                     snap.status = DownloadStatus::Paused;
@@ -584,8 +639,7 @@ impl DownloadEngine {
                 Err(Failure::Restart(reason)) => EngineError::Http(reason),
                 Err(Failure::Fatal(e)) => e,
             };
-            self.update_job(job_id, |j| j.status = DownloadStatus::Error)
-                .await;
+            self.force_status(job_id, DownloadStatus::Error).await;
             if let Some(store) = &self.store {
                 let mut snap = crate::persist::JobSnapshot::from_job(&job);
                 snap.status = DownloadStatus::Error;
@@ -606,8 +660,7 @@ impl DownloadEngine {
             store.unregister_sink(&job.id);
         }
         if let Err(ref e) = result {
-            self.update_job(job_id, |j| j.status = DownloadStatus::Error)
-                .await;
+            self.force_status(job_id, DownloadStatus::Error).await;
             if let Some(store) = &self.store {
                 let mut snap = crate::persist::JobSnapshot::from_job(&job);
                 snap.status = DownloadStatus::Error;
@@ -669,6 +722,7 @@ impl DownloadEngine {
                 job.total_bytes
             )));
         }
+        self.set_status(&job.id, DownloadStatus::Assembling).await?;
         let _ = progress_tx
             .send(Self::event(job, chunker, DownloadStatus::Assembling, 0, 0))
             .await;
@@ -691,6 +745,10 @@ impl DownloadEngine {
                 .assemble_parts_checked(&job.id, &parts, &dest_path)
                 .await?
         };
+        self.set_status(&job.id, DownloadStatus::Verifying).await?;
+        let _ = progress_tx
+            .send(Self::event(job, chunker, DownloadStatus::Verifying, 0, 0))
+            .await;
         if let Some(total) = job.total_bytes {
             if written != total {
                 let _ = tokio::fs::remove_file(&dest_path).await;
@@ -701,8 +759,9 @@ impl DownloadEngine {
             }
         }
         self.file_manager.cleanup_job_parts(&job.id).await?;
-        self.update_job(&job.id, |j| j.status = DownloadStatus::Complete)
-            .await;
+
+        // Commit Complete to the database first: if that fails the job is Error, and it must
+        // never have been Complete in memory (Complete -> Error is not a legal transition).
 
         if let Some(store) = &self.store {
             let mut snap = crate::persist::JobSnapshot::from_job(job);
@@ -717,6 +776,7 @@ impl DownloadEngine {
                 return Err(EngineError::Database(err));
             }
         }
+        self.set_status(&job.id, DownloadStatus::Complete).await?;
 
         let mut final_evt = Self::event(job, chunker, DownloadStatus::Complete, 0, 0);
         final_evt.total_bytes = Some(written);
@@ -777,6 +837,7 @@ impl DownloadEngine {
             config: self.config.clone(),
             token: cancel_token.child_token(),
             store: self.store.clone(),
+            progress_tx: progress_tx.clone(),
         });
 
         let mut workers = JoinSet::new();
@@ -1028,6 +1089,32 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
             "[DownloadForge Engine] job {} segment {} retry {} in {:?}: {}",
             t.job_id, idx, attempt, delay, err
         );
+        let chunker_snap = {
+            let ch = t.chunker.lock().await;
+            ch.clone()
+        };
+        let downloaded = chunker_snap.total_downloaded();
+        let total = chunker_snap.total_bytes;
+        let percent = match total {
+            Some(0) => 100.0,
+            Some(tot) if tot > 0 => downloaded as f64 / tot as f64 * 100.0,
+            _ => 0.0,
+        };
+        let _ = t
+            .progress_tx
+            .send(ProgressEvent {
+                job_id: t.job_id.clone(),
+                total_bytes: total,
+                downloaded_bytes: downloaded,
+                speed_bytes_per_sec: 0,
+                percent,
+                status: DownloadStatus::RetryWait,
+                active_connections: t.active.load(Ordering::Relaxed),
+                segments: chunker_snap.segments.clone(),
+                error_code: Some(err.code()),
+                error_message: Some(err.to_string()),
+            })
+            .await;
         tokio::select! {
             _ = t.token.cancelled() => return Ok(()),
             _ = tokio::time::sleep(delay) => {}

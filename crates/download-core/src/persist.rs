@@ -101,7 +101,7 @@ impl JobSnapshot {
         Self {
             id: job.id.clone(),
             kind: DownloadKind::Plain,
-            parent_id: None,
+            parent_id: job.parent_id.clone(),
             url: job.url.clone(),
             filename: job.filename.clone(),
             directory: job.directory.clone(),

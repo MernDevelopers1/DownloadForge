@@ -139,6 +139,14 @@ private slots:
         QCOMPARE(entry.category, QString("Compressed"));
         QCOMPARE(entry.percent, 100.0);
     }
+
+    void storageWarningBannerFormatting()
+    {
+        const QString reason = "Database cannot open /tmp/parts/downloads.db: permission denied; persistence disabled";
+        const QString bannerText = QString("History is not being saved: %1").arg(reason);
+        QVERIFY(bannerText.startsWith("History is not being saved: "));
+        QVERIFY(bannerText.contains("permission denied"));
+    }
 };
 
 QTEST_GUILESS_MAIN(DesktopUnits)

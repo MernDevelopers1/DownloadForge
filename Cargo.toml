@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/download-api",
     "crates/download-core",
     "crates/download-http",
     "crates/download-storage",
