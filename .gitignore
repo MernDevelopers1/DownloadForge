@@ -34,3 +34,6 @@ packaging/dist/
 packaging/linux/debian/usr/
 packaging/linux/appimage/AppDir/
 .agents
+
+# Extension build output (node extension/build.mjs)
+extension/dist/

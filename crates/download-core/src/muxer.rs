@@ -112,10 +112,7 @@ pub fn mux_video_and_audio(
 ///
 /// Implements `ffmpeg-pipeline/SKILL.md`:
 /// `ffmpeg -nostdin -v error -y -i source.mp4 -map 0:a:0 -vn -c:a libmp3lame -q:a 2 output.mp3`
-pub fn extract_audio_to_mp3(
-    input_path: &Path,
-    output_path: &Path,
-) -> Result<(), MuxerError> {
+pub fn extract_audio_to_mp3(input_path: &Path, output_path: &Path) -> Result<(), MuxerError> {
     let ffmpeg_bin = find_ffmpeg().ok_or(MuxerError::FFmpegNotFound)?;
 
     let output = Command::new(ffmpeg_bin)

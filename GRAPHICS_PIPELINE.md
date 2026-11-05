@@ -174,3 +174,11 @@ Design System:          Cyber-Industrial Forge (#00E5FF, #FF9100, #0D1117)
 Status:                 ALL TIERS FULLY DEPLOYED
 ============================================================
 ```
+
+---
+
+## Related documents
+- [Documentation Index](../DOCS/INDEX.md): the map of every project document
+- [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md): the active phase-by-phase plan
+- [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md): verified status and known bugs
+- New assets for Master Plan Phase 4 (Options dialog icons, classic light theme) go into the queue above. · [native-design-system skill](../.agents/skills/native-design-system/SKILL.md)

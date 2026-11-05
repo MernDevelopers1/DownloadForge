@@ -93,6 +93,21 @@ int DownloadsTableView::activeDownloadCount() const
     return count;
 }
 
+QStringList DownloadsTableView::jobIdsWithStatus(int status) const
+{
+    QStringList ids;
+    for (const auto& e : m_entries) {
+        if (e.status == status) ids << e.jobId;
+    }
+    return ids;
+}
+
+const TableDownloadEntry* DownloadsTableView::findEntry(const QString& jobId) const
+{
+    auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const TableDownloadEntry& e) { return e.jobId == jobId; });
+    return it == m_entries.end() ? nullptr : &*it;
+}
+
 void DownloadsTableView::removeDownload(const QString& jobId)
 {
     m_entries.erase(

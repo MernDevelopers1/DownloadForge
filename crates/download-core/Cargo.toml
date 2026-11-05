@@ -18,3 +18,7 @@ bytes.workspace = true
 futures-util.workspace = true
 tokio-util.workspace = true
 url.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+download-testkit = { path = "../download-testkit" }

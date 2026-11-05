@@ -1,0 +1,9 @@
+{
+  "name": "downloadforge-extension",
+  "private": true,
+  "description": "DownloadForge browser integration (single source for Chromium and Firefox builds)",
+  "scripts": {
+    "test": "node --test",
+    "build": "node build.mjs"
+  }
+}

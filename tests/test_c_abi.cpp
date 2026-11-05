@@ -1,13 +1,32 @@
 #include "downloadforge.h"
-#include <iostream>
-#include <cassert>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+
+// CHECK() is compiled out in release builds; these checks must always run.
+#define CHECK(cond) do { if (!(cond)) { std::cerr << "CHECK failed: " #cond " at line " << __LINE__ << std::endl; std::exit(1); } } while (0)
+
+struct CallbackLog {
+    std::mutex mu;
+    int events = 0;
+    int error_events = 0;
+    std::string last_error_code;
+};
 
 static void test_progress_callback(const df_progress_data_t* data, void* user_data) {
-    (void)data;
-    int* counter = static_cast<int*>(user_data);
-    if (counter) {
-        (*counter)++;
+    auto* log = static_cast<CallbackLog*>(user_data);
+    std::lock_guard<std::mutex> lock(log->mu);
+    log->events++;
+    if (data->status == DF_STATUS_ERROR) {
+        log->error_events++;
+        // ABI v2: error details are delivered with the event.
+        if (data->error_code) log->last_error_code = data->error_code;
     }
 }
 
@@ -16,61 +35,85 @@ int main() {
 
     // 1. Verify Version export
     const char* version = df_version();
-    assert(version != nullptr);
-    assert(std::strcmp(version, "0.1.0") == 0);
+    CHECK(version != nullptr);
+    CHECK(std::strcmp(version, "0.1.0") == 0);
     std::cout << "[Test C-ABI] Core Version: " << version << " (Verified)" << std::endl;
+    CHECK(df_abi_version() == DF_ABI_VERSION);
 
     // 2. Verify Engine Lifecycle
-    df_engine_handle_t engine = df_engine_create("/tmp/df_test_parts");
-    assert(engine != nullptr);
+    const auto parts_dir = (std::filesystem::temp_directory_path() / "df_test_parts").string();
+    df_engine_handle_t engine = df_engine_create(parts_dir.c_str());
+    CHECK(engine != nullptr);
     std::cout << "[Test C-ABI] Engine instance created successfully." << std::endl;
 
     // 3. Verify Progress Callback Registration (like app.on("progress", callback))
-    int callback_counter = 0;
-    int32_t rc = df_set_progress_callback(engine, test_progress_callback, &callback_counter);
-    assert(rc == DF_OK);
+    CallbackLog log;
+    int32_t rc = df_set_progress_callback(engine, test_progress_callback, &log);
+    CHECK(rc == DF_OK);
     std::cout << "[Test C-ABI] Progress callback registered successfully." << std::endl;
 
     // 4. Verify Queue Creation & Scheduling (like queue.createQueue("Night Queue", { concurrency: 2 }))
     rc = df_queue_create(engine, "Night Queue", 2);
-    assert(rc == DF_OK);
+    CHECK(rc == DF_OK);
     std::cout << "[Test C-ABI] Queue 'Night Queue' created with concurrency 2." << std::endl;
 
     rc = df_queue_add_job(engine, "Night Queue", "test-job-uuid-1234");
-    assert(rc == DF_OK);
+    CHECK(rc == DF_OK);
     std::cout << "[Test C-ABI] Job added to 'Night Queue'." << std::endl;
 
     rc = df_queue_configure_schedule(engine, "Night Queue", 3600, 7200, DF_POWER_SHUTDOWN);
-    assert(rc == DF_OK);
+    CHECK(rc == DF_OK);
     std::cout << "[Test C-ABI] Schedule and post-power action configured." << std::endl;
 
     // 5. Verify Site Manager Credential Vault
     rc = df_site_credential_save(engine, "files.secured-server.org", "engineer", "pass456", "{\"Cookie\":\"id=99\"}");
-    assert(rc == DF_OK);
+    CHECK(rc == DF_OK);
     std::cout << "[Test C-ABI] Saved site credential for 'files.secured-server.org'." << std::endl;
 
     df_site_credential_t cred;
     std::memset(&cred, 0, sizeof(cred));
     rc = df_site_credential_get(engine, "files.secured-server.org", &cred);
-    assert(rc == DF_OK);
-    assert(std::strcmp(cred.username, "engineer") == 0);
-    assert(std::strcmp(cred.password, "pass456") == 0);
+    CHECK(rc == DF_OK);
+    CHECK(std::strcmp(cred.username, "engineer") == 0);
+    CHECK(std::strcmp(cred.password, "pass456") == 0);
     std::cout << "[Test C-ABI] Verified credential retrieval: user=" << cred.username << std::endl;
     df_site_credential_free(&cred);
 
     rc = df_site_credential_delete(engine, "files.secured-server.org");
-    assert(rc == DF_OK);
+    CHECK(rc == DF_OK);
     std::cout << "[Test C-ABI] Deleted site credential successfully." << std::endl;
 
     // 6. Verify SABR download job registration via C-ABI
     const char* dummy_sabr = "{\"videoId\":\"dQw4w9WgXcQ\",\"serverAbrStreamingUrl\":\"https://rr1---sn.googlevideo.com/videoplayback\",\"ustreamerConfig\":\"CAEQABgB\"}";
     char sabr_job_id[64] = {0};
     rc = df_download_add_sabr(engine, dummy_sabr, "test_yt.mp4", "/tmp", "{}", sabr_job_id, sizeof(sabr_job_id));
-    assert(rc == DF_OK);
-    assert(std::strlen(sabr_job_id) > 0);
+    CHECK(rc == DF_OK);
+    CHECK(std::strlen(sabr_job_id) > 0);
     std::cout << "[Test C-ABI] SABR download job registered via C-ABI: " << sabr_job_id << std::endl;
 
-    // 7. Verify Destroy (like app.close() or server.close())
+    // 7. ABI v2: add returns immediately; a refused connection is reported as an ERROR event
+    //    carrying a stable error_code, never as a blocking call.
+    char job_id[64] = {0};
+    const auto t0 = std::chrono::steady_clock::now();
+    rc = df_download_add(engine, "http://127.0.0.1:9/unreachable.bin", "x.bin",
+                         std::filesystem::temp_directory_path().string().c_str(), 4, job_id, sizeof(job_id));
+    CHECK(rc == DF_OK);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(200));
+    for (int i = 0; i < 300; ++i) {
+        { std::lock_guard<std::mutex> lock(log.mu); if (log.error_events > 0) break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    {
+        std::lock_guard<std::mutex> lock(log.mu);
+        CHECK(log.error_events > 0);
+        CHECK(log.last_error_code.rfind("NET_", 0) == 0);
+        std::cout << "[Test C-ABI] Probe failure reported asynchronously: " << log.last_error_code << std::endl;
+    }
+    CHECK(df_download_start(engine, "no-such-job") == DF_ERR_NOT_FOUND);
+    CHECK(df_download_remove(engine, job_id) == DF_OK);
+    CHECK(df_download_stop_all(engine) >= 0);
+
+    // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;
 

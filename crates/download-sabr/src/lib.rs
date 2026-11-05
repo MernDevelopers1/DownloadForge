@@ -9,4 +9,3 @@ pub mod ump;
 pub use session::{FormatDescriptor, NormalizedSabrSession, RawSabrSession, SessionError};
 pub use stream::{SabrDownloader, SabrStreamError};
 pub use ump::{read_varint, write_varint, UmpPart, UmpPartId, UmpReader};
-

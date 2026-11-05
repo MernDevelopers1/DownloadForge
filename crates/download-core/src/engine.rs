@@ -1,30 +1,81 @@
 //! DownloadForge Async Engine: Multi-connection worker coordinator and dynamic segmentation runner.
+//!
+//! Integrity rules (see DOCS/DownloadForge_Master_Implementation_Plan.md, Phase 0):
+//! - A worker only writes bytes it has *claimed* from the chunker, bounded by its segment's
+//!   current end (which shrinks when another connection splits the segment).
+//! - Every ranged response is validated by `download-http` before a single byte is written.
+//! - Transient failures are retried from the segment's current offset with bounded back-off.
+//! - A job is reported `Complete` only after every part has the exact expected length.
 
 use crate::dynamic_chunker::DynamicChunker;
+use crate::retry::RetryPolicy;
 use crate::segment::Segment;
 use crate::state::DownloadStatus;
-use download_files::{FileManager, resolve_unique_path, sanitize_filename};
-use download_http::{HttpClient, HttpError, RequestAuth};
+use download_files::{resolve_unique_path, sanitize_filename, FileError, FileManager};
+use download_http::{HttpClient, HttpError, ProbeInfo, RequestAuth};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+
+/// How many times a job restarts from scratch (server ignored ranges / remote file changed).
+const MAX_RESTARTS: u32 = 2;
+/// Window over which transfer speed is averaged.
+const SPEED_WINDOW: Duration = Duration::from_secs(3);
 
 #[derive(Error, Debug)]
 pub enum EngineError {
     #[error("HTTP error: {0}")]
     Http(#[from] HttpError),
-    #[error("File IO error: {0}")]
-    File(#[from] download_files::FileError),
+    #[error("File error: {0}")]
+    File(#[from] FileError),
+    #[error("Disk I/O error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("Download was cancelled or paused")]
     Cancelled,
     #[error("Download job not found: {0}")]
     NotFound(String),
+    #[error("Gave up after {attempts} retries: {message}")]
+    RetriesExhausted {
+        attempts: u32,
+        code: String,
+        message: String,
+    },
+    #[error("Integrity check failed: {0}")]
+    Integrity(String),
+}
+
+impl EngineError {
+    /// Stable machine-readable error code for the FFI and UI.
+    pub fn code(&self) -> String {
+        fn io_code(e: &std::io::Error) -> String {
+            match e.kind() {
+                std::io::ErrorKind::StorageFull => "IO_DISK_FULL".into(),
+                std::io::ErrorKind::PermissionDenied => "IO_PERMISSION".into(),
+                std::io::ErrorKind::NotFound => "IO_NOT_FOUND".into(),
+                _ => "IO".into(),
+            }
+        }
+        match self {
+            EngineError::Http(e) => e.code(),
+            EngineError::File(FileError::Io(e)) | EngineError::Io(e) => io_code(e),
+            EngineError::File(FileError::Integrity(_)) | EngineError::Integrity(_) => {
+                "INTEGRITY".into()
+            }
+            EngineError::File(_) => "IO".into(),
+            EngineError::Cancelled => "CANCELLED".into(),
+            EngineError::NotFound(_) => "NOT_FOUND".into(),
+            EngineError::RetriesExhausted { code, .. } => code.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,8 +99,30 @@ pub struct DownloadJob {
     pub total_bytes: Option<u64>,
     pub status: DownloadStatus,
     pub validator: Option<String>,
+    /// Whether the server honours byte ranges (enables multi-connection and mid-file resume).
+    pub ranges: bool,
     pub chunker: DynamicChunker,
     pub auth: Option<RequestAuth>,
+}
+
+/// Tunables for the transfer engine.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// A connection that delivers no bytes for this long is treated as stalled and retried.
+    pub idle_timeout: Duration,
+    pub retry: RetryPolicy,
+    /// Minimum interval between progress events per job.
+    pub progress_interval: Duration,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout: Duration::from_secs(30),
+            retry: RetryPolicy::default(),
+            progress_interval: Duration::from_millis(200),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -57,16 +130,55 @@ pub struct DownloadEngine {
     http_client: HttpClient,
     file_manager: FileManager,
     jobs: Arc<RwLock<Vec<DownloadJob>>>,
+    config: EngineConfig,
+}
+
+/// Why a single transfer pass stopped without completing.
+enum Failure {
+    /// The job must start over from byte 0 (server ignored ranges or the file changed).
+    Restart(HttpError),
+    Fatal(EngineError),
+}
+
+/// State shared by all workers of one transfer pass.
+struct Transfer {
+    job_id: String,
+    url: String,
+    validator: Option<String>,
+    auth: Option<RequestAuth>,
+    ranges: bool,
+    http: HttpClient,
+    fm: FileManager,
+    chunker: Mutex<DynamicChunker>,
+    /// Segments currently assigned to a worker. Only mutated while `chunker` is locked.
+    owned: std::sync::Mutex<HashSet<usize>>,
+    /// Bytes written during this pass (excludes resumed bytes) — drives the speed meter.
+    session_bytes: AtomicU64,
+    active: AtomicUsize,
+    config: EngineConfig,
+    token: CancellationToken,
+}
+
+enum StreamEnd {
+    Complete,
+    Cancelled,
+    Interrupted { progressed: bool, err: HttpError },
 }
 
 impl DownloadEngine {
     pub fn new<P: Into<PathBuf>>(parts_dir: P) -> Result<Self, EngineError> {
-        let http_client = HttpClient::new()?;
-        let file_manager = FileManager::new(parts_dir);
+        Self::with_config(parts_dir, EngineConfig::default())
+    }
+
+    pub fn with_config<P: Into<PathBuf>>(
+        parts_dir: P,
+        config: EngineConfig,
+    ) -> Result<Self, EngineError> {
         Ok(Self {
-            http_client,
-            file_manager,
+            http_client: HttpClient::new()?,
+            file_manager: FileManager::new(parts_dir),
             jobs: Arc::new(RwLock::new(Vec::new())),
+            config,
         })
     }
 
@@ -84,6 +196,12 @@ impl DownloadEngine {
         jobs_guard.iter().find(|j| j.id == job_id).cloned()
     }
 
+    async fn update_job(&self, job_id: &str, f: impl FnOnce(&mut DownloadJob)) {
+        if let Some(j) = self.jobs.write().await.iter_mut().find(|j| j.id == job_id) {
+            f(j);
+        }
+    }
+
     /// Prepares a new download job by probing the URL for Range support and Content-Length.
     pub async fn prepare_job(
         &self,
@@ -93,7 +211,38 @@ impl DownloadEngine {
         directory: PathBuf,
         connections: usize,
     ) -> Result<DownloadJob, EngineError> {
-        self.prepare_job_with_auth(id, url, filename, directory, connections, None).await
+        self.prepare_job_with_auth(id, url, filename, directory, connections, None)
+            .await
+    }
+
+    /// Probes with the same transient-retry policy used for transfers.
+    async fn probe_with_retry(
+        &self,
+        url: &str,
+        auth: Option<&RequestAuth>,
+    ) -> Result<ProbeInfo, EngineError> {
+        let mut attempt = 0;
+        loop {
+            match self.http_client.probe_with_auth(url, auth).await {
+                Ok(p) => return Ok(p),
+                Err(e) if e.is_transient() => {
+                    attempt += 1;
+                    match self.config.retry.delay(attempt, e.retry_after()) {
+                        Some(d) if attempt <= 3 => tokio::time::sleep(d).await,
+                        _ => return Err(e.into()),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn chunker_for(probe: &ProbeInfo, connections: usize) -> DynamicChunker {
+        if probe.ranges && probe.total_bytes.is_some() {
+            DynamicChunker::new(probe.total_bytes, connections, connections)
+        } else {
+            DynamicChunker::new(probe.total_bytes, 1, 1)
+        }
     }
 
     /// Prepares a new download job with optional authentication credentials.
@@ -106,279 +255,535 @@ impl DownloadEngine {
         connections: usize,
         auth: Option<RequestAuth>,
     ) -> Result<DownloadJob, EngineError> {
-        let probe = self.http_client.probe_with_auth(url, auth.as_ref()).await?;
-        let clean_filename = sanitize_filename(filename);
-
-        let chunker = if probe.ranges && probe.total_bytes.is_some() {
-            DynamicChunker::new(probe.total_bytes, connections, 16)
-        } else {
-            DynamicChunker::new(probe.total_bytes, 1, 1)
-        };
-
+        let probe = self.probe_with_retry(url, auth.as_ref()).await?;
         let job = DownloadJob {
             id: id.to_string(),
             url: url.to_string(),
-            filename: clean_filename,
+            filename: sanitize_filename(filename),
             directory,
             total_bytes: probe.total_bytes,
             status: DownloadStatus::Queued,
-            validator: probe.validator,
-            chunker,
+            validator: probe.validator.clone(),
+            ranges: probe.ranges && probe.total_bytes.is_some(),
+            chunker: Self::chunker_for(&probe, connections),
             auth,
         };
 
-        self.jobs.write().await.push(job.clone());
+        let mut jobs = self.jobs.write().await;
+        jobs.retain(|j| j.id != id); // re-preparing an id replaces the stale record
+        jobs.push(job.clone());
         Ok(job)
     }
 
+    /// Forgets a job and deletes its partial data. The caller must ensure it is not running.
+    pub async fn remove_job(&self, job_id: &str) -> Result<bool, EngineError> {
+        let existed = {
+            let mut jobs = self.jobs.write().await;
+            let before = jobs.len();
+            jobs.retain(|j| j.id != job_id);
+            jobs.len() != before
+        };
+        self.file_manager.cleanup_job_parts(job_id).await?;
+        Ok(existed)
+    }
+
+    fn event(
+        job: &DownloadJob,
+        chunker: &DynamicChunker,
+        status: DownloadStatus,
+        speed: u64,
+        active: usize,
+    ) -> ProgressEvent {
+        let downloaded = chunker.total_downloaded();
+        let percent = match job.total_bytes {
+            Some(0) if status == DownloadStatus::Complete => 100.0,
+            Some(t) if t > 0 => downloaded as f64 / t as f64 * 100.0,
+            _ => 0.0,
+        };
+        ProgressEvent {
+            job_id: job.id.clone(),
+            total_bytes: job.total_bytes,
+            downloaded_bytes: downloaded,
+            speed_bytes_per_sec: speed,
+            percent,
+            status,
+            active_connections: active,
+            segments: chunker.segments.clone(),
+        }
+    }
+
     /// Executes the multi-connection download pipeline with real-time dynamic chunk re-splitting.
+    ///
+    /// Returns `Err(EngineError::Cancelled)` **only** when `cancel_token` was cancelled (pause/stop);
+    /// progress is kept so a later call resumes. Every other error is a real failure.
     pub async fn start_download(
         &self,
         job_id: &str,
         cancel_token: CancellationToken,
         progress_tx: mpsc::Sender<ProgressEvent>,
     ) -> Result<PathBuf, EngineError> {
-        let job = {
-            let jobs_guard = self.jobs.read().await;
-            jobs_guard
-                .iter()
-                .find(|j| j.id == job_id)
-                .cloned()
-                .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?
-        };
-
+        let mut job = self
+            .get_job(job_id)
+            .await
+            .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
         self.file_manager.ensure_job_dir(&job.id).await?;
-        let shared_chunker = Arc::new(Mutex::new(job.chunker.clone()));
-        let mut worker_handles = Vec::new();
+        self.update_job(job_id, |j| j.status = DownloadStatus::Downloading)
+            .await;
 
-        let initial_segments: Vec<Segment> = {
-            let chunker_guard = shared_chunker.lock().await;
-            chunker_guard.segments.clone()
-        };
+        let mut restarts = 0;
+        loop {
+            let (outcome, chunker) = self.run_transfer(&job, &cancel_token, &progress_tx).await;
+            job.chunker = chunker;
+            let snapshot = job.chunker.clone();
+            self.update_job(job_id, |j| j.chunker = snapshot).await;
 
-        let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
-        for initial_seg in initial_segments {
-            if initial_seg.done || initial_seg.remaining_bytes() == 0 {
-                continue;
+            if cancel_token.is_cancelled() {
+                self.update_job(job_id, |j| j.status = DownloadStatus::Paused)
+                    .await;
+                let _ = progress_tx
+                    .send(Self::event(
+                        &job,
+                        &job.chunker,
+                        DownloadStatus::Paused,
+                        0,
+                        0,
+                    ))
+                    .await;
+                return Err(EngineError::Cancelled);
             }
 
-            let http = self.http_client.clone();
-            let fm = self.file_manager.clone();
-            let chunker = Arc::clone(&shared_chunker);
-            let token = cancel_token.clone();
-            let progress_chan = progress_tx.clone();
-            let j_id = job.id.clone();
-            let j_url = job.url.clone();
-            let j_val = job.validator.clone();
-            let j_total = job.total_bytes;
-            let j_auth = job.auth.clone();
-            let workers_counter = Arc::clone(&active_workers);
-
-            let handle = tokio::spawn(async move {
-                let mut current_segment = Some(initial_seg);
-
-                while let Some(seg) = current_segment.take() {
-                    if token.is_cancelled() {
-                        break;
-                    }
-                    if seg.done || seg.remaining_bytes() == 0 {
+            let failure = match outcome {
+                Ok(()) => break,
+                Err(Failure::Restart(reason)) if restarts < MAX_RESTARTS => {
+                    restarts += 1;
+                    if let Err(e) = self.restart_job(&mut job, &reason).await {
+                        e
+                    } else {
                         continue;
                     }
-
-                    workers_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let seg_idx = seg.index;
-
-                    let part_file_res = fm.open_part_append(&j_id, seg_idx).await;
-                    let mut seg_succeeded = false;
-                    if let Ok(mut part_file) = part_file_res {
-                        let range_res = http
-                            .fetch_range_with_auth(
-                                &j_url,
-                                seg.current_offset(),
-                                if seg.end == u64::MAX { None } else { Some(seg.end) },
-                                j_val.as_deref(),
-                                j_auth.as_ref(),
-                            )
-                            .await;
-
-                        if let Ok(resp) = range_res {
-                            let mut stream = resp.bytes_stream();
-                            let start_time = Instant::now();
-                            let mut completed_fully = true;
-
-                            let bytes_expected = if seg.end == u64::MAX {
-                                u64::MAX
-                            } else {
-                                seg.remaining_bytes()
-                            };
-                            let mut seg_bytes_read = 0u64;
-
-                            while let Some(chunk_res) = stream.next().await {
-                                if token.is_cancelled() {
-                                    completed_fully = false;
-                                    break;
-                                }
-
-                                if let Ok(chunk) = chunk_res {
-                                    let chunk_len = chunk.len() as u64;
-                                    let _ = part_file.write_all(&chunk).await;
-
-                                    let mut c = chunker.lock().await;
-                                    c.record_progress(seg_idx, chunk_len);
-                                    seg_bytes_read += chunk_len;
-
-                                    let total_dl = c.total_downloaded();
-                                    let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
-                                    let speed = (total_dl as f64 / elapsed) as u64;
-                                    let percent = match j_total {
-                                        Some(tot) if tot > 0 => (total_dl as f64 / tot as f64) * 100.0,
-                                        _ => 0.0,
-                                    };
-
-                                    let evt = ProgressEvent {
-                                        job_id: j_id.clone(),
-                                        total_bytes: j_total,
-                                        downloaded_bytes: total_dl,
-                                        speed_bytes_per_sec: speed,
-                                        percent,
-                                        status: DownloadStatus::Downloading,
-                                        active_connections: workers_counter.load(std::sync::atomic::Ordering::SeqCst),
-                                        segments: c.segments.clone(),
-                                    };
-                                    let _ = progress_chan.try_send(evt);
-
-                                    // Crucial fix: Once all bytes for this segment are received,
-                                    // break immediately so persistent HTTP keep-alive connections don't hang!
-                                    if seg_bytes_read >= bytes_expected {
-                                        break;
-                                    }
-                                } else {
-                                    completed_fully = false;
-                                    break;
-                                }
-                            }
-                            let _ = part_file.flush().await;
-                            if completed_fully && !token.is_cancelled() {
-                                seg_succeeded = true;
-                            }
-                        } else if let Err(e) = range_res {
-                            eprintln!("[DownloadForge Engine] Range request failed for segment {}: {}", seg_idx, e);
-                        }
-                    }
-
-                    if seg_succeeded {
-                        // Mark this segment done
-                        let mut c = chunker.lock().await;
-                        c.mark_segment_done(seg_idx);
-                        // IDM ACCELERATION MECHANISM:
-                        // While other connections are still working, find the largest remaining segment and split it!
-                        if !c.is_all_done() {
-                            current_segment = c.split_largest_active_segment();
-                        }
-                    }
-
-                    workers_counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 }
-            });
-
-            worker_handles.push(handle);
-        }
-
-        // Await all workers
-        for handle in worker_handles {
-            let _ = handle.await;
-        }
-
-        if cancel_token.is_cancelled() {
-            let updated_chunker = { shared_chunker.lock().await.clone() };
-            let total_dl = updated_chunker.total_downloaded();
-            let percent = match job.total_bytes {
-                Some(tot) if tot > 0 => (total_dl as f64 / tot as f64) * 100.0,
-                _ => 0.0,
+                Err(Failure::Restart(reason)) => EngineError::Http(reason),
+                Err(Failure::Fatal(e)) => e,
             };
+            self.update_job(job_id, |j| j.status = DownloadStatus::Error)
+                .await;
+            let _ = progress_tx
+                .send(Self::event(&job, &job.chunker, DownloadStatus::Error, 0, 0))
+                .await;
+            return Err(failure);
+        }
 
-            // Save chunker and Paused status back to self.jobs for seamless resumption
-            {
-                let mut jobs_guard = self.jobs.write().await;
-                if let Some(j) = jobs_guard.iter_mut().find(|j| j.id == job_id) {
-                    j.chunker = updated_chunker.clone();
-                    j.status = DownloadStatus::Paused;
-                }
+        let result = self.finalize(&job, &progress_tx).await;
+        if result.is_err() {
+            self.update_job(job_id, |j| j.status = DownloadStatus::Error)
+                .await;
+            let _ = progress_tx
+                .send(Self::event(&job, &job.chunker, DownloadStatus::Error, 0, 0))
+                .await;
+        }
+        result
+    }
+
+    /// Discards all partial data and re-plans the job after a range/validator failure.
+    async fn restart_job(
+        &self,
+        job: &mut DownloadJob,
+        reason: &HttpError,
+    ) -> Result<(), EngineError> {
+        eprintln!(
+            "[DownloadForge Engine] job {} restarting from byte 0: {}",
+            job.id, reason
+        );
+        self.file_manager.cleanup_job_parts(&job.id).await?;
+        self.file_manager.ensure_job_dir(&job.id).await?;
+        match reason {
+            HttpError::RemoteChanged => {
+                let probe = self.probe_with_retry(&job.url, job.auth.as_ref()).await?;
+                let conns = job.chunker.max_connections;
+                job.total_bytes = probe.total_bytes;
+                job.validator = probe.validator.clone();
+                job.ranges = probe.ranges && probe.total_bytes.is_some();
+                job.chunker = Self::chunker_for(&probe, conns);
             }
-
-            // Emit explicit Paused progress event with accurate downloaded bytes
-            let paused_evt = ProgressEvent {
-                job_id: job.id.clone(),
-                total_bytes: job.total_bytes,
-                downloaded_bytes: total_dl,
-                speed_bytes_per_sec: 0,
-                percent,
-                status: DownloadStatus::Paused,
-                active_connections: 0,
-                segments: updated_chunker.segments,
-            };
-            let _ = progress_tx.send(paused_evt).await;
-
-            return Err(EngineError::Cancelled);
+            _ => {
+                // The server cannot serve partial content: fall back to one connection from byte 0.
+                job.ranges = false;
+                job.chunker = DynamicChunker::new(job.total_bytes, 1, 1);
+            }
         }
+        let updated = job.clone();
+        self.update_job(&job.id, |j| *j = updated).await;
+        Ok(())
+    }
 
-        // Assemble all parts into destination file
-        let (ordered_indices, is_done, total_dl) = {
-            let c = shared_chunker.lock().await;
-            (c.ordered_segment_indices(), c.is_all_done(), c.total_downloaded())
-        };
+    /// Verifies part lengths, assembles atomically and emits `Complete`.
+    async fn finalize(
+        &self,
+        job: &DownloadJob,
+        progress_tx: &mpsc::Sender<ProgressEvent>,
+    ) -> Result<PathBuf, EngineError> {
+        let chunker = &job.chunker;
+        if !chunker.is_all_done() {
+            return Err(EngineError::Integrity(format!(
+                "transfer ended with {} of {:?} bytes",
+                chunker.total_downloaded(),
+                job.total_bytes
+            )));
+        }
+        let _ = progress_tx
+            .send(Self::event(job, chunker, DownloadStatus::Assembling, 0, 0))
+            .await;
+
+        let mut ordered: Vec<&Segment> = chunker.segments.iter().collect();
+        ordered.sort_by_key(|s| s.start);
+        let parts: Vec<(usize, u64)> = ordered.iter().map(|s| (s.index, s.downloaded)).collect();
 
         let dest_path = resolve_unique_path(&job.directory, &job.filename).await;
+        if let Some(parent) = dest_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let written = self
+            .file_manager
+            .assemble_parts_checked(&job.id, &parts, &dest_path)
+            .await?;
+        if let Some(total) = job.total_bytes {
+            if written != total {
+                let _ = tokio::fs::remove_file(&dest_path).await;
+                return Err(EngineError::Integrity(format!(
+                    "assembled {} bytes, expected {}",
+                    written, total
+                )));
+            }
+        }
+        self.file_manager.cleanup_job_parts(&job.id).await?;
+        self.update_job(&job.id, |j| j.status = DownloadStatus::Complete)
+            .await;
 
-        let should_assemble = is_done || match job.total_bytes {
-            Some(tot) if tot > 0 => total_dl >= tot,
-            _ => false,
-        };
+        let mut final_evt = Self::event(job, chunker, DownloadStatus::Complete, 0, 0);
+        final_evt.total_bytes = Some(written);
+        final_evt.downloaded_bytes = written;
+        final_evt.percent = 100.0;
+        let _ = progress_tx.send(final_evt).await;
+        Ok(dest_path)
+    }
 
-        if should_assemble {
-            self.file_manager
-                .assemble_parts(&job.id, &ordered_indices, &dest_path)
-                .await?;
-            self.file_manager.cleanup_job_parts(&job.id).await?;
+    /// Runs workers over all unfinished segments until they finish, fail or are cancelled.
+    async fn run_transfer(
+        &self,
+        job: &DownloadJob,
+        cancel_token: &CancellationToken,
+        progress_tx: &mpsc::Sender<ProgressEvent>,
+    ) -> (Result<(), Failure>, DynamicChunker) {
+        let max_workers = job.chunker.max_connections.max(1);
+        let unfinished: Vec<usize> = job
+            .chunker
+            .segments
+            .iter()
+            .filter(|s| !s.done && s.remaining_bytes() > 0)
+            .map(|s| s.index)
+            .take(max_workers)
+            .collect();
 
-            {
-                let mut jobs_guard = self.jobs.write().await;
-                if let Some(j) = jobs_guard.iter_mut().find(|j| j.id == job_id) {
-                    j.status = DownloadStatus::Complete;
+        let t = Arc::new(Transfer {
+            job_id: job.id.clone(),
+            url: job.url.clone(),
+            validator: job.validator.clone(),
+            auth: job.auth.clone(),
+            ranges: job.ranges,
+            http: self.http_client.clone(),
+            fm: self.file_manager.clone(),
+            chunker: Mutex::new(job.chunker.clone()),
+            owned: std::sync::Mutex::new(unfinished.iter().copied().collect()),
+            session_bytes: AtomicU64::new(0),
+            active: AtomicUsize::new(0),
+            config: self.config.clone(),
+            token: cancel_token.child_token(),
+        });
+
+        let mut workers = JoinSet::new();
+        for idx in unfinished {
+            workers.spawn(worker(Arc::clone(&t), idx));
+        }
+
+        let stop_reporter = CancellationToken::new();
+        let reporter = tokio::spawn(reporter(
+            Arc::clone(&t),
+            job.clone(),
+            progress_tx.clone(),
+            stop_reporter.clone(),
+        ));
+
+        let mut first_failure = None;
+        while let Some(res) = workers.join_next().await {
+            let res = res.unwrap_or_else(|e| {
+                Err(Failure::Fatal(EngineError::Integrity(format!(
+                    "worker panicked: {e}"
+                ))))
+            });
+            if let Err(f) = res {
+                if first_failure.is_none() {
+                    t.token.cancel(); // stop sibling workers
+                    first_failure = Some(f);
                 }
             }
+        }
+        stop_reporter.cancel();
+        let _ = reporter.await;
 
-            let final_bytes = job.total_bytes.unwrap_or(total_dl);
-            let final_evt = ProgressEvent {
-                job_id: job.id.clone(),
-                total_bytes: Some(final_bytes),
-                downloaded_bytes: final_bytes,
-                speed_bytes_per_sec: 0,
-                percent: 100.0,
-                status: DownloadStatus::Complete,
-                active_connections: 0,
-                segments: shared_chunker.lock().await.segments.clone(),
-            };
-            let _ = progress_tx.send(final_evt).await;
-            Ok(dest_path)
+        let chunker = t.chunker.lock().await.clone();
+        (first_failure.map_or(Ok(()), Err), chunker)
+    }
+}
+
+/// Emits throttled `Downloading` events with a sliding-window speed.
+async fn reporter(
+    t: Arc<Transfer>,
+    job: DownloadJob,
+    tx: mpsc::Sender<ProgressEvent>,
+    stop: CancellationToken,
+) {
+    let mut samples: VecDeque<(Instant, u64)> = VecDeque::from([(Instant::now(), 0)]);
+    loop {
+        let snapshot = t.chunker.lock().await.clone();
+        let now = Instant::now();
+        let bytes = t.session_bytes.load(Ordering::Relaxed);
+        samples.push_back((now, bytes));
+        while samples.len() > 2 && now.duration_since(samples[0].0) > SPEED_WINDOW {
+            samples.pop_front();
+        }
+        let (t0, b0) = samples[0];
+        let elapsed = now.duration_since(t0).as_secs_f64();
+        let speed = if elapsed > 0.05 {
+            ((bytes - b0) as f64 / elapsed) as u64
         } else {
-            let percent = match job.total_bytes {
-                Some(tot) if tot > 0 => (total_dl as f64 / tot as f64) * 100.0,
-                _ => 0.0,
+            0
+        };
+        let active = t.active.load(Ordering::Relaxed);
+        let _ = tx.try_send(DownloadEngine::event(
+            &job,
+            &snapshot,
+            DownloadStatus::Downloading,
+            speed,
+            active,
+        ));
+
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(t.config.progress_interval) => {}
+        }
+    }
+}
+
+/// One connection: downloads its segment, then takes over unowned work or splits the largest
+/// remaining segment (IDM-style dynamic re-segmentation) until nothing is left.
+async fn worker(t: Arc<Transfer>, first: usize) -> Result<(), Failure> {
+    let mut idx = first;
+    loop {
+        if t.token.is_cancelled() {
+            return Ok(());
+        }
+        t.active.fetch_add(1, Ordering::Relaxed);
+        let res = transfer_segment(&t, idx).await;
+        t.active.fetch_sub(1, Ordering::Relaxed);
+        res?;
+        if t.token.is_cancelled() {
+            return Ok(());
+        }
+
+        let mut c = t.chunker.lock().await;
+        let mut owned = t.owned.lock().expect("owned set poisoned");
+        owned.remove(&idx);
+        let next_unowned = c
+            .segments
+            .iter()
+            .find(|s| !s.done && s.remaining_bytes() > 0 && !owned.contains(&s.index))
+            .map(|s| s.index);
+        let next = match next_unowned {
+            Some(i) => Some(i),
+            None if t.ranges => c.split_largest_active_segment().map(|s| s.index),
+            None => None,
+        };
+        match next {
+            Some(i) => {
+                owned.insert(i);
+                idx = i;
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
+/// Makes the part file and the segment's `downloaded` counter agree before (re)requesting data.
+async fn reconcile_part(t: &Transfer, idx: usize) -> Result<(), EngineError> {
+    let on_disk = t.fm.part_len(&t.job_id, idx).await?;
+    let mut c = t.chunker.lock().await;
+    let Some(seg) = c.segments.iter_mut().find(|s| s.index == idx) else {
+        return Ok(());
+    };
+    if on_disk < seg.downloaded {
+        seg.downloaded = on_disk;
+        seg.done = false;
+    } else if on_disk > seg.downloaded {
+        let keep = seg.downloaded;
+        drop(c);
+        t.fm.truncate_part(&t.job_id, idx, keep).await?;
+    }
+    Ok(())
+}
+
+/// Downloads one segment with retries. Returns `Ok` when the segment is complete or cancelled.
+async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
+    let mut attempt = 0u32;
+    loop {
+        if t.token.is_cancelled() {
+            return Ok(());
+        }
+        reconcile_part(t, idx).await.map_err(Failure::Fatal)?;
+
+        let (offset, end, open_ended) = {
+            let mut c = t.chunker.lock().await;
+            let Some(seg) = c.segment(idx).cloned() else {
+                return Ok(());
             };
-            let paused_evt = ProgressEvent {
-                job_id: job.id.clone(),
-                total_bytes: job.total_bytes,
-                downloaded_bytes: total_dl,
-                speed_bytes_per_sec: 0,
-                percent,
-                status: DownloadStatus::Paused,
-                active_connections: 0,
-                segments: shared_chunker.lock().await.segments.clone(),
-            };
-            let _ = progress_tx.send(paused_evt).await;
-            Err(EngineError::Cancelled)
+            if seg.done || (!seg.is_open_ended() && seg.remaining_bytes() == 0) {
+                c.mark_segment_done(idx);
+                return Ok(());
+            }
+            if !t.ranges && seg.downloaded > 0 {
+                // No range support: a broken connection can only be recovered from byte 0.
+                c.reset_segment(idx);
+                drop(c);
+                t.fm.truncate_part(&t.job_id, idx, 0)
+                    .await
+                    .map_err(|e| Failure::Fatal(e.into()))?;
+                (seg.start, seg.end, seg.is_open_ended())
+            } else {
+                (seg.current_offset(), seg.end, seg.is_open_ended())
+            }
+        };
+
+        let end_opt = if open_ended { None } else { Some(end) };
+        let err = match t
+            .http
+            .fetch_range_with_auth(
+                &t.url,
+                offset,
+                end_opt,
+                t.validator.as_deref(),
+                t.auth.as_ref(),
+            )
+            .await
+        {
+            Ok(resp) => match stream_body(t, idx, resp).await.map_err(Failure::Fatal)? {
+                StreamEnd::Complete | StreamEnd::Cancelled => return Ok(()),
+                StreamEnd::Interrupted { progressed, err } => {
+                    if progressed {
+                        attempt = 0; // forward progress: the connection is usable, keep going
+                    }
+                    err
+                }
+            },
+            Err(e @ (HttpError::RangeIgnored { .. } | HttpError::RemoteChanged)) => {
+                return Err(Failure::Restart(e))
+            }
+            Err(e) => e,
+        };
+
+        if !err.is_transient() {
+            return Err(Failure::Fatal(EngineError::Http(err)));
+        }
+        attempt += 1;
+        let Some(delay) = t.config.retry.delay(attempt, err.retry_after()) else {
+            return Err(Failure::Fatal(EngineError::RetriesExhausted {
+                attempts: attempt - 1,
+                code: err.code(),
+                message: err.to_string(),
+            }));
+        };
+        eprintln!(
+            "[DownloadForge Engine] job {} segment {} retry {} in {:?}: {}",
+            t.job_id, idx, attempt, delay, err
+        );
+        tokio::select! {
+            _ = t.token.cancelled() => return Ok(()),
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+/// Streams a validated response into the segment's part file, writing only claimed bytes.
+async fn stream_body(
+    t: &Transfer,
+    idx: usize,
+    resp: reqwest::Response,
+) -> Result<StreamEnd, EngineError> {
+    let mut file = t.fm.open_part_append(&t.job_id, idx).await?;
+    let mut stream = resp.bytes_stream();
+    let mut progressed = false;
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = t.token.cancelled() => {
+                file.flush().await?;
+                return Ok(StreamEnd::Cancelled);
+            }
+            r = tokio::time::timeout(t.config.idle_timeout, stream.next()) => r,
+        };
+        let chunk = match next {
+            Err(_) => {
+                file.flush().await?;
+                return Ok(StreamEnd::Interrupted {
+                    progressed,
+                    err: HttpError::Stalled(t.config.idle_timeout),
+                });
+            }
+            Ok(Some(Err(e))) => {
+                file.flush().await?;
+                return Ok(StreamEnd::Interrupted {
+                    progressed,
+                    err: HttpClient::net_error(e),
+                });
+            }
+            Ok(None) => {
+                file.flush().await?;
+                let mut c = t.chunker.lock().await;
+                let Some(seg) = c.segment(idx).cloned() else {
+                    return Ok(StreamEnd::Complete);
+                };
+                if seg.is_open_ended() {
+                    c.mark_segment_done(idx);
+                    return Ok(StreamEnd::Complete);
+                }
+                if seg.done || seg.remaining_bytes() == 0 {
+                    return Ok(StreamEnd::Complete);
+                }
+                return Ok(StreamEnd::Interrupted {
+                    progressed,
+                    err: HttpError::UnexpectedEof,
+                });
+            }
+            Ok(Some(Ok(chunk))) => chunk,
+        };
+
+        // Claim under the lock; the segment's end may have moved since the request was sent.
+        let (take, seg_done) = {
+            let mut c = t.chunker.lock().await;
+            let take = c.claim(idx, chunk.len() as u64);
+            (take, c.segment(idx).map(|s| s.done).unwrap_or(true))
+        };
+        if take > 0 {
+            if let Err(e) = file.write_all(&chunk[..take as usize]).await {
+                t.chunker.lock().await.unclaim(idx, take);
+                return Err(EngineError::Io(e));
+            }
+            t.session_bytes.fetch_add(take, Ordering::Relaxed);
+            progressed = true;
+        }
+        if seg_done || take < chunk.len() as u64 {
+            // Our range is complete; anything further belongs to another segment. Dropping the
+            // stream closes the connection instead of waiting on a keep-alive socket.
+            file.flush().await?;
+            return Ok(StreamEnd::Complete);
         }
     }
 }

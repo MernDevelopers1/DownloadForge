@@ -38,6 +38,8 @@ private:
     QPushButton *m_btnCancel{nullptr};
 
     bool m_startNow{true};
+    // Last filename derived from the URL; the field keeps following the URL until the user edits it.
+    QString m_autoFilename;
 };
 
 #endif // ADDDOWNLOADDIALOG_H

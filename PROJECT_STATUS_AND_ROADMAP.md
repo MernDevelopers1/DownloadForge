@@ -3,7 +3,44 @@
 > **Document Version:** 1.0.0  
 > **Workspace:** `/run/media/.../IDM CLONE IN NATIVE/downloadforge/`  
 > **Target Audience:** Core Developer (with MERN Stack context & analogies)  
-> **Status Summary:** **Phases 0 through 6 Complete** | **All 30 Custom Assets Deployed** | **Debian .deb, Portable Tarball & Windows NSIS Packaged** | **87 / 87 Tests Passing (100%)**
+> **Status Summary (verified 2026-11-04, branch `phase-0-stabilization`):** Phase 0 stabilization in progress; see §0. Earlier "100 % complete / 87 of 87 tests" claims were inaccurate (DOCS/DownloadForge_Gap_Analysis_Report.md §6).
+
+---
+
+## 0. Verified Status (source of truth)
+
+> This section replaces the claims further below wherever they disagree. Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
+
+### Test suites (real output)
+
+| Suite | Command | Result |
+|---|---|---|
+| Rust workspace (unit + integration, incl. SHA-256 integrity matrix and fault injection) | `cargo test --workspace` | **72 passed, 0 failed, 1 ignored** (`large_256mib_32_connections`, passes with `-- --ignored`) |
+| Browser extension (single shared source) | `cd extension && npm test` | **42 passed, 0 failed** |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (15 Qt checks; ABI program) |
+| Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean |
+
+Before Phase 0 the counts were 26 Rust tests and the same 39 extension tests run twice (on two copied trees).
+
+### Phase 0 task status
+
+| Package | Status | Notes |
+|---|---|---|
+| 0-T test harness | ✅ | `download-testkit` fault-injecting server; integrity, lifecycle, FFI and Qt tests |
+| 0-B byte integrity | ✅ | split overrun, ignored Range, 1-byte probe, If-Range drift fixed; 7/13 integrity cases failed before, 13/13 pass after |
+| 0-C robustness | ✅ | no total timeout + idle timeout, retry/back-off/Retry-After, real error codes, write errors, speed meter, 32 connections |
+| 0-D FFI | ✅ | non-blocking add, ALREADY_RUNNING guard, ABI v2 error fields, single emit path, real pause progress, async mux |
+| 0-E desktop | ✅ | no hard-coded paths, working Stop All / Delete / Delete Completed, buffered IPC, categories, qrc icons, single instance |
+| 0-F security / IPC | 🟡 | per-user socket + token, SSRF policy (URL, redirects, DNS), URLs stripped from errors ✅. **Windows build not yet verified** (no Windows target/toolchain on this machine); logging still `eprintln!` (file logging moves to Phase 11) |
+| 0-G extension | 🟡 | single source + builds, manifest consistency test, popup status, Instagram fallback ✅. Instagram adapter module + fixture tests deferred to Phase 6 |
+| 0-H docs | ✅ | this section; skills and governance files corrected |
+
+### Known gaps carried into later phases
+- No persistence: the download list is lost on restart (Phase 1).
+- Scheduler times and power actions are stored but never triggered (Phase 5).
+- No speed limiter, Options dialog is a folder picker only (Phases 3–4).
+- HLS uses an FFmpeg subprocess and cannot pause/resume (Phase 7).
+- Site Manager passwords are stored in plain text (Phase 7, OS keyring).
 
 ---
 
@@ -68,7 +105,7 @@ flowchart TD
 ### ✅ Phase 1: Universal WebExtensions & Linux Native Messaging Host
 - **Native Host Binary (`crates/download-bridge/`)**:
   - Implements Chromium & Mozilla standard Native Messaging protocol using **4-byte Little-Endian prefix framing**.
-  - URL sanitization, SSRF protection, cookie extraction, and tab context forwarding.
+  - URL sanitization, SSRF protection (since Phase 0: URL, redirect and DNS checks), and tab context forwarding.
   - Fully tested: 6/6 unit and integration tests passing.
 - **Browser Manifests Registered on System**:
   - Mozilla Firefox: `~/.mozilla/native-messaging-hosts/com.downloadforge.nativehost.json`
@@ -76,7 +113,7 @@ flowchart TD
   - Chromium: `~/.config/chromium/NativeMessagingHosts/com.downloadforge.nativehost.json`
   - Brave: `~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/com.downloadforge.nativehost.json`
   - Microsoft Edge: `~/.config/microsoft-edge/NativeMessagingHosts/com.downloadforge.nativehost.json`
-- **WebExtensions (`extension-chrome/`, `extension-firefox/`)**:
+- **WebExtension (`extension/`, built to `extension/dist/{chrome,firefox}`)**:
   - Injected DOM sniffer detecting HTML5 video elements, MutationObserver tracking, and floating "Download this video" button.
   - YouTube player format capture & SABR session forwarder without re-probing servers.
   - HLS `.m3u8` master and media playlist parser.
@@ -102,7 +139,7 @@ flowchart TD
 - **File Assembly & Part Manager (`crates/download-files/`)**:
   - Safe `.part` file writing with collision avoidance and sequential zero-loss assembly into destination paths.
 - **Persistent State Store (`crates/download-storage/`)**:
-  - SQLite schema (`downloads.db` in WAL mode) for crash recovery and instant resume.
+  - SQLite schema (`downloads.db` in WAL mode). ⚠️ Only Site Manager credentials are stored; download persistence and crash recovery are Phase 1 work.
 
 ---
 
@@ -177,7 +214,7 @@ As a MERN developer, here is how the native DownloadForge concepts map 1-to-1 wi
 
 ---
 
-## 4. Test Verification Status (87 / 87 Tests Passing)
+## 4. Historical Test Listing (superseded — see §0 for real counts)
 
 Every module has automated test coverage:
 
@@ -332,3 +369,11 @@ The immediate objective is stabilizing the current production build (real-time s
 - **Advanced Column Customization**: Drag-and-drop column reordering, custom visibility toggles, and persistent column widths saved to SQLite/QSettings.
 - **Global Speed Limiter Toggle**: Floating speed limiter slider in status bar to dynamically throttle global bandwidth between 50 KB/s and Unlimited.
 
+
+---
+
+## Related documents
+- [Documentation Index](../DOCS/INDEX.md): the map of every project document
+- [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md): the active phase-by-phase plan
+- [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md): verified status and known bugs
+- ⚠️ Several claims above are not reflected in the code; see Gap Report §6. The roadmap in §9 has been superseded by the Master Implementation Plan.

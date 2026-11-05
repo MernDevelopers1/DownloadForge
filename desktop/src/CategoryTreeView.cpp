@@ -6,10 +6,8 @@
 
 // In MERN terms: Helper function to load an image asset (like `require('../assets/categories/cat-all.png')`)
 static QIcon loadCustomCategoryIcon(const QString& filename, QStyle::StandardPixmap fallback, QStyle* style) {
-    QString fullPath = QString("%1/../assets/categories/%2").arg(QCoreApplication::applicationDirPath(), filename);
-    if (!QFile::exists(fullPath)) {
-        fullPath = QString("assets/categories/%1").arg(filename);
-    }
+    // Icons are compiled into the binary (desktop/resources.qrc), independent of the working directory.
+    const QString fullPath = QString(":/categories/%1").arg(filename);
     if (QFile::exists(fullPath)) {
         return QIcon(fullPath);
     }

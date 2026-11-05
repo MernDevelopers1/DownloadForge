@@ -22,7 +22,7 @@ pub enum StorageError {
 /// IDM allows storing user credentials per pattern/domain.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SiteCredential {
-    pub pattern: String,           // e.g. "members.example.com", "*.protected.org", or "192.168.1.100"
+    pub pattern: String, // e.g. "members.example.com", "*.protected.org", or "192.168.1.100"
     pub username: String,
     pub password: String,
     pub custom_headers_json: Option<String>, // optional custom Cookie or User-Agent headers
@@ -113,7 +113,10 @@ impl Storage {
 
     /// Finds credential for a specific hostname/domain.
     /// Supports exact domain match and wildcard prefix (e.g. *.domain.com).
-    pub fn find_credential_for_host(&self, host: &str) -> Result<Option<SiteCredential>, StorageError> {
+    pub fn find_credential_for_host(
+        &self,
+        host: &str,
+    ) -> Result<Option<SiteCredential>, StorageError> {
         // First try exact match
         let mut stmt = self.conn.prepare(
             "SELECT pattern, username, password, custom_headers_json FROM site_credentials WHERE pattern = ?1",
@@ -193,7 +196,9 @@ mod tests {
         assert_eq!(found1.unwrap().username, "john_doe");
 
         // 4. Wildcard match
-        let found2 = storage.find_credential_for_host("files.corp.internal").unwrap();
+        let found2 = storage
+            .find_credential_for_host("files.corp.internal")
+            .unwrap();
         assert!(found2.is_some());
         assert_eq!(found2.unwrap().username, "admin");
 

@@ -9,14 +9,44 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use reqwest::header::{
-    HeaderName, HeaderValue, ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG,
-    IF_RANGE, LAST_MODIFIED, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
+    RETRY_AFTER,
 };
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 use thiserror::Error;
+
+pub mod policy;
+
+/// Time allowed to establish a TCP + TLS connection.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Total time allowed for a metadata probe (headers only; bodies are never read).
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Request headers that must never be forwarded from the browser: the engine owns
+/// transport framing, byte ranges and (identity) content encoding.
+const BLOCKED_FORWARD_HEADERS: &[&str] = &[
+    "range",
+    "if-range",
+    "content-length",
+    "host",
+    "connection",
+    "accept-encoding",
+    "transfer-encoding",
+    "te",
+    "upgrade",
+    "keep-alive",
+    "proxy-connection",
+];
+
+pub fn is_blocked_forward_header(name: &str) -> bool {
+    BLOCKED_FORWARD_HEADERS
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h))
+}
 
 #[derive(Error, Debug)]
 pub enum HttpError {
@@ -24,10 +54,99 @@ pub enum HttpError {
     Network(#[from] reqwest::Error),
     #[error("Invalid URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
-    #[error("Server returned HTTP status {0}")]
-    HttpStatus(u16),
-    #[error("Server does not support Range requests")]
-    NoRangeSupport,
+    #[error("Server returned HTTP status {code}")]
+    HttpStatus {
+        code: u16,
+        retry_after: Option<Duration>,
+    },
+    #[error("Server ignored the byte-range request (answered 200 for offset {offset})")]
+    RangeIgnored { offset: u64 },
+    #[error("Server returned a mismatching Content-Range: {0}")]
+    RangeMismatch(String),
+    #[error("Remote file changed during download (validator mismatch)")]
+    RemoteChanged,
+    #[error("Unsupported Content-Encoding for ranged transfer: {0}")]
+    ContentEncoding(String),
+    #[error("Connection stalled: no data received for {0:?}")]
+    Stalled(Duration),
+    #[error("Connection closed before the requested range was complete")]
+    UnexpectedEof,
+    #[error("Blocked by network policy: {0}")]
+    Blocked(String),
+}
+
+impl HttpError {
+    /// Whether retrying the same request later may succeed.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            HttpError::Network(e) => !e.is_builder() && !e.is_redirect(),
+            HttpError::HttpStatus { code, .. } => {
+                matches!(code, 408 | 425 | 429) || (*code >= 500 && *code != 501 && *code != 505)
+            }
+            HttpError::RangeMismatch(_) | HttpError::Stalled(_) | HttpError::UnexpectedEof => true,
+            _ => false,
+        }
+    }
+
+    /// Server-requested back-off (`Retry-After`), if any.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            HttpError::HttpStatus { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
+    /// Stable machine-readable code for UI and FFI layers.
+    pub fn code(&self) -> String {
+        match self {
+            HttpError::Network(e) if e.is_timeout() => "NET_TIMEOUT".into(),
+            HttpError::Network(e) if e.is_connect() => "NET_CONNECT".into(),
+            HttpError::Network(_) => "NET_IO".into(),
+            HttpError::InvalidUrl(_) => "URL_INVALID".into(),
+            HttpError::HttpStatus { code, .. } => format!("HTTP_{}", code),
+            HttpError::RangeIgnored { .. } => "RANGE_IGNORED".into(),
+            HttpError::RangeMismatch(_) => "RANGE_MISMATCH".into(),
+            HttpError::RemoteChanged => "REMOTE_CHANGED".into(),
+            HttpError::ContentEncoding(_) => "CONTENT_ENCODING".into(),
+            HttpError::Stalled(_) => "NET_STALLED".into(),
+            HttpError::UnexpectedEof => "NET_EOF".into(),
+            HttpError::Blocked(_) => "POLICY_BLOCKED".into(),
+        }
+    }
+}
+
+fn header_str(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<&str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn validator_of(headers: &HeaderMap) -> Option<String> {
+    header_str(headers, ETAG)
+        .or_else(|| header_str(headers, LAST_MODIFIED))
+        .map(|v| v.to_string())
+}
+
+fn retry_after_of(headers: &HeaderMap) -> Option<Duration> {
+    header_str(headers, RETRY_AFTER)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
+/// Parses `bytes START-END/TOTAL` (TOTAL may be `*`).
+pub fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = v.trim().strip_prefix("bytes")?.trim();
+    let (span, total) = rest.split_once('/')?;
+    let (s, e) = span.split_once('-')?;
+    let total = total.trim().parse::<u64>().ok();
+    Some((s.trim().parse().ok()?, e.trim().parse().ok()?, total))
+}
+
+fn check_identity_encoding(headers: &HeaderMap) -> Result<(), HttpError> {
+    match header_str(headers, CONTENT_ENCODING) {
+        Some(enc) if !enc.trim().is_empty() && !enc.eq_ignore_ascii_case("identity") => {
+            Err(HttpError::ContentEncoding(enc.to_string()))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +163,9 @@ pub struct RequestAuth {
     pub username: Option<String>,
     pub password: Option<String>,
     pub custom_headers: HashMap<String, String>,
+    /// The request originates from a web page (browser integration): refuse loopback, private
+    /// and link-local destinations, including via redirects and DNS answers (SSRF protection).
+    pub public_only: bool,
 }
 
 impl RequestAuth {
@@ -52,11 +174,13 @@ impl RequestAuth {
             username: username.map(|s| s.to_string()),
             password: password.map(|s| s.to_string()),
             custom_headers: HashMap::new(),
+            public_only: false,
         }
     }
 
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
-        self.custom_headers.insert(name.to_string(), value.to_string());
+        self.custom_headers
+            .insert(name.to_string(), value.to_string());
         self
     }
 }
@@ -64,20 +188,59 @@ impl RequestAuth {
 #[derive(Clone)]
 pub struct HttpClient {
     client: Client,
+    /// Same settings, but restricted to public destinations (see [`policy`]).
+    public_client: Client,
 }
 
 impl HttpClient {
     pub fn new() -> Result<Self, HttpError> {
-        let client = Client::builder()
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(32)
+        let builder = || {
+            Client::builder()
+                .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                // No total timeout: a segment may legitimately stream for hours. Stalls are
+                // detected by the engine's read-idle timeout instead.
+                .connect_timeout(CONNECT_TIMEOUT)
+                .pool_max_idle_per_host(32)
+        };
+        let client = builder().build()?;
+        let public_client = builder()
+            .dns_resolver(std::sync::Arc::new(policy::PublicOnlyResolver))
+            .redirect(policy::public_redirect_policy())
             .build()?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            public_client,
+        })
+    }
+
+    /// Picks the client for a request and enforces the destination policy on its URL.
+    fn client_for(&self, url: &str, auth: Option<&RequestAuth>) -> Result<&Client, HttpError> {
+        if auth.is_some_and(|a| a.public_only) {
+            let parsed = reqwest::Url::parse(url)?;
+            policy::check_url(&parsed).map_err(|e| HttpError::Blocked(e.to_string()))?;
+            Ok(&self.public_client)
+        } else {
+            Ok(&self.client)
+        }
+    }
+
+    /// Converts transport errors, surfacing policy blocks (raised inside DNS/redirect handling).
+    pub fn net_error(e: reqwest::Error) -> HttpError {
+        // Error messages end up in logs and the UI; signed CDN URLs carry credentials in the query.
+        let e = e.without_url();
+        if policy::is_blocked(&e) {
+            HttpError::Blocked(e.to_string())
+        } else {
+            HttpError::Network(e)
+        }
     }
 
     /// Attaches Basic Auth and custom headers to an outgoing request builder.
-    fn apply_auth(&self, mut req: reqwest::RequestBuilder, auth: Option<&RequestAuth>) -> reqwest::RequestBuilder {
+    fn apply_auth(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        auth: Option<&RequestAuth>,
+    ) -> reqwest::RequestBuilder {
         if let Some(a) = auth {
             // Apply HTTP Basic Auth if credentials are provided
             if let (Some(user), Some(pass)) = (&a.username, &a.password) {
@@ -89,11 +252,12 @@ impl HttpClient {
             // Apply custom headers (like Cookie, Referer, User-Agent)
             // Filter out transport/range headers so they never override segment range requests
             for (key, val) in &a.custom_headers {
-                let k_lower = key.to_lowercase();
-                if k_lower == "range" || k_lower == "if-range" || k_lower == "content-length" || k_lower == "host" || k_lower == "connection" {
+                if is_blocked_forward_header(key) {
                     continue;
                 }
-                if let (Ok(hname), Ok(hval)) = (HeaderName::from_str(key), HeaderValue::from_str(val)) {
+                if let (Ok(hname), Ok(hval)) =
+                    (HeaderName::from_str(key), HeaderValue::from_str(val))
+                {
                     req = req.header(hname, hval);
                 }
             }
@@ -107,31 +271,41 @@ impl HttpClient {
 
     /// Probes remote URL with optional authentication credentials.
     /// Uses HEAD first, and falls back to GET Range 0-0, then GET Range 0-, then plain GET.
-    pub async fn probe_with_auth(&self, url: &str, auth: Option<&RequestAuth>) -> Result<ProbeInfo, HttpError> {
-        let req = self.client.head(url);
-        let req = self.apply_auth(req, auth);
-        let head_res = req.send().await;
+    pub async fn probe_with_auth(
+        &self,
+        url: &str,
+        auth: Option<&RequestAuth>,
+    ) -> Result<ProbeInfo, HttpError> {
+        let ok = |s: StatusCode| s.is_success() || s == StatusCode::PARTIAL_CONTENT;
+        let send = |req: reqwest::RequestBuilder| {
+            self.apply_auth(
+                req.header(ACCEPT_ENCODING, "identity")
+                    .timeout(PROBE_TIMEOUT),
+                auth,
+            )
+            .send()
+        };
 
+        let client = self.client_for(url, auth)?;
+        let head_res = match send(client.head(url)).await {
+            // A policy block will not change on the GET fallbacks; report it directly.
+            Err(e) if policy::is_blocked(&e) => return Err(Self::net_error(e)),
+            other => other,
+        };
         let response = match head_res {
-            Ok(res) if res.status().is_success() && res.headers().contains_key(CONTENT_LENGTH) => res,
+            Ok(res) if res.status().is_success() && res.headers().contains_key(CONTENT_LENGTH) => {
+                res
+            }
             _ => {
                 // Fallback 1: GET range 0-0 for media streams (YouTube, CDNs that block HEAD)
-                let get_req = self.client.get(url).header(RANGE, "bytes=0-0");
-                let get_req = self.apply_auth(get_req, auth);
-                match get_req.send().await {
-                    Ok(res) if res.status().is_success() || res.status() == reqwest::StatusCode::PARTIAL_CONTENT => res,
+                match send(client.get(url).header(RANGE, "bytes=0-0")).await {
+                    Ok(res) if ok(res.status()) => res,
                     _ => {
                         // Fallback 2: GET range 0- (open range for TikTok, Instagram, and streaming CDNs)
-                        let open_req = self.client.get(url).header(RANGE, "bytes=0-");
-                        let open_req = self.apply_auth(open_req, auth);
-                        match open_req.send().await {
-                            Ok(res) if res.status().is_success() || res.status() == reqwest::StatusCode::PARTIAL_CONTENT => res,
-                            _ => {
-                                // Fallback 3: Plain GET without Range header
-                                let plain_req = self.client.get(url);
-                                let plain_req = self.apply_auth(plain_req, auth);
-                                plain_req.send().await?
-                            }
+                        match send(client.get(url).header(RANGE, "bytes=0-")).await {
+                            Ok(res) if ok(res.status()) => res,
+                            // Fallback 3: Plain GET without Range header
+                            _ => send(client.get(url)).await.map_err(Self::net_error)?,
                         }
                     }
                 }
@@ -139,46 +313,44 @@ impl HttpClient {
         };
 
         let status = response.status();
-        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(HttpError::HttpStatus(status.as_u16()));
+        if !ok(status) {
+            return Err(HttpError::HttpStatus {
+                code: status.as_u16(),
+                retry_after: retry_after_of(response.headers()),
+            });
         }
 
         let headers = response.headers();
+        let content_range = header_str(headers, CONTENT_RANGE).and_then(parse_content_range);
 
-        let total_bytes = headers
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .or_else(|| {
-                headers.get(CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.rsplit('/').next())
-                    .and_then(|v| v.parse::<u64>().ok())
-            });
+        // On a 206 the Content-Length is the size of the *slice* (e.g. 1 byte for `bytes=0-0`);
+        // the full size is only in Content-Range's `/TOTAL`.
+        let total_bytes = if status == StatusCode::PARTIAL_CONTENT {
+            content_range.and_then(|(_, _, total)| total)
+        } else {
+            header_str(headers, CONTENT_LENGTH).and_then(|v| v.parse::<u64>().ok())
+        };
 
-        let ranges = headers
-            .get(ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok())
+        let ranges = header_str(headers, ACCEPT_RANGES)
             .map(|v| v.eq_ignore_ascii_case("bytes"))
             .unwrap_or(false)
-            || headers.contains_key(CONTENT_RANGE)
-            || response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-
-        let validator = headers
-            .get(ETAG)
-            .or_else(|| headers.get(LAST_MODIFIED))
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.to_string());
+            || status == StatusCode::PARTIAL_CONTENT;
 
         Ok(ProbeInfo {
             url: url.to_string(),
             total_bytes,
             ranges,
-            validator,
+            validator: validator_of(headers),
         })
     }
 
-    /// Fetches an HTTP byte range stream for dynamic segment workers with optional authentication.
+    /// Fetches an HTTP byte range for a segment worker and **validates** that the response body
+    /// really starts at `start`. A response is accepted only if it is:
+    /// - `206` with `Content-Range` starting exactly at `start`, or
+    /// - `200` (full body) when `start == 0` and the validator (if known) is unchanged.
+    ///
+    /// Any other `200` is reported as [`HttpError::RangeIgnored`] or [`HttpError::RemoteChanged`]
+    /// so the engine never writes a body at the wrong offset.
     pub async fn fetch_range_with_auth(
         &self,
         url: &str,
@@ -187,33 +359,56 @@ impl HttpClient {
         validator: Option<&str>,
         auth: Option<&RequestAuth>,
     ) -> Result<reqwest::Response, HttpError> {
-        let mut req = self.client.get(url);
         let range_val = match end {
             Some(e) => format!("bytes={}-{}", start, e),
             None => format!("bytes={}-", start),
         };
-        req = req.header(RANGE, range_val);
+        let mut req = self
+            .client_for(url, auth)?
+            .get(url)
+            .header(RANGE, range_val)
+            .header(ACCEPT_ENCODING, "identity");
         if let Some(val) = validator {
             req = req.header(IF_RANGE, val);
         }
-        req = self.apply_auth(req, auth);
-
-        let res = req.send().await?;
+        let res = self
+            .apply_auth(req, auth)
+            .send()
+            .await
+            .map_err(Self::net_error)?;
         let status = res.status();
-        if status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT {
-            Ok(res)
-        } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && start == 0 {
-            // Server returned 416 on start=0, retry once with a plain GET request
-            let mut plain_req = self.client.get(url);
-            plain_req = self.apply_auth(plain_req, auth);
-            let plain_res = plain_req.send().await?;
-            if plain_res.status().is_success() {
-                Ok(plain_res)
+        let headers = res.headers();
+
+        if status == StatusCode::PARTIAL_CONTENT {
+            check_identity_encoding(headers)?;
+            let cr = header_str(headers, CONTENT_RANGE)
+                .unwrap_or_default()
+                .to_string();
+            match parse_content_range(&cr) {
+                Some((s, _, _)) if s == start => Ok(res),
+                _ => Err(HttpError::RangeMismatch(format!(
+                    "requested {}-, got '{}'",
+                    start, cr
+                ))),
+            }
+        } else if status.is_success() {
+            check_identity_encoding(headers)?;
+            let changed = match (validator, validator_of(headers)) {
+                (Some(expected), Some(actual)) => expected != actual,
+                _ => false,
+            };
+            if changed {
+                Err(HttpError::RemoteChanged)
+            } else if start == 0 {
+                Ok(res)
             } else {
-                Err(HttpError::HttpStatus(plain_res.status().as_u16()))
+                Err(HttpError::RangeIgnored { offset: start })
             }
         } else {
-            Err(HttpError::HttpStatus(status.as_u16()))
+            Err(HttpError::HttpStatus {
+                code: status.as_u16(),
+                retry_after: retry_after_of(headers),
+            })
         }
     }
 
@@ -225,7 +420,8 @@ impl HttpClient {
         end: Option<u64>,
         validator: Option<&str>,
     ) -> Result<reqwest::Response, HttpError> {
-        self.fetch_range_with_auth(url, start, end, validator, None).await
+        self.fetch_range_with_auth(url, start, end, validator, None)
+            .await
     }
 }
 
@@ -240,11 +436,57 @@ mod tests {
 
         assert_eq!(auth.username.as_deref(), Some("admin"));
         assert_eq!(auth.password.as_deref(), Some("secret123"));
-        assert_eq!(auth.custom_headers.get("User-Agent").unwrap(), "DownloadForge/0.1.0");
+        assert_eq!(
+            auth.custom_headers.get("User-Agent").unwrap(),
+            "DownloadForge/0.1.0"
+        );
 
         // Verify base64 string
         let token = format!("{}:{}", auth.username.unwrap(), auth.password.unwrap());
         let encoded = BASE64.encode(token.as_bytes());
         assert_eq!(encoded, "YWRtaW46c2VjcmV0MTIz");
+    }
+
+    #[test]
+    fn test_parse_content_range() {
+        assert_eq!(
+            parse_content_range("bytes 0-0/12345"),
+            Some((0, 0, Some(12345)))
+        );
+        assert_eq!(
+            parse_content_range("bytes 100-199/*"),
+            Some((100, 199, None))
+        );
+        assert_eq!(parse_content_range("items 1-2/3"), None);
+        assert_eq!(parse_content_range("bytes */100"), None);
+    }
+
+    #[test]
+    fn test_browser_transport_headers_blocked() {
+        for h in [
+            "Range",
+            "accept-encoding",
+            "Connection",
+            "Host",
+            "If-Range",
+            "TE",
+        ] {
+            assert!(is_blocked_forward_header(h), "{h}");
+        }
+        for h in ["Cookie", "Referer", "User-Agent", "Authorization", "Origin"] {
+            assert!(!is_blocked_forward_header(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn test_transient_classification() {
+        let s = |code| HttpError::HttpStatus {
+            code,
+            retry_after: None,
+        };
+        assert!(s(503).is_transient() && s(429).is_transient() && s(408).is_transient());
+        assert!(!s(404).is_transient() && !s(403).is_transient() && !s(501).is_transient());
+        assert!(!HttpError::RangeIgnored { offset: 1 }.is_transient());
+        assert_eq!(s(404).code(), "HTTP_404");
     }
 }

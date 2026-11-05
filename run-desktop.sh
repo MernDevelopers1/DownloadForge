@@ -5,12 +5,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="$SCRIPT_DIR/desktop/build/downloadforge-desktop"
 
-if [[ -z "${XDG_RUNTIME_DIR:-}" ]] && [[ -d "/run/user/1000" ]]; then
-    export XDG_RUNTIME_DIR="/run/user/1000"
+USER_RUNTIME="/run/user/$(id -u)"
+if [[ -z "${XDG_RUNTIME_DIR:-}" ]] && [[ -d "$USER_RUNTIME" ]]; then
+    export XDG_RUNTIME_DIR="$USER_RUNTIME"
 fi
 
 if [[ -z "${XAUTHORITY:-}" ]]; then
-    for auth in /run/user/1000/.mutter-Xwaylandauth* /run/user/1000/.Xauthority /home/mern-developer/.Xauthority; do
+    for auth in "$USER_RUNTIME"/.mutter-Xwaylandauth* "$USER_RUNTIME/.Xauthority" "$HOME/.Xauthority"; do
         if [[ -f "$auth" ]]; then
             export XAUTHORITY="$auth"
             break
@@ -18,7 +19,7 @@ if [[ -z "${XAUTHORITY:-}" ]]; then
     done
 fi
 
-if [[ -n "${WAYLAND_DISPLAY:-}" ]] && [[ ! -e "${XDG_RUNTIME_DIR:-/run/user/1000}/${WAYLAND_DISPLAY}" ]]; then
+if [[ -n "${WAYLAND_DISPLAY:-}" ]] && [[ ! -e "${XDG_RUNTIME_DIR:-$USER_RUNTIME}/${WAYLAND_DISPLAY}" ]]; then
     unset WAYLAND_DISPLAY
 fi
 

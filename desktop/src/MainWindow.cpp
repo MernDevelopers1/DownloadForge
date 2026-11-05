@@ -20,12 +20,16 @@
 #include <QUuid>
 #include <QTimer>
 #include <QApplication>
+#include <QFileDialog>
+#include <QRegularExpression>
+#include "AppPaths.h"
+#include "Categories.h"
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
     setWindowTitle(QString("DownloadForge %1 - Internet Download Manager").arg(df_version()));
-    setWindowIcon(QIcon("assets/branding/app-logo.png"));
+    setWindowIcon(QIcon(":/branding/app-logo.png"));
     resize(1024, 620);
 
     qRegisterMetaType<quint64>("quint64");
@@ -43,7 +47,7 @@ MainWindow::~MainWindow()
 {
     if (m_localServer) {
         m_localServer->close();
-        QFile::remove("/tmp/downloadforge.sock");
+        QFile::remove(AppPaths::ipcInfoFile());
     }
     if (m_engineHandle) {
         df_engine_destroy(m_engineHandle);
@@ -104,7 +108,7 @@ void MainWindow::setupUi()
 // In MERN terms: Initializing the System Tray Taskbar Icon (like electron.Tray)
 void MainWindow::setupSystemTray()
 {
-    m_trayIcon = new QSystemTrayIcon(QIcon("assets/branding/tray-idle.png"), this);
+    m_trayIcon = new QSystemTrayIcon(QIcon(":/branding/tray-idle.png"), this);
     auto *trayMenu = new QMenu(this);
     trayMenu->addAction("Show DownloadForge", this, &MainWindow::bringToFront);
     trayMenu->addSeparator();
@@ -125,8 +129,8 @@ void MainWindow::setupSystemTray()
 // In MERN / Web terms: Plays the completion audio chime (like `new Audio(...).play()`)
 void MainWindow::playCompletionSound()
 {
-    QString soundPath = "assets/sounds/download-complete.wav";
-    if (QFile::exists(soundPath)) {
+    const QString soundPath = AppPaths::assetFile("sounds/download-complete.wav");
+    if (!soundPath.isEmpty()) {
         #if defined(Q_OS_LINUX)
         QProcess::startDetached("paplay", {soundPath});
         #elif defined(Q_OS_WIN)
@@ -175,30 +179,14 @@ void MainWindow::createMenus()
 
 void MainWindow::setupEngine()
 {
-    QStringList candidates = {
-        "/tmp/downloadforge/parts",
-        "/run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM CLONE IN NATIVE/downloadforge/parts",
-        QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/downloadforge/parts",
-        QDir::tempPath() + "/downloadforge/parts"
-    };
-
-    QString partsDir;
-    for (const QString& cand : candidates) {
-        if (cand.isEmpty()) continue;
-        QDir().mkpath(cand);
-        QString testFile = cand + "/.df_write_test";
-        QFile f(testFile);
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write("1");
-            f.close();
-            f.remove();
-            partsDir = cand;
-            break;
-        }
+    if (df_abi_version() != DF_ABI_VERSION) {
+        QMessageBox::critical(this, "Engine Error",
+            QString("libdownload_ffi ABI version %1 does not match this application (%2).\nReinstall DownloadForge.")
+                .arg(df_abi_version()).arg(DF_ABI_VERSION));
+        return;
     }
-    if (partsDir.isEmpty()) partsDir = "/tmp/downloadforge/parts";
-    QDir().mkpath(partsDir);
 
+    const QString partsDir = AppPaths::partsDir();
     m_engineHandle = df_engine_create(partsDir.toUtf8().constData());
     if (m_engineHandle) {
         df_set_progress_callback(m_engineHandle, MainWindow::ffiProgressCallback, this);
@@ -231,7 +219,9 @@ void MainWindow::ffiProgressCallback(const df_progress_data_t* data, void* userD
         data->percent,
         data->status,
         data->active_connections,
-        segs
+        segs,
+        QString::fromUtf8(data->error_code ? data->error_code : ""),
+        QString::fromUtf8(data->error_message ? data->error_message : "")
     );
 }
 
@@ -243,7 +233,9 @@ void MainWindow::onProgressEvent(
     double percent,
     int status,
     quint32 activeConnections,
-    std::vector<VisualizerSegment> segments)
+    std::vector<VisualizerSegment> segments,
+    QString errorCode,
+    QString errorMessage)
 {
     TableDownloadEntry entry;
     entry.jobId = jobId;
@@ -254,7 +246,8 @@ void MainWindow::onProgressEvent(
     entry.status = status;
     entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
     if (status == 6 /* DF_STATUS_ERROR */) {
-        entry.errorMessage = "Connection closed or remote server rejected byte range request";
+        entry.errorMessage = errorMessage.isEmpty() ? QString("Download failed") : errorMessage;
+        if (!errorCode.isEmpty()) entry.errorMessage += QString(" [%1]").arg(errorCode);
         m_statusEngineState->setText("Engine: Download Error");
     } else if (status == 3 /* DF_STATUS_PAUSED */) {
         entry.errorMessage = "";
@@ -302,13 +295,13 @@ void MainWindow::onProgressEvent(
     // Dynamic System Tray Icon states & Audio Chime
     if (m_trayIcon) {
         if (status == 2 /* downloading */) {
-            m_trayIcon->setIcon(QIcon("assets/branding/tray-downloading.png"));
-            m_trayIcon->setToolTip(QString("DownloadForge: Downloading (%.1f%%)").arg(percent));
+            m_trayIcon->setIcon(QIcon(":/branding/tray-downloading.png"));
+            m_trayIcon->setToolTip(QString("DownloadForge: Downloading (%1%)").arg(percent, 0, 'f', 1));
         } else if (status == 3 /* paused */ || status == 7 /* stopped */) {
-            m_trayIcon->setIcon(QIcon("assets/branding/tray-paused.png"));
+            m_trayIcon->setIcon(QIcon(":/branding/tray-paused.png"));
             m_trayIcon->setToolTip(status == 7 ? "DownloadForge: Stopped" : "DownloadForge: Paused");
         } else if (status == 5 /* complete */) {
-            m_trayIcon->setIcon(QIcon("assets/branding/tray-idle.png"));
+            m_trayIcon->setIcon(QIcon(":/branding/tray-idle.png"));
             m_trayIcon->setToolTip("DownloadForge: Idle");
             playCompletionSound();
         }
@@ -356,12 +349,7 @@ void MainWindow::onAddUrl()
                 df_download_start(m_engineHandle, jobIdBuf);
 
                 // Show Download Status Dialog with Connection Visualizer
-                auto *statusDlg = new DownloadStatusDialog(jobId, entry.filename, this);
-                connect(statusDlg, &DownloadStatusDialog::pauseRequested, this, &MainWindow::onPauseJob);
-                connect(statusDlg, &DownloadStatusDialog::resumeRequested, this, &MainWindow::onResumeJob);
-                connect(statusDlg, &DownloadStatusDialog::cancelRequested, this, &MainWindow::onCancelJob);
-                m_statusDialogs[jobId] = statusDlg;
-                statusDlg->show();
+                statusDialogFor(jobId, entry.filename)->show();
             }
         } else {
             QMessageBox::critical(this, "Engine Error", QString("Failed to add download (error code: %1)").arg(rc));
@@ -395,38 +383,75 @@ void MainWindow::onStopSelected()
 
 void MainWindow::onStopAll()
 {
-    // Stop all active dialogs
-    for (const auto& pair : m_statusDialogs) {
-        onStopJob(pair.first);
+    // Every engine job (browser-started ones included), not only those with an open dialog.
+    if (m_engineHandle) {
+        df_download_stop_all(m_engineHandle);
     }
-    // Stop all running stream jobs
+    QStringList streamIds;
     for (const auto& pair : m_streamJobs) {
-        onStopJob(pair.first);
+        streamIds << pair.first;
     }
+    for (const QString& id : streamIds) {
+        onStopJob(id);
+    }
+}
+
+void MainWindow::removeJob(const QString& jobId)
+{
+    auto stream = m_streamJobs.find(jobId);
+    if (stream != m_streamJobs.end() && stream->second.process) {
+        stream->second.stoppedByUser = true;
+        stream->second.process->kill();
+    }
+    if (m_engineHandle) {
+        // Stops the job if needed and deletes its partial data; finished files are kept.
+        df_download_remove(m_engineHandle, jobId.toUtf8().constData());
+    }
+    m_downloadsTable->removeDownload(jobId);
+    auto it = m_statusDialogs.find(jobId);
+    if (it != m_statusDialogs.end()) {
+        it->second->deleteLater();
+        m_statusDialogs.erase(it);
+    }
+    updateStatusBarCounts();
 }
 
 void MainWindow::onDeleteSelected()
 {
-    QString jobId = m_downloadsTable->selectedJobId();
-    if (!jobId.isEmpty()) {
-        onPauseJob(jobId);
-        m_downloadsTable->removeDownload(jobId);
-        auto it = m_statusDialogs.find(jobId);
-        if (it != m_statusDialogs.end()) {
-            it->second->deleteLater();
-            m_statusDialogs.erase(it);
-        }
+    const QString jobId = m_downloadsTable->selectedJobId();
+    if (jobId.isEmpty()) return;
+
+    const TableDownloadEntry* entry = m_downloadsTable->findEntry(jobId);
+    const QString name = entry ? entry->filename : jobId;
+    const bool finished = entry && entry->status == 5;
+    QMessageBox box(QMessageBox::Question, "Delete download",
+        finished ? QString("Remove \"%1\" from the list?\nThe downloaded file stays on disk.").arg(name)
+                 : QString("Delete \"%1\"?\nIts partially downloaded data will be deleted.").arg(name),
+        QMessageBox::Yes | QMessageBox::No, this);
+    box.setDefaultButton(QMessageBox::No);
+    if (box.exec() == QMessageBox::Yes) {
+        removeJob(jobId);
     }
 }
 
 void MainWindow::onDeleteCompleted()
 {
-    m_downloadsTable->filterByCategory("all");
+    const QStringList completed = m_downloadsTable->jobIdsWithStatus(5);
+    for (const QString& id : completed) {
+        removeJob(id); // removes list entries only; completed files are never deleted
+    }
+    statusBar()->showMessage(QString("Removed %1 completed download(s) from the list").arg(completed.size()), 3000);
 }
 
 void MainWindow::onOptions()
 {
-    QMessageBox::information(this, "Options", "Default connections: 8\nChunk directory: ~/.cache/downloadforge/parts");
+    // Minimal settings until the full Options dialog (Master Plan P4-1): the download folder.
+    const QString current = AppPaths::downloadsDir();
+    const QString chosen = QFileDialog::getExistingDirectory(this, "Default download folder", current);
+    if (!chosen.isEmpty() && chosen != current) {
+        AppPaths::setDownloadsDir(chosen);
+        statusBar()->showMessage(QString("Downloads will be saved to %1").arg(chosen), 5000);
+    }
 }
 
 // In React terms: When the user clicks the "Scheduler" toolbar icon (onClick handler)
@@ -470,22 +495,43 @@ void MainWindow::onCategorySelected(const QString& category)
     m_downloadsTable->filterByCategory(category);
 }
 
-void MainWindow::onDownloadDoubleClicked(const QString& jobId)
+DownloadStatusDialog* MainWindow::statusDialogFor(const QString& jobId, const QString& filename)
 {
     auto it = m_statusDialogs.find(jobId);
     if (it != m_statusDialogs.end() && it->second) {
-        it->second->show();
-        it->second->raise();
-        it->second->activateWindow();
+        return it->second;
     }
+    auto *dlg = new DownloadStatusDialog(jobId, filename, this);
+    connect(dlg, &DownloadStatusDialog::pauseRequested, this, &MainWindow::onPauseJob);
+    connect(dlg, &DownloadStatusDialog::resumeRequested, this, &MainWindow::onResumeJob);
+    connect(dlg, &DownloadStatusDialog::cancelRequested, this, &MainWindow::onCancelJob);
+    m_statusDialogs[jobId] = dlg;
+    return dlg;
+}
+
+void MainWindow::onDownloadDoubleClicked(const QString& jobId)
+{
+    // Every job gets a status dialog on demand, including browser-started ones.
+    const TableDownloadEntry* entry = m_downloadsTable->findEntry(jobId);
+    auto *dlg = statusDialogFor(jobId, entry ? entry->filename : QString());
+    if (entry) {
+        dlg->updateProgress(entry->totalBytes, entry->downloadedBytes, entry->speedBytesPerSec,
+                            entry->percent, entry->status, 0, {});
+    }
+    dlg->show();
+    dlg->raise();
+    dlg->activateWindow();
 }
 
 void MainWindow::onPauseJob(const QString& jobId)
 {
     auto it = m_streamJobs.find(jobId);
     if (it != m_streamJobs.end() && it->second.process) {
+        // FFmpeg-based HLS capture cannot resume yet (native HLS: Master Plan P7-1); be honest.
         it->second.stoppedByUser = true;
         it->second.process->kill();
+        statusBar()->showMessage("HLS streams cannot be paused yet; the stream was stopped.", 5000);
+        return;
     }
     if (m_engineHandle) {
         df_download_pause(m_engineHandle, jobId.toUtf8().constData());
@@ -518,11 +564,24 @@ void MainWindow::onCancelJob(const QString& jobId)
 
 void MainWindow::setupIpcServer()
 {
+    // Per-user endpoint (Linux: $XDG_RUNTIME_DIR, Windows: named pipe) restricted to this user,
+    // plus a per-launch token that every message must carry. See IpcProtocol.h.
+    const QString endpoint = AppPaths::ipcSocket();
+    m_ipcToken = IpcAuth::generateToken();
     m_localServer = new QLocalServer(this);
-    const QString socketPath = "/tmp/downloadforge.sock";
-    QFile::remove(socketPath); // Remove any stale socket file from previous sessions
-    if (m_localServer->listen(socketPath)) {
-        connect(m_localServer, &QLocalServer::newConnection, this, &MainWindow::onNewIpcConnection);
+    m_localServer->setSocketOptions(QLocalServer::UserAccessOption);
+    QLocalServer::removeServer(endpoint); // stale endpoint from a crashed session
+    if (!m_localServer->listen(endpoint)) {
+        const QString why = QString("Browser integration unavailable: cannot listen on %1: %2").arg(endpoint, m_localServer->errorString());
+        qWarning("%s", qPrintable(why));
+        statusBar()->showMessage(why, 10000);
+        return;
+    }
+    connect(m_localServer, &QLocalServer::newConnection, this, &MainWindow::onNewIpcConnection);
+    if (!IpcAuth::writeInfoFile(AppPaths::ipcInfoFile(), m_localServer->fullServerName(), m_ipcToken)) {
+        const QString why = QString("Browser integration unavailable: cannot write %1").arg(AppPaths::ipcInfoFile());
+        qWarning("%s", qPrintable(why));
+        statusBar()->showMessage(why, 10000);
     }
 }
 
@@ -530,8 +589,12 @@ void MainWindow::onNewIpcConnection()
 {
     while (m_localServer && m_localServer->hasPendingConnections()) {
         QLocalSocket *clientSocket = m_localServer->nextPendingConnection();
+        m_ipcBuffers[clientSocket] = IpcLineBuffer{};
         connect(clientSocket, &QLocalSocket::readyRead, this, &MainWindow::onIpcReadyRead);
-        connect(clientSocket, &QLocalSocket::disconnected, clientSocket, &QLocalSocket::deleteLater);
+        connect(clientSocket, &QLocalSocket::disconnected, this, [this, clientSocket]() {
+            m_ipcBuffers.erase(clientSocket);
+            clientSocket->deleteLater();
+        });
     }
 }
 
@@ -540,19 +603,32 @@ void MainWindow::onIpcReadyRead()
     auto *socket = qobject_cast<QLocalSocket*>(sender());
     if (!socket) return;
 
-    QByteArray rawData = socket->readAll();
-    QByteArrayList lines = rawData.split('\n');
+    QList<QByteArray> lines;
+    if (!m_ipcBuffers[socket].feed(socket->readAll(), lines)) {
+        socket->abort(); // oversized message
+        return;
+    }
     for (const QByteArray& line : lines) {
-        if (line.trimmed().isEmpty()) continue;
+        handleIpcMessage(line);
+    }
+}
+
+void MainWindow::handleIpcMessage(const QByteArray& line)
+{
+    {
         QJsonDocument doc = QJsonDocument::fromJson(line);
-        if (!doc.isObject()) continue;
+        if (!doc.isObject()) return;
 
         QJsonObject obj = doc.object();
+        if (!IpcAuth::tokenMatches(obj, m_ipcToken)) {
+            qWarning("[DownloadForge IPC] rejected message without a valid token");
+            return;
+        }
         QString action = obj["action"].toString();
         if (action == "download") {
             QString url = obj["url"].toString();
             QString filename = obj["filename"].toString();
-            QString category = obj["category"].toString("Video");
+            QString category = obj["category"].toString();
             QString audioUrl = obj["audio_url"].toString();
             QJsonObject sabr = obj["sabr"].toObject();
             QJsonObject headers = obj["headers"].toObject();
@@ -578,7 +654,6 @@ void MainWindow::onIpcReadyRead()
             entry.speedBytesPerSec = obj["speed"].toVariant().toULongLong();
             entry.percent = obj["percent"].toDouble();
             entry.status = obj["status"].toInt(2);
-            entry.category = "Video";
             entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
             if (obj.contains("error")) {
                 entry.errorMessage = obj["error"].toString();
@@ -651,31 +726,11 @@ void MainWindow::handleIncomingDownload(
         cleanName += ".mp4";
     }
 
-    QStringList candidates = {
-        "/run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM CLONE IN NATIVE/Downloads",
-        "/tmp/downloadforge/downloads",
-        QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),
-        QDir::tempPath()
-    };
-    QString destDir;
-    for (const QString& cand : candidates) {
-        if (cand.isEmpty()) continue;
-        QDir().mkpath(cand);
-        QString testFile = cand + "/.df_write_test";
-        QFile f(testFile);
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write("1");
-            f.close();
-            f.remove();
-            destDir = cand;
-            break;
-        }
-    }
-    if (destDir.isEmpty()) destDir = "/tmp/downloadforge/downloads";
-    QDir().mkpath(destDir);
+    const QString destDir = AppPaths::downloadsDir();
 
-    QByteArray headersBytes = headers.isEmpty() ? QByteArray() : QJsonDocument(headers).toJson(QJsonDocument::Compact);
-    const char* headersJsonPtr = headersBytes.isEmpty() ? nullptr : headersBytes.constData();
+    // Always non-NULL: this is the browser path, which the engine restricts to public destinations.
+    const QByteArray headersBytes = QJsonDocument(headers).toJson(QJsonDocument::Compact);
+    const char* headersJsonPtr = headersBytes.constData();
 
     char jobIdBuf[64] = {0};
     int32_t rc = DF_ERR_ENGINE;
@@ -722,7 +777,7 @@ void MainWindow::handleIncomingDownload(
         TableDownloadEntry entry;
         entry.jobId = jobId;
         entry.filename = cleanName;
-        entry.category = category.isEmpty() ? "Video" : category;
+        entry.category = category.isEmpty() ? categoryForFilename(cleanName) : category;
         entry.status = 1; // DF_STATUS_PROBING (Connecting...)
         entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
         entry.description = url;
@@ -737,7 +792,7 @@ void MainWindow::handleIncomingDownload(
         TableDownloadEntry entry;
         entry.jobId = failedId;
         entry.filename = cleanName;
-        entry.category = category.isEmpty() ? "Video" : category;
+        entry.category = category.isEmpty() ? categoryForFilename(cleanName) : category;
         entry.status = 6; // DF_STATUS_ERROR
         entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
         entry.description = url;
@@ -801,31 +856,15 @@ void MainWindow::startStreamJob(
         cleanName += ".mp4";
     }
 
-    // Determine reliable writable destination directory
-    QStringList candidates = {
-        "/run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM CLONE IN NATIVE/Downloads",
-        "/tmp/downloadforge/downloads",
-        QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),
-        QDir::tempPath()
-    };
-    QString destDir;
-    for (const QString& cand : candidates) {
-        if (cand.isEmpty()) continue;
-        QDir().mkpath(cand);
-        QString testFile = cand + "/.df_write_test";
-        QFile f(testFile);
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write("1");
-            f.close();
-            f.remove();
-            destDir = cand;
-            break;
-        }
-    }
-    if (destDir.isEmpty()) destDir = "/tmp/downloadforge/downloads";
-    QDir().mkpath(destDir);
+    const QString destDir = AppPaths::downloadsDir();
 
+    // Never let `ffmpeg -y` overwrite an existing file: pick "name (n).ext" like the engine does.
     QString outputPath = destDir + "/" + cleanName;
+    for (int n = 1; QFileInfo::exists(outputPath); ++n) {
+        const QFileInfo fi(cleanName);
+        outputPath = QString("%1/%2 (%3)%4").arg(destDir, fi.completeBaseName()).arg(n)
+                         .arg(fi.suffix().isEmpty() ? QString() : "." + fi.suffix());
+    }
 
     // Insert entry into table
     TableDownloadEntry entry;
@@ -866,21 +905,39 @@ void MainWindow::startStreamJob(
             args << "-headers" << headerArg;
         }
     }
-    args << "-i" << url << "-c" << "copy" << "-bsf:a" << "aac_adtstoasc" << outputPath;
+    args << "-nostdin" << "-i" << url << "-c" << "copy" << "-bsf:a" << "aac_adtstoasc"
+         << "-progress" << "pipe:1" << "-nostats" << outputPath;
 
-    connect(proc, &QProcess::readyReadStandardError, this, [this, jobId, cleanName, outputPath, proc]() {
-        proc->readAllStandardError();
-        QFileInfo fi(outputPath);
-        if (fi.exists() && fi.size() > 0) {
-            TableDownloadEntry e;
-            e.jobId = jobId;
-            e.filename = cleanName;
-            e.category = "Video";
-            e.downloadedBytes = fi.size();
-            e.status = 2; // Downloading
-            e.percent = 50.0;
-            e.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
-            m_downloadsTable->upsertDownload(e);
+    // Real progress: total duration from stderr ("Duration: HH:MM:SS.xx"), position and size
+    // from `-progress pipe:1` key=value lines on stdout.
+    connect(proc, &QProcess::readyReadStandardError, this, [this, jobId, proc]() {
+        const QString text = QString::fromUtf8(proc->readAllStandardError());
+        static const QRegularExpression durationRe("Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)");
+        const auto m = durationRe.match(text);
+        auto it = m_streamJobs.find(jobId);
+        if (m.hasMatch() && it != m_streamJobs.end() && it->second.durationUs == 0) {
+            const double secs = m.captured(1).toDouble() * 3600 + m.captured(2).toDouble() * 60 + m.captured(3).toDouble();
+            it->second.durationUs = static_cast<qint64>(secs * 1e6);
+        }
+    });
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, jobId, cleanName, proc]() {
+        auto it = m_streamJobs.find(jobId);
+        if (it == m_streamJobs.end()) return;
+        StreamJob& job = it->second;
+        while (proc->canReadLine()) {
+            const QString line = QString::fromUtf8(proc->readLine()).trimmed();
+            if (line.startsWith("out_time_us=")) job.positionUs = line.mid(12).toLongLong();
+            else if (line.startsWith("total_size=")) job.downloadedBytes = line.mid(11).toULongLong();
+            else if (line.startsWith("progress=")) {
+                TableDownloadEntry e;
+                e.jobId = jobId;
+                e.filename = cleanName;
+                e.downloadedBytes = job.downloadedBytes;
+                e.status = 2; // Downloading
+                e.percent = job.durationUs > 0 ? qBound(0.0, 100.0 * job.positionUs / job.durationUs, 99.9) : 0.0;
+                e.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
+                m_downloadsTable->upsertDownload(e);
+            }
         }
     });
 
@@ -900,11 +957,11 @@ void MainWindow::startStreamJob(
         }
 
         if (userStopped) {
-            e.status = 3; // Paused
+            e.status = 7; // Stopped: FFmpeg HLS capture cannot be resumed
             e.speedBytesPerSec = 0;
             e.errorMessage = "";
             m_downloadsTable->upsertDownload(e);
-            statusBar()->showMessage(QString("Download paused: %1").arg(cleanName), 3000);
+            statusBar()->showMessage(QString("Stream stopped: %1").arg(cleanName), 3000);
         } else if (exitCode == 0 && fi.exists() && fi.size() > 0) {
             e.status = 5; // Complete
             e.percent = 100.0;
