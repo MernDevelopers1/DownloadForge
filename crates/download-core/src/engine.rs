@@ -11,7 +11,9 @@ use crate::dynamic_chunker::DynamicChunker;
 use crate::retry::RetryPolicy;
 use crate::segment::Segment;
 use crate::state::DownloadStatus;
-use download_files::{resolve_unique_path, sanitize_filename, FileError, FileManager};
+use download_files::{
+    resolve_unique_path, sanitize_filename, FileError, FileManager, PositionalWriter,
+};
 use download_http::{HttpClient, HttpError, ProbeInfo, RequestAuth};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -163,6 +164,7 @@ struct Transfer {
     ranges: bool,
     http: HttpClient,
     fm: FileManager,
+    writer: PositionalWriter,
     chunker: Mutex<DynamicChunker>,
     /// Segments currently assigned to a worker. Only mutated while `chunker` is locked.
     owned: std::sync::Mutex<HashSet<usize>>,
@@ -241,23 +243,40 @@ impl DownloadEngine {
                 error_message = Some("YouTube SABR session expired across restart".to_string());
             }
 
-            // Reconstruct segments and reconcile with on-disk part files
+            let has_data_part = self.file_manager.data_part_path(&record.id).exists();
+            let data_part_len = if has_data_part {
+                self.file_manager
+                    .data_part_len(&record.id)
+                    .await
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+
+            // Reconstruct segments and reconcile with on-disk files
             let mut segments = Vec::new();
             for s in &seg_records {
                 let mut seg = Segment::new(s.idx as usize, s.start, s.end);
                 seg.downloaded = s.downloaded;
                 seg.done = s.done;
 
-                // Part file reconciliation:
-                let on_disk = self.file_manager.part_len(&record.id, seg.index).await?;
-                if on_disk < seg.downloaded {
-                    seg.downloaded = on_disk;
-                    seg.done = false;
-                } else if on_disk > seg.downloaded {
-                    let _ = self
-                        .file_manager
-                        .truncate_part(&record.id, seg.index, seg.downloaded)
-                        .await;
+                if has_data_part {
+                    if data_part_len < seg.start + seg.downloaded {
+                        seg.downloaded = data_part_len.saturating_sub(seg.start);
+                        seg.done = false;
+                    }
+                } else {
+                    // Legacy part file reconciliation:
+                    let on_disk = self.file_manager.part_len(&record.id, seg.index).await?;
+                    if on_disk < seg.downloaded {
+                        seg.downloaded = on_disk;
+                        seg.done = false;
+                    } else if on_disk > seg.downloaded {
+                        let _ = self
+                            .file_manager
+                            .truncate_part(&record.id, seg.index, seg.downloaded)
+                            .await;
+                    }
                 }
                 segments.push(seg);
             }
@@ -619,18 +638,24 @@ impl DownloadEngine {
             .send(Self::event(job, chunker, DownloadStatus::Assembling, 0, 0))
             .await;
 
-        let mut ordered: Vec<&Segment> = chunker.segments.iter().collect();
-        ordered.sort_by_key(|s| s.start);
-        let parts: Vec<(usize, u64)> = ordered.iter().map(|s| (s.index, s.downloaded)).collect();
-
         let dest_path = resolve_unique_path(&job.directory, &job.filename).await;
         if let Some(parent) = dest_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let written = self
-            .file_manager
-            .assemble_parts_checked(&job.id, &parts, &dest_path)
-            .await?;
+
+        let written = if self.file_manager.data_part_path(&job.id).exists() {
+            self.file_manager
+                .finalize_data_file(&job.id, &dest_path, job.total_bytes)
+                .await?
+        } else {
+            let mut ordered: Vec<&Segment> = chunker.segments.iter().collect();
+            ordered.sort_by_key(|s| s.start);
+            let parts: Vec<(usize, u64)> =
+                ordered.iter().map(|s| (s.index, s.downloaded)).collect();
+            self.file_manager
+                .assemble_parts_checked(&job.id, &parts, &dest_path)
+                .await?
+        };
         if let Some(total) = job.total_bytes {
             if written != total {
                 let _ = tokio::fs::remove_file(&dest_path).await;
@@ -679,6 +704,23 @@ impl DownloadEngine {
             .take(max_workers)
             .collect();
 
+        let writer = match self
+            .file_manager
+            .open_positional_writer(&job.id, job.total_bytes)
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => {
+                return (
+                    Err(Failure::Fatal(EngineError::Io(match e {
+                        FileError::Io(io_err) => io_err,
+                        _ => std::io::Error::other(e.to_string()),
+                    }))),
+                    job.chunker.clone(),
+                );
+            }
+        };
+
         let t = Arc::new(Transfer {
             job_id: job.id.clone(),
             url: job.url.clone(),
@@ -687,6 +729,7 @@ impl DownloadEngine {
             ranges: job.ranges,
             http: self.http_client.clone(),
             fm: self.file_manager.clone(),
+            writer,
             chunker: Mutex::new(job.chunker.clone()),
             owned: std::sync::Mutex::new(unfinished.iter().copied().collect()),
             session_bytes: AtomicU64::new(0),
@@ -725,6 +768,7 @@ impl DownloadEngine {
         }
         stop_reporter.cancel();
         let _ = reporter.await;
+        let _ = t.writer.sync_all();
 
         let chunker = t.chunker.lock().await.clone();
         (first_failure.map_or(Ok(()), Err), chunker)
@@ -819,6 +863,19 @@ async fn worker(t: Arc<Transfer>, first: usize) -> Result<(), Failure> {
 
 /// Makes the part file and the segment's `downloaded` counter agree before (re)requesting data.
 async fn reconcile_part(t: &Transfer, idx: usize) -> Result<(), EngineError> {
+    if t.fm.data_part_path(&t.job_id).exists() {
+        let total_on_disk = t.fm.data_part_len(&t.job_id).await?;
+        let mut c = t.chunker.lock().await;
+        let Some(seg) = c.segments.iter_mut().find(|s| s.index == idx) else {
+            return Ok(());
+        };
+        if total_on_disk < seg.start + seg.downloaded {
+            seg.downloaded = total_on_disk.saturating_sub(seg.start);
+            seg.done = false;
+        }
+        return Ok(());
+    }
+
     let on_disk = t.fm.part_len(&t.job_id, idx).await?;
     let mut c = t.chunker.lock().await;
     let Some(seg) = c.segments.iter_mut().find(|s| s.index == idx) else {
@@ -857,9 +914,13 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
                 // No range support: a broken connection can only be recovered from byte 0.
                 c.reset_segment(idx);
                 drop(c);
-                t.fm.truncate_part(&t.job_id, idx, 0)
-                    .await
-                    .map_err(|e| Failure::Fatal(e.into()))?;
+                if t.fm.data_part_path(&t.job_id).exists() {
+                    let _ = t.writer.write_at(0, &[]);
+                } else {
+                    t.fm.truncate_part(&t.job_id, idx, 0)
+                        .await
+                        .map_err(|e| Failure::Fatal(e.into()))?;
+                }
                 (seg.start, seg.end, seg.is_open_ended())
             } else {
                 (seg.current_offset(), seg.end, seg.is_open_ended())
@@ -921,35 +982,34 @@ async fn stream_body(
     idx: usize,
     resp: reqwest::Response,
 ) -> Result<StreamEnd, EngineError> {
-    let mut file = t.fm.open_part_append(&t.job_id, idx).await?;
     let mut stream = resp.bytes_stream();
     let mut progressed = false;
     loop {
         let next = tokio::select! {
             biased;
             _ = t.token.cancelled() => {
-                file.flush().await?;
+                let _ = t.writer.sync_all();
                 return Ok(StreamEnd::Cancelled);
             }
             r = tokio::time::timeout(t.config.idle_timeout, stream.next()) => r,
         };
         let chunk = match next {
             Err(_) => {
-                file.flush().await?;
+                let _ = t.writer.sync_all();
                 return Ok(StreamEnd::Interrupted {
                     progressed,
                     err: HttpError::Stalled(t.config.idle_timeout),
                 });
             }
             Ok(Some(Err(e))) => {
-                file.flush().await?;
+                let _ = t.writer.sync_all();
                 return Ok(StreamEnd::Interrupted {
                     progressed,
                     err: HttpClient::net_error(e),
                 });
             }
             Ok(None) => {
-                file.flush().await?;
+                let _ = t.writer.sync_all();
                 let mut c = t.chunker.lock().await;
                 let Some(seg) = c.segment(idx).cloned() else {
                     return Ok(StreamEnd::Complete);
@@ -970,23 +1030,32 @@ async fn stream_body(
         };
 
         // Claim under the lock; the segment's end may have moved since the request was sent.
-        let (take, seg_done) = {
+        let (take, seg_done, write_offset) = {
             let mut c = t.chunker.lock().await;
+            let Some(seg) = c.segment(idx) else {
+                return Ok(StreamEnd::Complete);
+            };
+            let write_offset = seg.start + seg.downloaded;
             let take = c.claim(idx, chunk.len() as u64);
-            (take, c.segment(idx).map(|s| s.done).unwrap_or(true))
+            (
+                take,
+                c.segment(idx).map(|s| s.done).unwrap_or(true),
+                write_offset,
+            )
         };
         if take > 0 {
-            if let Err(e) = file.write_all(&chunk[..take as usize]).await {
+            if let Err(e) = t.writer.write_at(write_offset, &chunk[..take as usize]) {
                 t.chunker.lock().await.unclaim(idx, take);
-                return Err(EngineError::Io(e));
+                return Err(EngineError::Io(match e {
+                    FileError::Io(io_err) => io_err,
+                    _ => std::io::Error::other(e.to_string()),
+                }));
             }
             t.session_bytes.fetch_add(take, Ordering::Relaxed);
             progressed = true;
         }
         if seg_done || take < chunk.len() as u64 {
-            // Our range is complete; anything further belongs to another segment. Dropping the
-            // stream closes the connection instead of waiting on a keep-alive socket.
-            file.flush().await?;
+            let _ = t.writer.sync_all();
             return Ok(StreamEnd::Complete);
         }
     }
