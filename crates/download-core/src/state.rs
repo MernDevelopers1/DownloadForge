@@ -107,9 +107,12 @@ pub fn transition(from: DownloadStatus, to: DownloadStatus) -> Result<(), StateT
                 | DownloadStatus::Error
                 | DownloadStatus::Removed
         ),
+        // `Downloading ⇄ RetryWait → Assembling`: a retried segment can be the last one, so the
+        // job may go straight from a retry to assembly.
         DownloadStatus::RetryWait => matches!(
             to,
             DownloadStatus::Downloading
+                | DownloadStatus::Assembling
                 | DownloadStatus::Probing
                 | DownloadStatus::Paused
                 | DownloadStatus::Cancelled

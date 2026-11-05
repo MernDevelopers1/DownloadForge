@@ -49,8 +49,12 @@ extern "C" {
 #define DF_ERR_PANIC          -5
 #define DF_ERR_ALREADY_RUNNING -6  /**< df_download_start on a job that is already downloading */
 
-/** Version of this C contract; compare with df_abi_version() at startup. */
-#define DF_ABI_VERSION         3
+/**
+ * Version of this C contract; compare with df_abi_version() at startup.
+ * v4 (Phase 2): status codes 8-11 (RETRY_WAIT, VERIFYING, CREATED, REMOVED),
+ * df_engine_storage_error and df_error_catalog_message.
+ */
+#define DF_ABI_VERSION         4
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {

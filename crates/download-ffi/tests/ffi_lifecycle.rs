@@ -57,9 +57,18 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn root(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("df-ffi-{}-{}", std::process::id(), name))
+    }
+
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("df-ffi-{}-{}", std::process::id(), name));
+        let root = Self::root(name);
         let _ = std::fs::remove_dir_all(&root);
+        Self::at(&root)
+    }
+
+    /// Opens an engine on an existing data directory (used to simulate a restart).
+    fn at(root: &std::path::Path) -> Self {
         std::fs::create_dir_all(root.join("out")).unwrap();
         let parts = CString::new(root.join("parts").to_str().unwrap()).unwrap();
         let log: &'static Log = Box::leak(Box::new(Mutex::new(Vec::new())));
@@ -147,8 +156,8 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn abi_version_is_3() {
-    assert_eq!(df_abi_version(), 3);
+fn abi_version_is_4() {
+    assert_eq!(df_abi_version(), 4);
 }
 
 /// D1: `add` must return immediately even when the server never answers the probe.
@@ -645,10 +654,10 @@ fn test_error_catalogue_messages() {
 
     let codes = [
         ("SESSION_EXPIRED", "expired"),
-        ("DATABASE", "database"),
-        ("ENGINE_DB", "database"),
-        ("NOT_FOUND", "not found"),
-        ("INTEGRITY", "checksum"),
+        ("DATABASE", "could not be saved"),
+        ("ENGINE_DB", "could not be saved"),
+        ("NOT_FOUND", "no longer exists"),
+        ("INTEGRITY", "expected size"),
     ];
 
     for (code, expected_substr) in codes {
@@ -668,4 +677,129 @@ fn test_error_catalogue_messages() {
     let invalid = CString::new("NON_EXISTENT_CODE").unwrap();
     let ptr = unsafe { df_error_catalog_message(invalid.as_ptr()) };
     assert!(ptr.is_null(), "Expected NULL for unknown error code");
+}
+
+/// Phase 2 review: a browser-originated job (public_only) recovered after a restart in the
+/// Failed phase is re-probed on start. It must keep its SSRF policy; before the fix the FFI
+/// rebuilt it with `auth: None` and the loopback download went through.
+#[test]
+fn recovered_browser_job_keeps_public_only_policy() {
+    let srv = server(fixture(256 * 1024), Faults::default());
+    let root = Fixture::root("recover-public-only");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("parts")).unwrap();
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    {
+        let st = download_storage::Storage::open(root.join("parts").join("downloads.db")).unwrap();
+        st.upsert_download(&download_storage::DownloadRecord {
+            id: "browser-job".into(),
+            kind: download_storage::DownloadKind::Plain,
+            parent_id: None,
+            url: srv.url.clone(),
+            filename: "f.bin".into(),
+            directory: root.join("out").to_string_lossy().into_owned(),
+            category: "General".into(),
+            connections: 2,
+            total_bytes: Some(256 * 1024),
+            status: "error".into(),
+            validator: None,
+            ranges: true,
+            safe_headers_json: r#"{"Referer":"https://example.com/"}"#.into(),
+            public_only: true,
+            error_code: Some("NET_IO".into()),
+            error_message: Some("connection reset".into()),
+            final_path: None,
+            created_at: "2026-11-05T00:00:00Z".into(),
+            updated_at: "2026-11-05T00:00:00Z".into(),
+            completed_at: None,
+        })
+        .unwrap();
+    }
+    let fx = Fixture::at(&root);
+    assert_eq!(fx.call(df_download_start, "browser-job"), DF_OK);
+    let ev = fx.wait_for("browser-job", DF_STATUS_ERROR, Duration::from_secs(20));
+    assert_eq!(ev.code.as_deref(), Some("POLICY_BLOCKED"));
+    assert!(
+        !fx.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.job == "browser-job" && e.status == DF_STATUS_COMPLETE),
+        "a public_only job reached a loopback server after restart"
+    );
+}
+
+/// Phase 2 review: the catalogue must cover the codes the engine *actually emits*
+/// (`HttpError::code`, `EngineError::code`, FFI outcomes), not only its own names.
+/// When you add a code anywhere, add it here.
+#[test]
+fn catalogue_covers_every_engine_code() {
+    let emitted = [
+        // download-http: HttpError::code
+        "NET_TIMEOUT",
+        "NET_CONNECT",
+        "NET_IO",
+        "NET_STALLED",
+        "NET_EOF",
+        "URL_INVALID",
+        "HTTP_401",
+        "HTTP_403",
+        "HTTP_404",
+        "HTTP_410",
+        "HTTP_416",
+        "HTTP_429",
+        "HTTP_500",
+        "HTTP_503",
+        "HTTP_418",
+        "RANGE_IGNORED",
+        "RANGE_MISMATCH",
+        "REMOTE_CHANGED",
+        "CONTENT_ENCODING",
+        "POLICY_BLOCKED",
+        // download-core: EngineError::code
+        "IO_DISK_FULL",
+        "IO_PERMISSION",
+        "IO_NOT_FOUND",
+        "IO",
+        "INTEGRITY",
+        "CANCELLED",
+        "NOT_FOUND",
+        "ENGINE_DB",
+        "INVALID_STATE",
+        // download-ffi outcomes
+        "MUX_FAILED",
+        "SABR_ERROR",
+        "SESSION_EXPIRED",
+        "PROBE_FAILED",
+        "ALREADY_RUNNING",
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for code in emitted {
+        let c = CString::new(code).unwrap();
+        let ptr = unsafe { df_error_catalog_message(c.as_ptr()) };
+        assert!(
+            !ptr.is_null(),
+            "no catalogue message for engine code {code}"
+        );
+        let msg = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+        assert!(!msg.is_empty());
+        seen.insert(msg);
+    }
+    // Specific failures get specific messages, not one generic line.
+    let msg = |c: &str| {
+        let c = CString::new(c).unwrap();
+        unsafe { CStr::from_ptr(df_error_catalog_message(c.as_ptr())) }
+            .to_str()
+            .unwrap()
+            .to_lowercase()
+    };
+    assert!(msg("IO_DISK_FULL").contains("disk"));
+    assert!(msg("HTTP_404").contains("no longer"));
+    assert!(msg("POLICY_BLOCKED").contains("private"));
+    assert_ne!(msg("HTTP_404"), msg("HTTP_503"));
+    assert!(
+        seen.len() >= 15,
+        "catalogue is too coarse: {} distinct messages",
+        seen.len()
+    );
 }

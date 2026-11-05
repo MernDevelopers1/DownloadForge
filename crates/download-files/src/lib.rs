@@ -680,6 +680,22 @@ mod tests {
         let dest = local_dir.join("final_xdev.bin");
         let temp_part = local_dir.join("final_xdev.bin.dfpart");
 
+        // Only meaningful if the rename really crosses devices (reviewer fix: the test used to
+        // pass through the plain-rename path when both directories shared a filesystem).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            fs::create_dir_all(&local_dir).await.unwrap();
+            let src_dev = std::fs::metadata(&shm_dir).unwrap().dev();
+            let dst_dev = std::fs::metadata(&local_dir).unwrap().dev();
+            if src_dev == dst_dev {
+                eprintln!("skipping test_cross_device_finalize_atomic: same filesystem");
+                let _ = fs::remove_dir_all(&shm_dir).await;
+                let _ = fs::remove_dir_all(&local_dir).await;
+                return;
+            }
+        }
+
         let written = fm
             .finalize_data_file(job, &dest, Some(64 * 1024))
             .await

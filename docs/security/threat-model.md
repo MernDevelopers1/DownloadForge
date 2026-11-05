@@ -42,6 +42,9 @@ This document specifies the security boundaries, assets, threat vectors, and def
 - **Defenses**:
   - `browser_jobs_cannot_reach_local_network` test and validation policy:
   - URLs originating from browser contexts are validated to block loopback (`127.0.0.0/8`, `::1`), RFC1918 private subnets (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), and link-local addresses (`169.254.0.0/16`).
+  - The policy is checked at the URL, at every redirect hop and at DNS resolution (`download-http/src/policy.rs`).
+  - **The policy survives a restart.** `public_only` is persisted with the job, and `df_engine_create` rebuilds every recovered job's request context from it, so a re-probe after a restart is still restricted. Test: `ffi_lifecycle.rs::recovered_browser_job_keeps_public_only_policy`. This was a regression found at the Phase 2 review.
+  - Any future URL source must apply the same policy to every URL it yields: yt-dlp output (ADR-0004), site adapters (ADR-0003), and batch or clipboard import.
 
 ### Threat 3: Native Messaging Host Hijacking & Arbitrary IPC
 - **Vector**: Rogue local process attempts to execute commands against the native messaging host.

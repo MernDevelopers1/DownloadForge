@@ -82,6 +82,18 @@ add_executable(downloadforge-desktop
 
 # Link Rust C-ABI engine library
 set(DOWNLOADFORGE_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../target/debug")
+
+# Always (re)build the Rust cdylib first. `cargo test` does not refresh libdownload_ffi.so, so
+# without this the desktop and the ABI test could link a stale library (found at the Phase 2
+# review: header said ABI 4, the loaded library said 3). Cargo is a no-op when nothing changed.
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+add_custom_target(download_ffi_rust ALL
+    COMMAND ${CARGO_EXECUTABLE} build -p download-ffi
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    COMMENT "Building Rust engine library (download-ffi)"
+    USES_TERMINAL
+)
+add_dependencies(downloadforge-desktop download_ffi_rust)
 target_link_directories(downloadforge-desktop PRIVATE ${DOWNLOADFORGE_LIB_DIR})
 target_link_libraries(downloadforge-desktop PRIVATE
     ${QT_LIBRARIES}
@@ -103,6 +115,7 @@ add_executable(test_c_abi ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_c_abi.cpp)
 target_link_directories(test_c_abi PRIVATE ${DOWNLOADFORGE_LIB_DIR})
 target_link_libraries(test_c_abi PRIVATE download_ffi pthread dl m)
 set_target_properties(test_c_abi PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
+add_dependencies(test_c_abi download_ffi_rust)
 add_test(NAME c_abi COMMAND test_c_abi)
 
 find_package(Qt6 COMPONENTS Test QUIET)

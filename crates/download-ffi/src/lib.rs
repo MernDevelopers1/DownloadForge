@@ -39,7 +39,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 3;
+pub const DF_ABI_VERSION: u32 = 4;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -448,7 +448,7 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
                     r.status = if start {
                         "downloading".to_string()
                     } else {
-                        "ready".to_string()
+                        "queued".to_string()
                     };
                 } else {
                     r.status = "error".to_string();
@@ -911,12 +911,27 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
         }
 
         // Run recovery and populate Shared.jobs
-        let _recovered = runtime
-            .block_on(async { engine.recover(&db_path).await })
+        let recovered = runtime
+            .block_on(async {
+                let r = engine.recover(&db_path).await;
+                // Recovery rewrites statuses (e.g. SABR -> SESSION_EXPIRED) through the store;
+                // they must be committed before the rows are read back below.
+                if let Some(store) = engine.store() {
+                    store.flush().await;
+                }
+                r
+            })
             .unwrap_or_else(|e| {
                 eprintln!("[DownloadForge Storage] ENGINE_DB recovery failed: {e}");
                 Vec::new()
             });
+        // Recovered request context per job: non-secret headers and, crucially, `public_only`
+        // for browser-originated jobs. A re-probe after restart must keep the SSRF policy.
+        let recovered_auth: HashMap<String, Option<RequestAuth>> = recovered
+            .into_iter()
+            .map(|r| (r.job.id, r.job.auth))
+            .collect();
+        let auth_of = |id: &str| recovered_auth.get(id).cloned().flatten();
 
         let all_db_rows = storage
             .lock()
@@ -946,14 +961,14 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                                 filename: vr.filename.clone(),
                                 dir: PathBuf::from(&vr.directory),
                                 connections: vr.connections as usize,
-                                auth: None,
+                                auth: auth_of(&v_id),
                             },
                             audio: PlainSpec {
                                 url: ar.url.clone(),
                                 filename: ar.filename.clone(),
                                 dir: PathBuf::from(&ar.directory),
                                 connections: ar.connections as usize,
-                                auth: None,
+                                auth: auth_of(&a_id),
                             },
                             video_job_id: v_id,
                             audio_job_id: a_id,
@@ -990,7 +1005,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                         filename: rec.filename.clone(),
                         dir: PathBuf::from(&rec.directory),
                         connections: rec.connections as usize,
-                        auth: None,
+                        auth: auth_of(id),
                     };
                     let phase = match rec.status.as_str() {
                         "error" => Phase::Failed,
@@ -1105,58 +1120,22 @@ pub unsafe extern "C" fn df_error_catalog_message(code: *const c_char) -> *const
     let Ok(code_str) = c_str.to_str() else {
         return std::ptr::null();
     };
-    if let Some(err) = download_api::ErrorCode::from_code_str(code_str) {
-        match err {
-            download_api::ErrorCode::UrlInvalid => {
-                c"The provided URL is invalid or malformed.".as_ptr()
-            }
-            download_api::ErrorCode::PathInvalid => {
-                c"Destination directory path is invalid or unwritable.".as_ptr()
-            }
-            download_api::ErrorCode::Network => {
-                c"Network connection lost or server unreachable.".as_ptr()
-            }
-            download_api::ErrorCode::HttpNotOk => {
-                c"Remote server returned an HTTP error status code.".as_ptr()
-            }
-            download_api::ErrorCode::RangeNotSupported => {
-                c"Server does not support HTTP byte-range segmentation.".as_ptr()
-            }
-            download_api::ErrorCode::Integrity => {
-                c"Downloaded data length or checksum does not match expected size.".as_ptr()
-            }
-            download_api::ErrorCode::Io => {
-                c"A local filesystem read or write operation failed.".as_ptr()
-            }
-            download_api::ErrorCode::Database => {
-                c"Download database persistence operation failed.".as_ptr()
-            }
-            download_api::ErrorCode::NotFound => {
-                c"The requested download task was not found.".as_ptr()
-            }
-            download_api::ErrorCode::AlreadyRunning => {
-                c"Download task is already running.".as_ptr()
-            }
-            download_api::ErrorCode::Cancelled => {
-                c"The download was cancelled or stopped by user request.".as_ptr()
-            }
-            download_api::ErrorCode::MuxFailed => {
-                c"FFmpeg failed to assemble or mux video and audio tracks.".as_ptr()
-            }
-            download_api::ErrorCode::SessionExpired => {
-                c"The media streaming session has expired; please refresh the video in your browser."
-                    .as_ptr()
-            }
-            download_api::ErrorCode::ProbeFailed => {
-                c"Failed to probe the remote server for file details.".as_ptr()
-            }
-            download_api::ErrorCode::Internal => {
-                c"An unexpected internal engine error occurred.".as_ptr()
-            }
-        }
-    } else {
-        std::ptr::null()
-    }
+    // One NUL-terminated copy of each download-api message, built once and kept for the
+    // process lifetime so the returned pointer stays valid (download-api is the only source).
+    static MESSAGES: std::sync::OnceLock<HashMap<download_api::ErrorCode, CString>> =
+        std::sync::OnceLock::new();
+    let table = MESSAGES.get_or_init(|| {
+        download_api::ErrorCode::ALL
+            .iter()
+            .map(|c| {
+                let m = CString::new(c.user_facing_message()).expect("no NUL in catalogue");
+                (*c, m)
+            })
+            .collect()
+    });
+    download_api::ErrorCode::from_code_str(code_str)
+        .and_then(|c| table.get(&c))
+        .map_or(std::ptr::null(), |m| m.as_ptr())
 }
 
 /// Registers a progress callback for real-time progress events and segment visualization.
@@ -1505,7 +1484,7 @@ pub unsafe extern "C" fn df_download_add_adaptive_with_headers(
         category: "Video".to_string(),
         connections: conns as u32,
         total_bytes: None,
-        status: "preparing".to_string(),
+        status: "probing".to_string(),
         validator: None,
         ranges: true,
         safe_headers_json: String::new(),
@@ -1613,7 +1592,7 @@ pub unsafe extern "C" fn df_download_add_sabr(
         category: "Video".to_string(),
         connections: 1,
         total_bytes: None,
-        status: "ready".to_string(),
+        status: "queued".to_string(),
         validator: None,
         ranges: true,
         safe_headers_json: String::new(),

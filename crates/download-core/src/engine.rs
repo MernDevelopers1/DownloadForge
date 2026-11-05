@@ -54,6 +54,8 @@ pub enum EngineError {
     Integrity(String),
     #[error("Database error: {0}")]
     Database(String),
+    #[error(transparent)]
+    InvalidState(#[from] crate::state::StateTransitionError),
 }
 
 impl EngineError {
@@ -78,6 +80,7 @@ impl EngineError {
             EngineError::NotFound(_) => "NOT_FOUND".into(),
             EngineError::RetriesExhausted { code, .. } => code.clone(),
             EngineError::Database(_) => "ENGINE_DB".into(),
+            EngineError::InvalidState(_) => "INVALID_STATE".into(),
         }
     }
 }
@@ -379,6 +382,28 @@ impl DownloadEngine {
         jobs_guard.iter().find(|j| j.id == job_id).cloned()
     }
 
+    /// The only way a job's status changes (P2-2): every change is checked by
+    /// [`crate::state::transition`], and a forbidden one is rejected without changing anything.
+    async fn set_status(&self, job_id: &str, to: DownloadStatus) -> Result<(), EngineError> {
+        let mut jobs = self.jobs.write().await;
+        let job = jobs
+            .iter_mut()
+            .find(|j| j.id == job_id)
+            .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
+        crate::state::transition(job.status, to)?;
+        job.status = to;
+        Ok(())
+    }
+
+    /// `set_status` for paths that are already failing or stopping: an illegal transition here
+    /// is an engine bug, so it is logged (and fails debug builds) instead of masking the cause.
+    async fn force_status(&self, job_id: &str, to: DownloadStatus) {
+        if let Err(e) = self.set_status(job_id, to).await {
+            eprintln!("[DownloadForge Engine] job {job_id}: {e}");
+            debug_assert!(matches!(e, EngineError::NotFound(_)), "{e}");
+        }
+    }
+
     async fn update_job(&self, job_id: &str, f: impl FnOnce(&mut DownloadJob)) {
         if let Some(j) = self.jobs.write().await.iter_mut().find(|j| j.id == job_id) {
             f(j);
@@ -537,8 +562,18 @@ impl DownloadEngine {
             .get_job(job_id)
             .await
             .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
+        // Rejects starting a job that is Complete or Removed (state machine, P2-2).
+        self.set_status(job_id, DownloadStatus::Downloading).await?;
+        job.status = DownloadStatus::Downloading;
         self.file_manager.ensure_job_dir(&job.id).await?;
-        self.update_job(job_id, |j| j.status = DownloadStatus::Downloading)
+        let _ = progress_tx
+            .send(Self::event(
+                &job,
+                &job.chunker,
+                DownloadStatus::Downloading,
+                0,
+                0,
+            ))
             .await;
         if let Some(store) = &self.store {
             // A new attempt starts clean; a failure from an earlier attempt must not block it.
@@ -549,8 +584,7 @@ impl DownloadEngine {
             store.upsert(snap);
             store.flush().await;
             if let Some(err) = store.get_job_error(&job.id) {
-                self.update_job(job_id, |j| j.status = DownloadStatus::Error)
-                    .await;
+                self.force_status(job_id, DownloadStatus::Error).await;
                 store.unregister_sink(&job.id);
                 return Err(EngineError::Database(err));
             }
@@ -565,16 +599,14 @@ impl DownloadEngine {
 
             if let Some(store) = &self.store {
                 if let Some(err) = store.get_job_error(&job.id) {
-                    self.update_job(job_id, |j| j.status = DownloadStatus::Error)
-                        .await;
+                    self.force_status(job_id, DownloadStatus::Error).await;
                     store.unregister_sink(&job.id);
                     return Err(EngineError::Database(err));
                 }
             }
 
             if cancel_token.is_cancelled() {
-                self.update_job(job_id, |j| j.status = DownloadStatus::Paused)
-                    .await;
+                self.force_status(job_id, DownloadStatus::Paused).await;
                 if let Some(store) = &self.store {
                     let mut snap = crate::persist::JobSnapshot::from_job(&job);
                     snap.status = DownloadStatus::Paused;
@@ -607,8 +639,7 @@ impl DownloadEngine {
                 Err(Failure::Restart(reason)) => EngineError::Http(reason),
                 Err(Failure::Fatal(e)) => e,
             };
-            self.update_job(job_id, |j| j.status = DownloadStatus::Error)
-                .await;
+            self.force_status(job_id, DownloadStatus::Error).await;
             if let Some(store) = &self.store {
                 let mut snap = crate::persist::JobSnapshot::from_job(&job);
                 snap.status = DownloadStatus::Error;
@@ -629,8 +660,7 @@ impl DownloadEngine {
             store.unregister_sink(&job.id);
         }
         if let Err(ref e) = result {
-            self.update_job(job_id, |j| j.status = DownloadStatus::Error)
-                .await;
+            self.force_status(job_id, DownloadStatus::Error).await;
             if let Some(store) = &self.store {
                 let mut snap = crate::persist::JobSnapshot::from_job(&job);
                 snap.status = DownloadStatus::Error;
@@ -692,6 +722,7 @@ impl DownloadEngine {
                 job.total_bytes
             )));
         }
+        self.set_status(&job.id, DownloadStatus::Assembling).await?;
         let _ = progress_tx
             .send(Self::event(job, chunker, DownloadStatus::Assembling, 0, 0))
             .await;
@@ -714,6 +745,7 @@ impl DownloadEngine {
                 .assemble_parts_checked(&job.id, &parts, &dest_path)
                 .await?
         };
+        self.set_status(&job.id, DownloadStatus::Verifying).await?;
         let _ = progress_tx
             .send(Self::event(job, chunker, DownloadStatus::Verifying, 0, 0))
             .await;
@@ -727,8 +759,9 @@ impl DownloadEngine {
             }
         }
         self.file_manager.cleanup_job_parts(&job.id).await?;
-        self.update_job(&job.id, |j| j.status = DownloadStatus::Complete)
-            .await;
+
+        // Commit Complete to the database first: if that fails the job is Error, and it must
+        // never have been Complete in memory (Complete -> Error is not a legal transition).
 
         if let Some(store) = &self.store {
             let mut snap = crate::persist::JobSnapshot::from_job(job);
@@ -743,6 +776,7 @@ impl DownloadEngine {
                 return Err(EngineError::Database(err));
             }
         }
+        self.set_status(&job.id, DownloadStatus::Complete).await?;
 
         let mut final_evt = Self::event(job, chunker, DownloadStatus::Complete, 0, 0);
         final_evt.total_bytes = Some(written);

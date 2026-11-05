@@ -15,14 +15,14 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **106 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **109 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
 | Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** |
 | 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.03 s** (≈84 MB/s on this machine; the v1 comparison figure is unverified) |
 | Browser extension (single shared source) | `cd extension && npm test` | **42 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (15 Qt checks; ABI v3 program) |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (Qt checks; ABI v4 program; CMake now builds `download-ffi` first) |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean |
 
-Before Phase 2 the counts were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_2_REPORT.md](docs/reviews/PHASE_2_REPORT.md).
+Before Phase 2 the counts were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_2_REPORT.md](docs/reviews/PHASE_2_REPORT.md). §9 of that report lists the review fixes: an SSRF regression on recovery, the state machine wired into the engine, the error catalogue covering every emitted code, ABI v4, and CMake building the Rust library. ADR-0003 and ADR-0005 are decided.
 
 ### Phase 2 task status (Engine API Contract & Architecture Records)
 
@@ -34,8 +34,8 @@ Before Phase 2 the counts were 92 Rust tests; before Phase 1 they were 72 Rust t
 | P2-1 `crates/download-api` crate | ✅ | Pure data types (`Command`, `Event`, `ErrorCode`, `JobInfo`, `API_VERSION = 1`) |
 | P2-2 State machine enforcement | ✅ | Central `transition()` validator, `Created`, `RetryWait`, `Verifying`, `Removed` |
 | P2-3 Architecture documentation | ✅ | `system-architecture.md`, `component-boundaries.md`, `ffi-boundaries.md`, `threat-model.md` |
-| P2-4 Architecture decision records | ✅ | ADRs 0001–0006 written; ADR 3 and ADR 5 marked **pending user decision** |
-| P2-5 Error code catalogue | ✅ | `df_error_catalog_message` mapped across C-ABI to desktop UI messages |
+| P2-4 Architecture decision records | ✅ | ADRs 0001–0006 written. ADR 3 accepted: user-click session forwarding plus optional yt-dlp. ADR 5 accepted: Android later, at Phase 10. Decided by the user at review. |
+| P2-5 Error code catalogue | ✅ | single catalogue in `download-api` covering every emitted code (`catalogue_covers_every_engine_code`); the FFI serves it |
 
 ### Phase 1 task status (Persistence and Crash Recovery)
 
