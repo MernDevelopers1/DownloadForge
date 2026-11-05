@@ -42,6 +42,7 @@ int main() {
 
     // 2. Verify Engine Lifecycle
     const auto parts_dir = (std::filesystem::temp_directory_path() / "df_test_parts").string();
+    std::filesystem::remove_all(parts_dir);
     df_engine_handle_t engine = df_engine_create(parts_dir.c_str());
     CHECK(engine != nullptr);
     std::cout << "[Test C-ABI] Engine instance created successfully." << std::endl;
@@ -132,6 +133,25 @@ int main() {
 
     CHECK(df_download_remove(engine, job_id) == DF_OK);
     CHECK(df_download_stop_all(engine) >= 0);
+
+    // Verify Speed Limiter exports (ABI v5)
+    CHECK(df_set_global_speed_limit(engine, 1024) == DF_OK);
+    CHECK(df_set_global_speed_limit(engine, 0) == DF_OK);
+    CHECK(df_set_job_speed_limit(engine, "no-such-job", 512) == DF_ERR_NOT_FOUND);
+
+    // Verify URL Refresh export (ABI v5)
+    CHECK(df_download_refresh_url(engine, "no-such-job", "http://example.com/new", nullptr) == DF_ERR_NOT_FOUND);
+
+    // Verify Settings Service exports (ABI v5)
+    char setting_buf[64] = {0};
+    CHECK(df_setting_get(engine, "connection.max_connections_per_server", setting_buf, sizeof(setting_buf)) == DF_OK);
+    CHECK(std::strcmp(setting_buf, "4") == 0);
+    CHECK(df_setting_set(engine, "connection.max_connections_per_server", "8") == DF_OK);
+    CHECK(df_setting_get(engine, "connection.max_connections_per_server", setting_buf, sizeof(setting_buf)) == DF_OK);
+    CHECK(std::strcmp(setting_buf, "8") == 0);
+
+    // Verify Checksum Configuration export (ABI v5)
+    CHECK(df_download_set_expected_checksum(engine, "no-such-job", "sha256", "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592") == DF_ERR_NOT_FOUND);
 
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);

@@ -15,14 +15,28 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **109 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** |
-| 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.03 s** (≈84 MB/s on this machine; the v1 comparison figure is unverified) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **148 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (98.70 s) |
+| 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.17 s** on this machine |
 | Browser extension (single shared source) | `cd extension && npm test` | **42 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (Qt checks; ABI v4 program; CMake now builds `download-ffi` first) |
-| Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (Qt checks; ABI v5 program; CMake builds `download-ffi` first) |
+| Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean, both run with the exact commands shown (Phase 3 first ran clippy without `--all-targets` and missed 9 errors) |
 
-Before Phase 2 the counts were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_2_REPORT.md](docs/reviews/PHASE_2_REPORT.md). §9 of that report lists the review fixes: an SSRF regression on recovery, the state machine wired into the engine, the error catalogue covering every emitted code, ABI v4, and CMake building the Rust library. ADR-0003 and ADR-0005 are decided.
+Before Phase 3 the counts were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_3_REPORT.md](docs/reviews/PHASE_3_REPORT.md); §9 lists the 11 review findings and their fixes. DF_ABI_VERSION is 5.
+
+### Phase 3 task status (Core IDM Engine Features)
+
+| Package | Status | Notes |
+|---|---|---|
+| P3-1 Speed limiter | ✅ | Global + per-job token bucket; changing the limit wakes waiting workers (review fix). Measured 2046 KB/s at a 2048 limit with 8 connections. Per-job limits are not persisted yet (Phase 5). |
+| P3-2 Per-server connection limit | ✅ | `HostLimiter` across jobs; lowering the limit at runtime now applies (review fix) |
+| P3-3 Filenames | ✅ | A user-typed name wins; otherwise RFC 5987 / 6266 `Content-Disposition`, then the final URL, then MIME; 180-char limit. Since the review the FFI and desktop pass an empty name so that Content-Disposition is actually used. |
+| P3-4 Duplicates | 🟡 | `FileExistsPolicy` (Rename, Overwrite, Ask) is tested. The FFI returns the active job's id for a duplicate URL, but that path is untested and the UI focus is Phase 4. `Ask` fails only at the end of the download (Phase 4 dialog). |
+| P3-5 Refresh address | ✅ | `df_download_refresh_url`: idle plain jobs only (`DF_ERR_ALREADY_RUNNING` while running); size must be known and equal; validator checked; keeps the downloaded bytes (proved); keeps `public_only`. Adaptive/SABR refresh is Phase 6. |
+| P3-6 Settings service | ✅ | One schema with canonical keys, aliases and type checks; applied at engine start-up and on every change (start-up application was missing before the review) |
+| P3-7 Checksums | ✅ | SHA-256, SHA-1, MD5, CRC32 checked against reference vectors; computed in `Verifying`; a `CHECKSUM_MISMATCH` job can be retried (review fix) |
+| P3-8 HTTP/2 | ✅ | Enabled `http2` in `download-http`; connection multiplexing documented in `docs/architecture/http2-multiplexing.md` |
+| P3-9 Post-download hooks | ✅ | Run by the engine after `Complete` (review fix: it was never called before), never on Error, never for adaptive tracks (the muxed file instead); the path is a single argument with no shell |
 
 ### Phase 2 task status (Engine API Contract & Architecture Records)
 
@@ -65,7 +79,7 @@ Before Phase 2 the counts were 92 Rust tests; before Phase 1 they were 72 Rust t
 
 ### Known gaps carried into later phases
 - Scheduler times and power actions are stored but never triggered (Phase 5).
-- No speed limiter, Options dialog is a folder picker only (Phases 3–4).
+- Options dialog is a folder picker only and does not use the settings service yet (Phase 4).
 - HLS uses an FFmpeg subprocess and cannot pause/resume (Phase 7).
 - Site Manager passwords are stored in plain text (Phase 7, OS keyring).
 

@@ -46,11 +46,14 @@ pub enum ErrorCode {
     PolicyBlocked,
     SabrFailed,
     InvalidState,
+    FileAlreadyExists,
+    RefreshMismatch,
+    ChecksumMismatch,
 }
 
 impl ErrorCode {
     /// Every variant, for exhaustive tests and catalogue tables.
-    pub const ALL: [ErrorCode; 27] = [
+    pub const ALL: [ErrorCode; 30] = [
         ErrorCode::UrlInvalid,
         ErrorCode::PathInvalid,
         ErrorCode::Network,
@@ -78,6 +81,9 @@ impl ErrorCode {
         ErrorCode::PolicyBlocked,
         ErrorCode::SabrFailed,
         ErrorCode::InvalidState,
+        ErrorCode::FileAlreadyExists,
+        ErrorCode::RefreshMismatch,
+        ErrorCode::ChecksumMismatch,
     ];
 
     /// Returns the uppercase screaming-snake-case string identifier for this error code.
@@ -110,6 +116,9 @@ impl ErrorCode {
             ErrorCode::PolicyBlocked => "POLICY_BLOCKED",
             ErrorCode::SabrFailed => "SABR_FAILED",
             ErrorCode::InvalidState => "INVALID_STATE",
+            ErrorCode::FileAlreadyExists => "FILE_ALREADY_EXISTS",
+            ErrorCode::RefreshMismatch => "REFRESH_MISMATCH",
+            ErrorCode::ChecksumMismatch => "CHECKSUM_MISMATCH",
         }
     }
 
@@ -158,6 +167,9 @@ impl ErrorCode {
             "POLICY_BLOCKED" => ErrorCode::PolicyBlocked,
             "SABR_FAILED" | "SABR_ERROR" => ErrorCode::SabrFailed,
             "INVALID_STATE" => ErrorCode::InvalidState,
+            "FILE_ALREADY_EXISTS" => ErrorCode::FileAlreadyExists,
+            "REFRESH_MISMATCH" => ErrorCode::RefreshMismatch,
+            "CHECKSUM_MISMATCH" => ErrorCode::ChecksumMismatch,
             _ => return None,
         })
     }
@@ -211,6 +223,13 @@ impl ErrorCode {
             ErrorCode::InvalidState => {
                 "That action is not possible in the download's current state."
             }
+            ErrorCode::FileAlreadyExists => {
+                "A file with the same name already exists in the destination folder."
+            }
+            ErrorCode::RefreshMismatch => {
+                "The refreshed link points to a different file or size and cannot be used."
+            }
+            ErrorCode::ChecksumMismatch => "The downloaded file failed the checksum verification.",
             ErrorCode::Internal => "An unexpected internal error occurred.",
         }
     }
@@ -307,6 +326,13 @@ pub enum Command {
         job_id: String,
         category: String,
     },
+    SetSetting {
+        key: String,
+        value: String,
+    },
+    GetSetting {
+        key: String,
+    },
     AddSiteCredential {
         pattern: String,
         username: String,
@@ -366,5 +392,9 @@ pub enum Event {
     SpeedReport {
         total_speed_bytes_per_sec: u64,
         active_count: u32,
+    },
+    SettingChanged {
+        key: String,
+        value: String,
     },
 }

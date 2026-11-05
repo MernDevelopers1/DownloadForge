@@ -4,6 +4,7 @@ use download_ffi::*;
 use download_testkit::{fixture, sha256_hex, Faults, MockServer};
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -156,8 +157,22 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn abi_version_is_4() {
-    assert_eq!(df_abi_version(), 4);
+fn abi_version_is_5() {
+    assert_eq!(df_abi_version(), 5);
+}
+
+#[test]
+fn speed_limiter_ffi_calls() {
+    let f = Fixture::new("speed_limiter");
+    unsafe {
+        assert_eq!(df_set_global_speed_limit(f.handle, 256), DF_OK);
+        assert_eq!(df_set_global_speed_limit(f.handle, 0), DF_OK);
+        let fake_id = CString::new("00000000-0000-0000-0000-000000000000").unwrap();
+        assert_eq!(
+            df_set_job_speed_limit(f.handle, fake_id.as_ptr(), 128),
+            DF_ERR_NOT_FOUND
+        );
+    }
 }
 
 /// D1: `add` must return immediately even when the server never answers the probe.
@@ -212,6 +227,19 @@ fn double_start_rejected_and_quick_resume_works() {
     f.wait_for(&id, DF_STATUS_DOWNLOADING, Duration::from_secs(10));
     assert_eq!(f.call(df_download_start, &id), DF_ERR_ALREADY_RUNNING);
 
+    // `DOWNLOADING` is emitted before the first body byte; wait for real progress so that the
+    // pause below has bytes to report (under load the pause could otherwise win the race).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !f
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.job == id && e.downloaded > 0)
+    {
+        assert!(Instant::now() < deadline, "no progress within 10 s");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(f.call(df_download_pause, &id), DF_OK);
     assert_eq!(f.call(df_download_start, &id), DF_OK); // queued behind the winding-down run
     let paused = f.wait_for(&id, DF_STATUS_PAUSED, Duration::from_secs(10));
@@ -801,5 +829,329 @@ fn catalogue_covers_every_engine_code() {
         seen.len() >= 15,
         "catalogue is too coarse: {} distinct messages",
         seen.len()
+    );
+}
+
+/// P3-5: Refreshing an expired URL keeps partial bytes and finishes exact file.
+#[test]
+fn test_refresh_expired_url_resumes_and_finishes_exact_file() {
+    let body = fixture(256 * 1024);
+    let srv_expired = server(
+        body.clone(),
+        Faults {
+            expire_after: Some(1), // probe succeeds, subsequent GET returns 403
+            ..Default::default()
+        },
+    );
+    let srv_fresh = server(body.clone(), Faults::default());
+
+    let f = Fixture::new("refresh");
+    let job_id = f.add(&srv_expired.url, 1);
+    f.call(df_download_start, &job_id);
+
+    // Wait until it encounters 403 error
+    f.wait_for(&job_id, DF_STATUS_ERROR, Duration::from_secs(10));
+
+    // Refresh with fresh URL
+    let c_job = CString::new(job_id.clone()).unwrap();
+    let c_fresh_url = CString::new(srv_fresh.url.clone()).unwrap();
+    let rc = unsafe {
+        df_download_refresh_url(
+            f.handle,
+            c_job.as_ptr(),
+            c_fresh_url.as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, DF_OK);
+
+    // Resume/start download
+    f.call(df_download_start, &job_id);
+    f.wait_for(&job_id, DF_STATUS_COMPLETE, Duration::from_secs(10));
+
+    // Assert final file matches exact body hash
+    let out_file = f.out.join("fixture.bin");
+    let downloaded_bytes = std::fs::read(&out_file).unwrap();
+    assert_eq!(sha256_hex(&downloaded_bytes), sha256_hex(&body));
+}
+
+/// P3-5: Refreshed URL with mismatched size or validator reports REFRESH_MISMATCH.
+#[test]
+fn test_refresh_url_mismatch_reports_refresh_mismatch() {
+    let body1 = fixture(128 * 1024);
+    let body2 = fixture(256 * 1024); // different size
+
+    let srv1 = server(
+        body1,
+        Faults {
+            expire_after: Some(1),
+            ..Default::default()
+        },
+    );
+    let srv2 = server(body2, Faults::default());
+
+    let f = Fixture::new("mismatch");
+    let job_id = f.add(&srv1.url, 1);
+    f.call(df_download_start, &job_id);
+    f.wait_for(&job_id, DF_STATUS_ERROR, Duration::from_secs(10));
+
+    let c_job = CString::new(job_id.clone()).unwrap();
+    let c_mismatch_url = CString::new(srv2.url.clone()).unwrap();
+    let rc = unsafe {
+        df_download_refresh_url(
+            f.handle,
+            c_job.as_ptr(),
+            c_mismatch_url.as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    assert_ne!(rc, DF_OK);
+
+    // Check error code in events
+    let events = f.log.lock().unwrap().clone();
+    let mismatch_ev = events
+        .iter()
+        .find(|e| e.code.as_deref() == Some("REFRESH_MISMATCH"));
+    assert!(mismatch_ev.is_some(), "expected REFRESH_MISMATCH event");
+}
+
+static LAST_CHANGED_SETTING: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+unsafe extern "C" fn on_setting_changed(
+    key: *const c_char,
+    val: *const c_char,
+    _user_data: *mut c_void,
+) {
+    let k = CStr::from_ptr(key).to_str().unwrap().to_string();
+    let v = CStr::from_ptr(val).to_str().unwrap().to_string();
+    *LAST_CHANGED_SETTING.lock().unwrap() = Some((k, v));
+}
+
+/// P3-6: Typed settings service with SQLite persistence, defaults fallback, and change events.
+#[test]
+fn test_settings_service_roundtrip_defaults_and_callback() {
+    let f = Fixture::new("settings");
+
+    // 1. Verify default fallback for known setting key
+    let c_srv_key = CString::new("connection.max_connections_per_server").unwrap();
+    let mut buf = [0 as c_char; 128];
+    let rc = unsafe {
+        df_setting_get(
+            f.handle,
+            c_srv_key.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let val_str = unsafe { CStr::from_ptr(buf.as_ptr()).to_str().unwrap() };
+    assert_eq!(val_str, "4");
+
+    // 2. Unknown key returns DF_ERR_NOT_FOUND
+    let c_unknown = CString::new("non_existent_setting_xyz").unwrap();
+    let rc_unknown = unsafe {
+        df_setting_get(
+            f.handle,
+            c_unknown.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    };
+    assert_eq!(rc_unknown, DF_ERR_NOT_FOUND);
+
+    // 3. Register change callback
+    unsafe {
+        df_settings_set_change_callback(f.handle, Some(on_setting_changed), std::ptr::null_mut());
+    }
+
+    // 4. Update setting
+    let c_new_val = CString::new("8").unwrap();
+    let rc_set = unsafe { df_setting_set(f.handle, c_srv_key.as_ptr(), c_new_val.as_ptr()) };
+    assert_eq!(rc_set, DF_OK);
+
+    // 5. Verify callback was notified
+    let changed = LAST_CHANGED_SETTING.lock().unwrap().take();
+    assert_eq!(
+        changed,
+        Some((
+            "connection.max_connections_per_server".to_string(),
+            "8".to_string()
+        ))
+    );
+
+    // 6. Read back updated value
+    let mut buf2 = [0 as c_char; 128];
+    let rc_get = unsafe {
+        df_setting_get(
+            f.handle,
+            c_srv_key.as_ptr(),
+            buf2.as_mut_ptr(),
+            buf2.len() as u32,
+        )
+    };
+    assert_eq!(rc_get, DF_OK);
+    let val2_str = unsafe { CStr::from_ptr(buf2.as_ptr()).to_str().unwrap() };
+    assert_eq!(val2_str, "8");
+}
+
+fn refresh(f: &Fixture, id: &str, url: &str) -> i32 {
+    let c_job = CString::new(id).unwrap();
+    let c_url = CString::new(url).unwrap();
+    unsafe { df_download_refresh_url(f.handle, c_job.as_ptr(), c_url.as_ptr(), std::ptr::null()) }
+}
+
+/// Phase 3 review: the refreshed link must *keep the bytes already downloaded* (P3-5). The
+/// original test expired the link before any body byte arrived, so it never proved that.
+#[test]
+fn refresh_keeps_partial_bytes_and_fetches_only_the_rest() {
+    let size = 512 * 1024u64;
+    let body = fixture(size as usize);
+    // Probe works, the first GET delivers 192 KiB and drops, every later request is 403.
+    let srv_old = server(
+        body.clone(),
+        Faults {
+            drop_after_bytes: Some(192 * 1024),
+            drop_count: 1,
+            expire_after: Some(2),
+            ..Default::default()
+        },
+    );
+    let srv_new = server(body.clone(), Faults::default());
+
+    let f = Fixture::new("refresh-partial");
+    let id = f.add(&srv_old.url, 1);
+    f.call(df_download_start, &id);
+    let err = f.wait_for(&id, DF_STATUS_ERROR, Duration::from_secs(20));
+    assert!(
+        f.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.job == id && e.downloaded >= 192 * 1024),
+        "the old link must have delivered part of the file before expiring ({err:?})"
+    );
+
+    assert_eq!(refresh(&f, &id, &srv_new.url), DF_OK);
+    f.wait_for(&id, DF_STATUS_QUEUED, Duration::from_secs(5));
+    assert_eq!(f.call(df_download_start, &id), DF_OK);
+    f.wait_for(&id, DF_STATUS_COMPLETE, Duration::from_secs(20));
+
+    let got = std::fs::read(f.out.join("fixture.bin")).unwrap();
+    assert_eq!(sha256_hex(&got), sha256_hex(&body));
+    let served = srv_new._srv.stats.body_bytes.load(Ordering::SeqCst);
+    assert!(
+        served <= size - 192 * 1024,
+        "the new link re-sent {served} bytes; the kept {} bytes were thrown away",
+        192 * 1024
+    );
+}
+
+/// Phase 3 review: a job that is still transferring must not have its URL swapped under it.
+#[test]
+fn refresh_refuses_a_running_job() {
+    let body = fixture(2 * 1024 * 1024);
+    let srv = server(
+        body.clone(),
+        Faults {
+            throttle_per_64k: Some(Duration::from_millis(40)),
+            ..Default::default()
+        },
+    );
+    let other = server(body, Faults::default());
+    let f = Fixture::new("refresh-running");
+    let id = f.add(&srv.url, 2);
+    f.call(df_download_start, &id);
+    f.wait_for(&id, DF_STATUS_DOWNLOADING, Duration::from_secs(10));
+    assert_eq!(refresh(&f, &id, &other.url), DF_ERR_ALREADY_RUNNING);
+    f.call(df_download_stop, &id);
+}
+
+/// Phase 3 review: refusing a new link whose size is unknown when the old size is known.
+#[test]
+fn refresh_with_unknown_size_is_a_mismatch() {
+    let body = fixture(128 * 1024);
+    let srv_old = server(
+        body.clone(),
+        Faults {
+            expire_after: Some(1),
+            ..Default::default()
+        },
+    );
+    let srv_new = server(
+        body,
+        Faults {
+            no_content_length: true,
+            ignore_range: true,
+            ..Default::default()
+        },
+    );
+    let f = Fixture::new("refresh-nolen");
+    let id = f.add(&srv_old.url, 1);
+    f.call(df_download_start, &id);
+    f.wait_for(&id, DF_STATUS_ERROR, Duration::from_secs(10));
+    assert_ne!(refresh(&f, &id, &srv_new.url), DF_OK);
+    assert!(f
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.job == id && e.code.as_deref() == Some("REFRESH_MISMATCH")));
+}
+
+fn set(f: &Fixture, k: &str, v: &str) -> i32 {
+    let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
+    unsafe { df_setting_set(f.handle, k.as_ptr(), v.as_ptr()) }
+}
+
+fn get(f: &Fixture, k: &str) -> String {
+    let k = CString::new(k).unwrap();
+    let mut buf = [0 as c_char; 256];
+    assert_eq!(
+        unsafe { df_setting_get(f.handle, k.as_ptr(), buf.as_mut_ptr(), 256) },
+        DF_OK
+    );
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Phase 3 review: settings are typed, aliases land on the canonical key, and a persisted
+/// limit is applied when the engine starts (before, it only applied on the next change).
+#[test]
+fn persisted_speed_limit_applies_after_restart() {
+    let root = Fixture::root("settings-restart");
+    let _ = std::fs::remove_dir_all(&root);
+    {
+        let f = Fixture::at(&root);
+        assert_eq!(set(&f, "speed_limit", "128"), DF_OK); // legacy alias
+        assert_eq!(get(&f, "connection.global_speed_limit_kbps"), "128");
+        assert_eq!(set(&f, "speed_limit", "fast"), DF_ERR_ENGINE);
+        assert_eq!(
+            set(&f, "connection.max_connections_per_server", "0"),
+            DF_ERR_ENGINE
+        );
+        assert_eq!(set(&f, "no.such.setting", "1"), DF_ERR_NOT_FOUND);
+        assert_eq!(get(&f, "connection.global_speed_limit_kbps"), "128");
+        unsafe { df_engine_destroy(f.handle) };
+        std::mem::forget(f); // keep the data directory for the restart
+    }
+
+    let body = fixture(256 * 1024);
+    let srv = server(body.clone(), Faults::default());
+    let f = Fixture::at(&root);
+    let id = f.add(&srv.url, 4);
+    let t0 = Instant::now();
+    f.call(df_download_start, &id);
+    f.wait_for(&id, DF_STATUS_COMPLETE, Duration::from_secs(20));
+    let secs = t0.elapsed().as_secs_f64();
+    // 256 KiB at 128 KB/s is 2 s; unlimited it is a few milliseconds.
+    assert!(
+        secs >= 1.8,
+        "persisted 128 KB/s limit not applied at start-up: finished in {secs:.3}s"
+    );
+    assert_eq!(
+        sha256_hex(&std::fs::read(f.out.join("fixture.bin")).unwrap()),
+        sha256_hex(&body)
     );
 }

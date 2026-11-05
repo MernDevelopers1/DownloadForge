@@ -37,6 +37,10 @@ pub struct Faults {
     pub fake_gzip: bool,
     /// Send `Content-Disposition` with this raw header value.
     pub content_disposition: Option<String>,
+    /// Send `Content-Type` with this raw header value.
+    pub content_type: Option<String>,
+    /// After `n` requests, return 403 Forbidden (simulating link expiry).
+    pub expire_after: Option<usize>,
     /// Redirect the first request of every path through this many 302 hops.
     pub redirect_hops: u32,
     /// Omit `Accept-Ranges` and `ETag` (server with no range support advertised).
@@ -56,6 +60,15 @@ pub struct Stats {
     pub heads: AtomicUsize,
     pub body_bytes: AtomicU64,
     pub ranges: Mutex<Vec<String>>,
+    pub active_connections: AtomicUsize,
+    pub peak_connections: AtomicUsize,
+}
+
+struct ConnGuard(Arc<Stats>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub struct MockServer {
@@ -108,6 +121,9 @@ impl MockServer {
             while let Ok((sock, _)) = listener.accept().await {
                 let c = Arc::clone(&ctx);
                 tokio::spawn(async move {
+                    let cur = c.stats.active_connections.fetch_add(1, Ordering::SeqCst) + 1;
+                    c.stats.peak_connections.fetch_max(cur, Ordering::SeqCst);
+                    let _guard = ConnGuard(Arc::clone(&c.stats));
                     let _ = serve_conn(sock, c).await;
                 });
             }
@@ -196,8 +212,22 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
         };
         let f = &ctx.faults;
         let st = &ctx.stats;
-        st.requests.fetch_add(1, Ordering::SeqCst);
+        let req_no = st.requests.fetch_add(1, Ordering::SeqCst) + 1;
         let conn_hdr = if f.keep_alive { "keep-alive" } else { "close" };
+
+        if let Some(n) = f.expire_after {
+            if req_no > n {
+                let h = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: {}\r\n\r\n",
+                    conn_hdr
+                );
+                sock.write_all(h.as_bytes()).await?;
+                if !f.keep_alive {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
 
         // Redirect chain: /files/x -> /r/1/files/x -> ... -> final
         if f.redirect_hops > 0 && !req.path.starts_with("/final") {
@@ -256,6 +286,9 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
         }
         if let Some(cd) = &f.content_disposition {
             extra.push_str(&format!("Content-Disposition: {}\r\n", cd));
+        }
+        if let Some(ct) = &f.content_type {
+            extra.push_str(&format!("Content-Type: {}\r\n", ct));
         }
 
         if is_head {
@@ -368,8 +401,10 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
             written += chunk.len() as u64;
             st.body_bytes
                 .fetch_add(chunk.len() as u64, Ordering::SeqCst);
-            if let Some(d) = delay {
-                tokio::time::sleep(d).await;
+            if written < slice.len() as u64 {
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
+                }
             }
         }
         if !f.keep_alive {

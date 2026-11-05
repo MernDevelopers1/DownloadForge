@@ -12,7 +12,8 @@ use crate::retry::RetryPolicy;
 use crate::segment::Segment;
 use crate::state::DownloadStatus;
 use download_files::{
-    resolve_unique_path, sanitize_filename, FileError, FileManager, PositionalWriter,
+    resolve_destination_path, resolve_download_filename, FileError, FileExistsPolicy, FileManager,
+    PositionalWriter,
 };
 use download_http::{HttpClient, HttpError, ProbeInfo, RequestAuth};
 use futures_util::StreamExt;
@@ -56,6 +57,12 @@ pub enum EngineError {
     Database(String),
     #[error(transparent)]
     InvalidState(#[from] crate::state::StateTransitionError),
+    #[error("File already exists: {0:?}")]
+    FileAlreadyExists(PathBuf),
+    #[error("URL refresh mismatch: {0}")]
+    RefreshMismatch(String),
+    #[error("Checksum verification mismatch (expected {expected}, got {actual})")]
+    ChecksumMismatch { expected: String, actual: String },
 }
 
 impl EngineError {
@@ -75,6 +82,11 @@ impl EngineError {
             EngineError::File(FileError::Integrity(_)) | EngineError::Integrity(_) => {
                 "INTEGRITY".into()
             }
+            EngineError::FileAlreadyExists(_) | EngineError::File(FileError::AlreadyExists(_)) => {
+                "FILE_ALREADY_EXISTS".into()
+            }
+            EngineError::RefreshMismatch(_) => "REFRESH_MISMATCH".into(),
+            EngineError::ChecksumMismatch { .. } => "CHECKSUM_MISMATCH".into(),
             EngineError::File(_) => "IO".into(),
             EngineError::Cancelled => "CANCELLED".into(),
             EngineError::NotFound(_) => "NOT_FOUND".into(),
@@ -115,6 +127,9 @@ pub struct DownloadJob {
     pub ranges: bool,
     pub chunker: DynamicChunker,
     pub auth: Option<RequestAuth>,
+    pub speed_limit: u64,
+    pub limiter: Arc<crate::limiter::RateLimiter>,
+    pub expected_checksum: Option<download_files::ExpectedChecksum>,
 }
 
 /// Metadata and state for a job recovered across restarts.
@@ -135,6 +150,10 @@ pub struct EngineConfig {
     pub retry: RetryPolicy,
     /// Minimum interval between progress events per job.
     pub progress_interval: Duration,
+    /// Maximum simultaneous connections to the same host/server across all jobs (0 = unlimited).
+    pub max_connections_per_host: usize,
+    /// Action to take when target file already exists in the destination folder.
+    pub file_exists_policy: FileExistsPolicy,
 }
 
 impl Default for EngineConfig {
@@ -143,6 +162,8 @@ impl Default for EngineConfig {
             idle_timeout: Duration::from_secs(30),
             retry: RetryPolicy::default(),
             progress_interval: Duration::from_millis(200),
+            max_connections_per_host: 32,
+            file_exists_policy: FileExistsPolicy::Rename,
         }
     }
 }
@@ -154,6 +175,26 @@ pub struct DownloadEngine {
     jobs: Arc<RwLock<Vec<DownloadJob>>>,
     config: EngineConfig,
     store: Option<crate::persist::JobStoreHandle>,
+    global_limiter: Arc<crate::limiter::RateLimiter>,
+    host_limiter: Arc<crate::host_limiter::HostLimiter>,
+    file_exists_policy: Arc<std::sync::atomic::AtomicU8>,
+    post_download: Arc<std::sync::RwLock<crate::hooks::PostDownloadConfig>>,
+}
+
+fn policy_to_u8(p: FileExistsPolicy) -> u8 {
+    match p {
+        FileExistsPolicy::Rename => 0,
+        FileExistsPolicy::Overwrite => 1,
+        FileExistsPolicy::Ask => 2,
+    }
+}
+
+fn u8_to_policy(u: u8) -> FileExistsPolicy {
+    match u {
+        1 => FileExistsPolicy::Overwrite,
+        2 => FileExistsPolicy::Ask,
+        _ => FileExistsPolicy::Rename,
+    }
 }
 
 /// Why a single transfer pass stopped without completing.
@@ -167,6 +208,7 @@ enum Failure {
 struct Transfer {
     job_id: String,
     url: String,
+    host: String,
     validator: Option<String>,
     auth: Option<RequestAuth>,
     ranges: bool,
@@ -186,6 +228,9 @@ struct Transfer {
     token: CancellationToken,
     store: Option<crate::persist::JobStoreHandle>,
     progress_tx: mpsc::Sender<ProgressEvent>,
+    job_limiter: Arc<crate::limiter::RateLimiter>,
+    global_limiter: Arc<crate::limiter::RateLimiter>,
+    host_limiter: Arc<crate::host_limiter::HostLimiter>,
 }
 
 enum StreamEnd {
@@ -203,13 +248,77 @@ impl DownloadEngine {
         parts_dir: P,
         config: EngineConfig,
     ) -> Result<Self, EngineError> {
+        let host_limit = config.max_connections_per_host;
+        let policy_u8 = policy_to_u8(config.file_exists_policy);
         Ok(Self {
             http_client: HttpClient::new()?,
             file_manager: FileManager::new(parts_dir),
             jobs: Arc::new(RwLock::new(Vec::new())),
             config,
             store: None,
+            global_limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
+            host_limiter: Arc::new(crate::host_limiter::HostLimiter::new(host_limit)),
+            file_exists_policy: Arc::new(std::sync::atomic::AtomicU8::new(policy_u8)),
+            post_download: Arc::new(std::sync::RwLock::new(Default::default())),
         })
+    }
+
+    pub fn set_file_exists_policy(&self, policy: FileExistsPolicy) {
+        self.file_exists_policy
+            .store(policy_to_u8(policy), Ordering::SeqCst);
+    }
+
+    pub fn file_exists_policy(&self) -> FileExistsPolicy {
+        u8_to_policy(self.file_exists_policy.load(Ordering::Relaxed))
+    }
+
+    pub async fn find_active_job_by_url(&self, url: &str) -> Option<String> {
+        let jobs = self.jobs.read().await;
+        jobs.iter()
+            .find(|j| j.url == url && j.status.is_active())
+            .map(|j| j.id.clone())
+    }
+
+    /// Replaces the post-download actions (open file/folder, antivirus) run after `Complete`.
+    pub fn set_post_download_config(&self, config: crate::hooks::PostDownloadConfig) {
+        *self
+            .post_download
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = config;
+    }
+
+    pub fn post_download_config(&self) -> crate::hooks::PostDownloadConfig {
+        self.post_download
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Runs the configured post-download actions for a finished file, off the async runtime.
+    /// Only ever called for a file that reached `Complete`; failures are logged, never fatal.
+    pub async fn run_post_download_hooks(&self, path: &std::path::Path) {
+        let config = self.post_download_config();
+        if !config.is_enabled() {
+            return;
+        }
+        let path = path.to_path_buf();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::hooks::execute_post_download_hooks(&path, &config)
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("[DownloadForge Engine] post-download action failed: {e}"),
+            Err(e) => eprintln!("[DownloadForge Engine] post-download action panicked: {e}"),
+        }
+    }
+
+    pub fn set_max_connections_per_host(&self, limit: usize) {
+        self.host_limiter.set_limit(limit);
+    }
+
+    pub fn max_connections_per_host(&self) -> usize {
+        self.host_limiter.get_limit()
     }
 
     pub fn with_store(mut self, store: crate::persist::JobStoreHandle) -> Self {
@@ -337,6 +446,9 @@ impl DownloadEngine {
                 ranges: record.ranges,
                 chunker,
                 auth,
+                speed_limit: 0,
+                limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
+                expected_checksum: None,
             };
 
             // If status changed or SABR expired, update store
@@ -410,6 +522,49 @@ impl DownloadEngine {
         }
     }
 
+    /// Sets the global speed limit across all active downloads in KB/s. Pass 0 for unlimited.
+    pub fn set_global_speed_limit(&self, kbps: u64) {
+        self.global_limiter.set_limit(kbps);
+    }
+
+    /// Returns the current global speed limit in KB/s (0 = unlimited).
+    pub fn global_speed_limit(&self) -> u64 {
+        self.global_limiter.limit()
+    }
+
+    /// Sets the speed limit for a specific download job in KB/s. Pass 0 for unlimited.
+    pub async fn set_job_speed_limit(&self, job_id: &str, kbps: u64) -> bool {
+        let mut jobs = self.jobs.write().await;
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
+            j.speed_limit = kbps;
+            j.limiter.set_limit(kbps);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the speed limit for a specific download job in KB/s (None if job not found).
+    pub async fn get_job_speed_limit(&self, job_id: &str) -> Option<u64> {
+        let jobs = self.jobs.read().await;
+        jobs.iter().find(|j| j.id == job_id).map(|j| j.speed_limit)
+    }
+
+    /// Sets the expected cryptographic checksum for a download job.
+    pub async fn set_job_checksum(
+        &self,
+        job_id: &str,
+        checksum: download_files::ExpectedChecksum,
+    ) -> Result<(), EngineError> {
+        let mut jobs = self.jobs.write().await;
+        let job = jobs
+            .iter_mut()
+            .find(|j| j.id == job_id)
+            .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
+        job.expected_checksum = Some(checksum);
+        Ok(())
+    }
+
     /// Prepares a new download job by probing the URL for Range support and Content-Length.
     pub async fn prepare_job(
         &self,
@@ -480,11 +635,17 @@ impl DownloadEngine {
         auth: Option<RequestAuth>,
     ) -> Result<DownloadJob, EngineError> {
         let probe = self.probe_with_retry(url, auth.as_ref()).await?;
+        let resolved_filename = resolve_download_filename(
+            filename,
+            probe.content_disposition.as_deref(),
+            &probe.final_url,
+            probe.content_type.as_deref(),
+        );
         let job = DownloadJob {
             id: id.to_string(),
             parent_id,
             url: url.to_string(),
-            filename: sanitize_filename(filename),
+            filename: resolved_filename,
             directory,
             total_bytes: probe.total_bytes,
             status: DownloadStatus::Queued,
@@ -492,6 +653,9 @@ impl DownloadEngine {
             ranges: probe.ranges && probe.total_bytes.is_some(),
             chunker: Self::chunker_for(&probe, connections),
             auth,
+            speed_limit: 0,
+            limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
+            expected_checksum: None,
         };
 
         let mut jobs = self.jobs.write().await;
@@ -519,6 +683,53 @@ impl DownloadEngine {
             store.delete(job_id.to_string());
         }
         Ok(existed)
+    }
+
+    /// Updates the URL and authentication credentials for an existing job (e.g. after address refresh).
+    pub async fn refresh_job_url(
+        &self,
+        job_id: &str,
+        new_url: &str,
+        auth: Option<RequestAuth>,
+    ) -> Result<(), EngineError> {
+        let status = self
+            .get_job(job_id)
+            .await
+            .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?
+            .status;
+        // Only an idle job can change address: a running transfer still uses the old URL, and a
+        // finished one has nothing left to fetch.
+        if !matches!(
+            status,
+            DownloadStatus::Queued
+                | DownloadStatus::Paused
+                | DownloadStatus::Error
+                | DownloadStatus::Cancelled
+        ) {
+            return Err(EngineError::InvalidState(
+                crate::state::StateTransitionError {
+                    from: status,
+                    to: DownloadStatus::Queued,
+                },
+            ));
+        }
+        // `Queued` = prepared and idle, the same state as a job added without starting it.
+        self.set_status(job_id, DownloadStatus::Queued).await?;
+        let snap = {
+            let mut jobs = self.jobs.write().await;
+            let job = jobs
+                .iter_mut()
+                .find(|j| j.id == job_id)
+                .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
+            job.url = new_url.to_string();
+            job.auth = auth;
+            crate::persist::JobSnapshot::from_job(job)
+        };
+        if let Some(store) = &self.store {
+            store.clear_job_error(job_id);
+            store.upsert(snap);
+        }
+        Ok(())
     }
 
     fn event(
@@ -659,6 +870,20 @@ impl DownloadEngine {
         if let Some(store) = &self.store {
             store.unregister_sink(&job.id);
         }
+        if let Err(EngineError::ChecksumMismatch { .. }) = &result {
+            // The assembled file was wrong and has been deleted. Re-plan from byte 0 so that
+            // starting the job again downloads it afresh instead of failing on missing parts.
+            let _ = self.file_manager.cleanup_job_parts(&job.id).await;
+            let _ = self.file_manager.ensure_job_dir(&job.id).await;
+            let conns = job.chunker.max_connections;
+            job.chunker = if job.ranges {
+                DynamicChunker::new(job.total_bytes, conns, conns)
+            } else {
+                DynamicChunker::new(job.total_bytes, 1, 1)
+            };
+            let fresh = job.chunker.clone();
+            self.update_job(job_id, |j| j.chunker = fresh).await;
+        }
         if let Err(ref e) = result {
             self.force_status(job_id, DownloadStatus::Error).await;
             if let Some(store) = &self.store {
@@ -672,6 +897,13 @@ impl DownloadEngine {
             let _ = progress_tx
                 .send(Self::event(&job, &job.chunker, DownloadStatus::Error, 0, 0))
                 .await;
+        }
+        // Post-download actions run only for a finished stand-alone file. Adaptive tracks
+        // (`parent_id` set) are intermediate; the caller runs the hooks on the muxed output.
+        if let Ok(ref path) = result {
+            if job.parent_id.is_none() {
+                self.run_post_download_hooks(path).await;
+            }
         }
         result
     }
@@ -727,7 +959,9 @@ impl DownloadEngine {
             .send(Self::event(job, chunker, DownloadStatus::Assembling, 0, 0))
             .await;
 
-        let dest_path = resolve_unique_path(&job.directory, &job.filename).await;
+        let dest_path =
+            resolve_destination_path(&job.directory, &job.filename, self.file_exists_policy())
+                .await?;
         if let Some(parent) = dest_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -756,6 +990,19 @@ impl DownloadEngine {
                     "assembled {} bytes, expected {}",
                     written, total
                 )));
+            }
+        }
+
+        // Verify cryptographic checksum if specified
+        if let Some(expected) = &job.expected_checksum {
+            let actual =
+                download_files::compute_file_checksum(&dest_path, expected.algorithm).await?;
+            if !expected.matches(&actual) {
+                let _ = tokio::fs::remove_file(&dest_path).await;
+                return Err(EngineError::ChecksumMismatch {
+                    expected: expected.expected_hex.clone(),
+                    actual,
+                });
             }
         }
         self.file_manager.cleanup_job_parts(&job.id).await?;
@@ -820,9 +1067,11 @@ impl DownloadEngine {
             }
         };
 
+        let host = crate::host_limiter::server_host_key(&job.url);
         let t = Arc::new(Transfer {
             job_id: job.id.clone(),
             url: job.url.clone(),
+            host,
             validator: job.validator.clone(),
             auth: job.auth.clone(),
             ranges: job.ranges,
@@ -838,6 +1087,9 @@ impl DownloadEngine {
             token: cancel_token.child_token(),
             store: self.store.clone(),
             progress_tx: progress_tx.clone(),
+            job_limiter: Arc::clone(&job.limiter),
+            global_limiter: Arc::clone(&self.global_limiter),
+            host_limiter: Arc::clone(&self.host_limiter),
         });
 
         let mut workers = JoinSet::new();
@@ -1048,6 +1300,10 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
         };
 
         let end_opt = if open_ended { None } else { Some(end) };
+        let _host_permit = tokio::select! {
+            _ = t.token.cancelled() => return Ok(()),
+            permit = t.host_limiter.acquire(&t.host) => permit,
+        };
         let err = match t
             .http
             .fetch_range_with_auth(
@@ -1073,6 +1329,7 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
             }
             Err(e) => e,
         };
+        drop(_host_permit);
 
         if !err.is_transient() {
             return Err(Failure::Fatal(EngineError::Http(err)));
@@ -1100,21 +1357,20 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
             Some(tot) if tot > 0 => downloaded as f64 / tot as f64 * 100.0,
             _ => 0.0,
         };
-        let _ = t
-            .progress_tx
-            .send(ProgressEvent {
-                job_id: t.job_id.clone(),
-                total_bytes: total,
-                downloaded_bytes: downloaded,
-                speed_bytes_per_sec: 0,
-                percent,
-                status: DownloadStatus::RetryWait,
-                active_connections: t.active.load(Ordering::Relaxed),
-                segments: chunker_snap.segments.clone(),
-                error_code: Some(err.code()),
-                error_message: Some(err.to_string()),
-            })
-            .await;
+        // `try_send`: a slow consumer must not stall a worker (Phase 2 review note). The
+        // terminal Error/Complete events are still sent with an awaited `send`.
+        let _ = t.progress_tx.try_send(ProgressEvent {
+            job_id: t.job_id.clone(),
+            total_bytes: total,
+            downloaded_bytes: downloaded,
+            speed_bytes_per_sec: 0,
+            percent,
+            status: DownloadStatus::RetryWait,
+            active_connections: t.active.load(Ordering::Relaxed),
+            segments: chunker_snap.segments.clone(),
+            error_code: Some(err.code()),
+            error_message: Some(err.to_string()),
+        });
         tokio::select! {
             _ = t.token.cancelled() => return Ok(()),
             _ = tokio::time::sleep(delay) => {}
@@ -1174,6 +1430,15 @@ async fn stream_body(
             }
             Ok(Some(Ok(chunk))) => chunk,
         };
+
+        // Contract A5.10: Rate limiter wait happens before claim and before acquiring write_gate
+        t.job_limiter.acquire(chunk.len(), Some(&t.token)).await;
+        t.global_limiter.acquire(chunk.len(), Some(&t.token)).await;
+
+        if t.token.is_cancelled() {
+            let _ = t.writer.sync_all();
+            return Ok(StreamEnd::Cancelled);
+        }
 
         // Claim under the lock; the segment's end may have moved since the request was sent.
         // The gate stays held until the claimed bytes are written (see `Transfer::write_gate`).

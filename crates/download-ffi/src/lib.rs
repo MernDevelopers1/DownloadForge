@@ -9,7 +9,7 @@
 
 use download_core::engine::{DownloadEngine, ProgressEvent};
 use download_core::muxer::{extract_audio_to_mp3, mux_video_and_audio};
-use download_core::persist::iso8601_now;
+use download_core::persist::{extract_safe_headers_and_public_only, iso8601_now};
 use download_core::scheduler::{PowerAction, QueueScheduler};
 use download_core::segment::Segment;
 use download_core::state::DownloadStatus;
@@ -39,7 +39,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 4;
+pub const DF_ABI_VERSION: u32 = 5;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -104,6 +104,9 @@ pub struct DfProgressData {
 
 pub type DfProgressCallback =
     unsafe extern "C" fn(data: *const DfProgressData, user_data: *mut c_void);
+
+pub type DfSettingsChangeCallback =
+    unsafe extern "C" fn(key: *const c_char, value: *const c_char, user_data: *mut c_void);
 
 #[repr(C)]
 pub struct DfProbeResult {
@@ -188,6 +191,7 @@ struct Shared {
     active_jobs: Mutex<HashMap<String, Arc<ActiveJob>>>,
     jobs: Mutex<HashMap<String, JobEntry>>,
     callback: Mutex<Option<(DfProgressCallback, usize)>>, // function pointer and user_data as usize
+    settings_callback: Mutex<Option<(DfSettingsChangeCallback, usize)>>,
 }
 
 struct EngineContext {
@@ -739,6 +743,8 @@ async fn run_adaptive(
                     let _ = storage.upsert_download(&r);
                 }
             }
+            // The tracks skipped the hooks (they are intermediate); the muxed file gets them.
+            shared.engine.run_post_download_hooks(&output).await;
             (Outcome::Done, done)
         }
         Ok(Err(e)) => {
@@ -909,6 +915,12 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
         if let Some(s) = store {
             engine = engine.with_store(s);
         }
+        // Persisted settings take effect from the first job, not only after the next change.
+        match storage.lock().map(|st| st.get_typed_settings()) {
+            Ok(Ok(settings)) => apply_settings(&engine, &settings),
+            Err(_) => eprintln!("[DownloadForge Storage] settings lock poisoned"),
+            Ok(Err(e)) => eprintln!("[DownloadForge Storage] loading settings failed: {e}"),
+        }
 
         // Run recovery and populate Shared.jobs
         let recovered = runtime
@@ -1039,6 +1051,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                 active_jobs: Mutex::new(HashMap::new()),
                 jobs: Mutex::new(initial_jobs),
                 callback: Mutex::new(None),
+                settings_callback: Mutex::new(None),
             }),
         });
         Box::into_raw(ctx) as DfEngineHandle
@@ -1326,6 +1339,14 @@ unsafe fn write_job_id(id: &str, out: *mut c_char, size: u32) {
     write_c_string(id, out, size);
 }
 
+fn is_hls_url(url: &str) -> bool {
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase()
+        .ends_with(".m3u8")
+}
+
 fn media_filename(name: &str, url: &str) -> String {
     let mut clean = if name.trim().is_empty() {
         let derived = url.split(['?', '#']).next().unwrap_or(url);
@@ -1381,10 +1402,41 @@ pub unsafe extern "C" fn df_download_add_with_headers(
             _ => return DF_ERR_INVALID_UTF8,
         };
     let ctx = &*(handle as *const EngineContext);
+
+    // P3-4: If same URL is already actively downloading, return its existing ID and focus it
+    {
+        let active_ids: Vec<String> = {
+            let active = ctx.active_jobs.lock().unwrap();
+            active.keys().cloned().collect()
+        };
+        if !active_ids.is_empty() {
+            let jobs = ctx.jobs.lock().unwrap();
+            for id in active_ids {
+                if let Some(entry) = jobs.get(&id) {
+                    let matches_url = match &entry.kind {
+                        JobKind::Plain(s) => s.url == url_str,
+                        JobKind::Adaptive { video, .. } => video.url == url_str,
+                        _ => false,
+                    };
+                    if matches_url {
+                        write_job_id(&id, out_job_id, out_job_id_size);
+                        return DF_OK;
+                    }
+                }
+            }
+        }
+    }
+
     let job_id = Uuid::new_v4().to_string();
     let spec = PlainSpec {
         url: url_str.to_string(),
-        filename: media_filename(filename_str, url_str),
+        // No name given: leave it empty so the engine resolves it from Content-Disposition,
+        // the final URL or the MIME type (P3-3). HLS playlists keep their `.mp4` naming.
+        filename: if filename_str.trim().is_empty() && !is_hls_url(url_str) {
+            String::new()
+        } else {
+            media_filename(filename_str, url_str)
+        },
         dir: PathBuf::from(dest_dir_str),
         connections: connections.max(1) as usize,
         auth: parse_auth_from_headers_json(url_str, headers_json),
@@ -2038,6 +2090,400 @@ pub unsafe extern "C" fn df_download_set_category(
     match storage.set_category(id_str, cat_str) {
         Ok(true) => DF_OK,
         Ok(false) => DF_ERR_NOT_FOUND,
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Sets the global download speed limit across all active downloads in KB/s.
+/// Pass 0 for unlimited speed.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_set_global_speed_limit(handle: DfEngineHandle, kbps: u64) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    ctx.engine.set_global_speed_limit(kbps);
+    DF_OK
+}
+
+/// Sets the speed limit for a specific download job in KB/s.
+/// Pass 0 for unlimited speed.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_set_job_speed_limit(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    kbps: u64,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let id_str = match req_str(job_id) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let found = ctx
+        .runtime
+        .block_on(ctx.engine.set_job_speed_limit(id_str, kbps));
+    if found {
+        DF_OK
+    } else {
+        DF_ERR_NOT_FOUND
+    }
+}
+
+/// Updates the URL and authentication headers for an existing download job (e.g. after expiry).
+/// Validates that the resource size and validator match before accepting; otherwise reports REFRESH_MISMATCH.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_refresh_url(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    new_url: *const c_char,
+    headers_json: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || new_url.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (id_str, new_url_str) = match (req_str(job_id), req_str(new_url)) {
+        (Ok(i), Ok(u)) => (i, u),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+
+    // Only an idle plain job can change address. A running transfer still uses the old URL;
+    // adaptive/SABR tracks are re-picked from the browser instead (Phase 6).
+    if ctx
+        .active_jobs
+        .lock()
+        .map(|a| a.contains_key(id_str))
+        .unwrap_or(false)
+    {
+        return DF_ERR_ALREADY_RUNNING;
+    }
+    match ctx
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(id_str).map(|e| e.kind.clone()))
+    {
+        Some(JobKind::Plain(_)) | None => {}
+        Some(_) => return DF_ERR_ENGINE,
+    }
+
+    // Retrieve existing job context and its public_only policy
+    let (existing_public_only, existing_total, existing_validator) = {
+        let storage = match ctx.storage.lock() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        match storage.get_download(id_str) {
+            Ok(Some(rec)) => (
+                rec.public_only,
+                rec.total_bytes.filter(|&t| t > 0),
+                rec.validator,
+            ),
+            _ => return DF_ERR_NOT_FOUND,
+        }
+    };
+
+    // Parse new auth, preserving public_only (Contract A5.15)
+    let mut new_auth = parse_auth_from_headers_json(new_url_str, headers_json);
+    if existing_public_only {
+        if let Some(ref mut a) = new_auth {
+            a.public_only = true;
+        } else {
+            new_auth = Some(RequestAuth {
+                public_only: true,
+                ..Default::default()
+            });
+        }
+    }
+
+    // Probe the new URL
+    let probe = match ctx.runtime.block_on(
+        ctx.http_client
+            .probe_with_auth(new_url_str, new_auth.as_ref()),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let code = e.code();
+            let msg = e.to_string();
+            emit_status(
+                &ctx.shared,
+                id_str,
+                &Snapshot::default(),
+                DF_STATUS_ERROR,
+                Some((&code, &msg)),
+            );
+            return DF_ERR_ENGINE;
+        }
+    };
+
+    // The kept bytes are only valid for the same file: the size must be known and equal, and
+    // when both sides send a validator it must match too.
+    let size_mismatch = match (existing_total, probe.total_bytes) {
+        (Some(e), Some(p)) => e != p,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let validator_mismatch = match (&existing_validator, &probe.validator) {
+        (Some(e), Some(p)) if !e.is_empty() && !p.is_empty() => e != p,
+        _ => false,
+    };
+
+    if size_mismatch || validator_mismatch {
+        emit_status(
+            &ctx.shared,
+            id_str,
+            &Snapshot::default(),
+            DF_STATUS_ERROR,
+            Some((
+                "REFRESH_MISMATCH",
+                "The refreshed link points to a different file or size and cannot be used.",
+            )),
+        );
+        return DF_ERR_ENGINE;
+    }
+
+    // Engine first: it refuses a job that is not idle, and then nothing else has changed.
+    match ctx.runtime.block_on(
+        ctx.engine
+            .refresh_job_url(id_str, new_url_str, new_auth.clone()),
+    ) {
+        Ok(()) => {}
+        Err(EngineError::NotFound(_)) => return DF_ERR_NOT_FOUND,
+        Err(_) => return DF_ERR_ENGINE,
+    }
+
+    // Update shared jobs spec
+    {
+        let mut jobs = ctx.jobs.lock().expect("jobs lock");
+        if let Some(entry) = jobs.get_mut(id_str) {
+            if let JobKind::Plain(ref mut s) = entry.kind {
+                s.url = new_url_str.to_string();
+                s.auth = new_auth.clone();
+            }
+            entry.phase = Phase::Ready;
+        }
+    }
+
+    // Update storage
+    {
+        let storage = ctx.storage.lock().unwrap();
+        if let Ok(Some(mut rec)) = storage.get_download(id_str) {
+            rec.url = new_url_str.to_string();
+            let (safe_json, pub_only) = extract_safe_headers_and_public_only(new_auth.as_ref());
+            rec.safe_headers_json = safe_json;
+            rec.public_only = pub_only;
+            rec.status = "queued".to_string();
+            rec.error_code = None;
+            rec.error_message = None;
+            rec.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&rec);
+        }
+    }
+
+    emit_status(
+        &ctx.shared,
+        id_str,
+        &Snapshot::default(),
+        DF_STATUS_QUEUED,
+        None,
+    );
+
+    DF_OK
+}
+
+/// Registers a callback invoked whenever a setting is updated.
+///
+/// # Safety
+/// Pointer arguments must be NULL or valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn df_settings_set_change_callback(
+    handle: DfEngineHandle,
+    callback: Option<DfSettingsChangeCallback>,
+    user_data: *mut c_void,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    if let Ok(mut guard) = ctx.settings_callback.lock() {
+        *guard = callback.map(|cb| (cb, user_data as usize));
+    }
+}
+
+/// Retrieves a setting value from SQLite storage by key.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_setting_get(
+    handle: DfEngineHandle,
+    key: *const c_char,
+    out_buf: *mut c_char,
+    out_size: u32,
+) -> c_int {
+    if handle.is_null() || key.is_null() || out_buf.is_null() || out_size == 0 {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let key_str = match CStr::from_ptr(key).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let storage = match ctx.storage.lock() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+
+    let val = match storage.get_setting_or_default(key_str) {
+        Ok(v) => v,
+        Err(_) => return DF_ERR_NOT_FOUND,
+    };
+
+    let c_val = match CString::new(val) {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    let bytes = c_val.as_bytes_with_nul();
+    if bytes.len() > out_size as usize {
+        return DF_ERR_ENGINE;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
+    DF_OK
+}
+
+/// Sets a setting value in SQLite storage and notifies listeners.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_setting_set(
+    handle: DfEngineHandle,
+    key: *const c_char,
+    value: *const c_char,
+) -> c_int {
+    if handle.is_null() || key.is_null() || value.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let key_str = match CStr::from_ptr(key).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let val_str = match CStr::from_ptr(value).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    // Validate, normalise to the canonical key, persist, then apply the whole typed view.
+    let (canon, stored, settings) = {
+        let storage = match ctx.storage.lock() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        let (canon, stored) = match storage.set_typed_setting(key_str, val_str) {
+            Ok(Ok(kv)) => kv,
+            Ok(Err(download_storage::SettingError::UnknownKey(_))) => return DF_ERR_NOT_FOUND,
+            Ok(Err(e)) => {
+                eprintln!("[DownloadForge Settings] {e}");
+                return DF_ERR_ENGINE;
+            }
+            Err(e) => {
+                eprintln!("[DownloadForge Settings] persisting failed: {e}");
+                return DF_ERR_ENGINE;
+            }
+        };
+        match storage.get_typed_settings() {
+            Ok(t) => (canon, stored, t),
+            Err(_) => return DF_ERR_ENGINE,
+        }
+    };
+    apply_settings(&ctx.engine, &settings);
+
+    // Notify with the canonical key and the value as stored.
+    if let (Ok(ck), Ok(cv)) = (CString::new(canon), CString::new(stored)) {
+        if let Ok(guard) = ctx.settings_callback.lock() {
+            if let Some((cb, user_data_raw)) = *guard {
+                cb(ck.as_ptr(), cv.as_ptr(), user_data_raw as *mut c_void);
+            }
+        }
+    }
+
+    DF_OK
+}
+
+/// Pushes the engine-relevant settings into the engine (at start-up and after every change).
+fn apply_settings(engine: &DownloadEngine, t: &download_storage::TypedSettings) {
+    engine.set_global_speed_limit(t.global_speed_limit_kbps);
+    if t.max_connections_per_server > 0 {
+        engine.set_max_connections_per_host(t.max_connections_per_server as usize);
+    }
+    engine.set_file_exists_policy(match t.file_exists_policy.as_str() {
+        "overwrite" => download_files::FileExistsPolicy::Overwrite,
+        "ask" => download_files::FileExistsPolicy::Ask,
+        _ => download_files::FileExistsPolicy::Rename,
+    });
+    engine.set_post_download_config(download_core::hooks::PostDownloadConfig {
+        open_file: t.open_file_on_complete,
+        open_folder: t.open_folder_on_complete,
+        antivirus_enabled: t.antivirus_enabled,
+        antivirus_command: t.antivirus_command.clone(),
+        antivirus_args: t.antivirus_args.clone(),
+    });
+}
+
+/// Sets the expected cryptographic checksum for a download job.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_set_expected_checksum(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    algorithm: *const c_char,
+    expected_hex: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || algorithm.is_null() || expected_hex.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let id_str = match CStr::from_ptr(job_id).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let algo_str = match CStr::from_ptr(algorithm).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let hex_str = match CStr::from_ptr(expected_hex).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let algo = match download_files::ChecksumAlgorithm::from_str_opt(algo_str) {
+        Some(a) => a,
+        None => return DF_ERR_ENGINE,
+    };
+
+    let expected = download_files::ExpectedChecksum::new(algo, hex_str);
+    match ctx
+        .runtime
+        .block_on(ctx.engine.set_job_checksum(id_str, expected))
+    {
+        Ok(()) => DF_OK,
+        Err(download_core::engine::EngineError::NotFound(_)) => DF_ERR_NOT_FOUND,
         Err(_) => DF_ERR_ENGINE,
     }
 }

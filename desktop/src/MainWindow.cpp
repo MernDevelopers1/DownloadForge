@@ -363,7 +363,9 @@ void MainWindow::onAddUrl()
     AddDownloadDialog dlg(this);
     if (dlg.exec() == QDialog::Accepted) {
         QString url = dlg.url();
-        QString filename = dlg.filename();
+        // Send a name only if the user chose one; otherwise the engine names the file from
+        // the server's Content-Disposition, the final URL or the MIME type.
+        QString filename = dlg.filenameEdited() ? dlg.filename() : QString();
         QString destDir = dlg.destinationDir();
         uint32_t conn = dlg.connections();
 
@@ -388,7 +390,9 @@ void MainWindow::onAddUrl()
 
             TableDownloadEntry entry;
             entry.jobId = jobId;
-            entry.filename = filename.isEmpty() ? "Detecting..." : filename;
+            // Provisional label until the engine's resolved name is shown (Phase 4: live rename).
+            const QString shown = filename.isEmpty() ? dlg.filename() : filename;
+            entry.filename = shown.isEmpty() ? "Detecting..." : shown;
             entry.category = dlg.category();
             entry.status = 0; // DF_STATUS_QUEUED
             entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");

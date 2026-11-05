@@ -51,10 +51,10 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v4 (Phase 2): status codes 8-11 (RETRY_WAIT, VERIFYING, CREATED, REMOVED),
- * df_engine_storage_error and df_error_catalog_message.
+ * v5 (Phase 3): Speed limiter (df_set_global_speed_limit, df_set_job_speed_limit),
+ * URL refresh (df_download_refresh_url), settings service, and checksums.
  */
-#define DF_ABI_VERSION         4
+#define DF_ABI_VERSION         5
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -380,6 +380,119 @@ DF_API int32_t df_download_set_category(
     df_engine_handle_t handle,
     const char* job_id,
     const char* category
+);
+
+/* --- Speed Limiter API --- */
+
+/**
+ * @brief Sets the global download speed limit across all active downloads in KB/s.
+ * Pass 0 for unlimited speed.
+ * @param handle Engine handle.
+ * @param kbps Rate limit in kilobytes per second (0 = unlimited).
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_set_global_speed_limit(df_engine_handle_t handle, uint64_t kbps);
+
+/**
+ * @brief Sets the speed limit for a specific download job in KB/s.
+ * Pass 0 for unlimited speed.
+ * @param handle Engine handle.
+ * @param job_id UUID of the download job.
+ * @param kbps Rate limit in kilobytes per second (0 = unlimited).
+ * @return DF_OK on success, or DF_ERR_NOT_FOUND if the job does not exist.
+ */
+DF_API int32_t df_set_job_speed_limit(df_engine_handle_t handle, const char* job_id, uint64_t kbps);
+
+/* --- Download URL Refresh API --- */
+
+/**
+ * @brief Gives an idle plain download a new address (e.g. after its link expired) and keeps the
+ * bytes already downloaded. The new link is probed first: its size must be known and equal to
+ * the job's, and its validator (ETag/Last-Modified) must match when both sides send one;
+ * otherwise a DF_STATUS_ERROR event with code REFRESH_MISMATCH is emitted and nothing changes.
+ * On success the job is DF_STATUS_QUEUED; call df_download_start to resume. A public_only
+ * (browser) job stays public_only.
+ * @param handle Engine handle.
+ * @param job_id UUID of the job to refresh.
+ * @param new_url New valid download address.
+ * @param headers_json Optional JSON object of HTTP headers (or NULL).
+ * @return DF_OK; DF_ERR_ALREADY_RUNNING while the job is transferring; DF_ERR_NOT_FOUND;
+ *         DF_ERR_ENGINE on mismatch, probe failure, a finished job, or an adaptive/SABR job.
+ */
+DF_API int32_t df_download_refresh_url(
+    df_engine_handle_t handle,
+    const char* job_id,
+    const char* new_url,
+    const char* headers_json
+);
+
+/* --- Settings Service API --- */
+
+/**
+ * @brief Callback invoked when a setting value is changed.
+ * @param key The canonical setting key (aliases are reported under their canonical key).
+ * @param value The new value as stored (normalised, e.g. "true"/"false", "rename").
+ * @param user_data User-supplied context pointer.
+ */
+typedef void (*df_settings_change_callback_t)(const char* key, const char* value, void* user_data);
+
+/**
+ * @brief Registers a callback to be notified of setting changes.
+ */
+DF_API void df_settings_set_change_callback(
+    df_engine_handle_t handle,
+    df_settings_change_callback_t callback,
+    void* user_data
+);
+
+/**
+ * @brief Retrieves a setting value from SQLite storage by key, or its default when unset.
+ * @param handle Engine handle.
+ * @param key Canonical setting key (e.g. "connection.global_speed_limit_kbps") or an alias.
+ * @param out_buf Buffer to receive the value string (NUL-terminated).
+ * @param out_size Size of out_buf in bytes.
+ * @return DF_OK on success, DF_ERR_NOT_FOUND if the key does not exist, or a negative error code.
+ */
+DF_API int32_t df_setting_get(
+    df_engine_handle_t handle,
+    const char* key,
+    char* out_buf,
+    uint32_t out_size
+);
+
+/**
+ * @brief Validates, stores and applies a setting, then notifies the change callback.
+ * Values are type-checked (integers in range, "true"/"false", "rename"/"overwrite"/"ask").
+ * Engine settings (speed limit, connections per server, file-exists policy, post-download
+ * actions) apply immediately and are also re-applied when the engine is created.
+ * @param handle Engine handle.
+ * @param key Canonical setting key or an alias; stored under the canonical key.
+ * @param value Setting value string.
+ * @return DF_OK; DF_ERR_NOT_FOUND for an unknown key; DF_ERR_ENGINE for an invalid value.
+ */
+DF_API int32_t df_setting_set(
+    df_engine_handle_t handle,
+    const char* key,
+    const char* value
+);
+
+/* --- Checksum Verification API --- */
+
+/**
+ * @brief Sets the expected cryptographic checksum for a download job.
+ * Supported algorithms: "sha256", "sha1", "md5", "crc32".
+ * Verified during the final pass in Verifying state; mismatches report CHECKSUM_MISMATCH.
+ * @param handle Engine handle.
+ * @param job_id Job UUID.
+ * @param algorithm Algorithm name ("sha256", "sha1", "md5", "crc32").
+ * @param expected_hex Expected hash string in hex format.
+ * @return DF_OK on success, or an error code.
+ */
+DF_API int32_t df_download_set_expected_checksum(
+    df_engine_handle_t handle,
+    const char* job_id,
+    const char* algorithm,
+    const char* expected_hex
 );
 
 /* --- Queue Scheduler API --- */

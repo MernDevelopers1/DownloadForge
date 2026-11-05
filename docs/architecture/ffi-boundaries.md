@@ -36,6 +36,6 @@ DownloadForge exposes a stable C-ABI library (`libdownload_ffi.so` on Linux, `do
 
 ## 2. ABI Versioning
 
-- `df_abi_version()` returns `DF_ABI_VERSION` (currently **4**: Phase 2 added status codes 8–11, `df_engine_storage_error` and `df_error_catalog_message`).
+- `df_abi_version()` returns `DF_ABI_VERSION` (currently **5**: Phase 3 added speed limiter `df_set_global_speed_limit` / `df_set_job_speed_limit`, URL refresh `df_download_refresh_url`, settings, and checksums).
 - Callers must verify `df_abi_version() == DF_ABI_VERSION` during startup before invoking any other functions.
 - **Any** change to `downloadforge.h` bumps `DF_ABI_VERSION`: a new function, a new enum value, or a changed struct or signature (contract A5.4). New enum values do not change the layout, but a desktop built against the older header cannot interpret them. The desktop refuses to start on a version mismatch.

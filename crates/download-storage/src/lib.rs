@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
 
+pub mod settings;
+pub use settings::{SettingError, TypedSettings};
+
 #[derive(Error, Debug)]
 pub enum StorageError {
     #[error("SQLite error: {0}")]
@@ -419,6 +422,46 @@ impl Storage {
             .prepare("SELECT value FROM settings WHERE key = ?1;")?;
         let res = stmt.query_row(params![key], |row| row.get(0)).optional()?;
         Ok(res)
+    }
+
+    /// Gets a setting value by key (canonical or alias), falling back to its default if unset.
+    pub fn get_setting_or_default(&self, key: &str) -> Result<String, StorageError> {
+        let canon = TypedSettings::canonical_key(key)
+            .ok_or_else(|| StorageError::from(rusqlite::Error::QueryReturnedNoRows))?;
+        if let Some(val) = self.get_setting(canon)? {
+            return Ok(val);
+        }
+        TypedSettings::default_for_key(canon)
+            .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows.into())
+    }
+
+    /// Validates and stores one typed setting under its canonical key.
+    /// Returns the canonical key and the normalised value that was stored.
+    pub fn set_typed_setting(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<Result<(&'static str, String), settings::SettingError>, StorageError> {
+        match TypedSettings::validate(key, value) {
+            Ok((canon, v)) => {
+                self.set_setting(canon, &v)?;
+                Ok(Ok((canon, v)))
+            }
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
+    /// Loads all strongly-typed settings, filling in defaults for any unset keys.
+    pub fn get_typed_settings(&self) -> Result<TypedSettings, StorageError> {
+        TypedSettings::from_lookup(|k| self.get_setting(k))
+    }
+
+    /// Persists all strongly-typed settings into the SQLite settings table.
+    pub fn save_typed_settings(&self, settings: &TypedSettings) -> Result<(), StorageError> {
+        for (k, v) in settings.to_pairs() {
+            self.set_setting(k, &v)?;
+        }
+        Ok(())
     }
 
     /// Sets or updates a setting key-value pair.

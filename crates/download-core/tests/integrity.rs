@@ -26,8 +26,14 @@ fn scratch() -> PathBuf {
 }
 
 async fn download(url: &str, conns: usize) -> Run {
+    download_limited(url, conns, 0).await
+}
+
+/// `download` with the global speed limiter set to `limit_kbps` (0 = unlimited).
+async fn download_limited(url: &str, conns: usize, limit_kbps: u64) -> Run {
     let dir = scratch();
     let engine = DownloadEngine::new(dir.join("parts")).unwrap();
+    engine.set_global_speed_limit(limit_kbps);
     let job = match engine
         .prepare_job("job", url, "fixture.bin", dir.join("out"), conns)
         .await
@@ -437,4 +443,53 @@ async fn persisted_progress_never_leads_written_bytes() {
     assert_eq!(sha256_hex(&std::fs::read(path).unwrap()), sha256_hex(&body));
     assert!(checked > 0, "no persisted segment progress was observed");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P3 exit gate: the integrity matrix still holds with the speed limiter enabled (the limiter
+/// sits between receiving a chunk and claiming/writing it, contract A5.10).
+#[tokio::test]
+async fn matrix_under_speed_limit() {
+    const LIMIT: u64 = 8 * 1024; // 8 MB/s keeps the test short but every chunk is throttled
+    let body = fixture(1024 * 1024 + 4321);
+    let cases: Vec<(&str, Faults, usize)> = vec![
+        ("plain-8", Faults::default(), 8),
+        (
+            "drops-4",
+            Faults {
+                drop_after_bytes: Some(64 * 1024),
+                drop_count: 6,
+                ..Default::default()
+            },
+            4,
+        ),
+        (
+            "503-4",
+            Faults {
+                transient: Some((503, 1, 2)),
+                ..Default::default()
+            },
+            4,
+        ),
+        (
+            "ignore-range-4",
+            Faults {
+                ignore_range: true,
+                ..Default::default()
+            },
+            4,
+        ),
+        (
+            "keep-alive-6",
+            Faults {
+                keep_alive: true,
+                ..Default::default()
+            },
+            6,
+        ),
+    ];
+    for (name, faults, conns) in cases {
+        let srv = MockServer::start(body.clone(), faults).await;
+        let run = download_limited(&srv.url, conns, LIMIT).await;
+        assert_exact(&run, &body, &format!("limited/{name}"));
+    }
 }

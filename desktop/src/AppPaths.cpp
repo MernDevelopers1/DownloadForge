@@ -8,6 +8,8 @@
 
 namespace {
 
+QString s_overrideDownloadsDir;
+
 QString ensureDir(const QString& path)
 {
     QDir().mkpath(path);
@@ -39,6 +41,9 @@ QString partsDir()
 
 QString downloadsDir()
 {
+    if (!s_overrideDownloadsDir.isEmpty()) {
+        return ensureDir(s_overrideDownloadsDir);
+    }
     QSettings settings;
     QString dir = settings.value("paths/downloads").toString();
     if (dir.isEmpty()) {
@@ -52,8 +57,10 @@ QString downloadsDir()
 
 void setDownloadsDir(const QString& dir)
 {
+    s_overrideDownloadsDir = dir;
     QSettings settings;
     settings.setValue("paths/downloads", dir);
+    settings.sync();
 }
 
 QString ipcSocket()
