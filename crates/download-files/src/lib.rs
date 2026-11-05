@@ -70,6 +70,11 @@ impl PositionalWriter {
         }
     }
 
+    pub fn set_len(&self, len: u64) -> Result<(), FileError> {
+        self.file.set_len(len)?;
+        Ok(())
+    }
+
     pub fn sync_all(&self) -> Result<(), FileError> {
         self.file.sync_all()?;
         Ok(())
@@ -248,12 +253,21 @@ impl FileManager {
                 .truncate(false)
                 .open(&path)?;
 
+            // Reserve real blocks so a full disk fails here (ENOSPC -> IO_DISK_FULL) instead of
+            // midway through the transfer. `set_len` alone only makes a sparse file.
             #[cfg(target_os = "linux")]
-            {
+            if total_bytes > 0 {
                 use std::os::unix::io::AsRawFd;
-                let fd = file.as_raw_fd();
-                unsafe {
-                    let _ = libc::fallocate(fd, 0, 0, total_bytes as libc::off_t);
+                // SAFETY: `file` is open for writing for the duration of the call.
+                let rc =
+                    unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, total_bytes as libc::off_t) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    match err.raw_os_error() {
+                        // Filesystem cannot preallocate (e.g. some FUSE/NFS mounts): sparse is fine.
+                        Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => {}
+                        _ => return Err(err),
+                    }
                 }
             }
 

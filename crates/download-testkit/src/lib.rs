@@ -41,6 +41,11 @@ pub struct Faults {
     pub redirect_hops: u32,
     /// Omit `Accept-Ranges` and `ETag` (server with no range support advertised).
     pub no_range_headers: bool,
+    /// Omit `Content-Length` on 200 responses (length unknown; body ends when the socket closes).
+    pub no_content_length: bool,
+    /// For the first `drop_count` GETs: write this many body bytes, then hold the socket open
+    /// silently for the given duration (a stalled connection, not a clean close).
+    pub stall_after_bytes: Option<(u64, Duration)>,
 }
 
 /// Observations recorded by the server, for assertions.
@@ -255,7 +260,9 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
 
         if is_head {
             let status = f.head_status.unwrap_or(200);
-            let h = if status == 200 {
+            let h = if status == 200 && f.no_content_length {
+                format!("HTTP/1.1 200 OK\r\n{}Connection: close\r\n\r\n", extra)
+            } else if status == 200 {
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n",
                     total, extra, conn_hdr
@@ -313,6 +320,11 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
                 e,
                 format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n", s, e, total, e - s + 1, extra, conn_hdr),
             ),
+            None if f.no_content_length => (
+                0,
+                total.saturating_sub(1),
+                format!("HTTP/1.1 200 OK\r\n{}Connection: close\r\n\r\n", extra),
+            ),
             None => (0, total.saturating_sub(1), format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n", total, extra, conn_hdr)),
         };
         sock.write_all(header.as_bytes()).await?;
@@ -329,8 +341,18 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
             .and_then(|(from, to, d)| (start >= from && start < to).then_some(d));
         let delay = slow.or(f.throttle_per_64k);
         let drop_at = f.drop_after_bytes.filter(|_| get_no <= f.drop_count);
+        let stall_at = f.stall_after_bytes.filter(|_| get_no <= f.drop_count);
         let mut written = 0u64;
         for chunk in slice.chunks(64 * 1024) {
+            if let Some((limit, hold)) = stall_at {
+                if written + chunk.len() as u64 > limit {
+                    let take = (limit - written) as usize;
+                    sock.write_all(&chunk[..take]).await?;
+                    st.body_bytes.fetch_add(take as u64, Ordering::SeqCst);
+                    tokio::time::sleep(hold).await; // silent, socket still open
+                    return Ok(());
+                }
+            }
             let chunk = match drop_at {
                 Some(limit) if written + chunk.len() as u64 > limit => {
                     let take = (limit - written) as usize;

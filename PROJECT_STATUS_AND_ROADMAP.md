@@ -15,14 +15,14 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **84 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **92 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
 | Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** |
-| 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | **82.85 MB/s (3.09s)** (+33.6% over v1) |
+| 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.03 s** (≈84 MB/s on this machine; the v1 comparison figure is unverified) |
 | Browser extension (single shared source) | `cd extension && npm test` | **42 passed, 0 failed** |
 | Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed** (15 Qt checks; ABI v3 program) |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean |
 
-Before Phase 1 the counts were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_1_REPORT.md](docs/reviews/PHASE_1_REPORT.md).
+Before Phase 1 the counts were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_1_REPORT.md](docs/reviews/PHASE_1_REPORT.md). §9 of that report lists the five bugs fixed at review and the Phase 2 carry-overs (P2-0a–c).
 
 ### Phase 1 task status (Persistence and Crash Recovery)
 

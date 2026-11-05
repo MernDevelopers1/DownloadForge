@@ -241,3 +241,47 @@ async fn db_write_failure_surfaces_as_engine_db() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Phase 1 review fix: the engine's snapshots used to write `category = 'General'` on every
+/// upsert, silently undoing `df_download_set_category`. A user-set category must survive the
+/// job's whole lifecycle (start, progress, completion).
+#[tokio::test]
+async fn user_category_survives_engine_upserts() {
+    let dir = test_dir("category");
+    let db = dir.join("downloads.db");
+    let srv = MockServer::start(
+        download_testkit::fixture(512 * 1024),
+        download_testkit::Faults::default(),
+    )
+    .await;
+    let store = JobStore::spawn(&db).unwrap();
+    let engine = DownloadEngine::new(dir.join("parts"))
+        .unwrap()
+        .with_store(store.clone());
+    let job = engine
+        .prepare_job("cat-job", &srv.url, "f.bin", dir.join("out"), 2)
+        .await
+        .unwrap();
+    store.flush().await;
+
+    // The FFI writes the category through its own connection.
+    let other = Storage::open(&db).unwrap();
+    assert!(other.set_category(&job.id, "Video").unwrap());
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1000);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    engine
+        .start_download(&job.id, CancellationToken::new(), tx)
+        .await
+        .unwrap();
+    store.flush().await;
+
+    let rows = other.load_all().unwrap();
+    let (rec, _) = rows.iter().find(|(r, _)| r.id == job.id).unwrap();
+    assert_eq!(rec.status, "complete");
+    assert_eq!(
+        rec.category, "Video",
+        "engine upsert overwrote the category"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

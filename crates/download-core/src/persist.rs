@@ -1,7 +1,8 @@
 //! Dedicated single-writer persistence coordinator for DownloadForge.
 //!
-//! Owns the SQLite connection on a dedicated thread, batching writes into single transactions
-//! per tick and ensuring Tokio workers are never blocked on database I/O (Design Decision D3).
+//! Owns the engine's SQLite connection on a dedicated thread and drains queued writes in order,
+//! so Tokio workers never block on database I/O (Design Decision D3). Each write commits on its
+//! own (`replace_segments` is one transaction); a batch is not a single transaction.
 
 use crate::engine::{DownloadJob, ProgressEvent};
 use crate::segment::Segment;
@@ -230,6 +231,10 @@ impl JobStoreHandle {
         self.job_sinks.lock().unwrap().remove(id);
     }
 
+    pub fn clear_job_error(&self, id: &str) {
+        self.job_errors.lock().unwrap().remove(id);
+    }
+
     pub fn get_job_error(&self, id: &str) -> Option<String> {
         self.job_errors.lock().unwrap().get(id).cloned()
     }
@@ -388,7 +393,7 @@ impl JobStore {
                         }
                     }
 
-                    // Fulfill flush promises after commit is durable
+                    // Every write queued before the Flush has now been committed.
                     for resp in flush_responders.drain(..) {
                         let _ = resp.send(());
                     }

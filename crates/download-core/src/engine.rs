@@ -169,6 +169,9 @@ struct Transfer {
     http: HttpClient,
     fm: FileManager,
     writer: PositionalWriter,
+    /// Held shared by a worker from `claim` until its `write_at` returns; taken exclusively by the
+    /// reporter to snapshot progress that is fully written. Order: `write_gate` before `chunker`.
+    write_gate: RwLock<()>,
     chunker: Mutex<DynamicChunker>,
     /// Segments currently assigned to a worker. Only mutated while `chunker` is locked.
     owned: std::sync::Mutex<HashSet<usize>>,
@@ -515,6 +518,8 @@ impl DownloadEngine {
         self.update_job(job_id, |j| j.status = DownloadStatus::Downloading)
             .await;
         if let Some(store) = &self.store {
+            // A new attempt starts clean; a failure from an earlier attempt must not block it.
+            store.clear_job_error(&job.id);
             store.register_sink(&job.id, progress_tx.clone());
             let mut snap = crate::persist::JobSnapshot::from_job(&job);
             snap.status = DownloadStatus::Downloading;
@@ -584,6 +589,7 @@ impl DownloadEngine {
             if let Some(store) = &self.store {
                 let mut snap = crate::persist::JobSnapshot::from_job(&job);
                 snap.status = DownloadStatus::Error;
+                snap.error_code = Some(failure.code());
                 snap.error_message = Some(failure.to_string());
                 store.upsert(snap);
                 store.replace_segments(job.id.clone(), job.chunker.segments.clone());
@@ -605,6 +611,7 @@ impl DownloadEngine {
             if let Some(store) = &self.store {
                 let mut snap = crate::persist::JobSnapshot::from_job(&job);
                 snap.status = DownloadStatus::Error;
+                snap.error_code = Some(e.code());
                 snap.error_message = Some(e.to_string());
                 store.upsert(snap);
                 store.replace_segments(job.id.clone(), job.chunker.segments.clone());
@@ -762,6 +769,7 @@ impl DownloadEngine {
             http: self.http_client.clone(),
             fm: self.file_manager.clone(),
             writer,
+            write_gate: RwLock::new(()),
             chunker: Mutex::new(job.chunker.clone()),
             owned: std::sync::Mutex::new(unfinished.iter().copied().collect()),
             session_bytes: AtomicU64::new(0),
@@ -842,7 +850,16 @@ async fn reporter(
 
         if let Some(store) = &t.store {
             if now.duration_since(last_segment_persist) >= Duration::from_secs(2) {
-                store.replace_segments(job.id.clone(), snapshot.segments.clone());
+                // Persisted progress must never lead the data on disk: snapshot only while no
+                // claim is unwritten, make those bytes durable, then commit the rows.
+                let durable = {
+                    let _quiesced = t.write_gate.write().await;
+                    t.chunker.lock().await.segments.clone()
+                };
+                let w = t.writer.clone();
+                if let Ok(Ok(())) = tokio::task::spawn_blocking(move || w.sync_all()).await {
+                    store.replace_segments(job.id.clone(), durable);
+                }
                 last_segment_persist = now;
             }
             if store.get_job_error(&job.id).is_some() {
@@ -951,7 +968,13 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
                 c.reset_segment(idx);
                 drop(c);
                 if t.fm.data_part_path(&t.job_id).exists() {
-                    let _ = t.writer.write_at(0, &[]);
+                    // A preallocated file is simply overwritten from 0. A file of unknown length
+                    // must be truncated, or a shorter second response leaves a stale tail.
+                    if seg.is_open_ended() {
+                        t.writer
+                            .set_len(0)
+                            .map_err(|e| Failure::Fatal(EngineError::File(e)))?;
+                    }
                 } else {
                     t.fm.truncate_part(&t.job_id, idx, 0)
                         .await
@@ -1066,6 +1089,8 @@ async fn stream_body(
         };
 
         // Claim under the lock; the segment's end may have moved since the request was sent.
+        // The gate stays held until the claimed bytes are written (see `Transfer::write_gate`).
+        let gate = t.write_gate.read().await;
         let (take, seg_done, write_offset) = {
             let mut c = t.chunker.lock().await;
             let Some(seg) = c.segment(idx) else {
@@ -1090,6 +1115,7 @@ async fn stream_body(
             t.session_bytes.fetch_add(take, Ordering::Relaxed);
             progressed = true;
         }
+        drop(gate);
         if seg_done || take < chunk.len() as u64 {
             let _ = t.writer.sync_all();
             return Ok(StreamEnd::Complete);

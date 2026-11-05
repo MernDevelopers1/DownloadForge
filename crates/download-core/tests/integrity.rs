@@ -331,3 +331,110 @@ async fn large_256mib_32_connections() {
     let run = download(&srv.url, 32).await;
     assert_exact(&run, &body, "256MiB");
 }
+
+/// Phase 1 review fix: a server with no `Content-Length` and no range support stalls mid-body;
+/// the retry restarts from byte 0 and the second response is *shorter*. The old bytes past the
+/// new end must not survive as a stale tail in the data file.
+#[tokio::test]
+async fn unknown_length_restart_leaves_no_stale_tail() {
+    let first = fixture(1024 * 1024);
+    let second: Vec<u8> = fixture(256 * 1024).iter().map(|b| b ^ 0x5a).collect();
+    let srv = MockServer::start(
+        first,
+        Faults {
+            no_range_headers: true,
+            no_content_length: true,
+            stall_after_bytes: Some((512 * 1024, Duration::from_secs(10))),
+            drop_count: 1,
+            change_after: Some(1),
+            alt_body: Some(std::sync::Arc::new(second.clone())),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let dir = scratch();
+    let config = download_core::EngineConfig {
+        idle_timeout: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let engine = DownloadEngine::with_config(dir.join("parts"), config).unwrap();
+    let job = engine
+        .prepare_job("job", &srv.url, "fixture.bin", dir.join("out"), 1)
+        .await
+        .unwrap();
+    assert_eq!(job.total_bytes, None, "fixture must have unknown length");
+    let (tx, mut rx) = mpsc::channel(10_000);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let path = tokio::time::timeout(
+        Duration::from_secs(60),
+        engine.start_download(&job.id, CancellationToken::new(), tx),
+    )
+    .await
+    .expect("timed out")
+    .expect("download");
+    let got = std::fs::read(path).unwrap();
+    assert_eq!(got.len(), second.len(), "stale tail left in output");
+    assert_eq!(sha256_hex(&got), sha256_hex(&second));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 1 review fix: every segment row the store has committed must describe bytes that are
+/// really in the data file. Progress may lag the file, never lead it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persisted_progress_never_leads_written_bytes() {
+    let body = fixture(8 * 1024 * 1024);
+    let srv = MockServer::start(
+        body.clone(),
+        Faults {
+            throttle_per_64k: Some(Duration::from_millis(150)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = scratch();
+    let db = dir.join("downloads.db");
+    let store = download_core::persist::JobStore::spawn(&db).unwrap();
+    let engine = std::sync::Arc::new(
+        DownloadEngine::new(dir.join("parts"))
+            .unwrap()
+            .with_store(store),
+    );
+    let job = engine
+        .prepare_job("job", &srv.url, "fixture.bin", dir.join("out"), 4)
+        .await
+        .unwrap();
+    let data_path = engine.file_manager().data_part_path(&job.id);
+    let (tx, mut rx) = mpsc::channel(10_000);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let e2 = std::sync::Arc::clone(&engine);
+    let id = job.id.clone();
+    let task =
+        tokio::spawn(async move { e2.start_download(&id, CancellationToken::new(), tx).await });
+
+    let reader = download_storage::Storage::open(&db).unwrap();
+    let mut checked = 0usize;
+    while !task.is_finished() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let Ok(file) = std::fs::read(&data_path) else {
+            continue; // not created yet, or already renamed into place
+        };
+        for (_, segs) in reader.load_all().unwrap() {
+            for s in segs.iter().filter(|s| s.downloaded > 0) {
+                let (a, b) = (s.start as usize, (s.start + s.downloaded) as usize);
+                assert_eq!(
+                    &file[a..b],
+                    &body[a..b],
+                    "segment {} claims {} bytes not present in the data file",
+                    s.idx,
+                    s.downloaded
+                );
+                checked += 1;
+            }
+        }
+    }
+    let path = task.await.unwrap().expect("download");
+    assert_eq!(sha256_hex(&std::fs::read(path).unwrap()), sha256_hex(&body));
+    assert!(checked > 0, "no persisted segment progress was observed");
+    let _ = std::fs::remove_dir_all(&dir);
+}

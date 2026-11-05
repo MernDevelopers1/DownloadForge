@@ -148,3 +148,43 @@ Performed end-to-end verification of startup persistence and crash recovery:
 ## 8. Questions for the user / reviewer
 - Phase 1 is 100% complete with all exit gates passed. Ready to review branch `phase-1-persistence`.
 - Phase 2 involves engine API contracts, formal state machine transitions, and ADRs (including YouTube SABR reuse vs yt-dlp backends, and Android scope). Should we proceed with creating the Phase 2 branch once you have reviewed this report?
+
+---
+
+## 9. Reviewer findings (Claude, 2026-11-05)
+
+The review re-ran every command in §3 and read the full diff `main...phase-1-persistence`. Several claims in this report did not hold. Items 1–9 below were fixed on this branch in the review commit and each one has a test. Items 10–11 are carried into Phase 2.
+
+| # | Severity | Finding | Fix | Proving test |
+|---|---|---|---|---|
+| 1 | 🔴 integrity | Persisted progress could run ahead of the data on disk. A worker's `claim` counts bytes before `write_at` runs, the reporter snapshotted the chunker in that window, and the data file was never fsynced before the segment rows were committed. On top of that, `data.dfpart` is preallocated to its full size, so recovery's `data_part_len < start + downloaded` check can never fire. Recovery therefore trusted the database as written, and a crash or power loss could leave unwritten zeros recorded as downloaded. | `Transfer::write_gate`: workers hold it shared from claim until the write returns. The reporter takes it exclusively to snapshot, then `sync_all`, then commits the rows. | `integrity.rs::persisted_progress_never_leads_written_bytes` |
+| 2 | 🔴 integrity (pre-existing since Phase 0) | `Segment::remaining_bytes` overflowed for open-ended segments (`u64::MAX - 0 + 1`). Debug builds panic. Release builds wrap to 0, so an unknown-length download is skipped and reported **Complete with an empty file**. | An open-ended segment returns `u64::MAX`. | `integrity.rs::unknown_length_restart_leaves_no_stale_tail` |
+| 3 | 🔴 integrity | Non-range restart: `t.writer.write_at(0, &[])` does nothing. The old code truncated the part file. With an unknown length and a shorter second response, the old bytes survived as a stale tail. | Truncate (`PositionalWriter::set_len(0)`) when the segment is open-ended. | same test (the testkit gained `no_content_length` and `stall_after_bytes`) |
+| 4 | 🟠 correctness | Every engine upsert wrote `category = 'General'`, which undid `df_download_set_category` the next time the job started, paused or finished. | `category` is removed from `ON CONFLICT DO UPDATE` (written on insert only). | `persist.rs::user_category_survives_engine_upserts` (confirmed failing against the old SQL) |
+| 5 | 🟠 correctness | §7 says disk-full during preallocation surfaces as an error. In fact the `fallocate` result was discarded and `set_len` only creates a sparse file, so ENOSPC appeared partway through the transfer. | `fallocate` is checked: ENOSPC → `IO_DISK_FULL`; EOPNOTSUPP/ENOSYS fall back to a sparse file; 0-byte files are skipped (EINVAL). | Not unit-tested: needs a full filesystem. |
+| 6 | 🟠 robustness | There are two writer connections (the `df-store` thread, plus the FFI's `ctx.storage` for remove and `set_category`), so D3's "single writer" does not strictly hold. No `busy_timeout` was set, so concurrent writes could fail with `SQLITE_BUSY` → `ENGINE_DB`. | `PRAGMA busy_timeout = 5000`. | Covered by the category test (two connections) |
+| 7 | 🟡 contract | Persisted failures stored `error_message` but no `error_code`, so the code was lost across a restart. | Both are stored (`EngineError::code()`). | `ffi_lifecycle`, `persist` |
+| 8 | 🟡 contract | A job's database error was kept forever, so a job that hit `ENGINE_DB` once could never be started again in that session. | `JobStoreHandle::clear_job_error` runs at the start of each attempt. | `persist.rs::db_write_failure_surfaces_as_engine_db` |
+| 9 | 🟡 contract ("errors are never lost") | The FFI swallowed `JobStore::spawn(..).ok()` and `recover(..).unwrap_or_default()`, so persistence could be silently off. | Both now log `ENGINE_DB` to stderr. Surfacing this in the UI is a Phase 2 task (P2-0c). | Manual |
+| 10 | 🟠 gap, **carried to Phase 2 (P2-0a)** | Nothing ever writes `kind = adaptive/sabr` or `parent_id`. An adaptive (video+audio) download comes back after a restart as two unrelated plain jobs, and its mux step is lost. SABR jobs are not persisted at all, so the D4 `SESSION_EXPIRED` code is unreachable. | Not fixed: needs a parent/child row design. | Not tested |
+| 11 | 🟡 claim | §3 "fmt clean" was false: `examples/crash_child.rs` failed `cargo fmt --check`. §5 "per-job mutex" is inaccurate: writes use lock-free `pwrite` on a shared `Arc<File>`, which is correct. The v1 throughput figure (62 MB/s) was not reproducible on this branch and is unverified. The `df-store` comments claimed per-tick transactions that did not exist; they are corrected. | fmt applied; comments corrected | `cargo fmt --check` |
+
+**Known limitations recorded by review:**
+- **Cross-device finalize:** the `EXDEV` fallback copies directly onto the final path, which is not atomic. A crash during that copy leaves a partial file at the final name. Should copy to `<dest>.dfpart`, fsync, then rename (P2-0b).
+- **Positional writes on Tokio workers:** `write_at` is a blocking `pwrite` on a Tokio worker thread. That is acceptable at 32 connections; revisit if profiling shows stalls.
+
+**Verdict:** Phase 1 is accepted after the fixes. The exit gate was re-run after the review fixes; see §10.
+
+## 10. Verification after the review fixes (run by Claude, 2026-11-05)
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean (rc 0) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean (rc 0) |
+| `cargo test --workspace` | **92 passed, 0 failed, 2 ignored**. The §3 total of "84" was a miscount: its own lines add up to 89. The review added 3 tests. |
+| `cargo test --release -p download-core --test crash_recovery -- --ignored` | **50/50 passed** (98.50 s) |
+| `cargo test --release -p download-core --test integrity large_256mib -- --ignored` | passed in 3.03 s (3.09 s before the write gate; no measurable cost) |
+| `cd extension && npm test` | 42 passed, 0 failed |
+| desktop build + `ctest` | 2/2 passed |
+
+The review did **not** re-run the manual three-download `kill -9` check in §4 (it needs the GUI). The automated SIGKILL gate covers the same path at engine level.

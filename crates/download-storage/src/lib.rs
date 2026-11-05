@@ -106,6 +106,7 @@ impl Storage {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )?;
@@ -124,6 +125,9 @@ impl Storage {
     }
 
     /// Upserts a download record in the database.
+    ///
+    /// `category` and `created_at` are written on insert only: they belong to the user (set via
+    /// `set_category`) and to the first insert, and the engine's snapshots must not reset them.
     pub fn upsert_download(&self, record: &DownloadRecord) -> Result<(), StorageError> {
         self.conn.execute(
             "INSERT INTO downloads (
@@ -142,7 +146,6 @@ impl Storage {
                 url = excluded.url,
                 filename = excluded.filename,
                 directory = excluded.directory,
-                category = excluded.category,
                 connections = excluded.connections,
                 total_bytes = excluded.total_bytes,
                 status = excluded.status,

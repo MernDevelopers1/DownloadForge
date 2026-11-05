@@ -47,6 +47,10 @@ impl Segment {
     pub fn remaining_bytes(&self) -> u64 {
         if self.done {
             0
+        } else if self.is_open_ended() {
+            // Unknown size: unbounded until the stream ends. (`u64::MAX - 0 + 1` used to wrap to
+            // 0 in release builds, making an unknown-length job look already finished.)
+            u64::MAX
         } else {
             let next_offset = self.current_offset();
             if next_offset > self.end {

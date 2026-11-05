@@ -731,7 +731,17 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             Ok(s) => Arc::new(Mutex::new(s)),
             Err(_) => return std::ptr::null_mut(),
         };
-        let store = download_core::persist::JobStore::spawn(&db_path).ok();
+        let store = match download_core::persist::JobStore::spawn(&db_path) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                // Downloads still work, but nothing survives a restart: say so loudly.
+                eprintln!(
+                    "[DownloadForge Storage] ENGINE_DB cannot open {}: {e}; persistence disabled",
+                    db_path.display()
+                );
+                None
+            }
+        };
         let mut engine = match DownloadEngine::new(&parts_path) {
             Ok(eng) => eng,
             Err(_) => return std::ptr::null_mut(),
@@ -741,8 +751,12 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
         }
 
         // Run recovery and populate Shared.jobs
-        let recovered =
-            runtime.block_on(async { engine.recover(&db_path).await.unwrap_or_default() });
+        let recovered = runtime
+            .block_on(async { engine.recover(&db_path).await })
+            .unwrap_or_else(|e| {
+                eprintln!("[DownloadForge Storage] ENGINE_DB recovery failed: {e}");
+                Vec::new()
+            });
 
         let mut initial_jobs = HashMap::new();
         for rec in recovered {
