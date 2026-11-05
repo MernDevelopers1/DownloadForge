@@ -469,6 +469,25 @@ DF_API int32_t df_setting_set(
     const char* value
 );
 
+/* --- Checksum Verification API --- */
+
+/**
+ * @brief Sets the expected cryptographic checksum for a download job.
+ * Supported algorithms: "sha256", "sha1", "md5", "crc32".
+ * Verified during the final pass in Verifying state; mismatches report CHECKSUM_MISMATCH.
+ * @param handle Engine handle.
+ * @param job_id Job UUID.
+ * @param algorithm Algorithm name ("sha256", "sha1", "md5", "crc32").
+ * @param expected_hex Expected hash string in hex format.
+ * @return DF_OK on success, or an error code.
+ */
+DF_API int32_t df_download_set_expected_checksum(
+    df_engine_handle_t handle,
+    const char* job_id,
+    const char* algorithm,
+    const char* expected_hex
+);
+
 /* --- Queue Scheduler API --- */
 
 /**

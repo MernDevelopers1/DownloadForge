@@ -129,6 +129,7 @@ pub struct DownloadJob {
     pub auth: Option<RequestAuth>,
     pub speed_limit: u64,
     pub limiter: Arc<crate::limiter::RateLimiter>,
+    pub expected_checksum: Option<download_files::ExpectedChecksum>,
 }
 
 /// Metadata and state for a job recovered across restarts.
@@ -411,6 +412,7 @@ impl DownloadEngine {
                 auth,
                 speed_limit: 0,
                 limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
+                expected_checksum: None,
             };
 
             // If status changed or SABR expired, update store
@@ -512,6 +514,21 @@ impl DownloadEngine {
         jobs.iter().find(|j| j.id == job_id).map(|j| j.speed_limit)
     }
 
+    /// Sets the expected cryptographic checksum for a download job.
+    pub async fn set_job_checksum(
+        &self,
+        job_id: &str,
+        checksum: download_files::ExpectedChecksum,
+    ) -> Result<(), EngineError> {
+        let mut jobs = self.jobs.write().await;
+        let job = jobs
+            .iter_mut()
+            .find(|j| j.id == job_id)
+            .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
+        job.expected_checksum = Some(checksum);
+        Ok(())
+    }
+
     /// Prepares a new download job by probing the URL for Range support and Content-Length.
     pub async fn prepare_job(
         &self,
@@ -602,6 +619,7 @@ impl DownloadEngine {
             auth,
             speed_limit: 0,
             limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
+            expected_checksum: None,
         };
 
         let mut jobs = self.jobs.write().await;
@@ -792,7 +810,7 @@ impl DownloadEngine {
             store.unregister_sink(&job.id);
         }
         if let Err(ref e) = result {
-            self.force_status(job_id, DownloadStatus::Error).await;
+            let _ = self.set_status(job_id, DownloadStatus::Error).await;
             if let Some(store) = &self.store {
                 let mut snap = crate::persist::JobSnapshot::from_job(&job);
                 snap.status = DownloadStatus::Error;
@@ -890,6 +908,19 @@ impl DownloadEngine {
                     "assembled {} bytes, expected {}",
                     written, total
                 )));
+            }
+        }
+
+        // Verify cryptographic checksum if specified
+        if let Some(expected) = &job.expected_checksum {
+            let actual =
+                download_files::compute_file_checksum(&dest_path, expected.algorithm).await?;
+            if !expected.matches(&actual) {
+                let _ = tokio::fs::remove_file(&dest_path).await;
+                return Err(EngineError::ChecksumMismatch {
+                    expected: expected.expected_hex.clone(),
+                    actual,
+                });
             }
         }
         self.file_manager.cleanup_job_parts(&job.id).await?;

@@ -2397,6 +2397,50 @@ pub unsafe extern "C" fn df_setting_set(
     DF_OK
 }
 
+/// Sets the expected cryptographic checksum for a download job.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_set_expected_checksum(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    algorithm: *const c_char,
+    expected_hex: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || algorithm.is_null() || expected_hex.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let id_str = match CStr::from_ptr(job_id).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let algo_str = match CStr::from_ptr(algorithm).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let hex_str = match CStr::from_ptr(expected_hex).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let algo = match download_files::ChecksumAlgorithm::from_str_opt(algo_str) {
+        Some(a) => a,
+        None => return DF_ERR_ENGINE,
+    };
+
+    let expected = download_files::ExpectedChecksum::new(algo, hex_str);
+    match ctx
+        .runtime
+        .block_on(ctx.engine.set_job_checksum(id_str, expected))
+    {
+        Ok(()) => DF_OK,
+        Err(download_core::engine::EngineError::NotFound(_)) => DF_ERR_NOT_FOUND,
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
 /// Creates or updates a named queue with a concurrency limit.
 ///
 /// # Safety

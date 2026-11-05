@@ -42,6 +42,7 @@ int main() {
 
     // 2. Verify Engine Lifecycle
     const auto parts_dir = (std::filesystem::temp_directory_path() / "df_test_parts").string();
+    std::filesystem::remove_all(parts_dir);
     df_engine_handle_t engine = df_engine_create(parts_dir.c_str());
     CHECK(engine != nullptr);
     std::cout << "[Test C-ABI] Engine instance created successfully." << std::endl;
@@ -148,6 +149,9 @@ int main() {
     CHECK(df_setting_set(engine, "connection.max_connections_per_server", "8") == DF_OK);
     CHECK(df_setting_get(engine, "connection.max_connections_per_server", setting_buf, sizeof(setting_buf)) == DF_OK);
     CHECK(std::strcmp(setting_buf, "8") == 0);
+
+    // Verify Checksum Configuration export (ABI v5)
+    CHECK(df_download_set_expected_checksum(engine, "no-such-job", "sha256", "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592") == DF_ERR_NOT_FOUND);
 
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);

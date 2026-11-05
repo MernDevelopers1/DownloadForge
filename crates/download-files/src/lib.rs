@@ -1,6 +1,11 @@
 //! DownloadForge Files: Safe chunk writes, sparse allocation, and segment assembly.
 
+pub mod checksum;
 pub mod filename;
+pub use checksum::{
+    compute_bytes_checksum, compute_file_checksum, verify_file_checksum, ChecksumAlgorithm,
+    ExpectedChecksum,
+};
 pub use filename::{
     extension_from_mime, limit_filename_len, parse_content_disposition, resolve_download_filename,
 };

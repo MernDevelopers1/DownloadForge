@@ -220,6 +220,7 @@ name = "download-files"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "ring",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
