@@ -37,7 +37,7 @@ async fn test_duplicate_active_url_returns_existing_job_id() {
         .unwrap();
 
     let (tx1, mut rx1) = mpsc::channel(100);
-    tokio::spawn(async move { while let Some(_) = rx1.recv().await {} });
+    tokio::spawn(async move { while rx1.recv().await.is_some() {} });
 
     let cancel = CancellationToken::new();
     let e = engine.clone();
@@ -75,7 +75,7 @@ async fn test_file_exists_policy_rename() {
         .unwrap();
 
     let (tx, mut rx) = mpsc::channel(100);
-    tokio::spawn(async move { while let Some(_) = rx.recv().await {} });
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
     let dest = engine
         .start_download(&job.id, CancellationToken::new(), tx)
@@ -114,7 +114,7 @@ async fn test_file_exists_policy_overwrite() {
         .unwrap();
 
     let (tx, mut rx) = mpsc::channel(100);
-    tokio::spawn(async move { while let Some(_) = rx.recv().await {} });
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
     let dest = engine
         .start_download(&job.id, CancellationToken::new(), tx)
@@ -145,7 +145,7 @@ async fn test_file_exists_policy_ask_fails_with_already_exists() {
         .unwrap();
 
     let (tx, mut rx) = mpsc::channel(100);
-    tokio::spawn(async move { while let Some(_) = rx.recv().await {} });
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
     let res = engine
         .start_download(&job.id, CancellationToken::new(), tx)

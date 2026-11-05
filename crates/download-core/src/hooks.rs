@@ -13,7 +13,17 @@ pub struct PostDownloadConfig {
     pub antivirus_args: String,
 }
 
-/// Executes post-download hooks safely for a completed file.
+impl PostDownloadConfig {
+    /// True when at least one action would run.
+    pub fn is_enabled(&self) -> bool {
+        self.open_file
+            || self.open_folder
+            || (self.antivirus_enabled && !self.antivirus_command.trim().is_empty())
+    }
+}
+
+/// Executes post-download hooks safely for a completed file. Blocking: the engine calls it
+/// through `DownloadEngine::run_post_download_hooks`, which moves it off the async runtime.
 pub fn execute_post_download_hooks(
     file_path: &Path,
     config: &PostDownloadConfig,
@@ -29,10 +39,18 @@ pub fn execute_post_download_hooks(
     if config.antivirus_enabled && !config.antivirus_command.trim().is_empty() {
         let status =
             run_antivirus_scan(&config.antivirus_command, &config.antivirus_args, file_path)?;
-        info!(
-            "Antivirus scanner '{}' exited with status: {}",
-            config.antivirus_command, status
-        );
+        if status.success() {
+            info!(
+                "Antivirus scanner '{}' exited with status: {}",
+                config.antivirus_command, status
+            );
+        } else {
+            // Scanners report a detection through a non-zero exit code.
+            error!(
+                "Antivirus scanner '{}' flagged or failed on {:?}: {}",
+                config.antivirus_command, file_path, status
+            );
+        }
     }
 
     // 2. Open file

@@ -62,8 +62,8 @@ async fn test_two_jobs_to_same_host_never_exceed_max_connections() {
 
     let (tx1, mut rx1) = mpsc::channel(100);
     let (tx2, mut rx2) = mpsc::channel(100);
-    tokio::spawn(async move { while let Some(_) = rx1.recv().await {} });
-    tokio::spawn(async move { while let Some(_) = rx2.recv().await {} });
+    tokio::spawn(async move { while rx1.recv().await.is_some() {} });
+    tokio::spawn(async move { while rx2.recv().await.is_some() {} });
 
     let cancel = CancellationToken::new();
     let e1 = engine.clone();

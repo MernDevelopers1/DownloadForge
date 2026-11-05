@@ -1,17 +1,46 @@
 //! DownloadForge Per-Server Connection Limiter
 //!
-//! Provides a semaphore per host authority across all active download jobs.
+//! Caps the number of simultaneous connections to one `host:port` across all active jobs.
+//! The limit is read on every acquire, so raising *or lowering* it at runtime takes effect for
+//! the next connection (a fixed-size semaphore could only ever grow).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Notify;
+
+#[derive(Debug, Default)]
+struct Inner {
+    active: Mutex<HashMap<String, usize>>,
+    released: Notify,
+}
 
 /// Manages per-server connection limits across all jobs.
 #[derive(Debug, Clone)]
 pub struct HostLimiter {
     max_per_host: Arc<AtomicUsize>,
-    hosts: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    inner: Arc<Inner>,
+}
+
+/// One connection slot; released on drop.
+#[derive(Debug)]
+pub struct HostPermit {
+    host: String,
+    inner: Arc<Inner>,
+}
+
+impl Drop for HostPermit {
+    fn drop(&mut self) {
+        let mut map = self.inner.active.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = map.get_mut(&self.host) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.host);
+            }
+        }
+        drop(map);
+        self.inner.released.notify_waiters();
+    }
 }
 
 impl HostLimiter {
@@ -19,20 +48,15 @@ impl HostLimiter {
     pub fn new(max_per_host: usize) -> Self {
         Self {
             max_per_host: Arc::new(AtomicUsize::new(max_per_host)),
-            hosts: Arc::new(Mutex::new(HashMap::new())),
+            inner: Arc::new(Inner::default()),
         }
     }
 
     /// Sets the maximum concurrent connections per host (0 = unlimited).
     pub fn set_limit(&self, limit: usize) {
-        let old = self.max_per_host.swap(limit, Ordering::SeqCst);
-        if limit > old && old > 0 {
-            let add = limit - old;
-            let hosts = self.hosts.lock().unwrap();
-            for sem in hosts.values() {
-                sem.add_permits(add);
-            }
-        }
+        self.max_per_host.store(limit, Ordering::SeqCst);
+        // Waiters re-check against the new limit.
+        self.inner.released.notify_waiters();
     }
 
     /// Returns the current maximum concurrent connections per host (0 = unlimited).
@@ -40,22 +64,34 @@ impl HostLimiter {
         self.max_per_host.load(Ordering::Relaxed)
     }
 
-    /// Acquires a connection permit for the given host.
-    /// Returns `None` if unlimited (0), or `Some(OwnedSemaphorePermit)` on success.
-    pub async fn acquire(&self, host: &str) -> Option<OwnedSemaphorePermit> {
-        let limit = self.get_limit();
-        if limit == 0 {
-            return None;
+    /// Number of connections currently held for `host` (for tests and diagnostics).
+    pub fn active(&self, host: &str) -> usize {
+        let map = self.inner.active.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(host).copied().unwrap_or(0)
+    }
+
+    /// Waits for a connection slot for `host`. Every slot is counted, also while the limit is
+    /// 0 (unlimited), so that a later lower limit accounts for connections already open.
+    pub async fn acquire(&self, host: &str) -> HostPermit {
+        loop {
+            let notified = self.inner.released.notified();
+            tokio::pin!(notified);
+            // Register before checking so a release between the check and the await is not lost.
+            notified.as_mut().enable();
+            {
+                let mut map = self.inner.active.lock().unwrap_or_else(|p| p.into_inner());
+                let limit = self.get_limit();
+                let n = map.entry(host.to_string()).or_insert(0);
+                if limit == 0 || *n < limit {
+                    *n += 1;
+                    return HostPermit {
+                        host: host.to_string(),
+                        inner: Arc::clone(&self.inner),
+                    };
+                }
+            }
+            notified.await;
         }
-
-        let sem = {
-            let mut map = self.hosts.lock().unwrap();
-            map.entry(host.to_string())
-                .or_insert_with(|| Arc::new(Semaphore::new(limit)))
-                .clone()
-        };
-
-        sem.acquire_owned().await.ok()
     }
 }
 
@@ -68,4 +104,48 @@ pub fn server_host_key(url_str: &str) -> String {
         }
     }
     url_str.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn lowering_the_limit_applies_to_existing_hosts() {
+        let l = HostLimiter::new(4);
+        let held: Vec<_> = futures_util::future::join_all((0..3).map(|_| l.acquire("h:1"))).await;
+        assert_eq!(l.active("h:1"), 3);
+
+        // Lower to 2 while 3 are open: a new connection must wait until two have closed.
+        l.set_limit(2);
+        let l2 = l.clone();
+        let waiter = tokio::spawn(async move { l2.acquire("h:1").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "limit 2 with 3 open must block");
+
+        let mut held = held;
+        held.pop();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "2 open, limit 2: still blocked");
+        held.pop();
+        let p = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("slot freed")
+            .unwrap();
+        assert_eq!(l.active("h:1"), 2);
+        drop(p);
+        drop(held);
+        assert_eq!(l.active("h:1"), 0);
+    }
+
+    #[tokio::test]
+    async fn unlimited_then_limited_counts_open_connections() {
+        let l = HostLimiter::new(0);
+        let _a = l.acquire("h:1").await;
+        let _b = l.acquire("h:1").await;
+        l.set_limit(2);
+        let r = tokio::time::timeout(Duration::from_millis(50), l.acquire("h:1")).await;
+        assert!(r.is_err(), "two already open under 'unlimited' must count");
+    }
 }

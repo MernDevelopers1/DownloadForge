@@ -15,6 +15,8 @@ public:
 
     QString url() const;
     QString filename() const;
+    // True when the user typed the name; false while it is the one derived from the URL.
+    bool filenameEdited() const;
     QString destinationDir() const;
     QString category() const;
     uint32_t connections() const;

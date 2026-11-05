@@ -743,6 +743,8 @@ async fn run_adaptive(
                     let _ = storage.upsert_download(&r);
                 }
             }
+            // The tracks skipped the hooks (they are intermediate); the muxed file gets them.
+            shared.engine.run_post_download_hooks(&output).await;
             (Outcome::Done, done)
         }
         Ok(Err(e)) => {
@@ -912,6 +914,12 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
         };
         if let Some(s) = store {
             engine = engine.with_store(s);
+        }
+        // Persisted settings take effect from the first job, not only after the next change.
+        match storage.lock().map(|st| st.get_typed_settings()) {
+            Ok(Ok(settings)) => apply_settings(&engine, &settings),
+            Err(_) => eprintln!("[DownloadForge Storage] settings lock poisoned"),
+            Ok(Err(e)) => eprintln!("[DownloadForge Storage] loading settings failed: {e}"),
         }
 
         // Run recovery and populate Shared.jobs
@@ -1331,6 +1339,14 @@ unsafe fn write_job_id(id: &str, out: *mut c_char, size: u32) {
     write_c_string(id, out, size);
 }
 
+fn is_hls_url(url: &str) -> bool {
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase()
+        .ends_with(".m3u8")
+}
+
 fn media_filename(name: &str, url: &str) -> String {
     let mut clean = if name.trim().is_empty() {
         let derived = url.split(['?', '#']).next().unwrap_or(url);
@@ -1414,7 +1430,13 @@ pub unsafe extern "C" fn df_download_add_with_headers(
     let job_id = Uuid::new_v4().to_string();
     let spec = PlainSpec {
         url: url_str.to_string(),
-        filename: media_filename(filename_str, url_str),
+        // No name given: leave it empty so the engine resolves it from Content-Disposition,
+        // the final URL or the MIME type (P3-3). HLS playlists keep their `.mp4` naming.
+        filename: if filename_str.trim().is_empty() && !is_hls_url(url_str) {
+            String::new()
+        } else {
+            media_filename(filename_str, url_str)
+        },
         dir: PathBuf::from(dest_dir_str),
         connections: connections.max(1) as usize,
         auth: parse_auth_from_headers_json(url_str, headers_json),
@@ -2137,15 +2159,34 @@ pub unsafe extern "C" fn df_download_refresh_url(
     };
     let ctx = &*(handle as *const EngineContext);
 
+    // Only an idle plain job can change address. A running transfer still uses the old URL;
+    // adaptive/SABR tracks are re-picked from the browser instead (Phase 6).
+    if ctx
+        .active_jobs
+        .lock()
+        .map(|a| a.contains_key(id_str))
+        .unwrap_or(false)
+    {
+        return DF_ERR_ALREADY_RUNNING;
+    }
+    match ctx
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(id_str).map(|e| e.kind.clone()))
+    {
+        Some(JobKind::Plain(_)) | None => {}
+        Some(_) => return DF_ERR_ENGINE,
+    }
+
     // Retrieve existing job context and its public_only policy
-    let (old_url, existing_public_only, existing_total, existing_validator) = {
+    let (existing_public_only, existing_total, existing_validator) = {
         let storage = match ctx.storage.lock() {
             Ok(s) => s,
             Err(_) => return DF_ERR_ENGINE,
         };
         match storage.get_download(id_str) {
             Ok(Some(rec)) => (
-                rec.url,
                 rec.public_only,
                 rec.total_bytes.filter(|&t| t > 0),
                 rec.validator,
@@ -2187,9 +2228,11 @@ pub unsafe extern "C" fn df_download_refresh_url(
         }
     };
 
-    // Validator & size check
+    // The kept bytes are only valid for the same file: the size must be known and equal, and
+    // when both sides send a validator it must match too.
     let size_mismatch = match (existing_total, probe.total_bytes) {
         (Some(e), Some(p)) => e != p,
+        (Some(_), None) => true,
         _ => false,
     };
     let validator_mismatch = match (&existing_validator, &probe.validator) {
@@ -2211,24 +2254,23 @@ pub unsafe extern "C" fn df_download_refresh_url(
         return DF_ERR_ENGINE;
     }
 
+    // Engine first: it refuses a job that is not idle, and then nothing else has changed.
+    match ctx.runtime.block_on(
+        ctx.engine
+            .refresh_job_url(id_str, new_url_str, new_auth.clone()),
+    ) {
+        Ok(()) => {}
+        Err(EngineError::NotFound(_)) => return DF_ERR_NOT_FOUND,
+        Err(_) => return DF_ERR_ENGINE,
+    }
+
     // Update shared jobs spec
     {
         let mut jobs = ctx.jobs.lock().expect("jobs lock");
         if let Some(entry) = jobs.get_mut(id_str) {
-            match &mut entry.kind {
-                JobKind::Plain(ref mut s) => {
-                    s.url = new_url_str.to_string();
-                    s.auth = new_auth.clone();
-                }
-                JobKind::Adaptive { ref mut video, .. } if video.url == old_url => {
-                    video.url = new_url_str.to_string();
-                    video.auth = new_auth.clone();
-                }
-                JobKind::Adaptive { ref mut audio, .. } if audio.url == old_url => {
-                    audio.url = new_url_str.to_string();
-                    audio.auth = new_auth.clone();
-                }
-                _ => {}
+            if let JobKind::Plain(ref mut s) = entry.kind {
+                s.url = new_url_str.to_string();
+                s.auth = new_auth.clone();
             }
             entry.phase = Phase::Ready;
         }
@@ -2242,7 +2284,7 @@ pub unsafe extern "C" fn df_download_refresh_url(
             let (safe_json, pub_only) = extract_safe_headers_and_public_only(new_auth.as_ref());
             rec.safe_headers_json = safe_json;
             rec.public_only = pub_only;
-            rec.status = "paused".to_string();
+            rec.status = "queued".to_string();
             rec.error_code = None;
             rec.error_message = None;
             rec.updated_at = iso8601_now();
@@ -2250,17 +2292,11 @@ pub unsafe extern "C" fn df_download_refresh_url(
         }
     }
 
-    // Update engine
-    let _ = ctx
-        .runtime
-        .block_on(ctx.engine.refresh_job_url(id_str, new_url_str, new_auth));
-
-    // Emit paused status event
     emit_status(
         &ctx.shared,
         id_str,
         &Snapshot::default(),
-        DF_STATUS_PAUSED,
+        DF_STATUS_QUEUED,
         None,
     );
 
@@ -2351,50 +2387,61 @@ pub unsafe extern "C" fn df_setting_set(
         Err(_) => return DF_ERR_INVALID_UTF8,
     };
 
-    {
+    // Validate, normalise to the canonical key, persist, then apply the whole typed view.
+    let (canon, stored, settings) = {
         let storage = match ctx.storage.lock() {
             Ok(s) => s,
             Err(_) => return DF_ERR_ENGINE,
         };
-        if let Err(e) = storage.set_setting(key_str, val_str) {
-            eprintln!("Failed to persist setting: {e}");
-            return DF_ERR_ENGINE;
-        }
-    }
-
-    // Dynamic application to engine
-    match key_str {
-        "connection.global_speed_limit_kbps" | "global_speed_limit_kbps" | "speed_limit" => {
-            if let Ok(limit_kbps) = val_str.parse::<u64>() {
-                ctx.engine.set_global_speed_limit(limit_kbps);
+        let (canon, stored) = match storage.set_typed_setting(key_str, val_str) {
+            Ok(Ok(kv)) => kv,
+            Ok(Err(download_storage::SettingError::UnknownKey(_))) => return DF_ERR_NOT_FOUND,
+            Ok(Err(e)) => {
+                eprintln!("[DownloadForge Settings] {e}");
+                return DF_ERR_ENGINE;
             }
-        }
-        "connection.max_connections_per_server" | "max_connections_per_server" => {
-            if let Ok(max_conn) = val_str.parse::<usize>() {
-                if max_conn > 0 {
-                    ctx.engine.set_max_connections_per_host(max_conn);
-                }
+            Err(e) => {
+                eprintln!("[DownloadForge Settings] persisting failed: {e}");
+                return DF_ERR_ENGINE;
             }
+        };
+        match storage.get_typed_settings() {
+            Ok(t) => (canon, stored, t),
+            Err(_) => return DF_ERR_ENGINE,
         }
-        "downloads.duplicate_policy" | "duplicate_policy" => {
-            let policy = match val_str {
-                "overwrite" => download_files::FileExistsPolicy::Overwrite,
-                "ask" => download_files::FileExistsPolicy::Ask,
-                _ => download_files::FileExistsPolicy::Rename,
-            };
-            ctx.engine.set_file_exists_policy(policy);
-        }
-        _ => {}
-    }
+    };
+    apply_settings(&ctx.engine, &settings);
 
-    // Notify callback
-    if let Ok(guard) = ctx.settings_callback.lock() {
-        if let Some((cb, user_data_raw)) = *guard {
-            cb(key, value, user_data_raw as *mut c_void);
+    // Notify with the canonical key and the value as stored.
+    if let (Ok(ck), Ok(cv)) = (CString::new(canon), CString::new(stored)) {
+        if let Ok(guard) = ctx.settings_callback.lock() {
+            if let Some((cb, user_data_raw)) = *guard {
+                cb(ck.as_ptr(), cv.as_ptr(), user_data_raw as *mut c_void);
+            }
         }
     }
 
     DF_OK
+}
+
+/// Pushes the engine-relevant settings into the engine (at start-up and after every change).
+fn apply_settings(engine: &DownloadEngine, t: &download_storage::TypedSettings) {
+    engine.set_global_speed_limit(t.global_speed_limit_kbps);
+    if t.max_connections_per_server > 0 {
+        engine.set_max_connections_per_host(t.max_connections_per_server as usize);
+    }
+    engine.set_file_exists_policy(match t.file_exists_policy.as_str() {
+        "overwrite" => download_files::FileExistsPolicy::Overwrite,
+        "ask" => download_files::FileExistsPolicy::Ask,
+        _ => download_files::FileExistsPolicy::Rename,
+    });
+    engine.set_post_download_config(download_core::hooks::PostDownloadConfig {
+        open_file: t.open_file_on_complete,
+        open_folder: t.open_folder_on_complete,
+        antivirus_enabled: t.antivirus_enabled,
+        antivirus_command: t.antivirus_command.clone(),
+        antivirus_args: t.antivirus_args.clone(),
+    });
 }
 
 /// Sets the expected cryptographic checksum for a download job.

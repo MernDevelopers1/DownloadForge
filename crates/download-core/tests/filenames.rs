@@ -141,3 +141,29 @@ async fn test_mime_type_extension_inference() {
 
     assert_eq!(job.filename, "fetch-report.pdf");
 }
+
+/// Review fix: a name the user typed must never be replaced by the server's suggestion.
+#[tokio::test]
+async fn explicit_filename_beats_content_disposition() {
+    let server = MockServer::start(
+        fixture(1024),
+        Faults {
+            content_disposition: Some("attachment; filename=\"server_name.zip\"".to_string()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = scratch();
+    let engine = DownloadEngine::new(dir.join("parts")).unwrap();
+    let job = engine
+        .prepare_job(
+            "job-explicit",
+            &server.url,
+            "my name.zip",
+            dir.join("out"),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.filename, "my name.zip");
+}

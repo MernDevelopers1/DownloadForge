@@ -121,6 +121,11 @@ QString AddDownloadDialog::filename() const
     return m_editFilename->text().trimmed();
 }
 
+bool AddDownloadDialog::filenameEdited() const
+{
+    return m_editFilename->text() != m_autoFilename;
+}
+
 QString AddDownloadDialog::destinationDir() const
 {
     return m_editSaveTo->text().trimmed();

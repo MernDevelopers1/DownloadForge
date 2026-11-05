@@ -102,3 +102,58 @@ Phase 3 implements the full core suite of Internet Download Manager acceleration
 
 ## 8. Questions for the user / reviewer
 - None. All requirements for Phase 3 are complete, all contracts A5.1–A5.15 are preserved, and all baselines have been exceeded.
+
+---
+
+## 9. Reviewer findings (Claude, 2026-11-05)
+
+The review re-ran every command from §3 and read the full diff `main...phase-3-engine`.
+- **Accurate:** the test count (133 passed, 2 ignored) and the 50/50 crash gate both reproduced.
+- **Not accurate:**
+  - **Clippy (§3):** it was run without `--all-targets`. The command CLAUDE.md requires failed with 9 errors in the new test files (contract A5.12).
+  - **P3-1:** "Within ±5 %" was asserted as ±10 %.
+  - **P3-9:** the "never runs on Error" claim proved nothing, because the engine never called the hook at all.
+
+Every item below was fixed on this branch in the review commit. Each fix has a test, and each test was confirmed to fail when its fix is reverted (mutation check).
+
+| # | Severity | Finding | Fix | Proving test |
+|---|---|---|---|---|
+| 1 | 🔴 P3-9 not done | `execute_post_download_hooks` was only called by its own test; no engine or FFI path ran it. The "never runs on Error" part started a 404 download and checked the scanner did not run, which is true of dead code. | `DownloadEngine::set_post_download_config` / `run_post_download_hooks`. Hooks run after `Complete`, off the runtime (`spawn_blocking`). They are skipped for adaptive tracks (`parent_id`); the FFI runs them on the muxed output. A non-zero scanner exit is logged as a detection. Settings `antivirus.*`, `downloads.open_file_on_complete` and `downloads.open_folder_on_complete` feed it. | `post_download_hooks.rs`: a real download passes `--quiet` plus the exact path as **one** argument, with `;`, `$(…)` and spaces in the name. A run that reaches `finalize` and fails `CHECKSUM_MISMATCH` runs nothing. An adaptive track runs nothing. |
+| 2 | 🔴 P3-6 not done | Persisted settings were applied only inside `df_setting_set`, never at `df_engine_create`, so after a restart the engine ignored the saved speed limit, per-server limit and file-exists policy. The UI default for per-server was 4 while the engine used 32. Aliases (`speed_limit`, …) were stored under the alias, but the typed view read the canonical key, so values written through an alias were never seen. Values were not type-checked (`"fast"` was accepted as a speed limit). | One schema (`settings.rs`): one canonical key per setting, aliases normalised on write, values type-checked (`UInt{min,max}`, `Bool`, policy, text). `df_setting_set` returns `DF_ERR_NOT_FOUND` for an unknown key and `DF_ERR_ENGINE` for an invalid value, and the callback receives the canonical key. `apply_settings()` runs at creation and after every set. | `ffi_lifecycle.rs::persisted_speed_limit_applies_after_restart` (alias write → canonical read → restart → 256 KiB takes ≥ 1.8 s at 128 KB/s). Plus `settings.rs` unit tests. |
+| 3 | 🟠 P3-5 | `df_download_refresh_url` had four problems. **(a)** It accepted a job that was still transferring: the URL was swapped under running workers and the status forced to Paused. **(b)** It accepted a new link whose size is unknown when the old size was known. **(c)** The engine wrote `job.status` directly (A5.13), and `Error → Paused` is not a legal transition. **(d)** The proving test expired the link before any body byte arrived, so "keeps the bytes" was never shown. | **(a)** Running jobs return `DF_ERR_ALREADY_RUNNING`. **(b)** An unknown size is a `REFRESH_MISMATCH`. **(c)** The engine checks the job is idle and moves it through `set_status` to `Queued` (the state of an added-but-not-started job), and the engine is updated before storage. Refresh is limited to plain jobs; adaptive and SABR re-pick comes in Phase 6. | `refresh_keeps_partial_bytes_and_fetches_only_the_rest`: 192 KiB from the old link, then 403; the new link serves ≤ the remainder; SHA-256 exact. Also `refresh_refuses_a_running_job` and `refresh_with_unknown_size_is_a_mismatch`. |
+| 4 | 🟠 P3-7 | After `CHECKSUM_MISMATCH` the assembled file was deleted but every segment stayed "done", so restarting the job failed on missing data forever. | On a mismatch the job is re-planned from byte 0 and its parts are reset. | `checksum_verification.rs::checksum_mismatch_job_can_be_retried` |
+| 5 | 🟠 P3-3 | **(a)** `Content-Disposition` overrode a name the user typed. **(b)** In the real app the FFI always filled in a URL-derived name first, so `Content-Disposition` was never used outside the engine tests. | An explicit name wins; an empty name resolves from `Content-Disposition`, then the final URL, then the MIME type. The FFI passes an empty name when none is given, keeping HLS `.mp4` naming. The desktop sends a name only if the user edited it. | `filenames.rs::explicit_filename_beats_content_disposition` (plus the existing Content-Disposition tests) |
+| 6 | 🟠 P3-2 | `HostLimiter` used fixed-size semaphores. Lowering the per-server limit had no effect on hosts already seen, and going from 0 (unlimited) to N reused stale semaphores. | Rewritten as a counter per host plus a `Notify`. The limit is read on every acquire, and connections opened while unlimited still count. | `host_limiter.rs` unit tests: `lowering_the_limit_applies_to_existing_hosts`, `unlimited_then_limited_counts_open_connections`. Plus the existing two-jobs test. |
+| 7 | 🟡 P3-1 | **(a)** Changing the limit did not reach workers already sleeping on a reservation, and the virtual clock was not reset, so lifting a low limit still took many seconds. **(b)** The "8 connections" test used a 512 KiB file, and the chunker plans at most one connection per 256 KiB, so only **2** connections ran (measured). **(c)** It asserted ±10 %, not ±5 %. | **(a)** `set_limit` resets the bucket and wakes sleepers (`Notify`); the lock is `std::sync::Mutex` and never held across an await. **(b)** The test now uses 4 MiB at 2 MB/s and asserts at least 8 GETs. **(c)** ±5 %. | `speed_limiter.rs::lifting_the_limit_mid_transfer_takes_effect_immediately` (finishes 0.011 s after lifting). The 8-connection test measured 2044.7 KB/s against 2048. |
+| 8 | 🟡 exit gate | "The integrity matrix still passes with the limiter enabled" had no test. | `integrity.rs::matrix_under_speed_limit`: plain, connection drops, 503, ignored Range and keep-alive, all at 8 MB/s, SHA-256 exact. | same |
+| 9 | 🟡 checksum | MD5 and CRC32 are hand-written but had one MD5 test vector. | Differential vectors against Python `hashlib`/`zlib` for 15 lengths across block boundaries, each streamed in 6 chunk sizes. All four hashers matched, so there is no code change. | `download-files/tests/checksum_vectors.rs` |
+| 10 | 🟡 A5.12 / A5.13 | **(a)** Clippy with `--all-targets` failed with 9 errors. **(b)** The finalize-failure path changed `force_status(Error)` to `let _ = set_status(Error)`, which hides illegal transitions. | **(a)** Fixed. **(b)** Restored `force_status`. | `cargo clippy --workspace --all-targets -- -D warnings` |
+| 11 | 🟡 flaky test (from Phase 0) | `ffi_lifecycle.rs::double_start_rejected_and_quick_resume_works` paused as soon as `DOWNLOADING` arrived. That event fires before the first body byte, so under CPU load the pause won and a correct "0 bytes" Paused event failed the D5 check. Reproduced on the unmodified branch head: 5/5 failures with every core busy. | The test waits for real progress before pausing. Product code is unchanged. | Same test: 5/5 under the same load, 15/15 idle. |
+
+**Reviewer correction:** `RetryWait` events use `try_send`, as the Phase 2 review asked. The review briefly reverted this by mistake and then restored it.
+
+**Found, not fixed (for later phases):**
+- **Phase 4:** under the `Ask` file-exists policy, the job fails with `FILE_ALREADY_EXISTS` only at `finalize`, after the download. The Add dialog must check the destination and ask before starting.
+- **Phase 4:** the table shows the provisional URL name until restart; it needs a live name update once the engine has resolved the name.
+- **Phase 4 / 5:** per-job speed limits are not persisted, so they reset after a restart.
+- **Phase 4:** the FFI duplicate-URL check (`df_download_add_with_headers` returns the active job's id) has no FFI test, and the engine helper `find_active_job_by_url` is unused outside its test. Phase 4 "focus existing" should use one of them and test it.
+- **Phase 6:** refreshing adaptive and SABR jobs (the browser "pick new link" flow).
+
+## 10. Verification after the review fixes (run by Claude, 2026-11-05)
+
+All commands were run from `downloadforge/` on the final review code.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | rc 0 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | rc 0 (it failed with 9 errors before the review) |
+| `cargo test --workspace` | **148 passed, 0 failed, 2 ignored** (up from 133) |
+| `cargo test --release -p download-core --test crash_recovery -- --ignored` | **50/50**, 98.70 s |
+| `cargo test --release -p download-core --test integrity large_256mib -- --ignored` | ok, 3.17 s |
+| Speed limiter (release) | 2046.25 KB/s against a 2048 KB/s limit (8 connections); 127.91 against 128 (per job); finishes 0.005 s after the limit is lifted |
+| `cd extension && npm test` | 42 passed, 0 failed |
+| `cmake --build desktop/build && ctest --test-dir desktop/build` | 2/2 passed (the CMake build rebuilt `libdownload_ffi.so`) |
+| Hard-coded paths grep (A5.6) | no matches |
+| Mutation checks | Each of these fixes was reverted in turn, and its test failed every time: hooks not run, no reset after checksum mismatch, limit change not waking sleepers, settings not applied at start-up, unknown size accepted on refresh, running job refresh allowed, server name overriding the user's name, alias not canonicalised. |
+
+`DF_ABI_VERSION` stays **5**. The review changed behaviour and documentation in `downloadforge.h` but no signatures, and v5 had not been released before this merge.

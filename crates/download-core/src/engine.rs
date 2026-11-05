@@ -178,6 +178,7 @@ pub struct DownloadEngine {
     global_limiter: Arc<crate::limiter::RateLimiter>,
     host_limiter: Arc<crate::host_limiter::HostLimiter>,
     file_exists_policy: Arc<std::sync::atomic::AtomicU8>,
+    post_download: Arc<std::sync::RwLock<crate::hooks::PostDownloadConfig>>,
 }
 
 fn policy_to_u8(p: FileExistsPolicy) -> u8 {
@@ -258,6 +259,7 @@ impl DownloadEngine {
             global_limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
             host_limiter: Arc::new(crate::host_limiter::HostLimiter::new(host_limit)),
             file_exists_policy: Arc::new(std::sync::atomic::AtomicU8::new(policy_u8)),
+            post_download: Arc::new(std::sync::RwLock::new(Default::default())),
         })
     }
 
@@ -275,6 +277,40 @@ impl DownloadEngine {
         jobs.iter()
             .find(|j| j.url == url && j.status.is_active())
             .map(|j| j.id.clone())
+    }
+
+    /// Replaces the post-download actions (open file/folder, antivirus) run after `Complete`.
+    pub fn set_post_download_config(&self, config: crate::hooks::PostDownloadConfig) {
+        *self
+            .post_download
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = config;
+    }
+
+    pub fn post_download_config(&self) -> crate::hooks::PostDownloadConfig {
+        self.post_download
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Runs the configured post-download actions for a finished file, off the async runtime.
+    /// Only ever called for a file that reached `Complete`; failures are logged, never fatal.
+    pub async fn run_post_download_hooks(&self, path: &std::path::Path) {
+        let config = self.post_download_config();
+        if !config.is_enabled() {
+            return;
+        }
+        let path = path.to_path_buf();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::hooks::execute_post_download_hooks(&path, &config)
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("[DownloadForge Engine] post-download action failed: {e}"),
+            Err(e) => eprintln!("[DownloadForge Engine] post-download action panicked: {e}"),
+        }
     }
 
     pub fn set_max_connections_per_host(&self, limit: usize) {
@@ -656,17 +692,42 @@ impl DownloadEngine {
         new_url: &str,
         auth: Option<RequestAuth>,
     ) -> Result<(), EngineError> {
-        let mut jobs = self.jobs.write().await;
-        let job = jobs
-            .iter_mut()
-            .find(|j| j.id == job_id)
-            .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
-        job.url = new_url.to_string();
-        job.auth = auth;
-        job.status = DownloadStatus::Paused;
+        let status = self
+            .get_job(job_id)
+            .await
+            .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?
+            .status;
+        // Only an idle job can change address: a running transfer still uses the old URL, and a
+        // finished one has nothing left to fetch.
+        if !matches!(
+            status,
+            DownloadStatus::Queued
+                | DownloadStatus::Paused
+                | DownloadStatus::Error
+                | DownloadStatus::Cancelled
+        ) {
+            return Err(EngineError::InvalidState(
+                crate::state::StateTransitionError {
+                    from: status,
+                    to: DownloadStatus::Queued,
+                },
+            ));
+        }
+        // `Queued` = prepared and idle, the same state as a job added without starting it.
+        self.set_status(job_id, DownloadStatus::Queued).await?;
+        let snap = {
+            let mut jobs = self.jobs.write().await;
+            let job = jobs
+                .iter_mut()
+                .find(|j| j.id == job_id)
+                .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
+            job.url = new_url.to_string();
+            job.auth = auth;
+            crate::persist::JobSnapshot::from_job(job)
+        };
         if let Some(store) = &self.store {
             store.clear_job_error(job_id);
-            store.upsert(crate::persist::JobSnapshot::from_job(job));
+            store.upsert(snap);
         }
         Ok(())
     }
@@ -809,8 +870,22 @@ impl DownloadEngine {
         if let Some(store) = &self.store {
             store.unregister_sink(&job.id);
         }
+        if let Err(EngineError::ChecksumMismatch { .. }) = &result {
+            // The assembled file was wrong and has been deleted. Re-plan from byte 0 so that
+            // starting the job again downloads it afresh instead of failing on missing parts.
+            let _ = self.file_manager.cleanup_job_parts(&job.id).await;
+            let _ = self.file_manager.ensure_job_dir(&job.id).await;
+            let conns = job.chunker.max_connections;
+            job.chunker = if job.ranges {
+                DynamicChunker::new(job.total_bytes, conns, conns)
+            } else {
+                DynamicChunker::new(job.total_bytes, 1, 1)
+            };
+            let fresh = job.chunker.clone();
+            self.update_job(job_id, |j| j.chunker = fresh).await;
+        }
         if let Err(ref e) = result {
-            let _ = self.set_status(job_id, DownloadStatus::Error).await;
+            self.force_status(job_id, DownloadStatus::Error).await;
             if let Some(store) = &self.store {
                 let mut snap = crate::persist::JobSnapshot::from_job(&job);
                 snap.status = DownloadStatus::Error;
@@ -822,6 +897,13 @@ impl DownloadEngine {
             let _ = progress_tx
                 .send(Self::event(&job, &job.chunker, DownloadStatus::Error, 0, 0))
                 .await;
+        }
+        // Post-download actions run only for a finished stand-alone file. Adaptive tracks
+        // (`parent_id` set) are intermediate; the caller runs the hooks on the muxed output.
+        if let Ok(ref path) = result {
+            if job.parent_id.is_none() {
+                self.run_post_download_hooks(path).await;
+            }
         }
         result
     }
@@ -1275,6 +1357,8 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
             Some(tot) if tot > 0 => downloaded as f64 / tot as f64 * 100.0,
             _ => 0.0,
         };
+        // `try_send`: a slow consumer must not stall a worker (Phase 2 review note). The
+        // terminal Error/Complete events are still sent with an awaited `send`.
         let _ = t.progress_tx.try_send(ProgressEvent {
             job_id: t.job_id.clone(),
             total_bytes: total,

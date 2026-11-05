@@ -406,13 +406,18 @@ DF_API int32_t df_set_job_speed_limit(df_engine_handle_t handle, const char* job
 /* --- Download URL Refresh API --- */
 
 /**
- * @brief Updates the URL and authentication headers for an existing download job (e.g. after expiry).
- * Validates that the resource size and validator match before accepting; otherwise reports REFRESH_MISMATCH.
+ * @brief Gives an idle plain download a new address (e.g. after its link expired) and keeps the
+ * bytes already downloaded. The new link is probed first: its size must be known and equal to
+ * the job's, and its validator (ETag/Last-Modified) must match when both sides send one;
+ * otherwise a DF_STATUS_ERROR event with code REFRESH_MISMATCH is emitted and nothing changes.
+ * On success the job is DF_STATUS_QUEUED; call df_download_start to resume. A public_only
+ * (browser) job stays public_only.
  * @param handle Engine handle.
  * @param job_id UUID of the job to refresh.
  * @param new_url New valid download address.
  * @param headers_json Optional JSON object of HTTP headers (or NULL).
- * @return DF_OK on success, or an error code.
+ * @return DF_OK; DF_ERR_ALREADY_RUNNING while the job is transferring; DF_ERR_NOT_FOUND;
+ *         DF_ERR_ENGINE on mismatch, probe failure, a finished job, or an adaptive/SABR job.
  */
 DF_API int32_t df_download_refresh_url(
     df_engine_handle_t handle,
@@ -425,8 +430,8 @@ DF_API int32_t df_download_refresh_url(
 
 /**
  * @brief Callback invoked when a setting value is changed.
- * @param key The setting key name.
- * @param value The new setting value.
+ * @param key The canonical setting key (aliases are reported under their canonical key).
+ * @param value The new value as stored (normalised, e.g. "true"/"false", "rename").
  * @param user_data User-supplied context pointer.
  */
 typedef void (*df_settings_change_callback_t)(const char* key, const char* value, void* user_data);
@@ -441,9 +446,9 @@ DF_API void df_settings_set_change_callback(
 );
 
 /**
- * @brief Retrieves a setting value from SQLite storage by key.
+ * @brief Retrieves a setting value from SQLite storage by key, or its default when unset.
  * @param handle Engine handle.
- * @param key Setting key name.
+ * @param key Canonical setting key (e.g. "connection.global_speed_limit_kbps") or an alias.
  * @param out_buf Buffer to receive the value string (NUL-terminated).
  * @param out_size Size of out_buf in bytes.
  * @return DF_OK on success, DF_ERR_NOT_FOUND if the key does not exist, or a negative error code.
@@ -456,12 +461,14 @@ DF_API int32_t df_setting_get(
 );
 
 /**
- * @brief Sets a setting value in SQLite storage and notifies listeners.
- * Also dynamically applies engine-level settings (e.g. speed limits, connection limits).
+ * @brief Validates, stores and applies a setting, then notifies the change callback.
+ * Values are type-checked (integers in range, "true"/"false", "rename"/"overwrite"/"ask").
+ * Engine settings (speed limit, connections per server, file-exists policy, post-download
+ * actions) apply immediately and are also re-applied when the engine is created.
  * @param handle Engine handle.
- * @param key Setting key name.
+ * @param key Canonical setting key or an alias; stored under the canonical key.
  * @param value Setting value string.
- * @return DF_OK on success, or a negative error code.
+ * @return DF_OK; DF_ERR_NOT_FOUND for an unknown key; DF_ERR_ENGINE for an invalid value.
  */
 DF_API int32_t df_setting_set(
     df_engine_handle_t handle,

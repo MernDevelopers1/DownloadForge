@@ -187,13 +187,13 @@ pub fn resolve_download_filename(
     mime_type: Option<&str>,
 ) -> String {
     // 1. Content-Disposition
-    let cd_name = content_disposition.and_then(parse_content_disposition);
-
-    // 2. Candidate selection
-    let mut candidate = if let Some(cd) = cd_name {
+    // A name the user (or the browser) chose explicitly always wins; only an empty name is
+    // resolved from the server: Content-Disposition, then the final URL, then the MIME type.
+    let explicit = suggested.trim();
+    let mut candidate = if !explicit.is_empty() && explicit != "download" {
+        explicit.to_string()
+    } else if let Some(cd) = content_disposition.and_then(parse_content_disposition) {
         cd
-    } else if !suggested.trim().is_empty() && suggested.trim() != "download" {
-        suggested.trim().to_string()
     } else {
         // 3. Final URL path after redirects
         let path = final_url.split(['?', '#']).next().unwrap_or(final_url);

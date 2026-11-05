@@ -21,7 +21,7 @@ fn test_typed_settings_defaults_and_round_trip() {
     assert_eq!(defaults.max_connections_per_server, 4);
     assert_eq!(defaults.global_speed_limit_kbps, 0);
     assert_eq!(defaults.file_exists_policy, "rename");
-    assert_eq!(defaults.monitor_clipboard, true);
+    assert!(defaults.monitor_clipboard);
 
     // 2. Default fallback for individual key
     let val = storage

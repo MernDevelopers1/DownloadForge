@@ -123,3 +123,43 @@ async fn test_checksum_verification_matching_and_mismatching() {
         "corrupted/mismatched file must not remain at destination"
     );
 }
+
+/// Phase 3 review: after CHECKSUM_MISMATCH the job must be startable again and download the
+/// file afresh. Before the fix the mismatched file was deleted while every segment stayed
+/// "done", so a retry failed on missing data forever.
+#[tokio::test]
+async fn checksum_mismatch_job_can_be_retried() {
+    let body = fixture(96 * 1024);
+    let server = MockServer::start(body.clone(), Faults::default()).await;
+    let dir = scratch();
+    let engine = DownloadEngine::new(dir.join("parts")).unwrap();
+    engine
+        .prepare_job("retry", &server.url, "retry.bin", dir.join("out"), 3)
+        .await
+        .unwrap();
+    engine
+        .set_job_checksum("retry", ExpectedChecksum::new(ChecksumAlgorithm::Md5, "00"))
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel::<ProgressEvent>(256);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let err = engine
+        .start_download("retry", CancellationToken::new(), tx)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "CHECKSUM_MISMATCH");
+
+    // The user corrects the expected value (e.g. a typo) and starts again.
+    let good = compute_bytes_checksum(&body, ChecksumAlgorithm::Md5);
+    engine
+        .set_job_checksum("retry", ExpectedChecksum::new(ChecksumAlgorithm::Md5, good))
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel::<ProgressEvent>(256);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let dest = engine
+        .start_download("retry", CancellationToken::new(), tx)
+        .await
+        .expect("retry after a checksum mismatch must download again");
+    assert_eq!(std::fs::read(dest).unwrap(), body);
+}
