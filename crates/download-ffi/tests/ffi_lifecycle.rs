@@ -599,3 +599,41 @@ fn test_sabr_persistence_recovers_as_session_expired() {
         df_engine_destroy(handle2);
     }
 }
+
+#[test]
+fn test_storage_failure_surfaces_via_api() {
+    let base = std::env::temp_dir().join(format!("df_ro_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    let parts_dir = base.join("unwritable_parts");
+    let c_parts = CString::new(parts_dir.to_str().unwrap()).unwrap();
+
+    let handle = unsafe { df_engine_create(c_parts.as_ptr()) };
+    assert!(!handle.is_null());
+
+    let mut err_buf = [0 as c_char; 256];
+    let res =
+        unsafe { df_engine_storage_error(handle, err_buf.as_mut_ptr(), err_buf.len() as u32) };
+    assert_eq!(res, 1, "Expected storage error to be reported");
+    let err_str = unsafe { CStr::from_ptr(err_buf.as_ptr()).to_str().unwrap() };
+    assert!(
+        !err_str.is_empty(),
+        "Expected non-empty storage error message"
+    );
+
+    unsafe { df_engine_destroy(handle) };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777));
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

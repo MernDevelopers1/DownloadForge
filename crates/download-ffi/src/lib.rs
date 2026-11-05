@@ -175,6 +175,7 @@ struct Shared {
     http_client: HttpClient,
     scheduler: QueueScheduler,
     storage: Arc<Mutex<Storage>>,
+    storage_error: Mutex<Option<String>>,
     /// Lock order: `active_jobs` before `jobs`.
     active_jobs: Mutex<HashMap<String, Arc<ActiveJob>>>,
     jobs: Mutex<HashMap<String, JobEntry>>,
@@ -863,18 +864,33 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
         let parts_path = PathBuf::from(parts_path_str);
         let _ = std::fs::create_dir_all(&parts_path);
         let db_path = parts_path.join("downloads.db");
-        let storage = match Storage::open(&db_path).or_else(|_| Storage::open(":memory:")) {
+        let mut storage_error: Option<String> = None;
+        let storage = match Storage::open(&db_path) {
             Ok(s) => Arc::new(Mutex::new(s)),
-            Err(_) => return std::ptr::null_mut(),
+            Err(e) => {
+                let err_msg = format!(
+                    "Database cannot open {}: {e}; persistence disabled",
+                    db_path.display()
+                );
+                eprintln!("[DownloadForge Storage] {err_msg}");
+                storage_error = Some(err_msg);
+                match Storage::open(":memory:") {
+                    Ok(s) => Arc::new(Mutex::new(s)),
+                    Err(_) => return std::ptr::null_mut(),
+                }
+            }
         };
         let store = match download_core::persist::JobStore::spawn(&db_path) {
             Ok(s) => Some(s),
             Err(e) => {
-                // Downloads still work, but nothing survives a restart: say so loudly.
-                eprintln!(
-                    "[DownloadForge Storage] ENGINE_DB cannot open {}: {e}; persistence disabled",
+                let err_msg = format!(
+                    "ENGINE_DB cannot open {}: {e}; persistence disabled",
                     db_path.display()
                 );
+                eprintln!("[DownloadForge Storage] {err_msg}");
+                if storage_error.is_none() {
+                    storage_error = Some(err_msg);
+                }
                 None
             }
         };
@@ -996,6 +1012,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                 http_client,
                 scheduler: QueueScheduler::new(),
                 storage,
+                storage_error: Mutex::new(storage_error),
                 active_jobs: Mutex::new(HashMap::new()),
                 jobs: Mutex::new(initial_jobs),
                 callback: Mutex::new(None),
@@ -1030,6 +1047,41 @@ pub unsafe extern "C" fn df_engine_destroy(handle: DfEngineHandle) {
         runtime.shutdown_timeout(std::time::Duration::from_secs(2));
         drop(shared);
     });
+}
+
+/// Returns whether the engine encountered a persistent storage initialization failure.
+///
+/// If a storage error occurred, writes the error message to `out_buf` (up to `out_size` bytes,
+/// NUL-terminated) and returns 1. If storage initialized cleanly, returns 0.
+///
+/// # Safety
+/// `handle` must be a live engine handle. `out_buf` must be NULL or point to at least `out_size` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn df_engine_storage_error(
+    handle: DfEngineHandle,
+    out_buf: *mut c_char,
+    out_size: u32,
+) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let guard = match ctx.storage_error.lock() {
+        Ok(g) => g,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    match guard.as_deref() {
+        Some(msg) => {
+            write_c_string(msg, out_buf, out_size);
+            1
+        }
+        None => {
+            if !out_buf.is_null() && out_size > 0 {
+                *out_buf = 0;
+            }
+            0
+        }
+    }
 }
 
 /// Registers a progress callback for real-time progress events and segment visualization.
@@ -1207,13 +1259,17 @@ unsafe fn req_str<'a>(p: *const c_char) -> Result<&'a str, c_int> {
     opt_str(p)?.ok_or(DF_ERR_NULL_PTR)
 }
 
-unsafe fn write_job_id(id: &str, out: *mut c_char, size: u32) {
+unsafe fn write_c_string(s: &str, out: *mut c_char, size: u32) {
     if !out.is_null() && size > 0 {
-        let bytes = id.as_bytes();
+        let bytes = s.as_bytes();
         let n = bytes.len().min((size - 1) as usize);
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, n);
         *out.add(n) = 0;
     }
+}
+
+unsafe fn write_job_id(id: &str, out: *mut c_char, size: u32) {
+    write_c_string(id, out, size);
 }
 
 fn media_filename(name: &str, url: &str) -> String {

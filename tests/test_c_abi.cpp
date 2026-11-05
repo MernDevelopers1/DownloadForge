@@ -46,6 +46,11 @@ int main() {
     CHECK(engine != nullptr);
     std::cout << "[Test C-ABI] Engine instance created successfully." << std::endl;
 
+    char storage_err[256] = {0};
+    int32_t storage_rc = df_engine_storage_error(engine, storage_err, sizeof(storage_rc));
+    CHECK(storage_rc >= 0);
+    std::cout << "[Test C-ABI] Storage status check verified (rc=" << storage_rc << ")." << std::endl;
+
     // 3. Verify Progress Callback Registration (like app.on("progress", callback))
     CallbackLog log;
     int32_t rc = df_set_progress_callback(engine, test_progress_callback, &log);

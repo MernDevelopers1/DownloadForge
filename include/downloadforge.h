@@ -154,6 +154,19 @@ DF_API df_engine_handle_t df_engine_create(const char* parts_dir);
 DF_API void df_engine_destroy(df_engine_handle_t handle);
 
 /**
+ * @brief Checks if the engine encountered a persistent storage / database initialization failure.
+ * @param handle Engine handle.
+ * @param out_buf Buffer to receive the error message string (NUL-terminated).
+ * @param out_size Size of out_buf in bytes.
+ * @return 1 if a storage failure is present, 0 if healthy, or a negative error code.
+ */
+DF_API int32_t df_engine_storage_error(
+    df_engine_handle_t handle,
+    char* out_buf,
+    uint32_t out_size
+);
+
+/**
  * @brief Registers a global callback for download progress and segment visualizer updates.
  * @param handle Engine handle.
  * @param callback Function pointer to receive progress events.

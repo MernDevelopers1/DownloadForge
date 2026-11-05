@@ -5,6 +5,8 @@
 #include <QMenuBar>
 #include <QMenu>
 #include <QMessageBox>
+#include <QVBoxLayout>
+#include <QLabel>
 #include <QDateTime>
 #include <QStandardPaths>
 #include <QDir>
@@ -82,11 +84,23 @@ void MainWindow::setupUi()
     m_categoryTree->setMinimumWidth(180);
     connect(m_categoryTree, &CategoryTreeView::categorySelected, this, &MainWindow::onCategorySelected);
 
-    m_downloadsTable = new DownloadsTableView(m_splitter);
+    auto *tableContainer = new QWidget(m_splitter);
+    auto *tableLayout = new QVBoxLayout(tableContainer);
+    tableLayout->setContentsMargins(0, 0, 0, 0);
+    tableLayout->setSpacing(0);
+
+    m_storageWarningBanner = new QLabel(tableContainer);
+    m_storageWarningBanner->setStyleSheet("background-color: #B71C1C; color: #FFFFFF; font-weight: bold; padding: 8px; border-bottom: 1px solid #E57373;");
+    m_storageWarningBanner->setWordWrap(true);
+    m_storageWarningBanner->setVisible(false);
+    tableLayout->addWidget(m_storageWarningBanner);
+
+    m_downloadsTable = new DownloadsTableView(tableContainer);
     connect(m_downloadsTable, &DownloadsTableView::downloadDoubleClicked, this, &MainWindow::onDownloadDoubleClicked);
+    tableLayout->addWidget(m_downloadsTable);
 
     m_splitter->addWidget(m_categoryTree);
-    m_splitter->addWidget(m_downloadsTable);
+    m_splitter->addWidget(tableContainer);
     m_splitter->setStretchFactor(0, 0);
     m_splitter->setStretchFactor(1, 1);
     m_splitter->setSizes({210, 814});
@@ -191,6 +205,15 @@ void MainWindow::setupEngine()
     if (m_engineHandle) {
         df_set_progress_callback(m_engineHandle, MainWindow::ffiProgressCallback, this);
         m_statusEngineState->setText("Engine: Connected (Tokio Runtime)");
+
+        // Check for persistent storage failures
+        char storageErr[512] = {0};
+        if (df_engine_storage_error(m_engineHandle, storageErr, sizeof(storageErr)) > 0) {
+            m_storageWarningBanner->setText(QString("History is not being saved: %1").arg(QString::fromUtf8(storageErr)));
+            m_storageWarningBanner->setVisible(true);
+        } else {
+            m_storageWarningBanner->setVisible(false);
+        }
 
         // Populate table from persistent storage (ABI v3)
         df_job_info_t* jobList = nullptr;
