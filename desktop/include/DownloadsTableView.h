@@ -29,6 +29,7 @@ public:
     void upsertDownload(const TableDownloadEntry& entry);
     void removeDownload(const QString& jobId);
     QString selectedJobId() const;
+    void selectRowByJobId(const QString& jobId);
     void filterByCategory(const QString& category);
     int activeDownloadCount() const;
     QStringList jobIdsWithStatus(int status) const;

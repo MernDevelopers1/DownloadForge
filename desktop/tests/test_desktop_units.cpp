@@ -185,6 +185,51 @@ private slots:
 
         df_engine_destroy(engine);
     }
+
+    void duplicateActiveUrlReturnsExistingId()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        df_engine_handle_t engine = df_engine_create(tmp.path().toUtf8().constData());
+        QVERIFY(engine != nullptr);
+
+        char id1[64] = {0};
+        int rc1 = df_download_add(engine, "http://example.com/unique_test_file.bin", "file.bin",
+                                  tmp.path().toUtf8().constData(), 4, id1, sizeof(id1));
+        QCOMPARE(rc1, DF_OK);
+        QVERIFY(strlen(id1) > 0);
+
+        // Start job 1 so it is active
+        QCOMPARE(df_download_start(engine, id1), DF_OK);
+
+        // Add exact same URL while active
+        char id2[64] = {0};
+        int rc2 = df_download_add(engine, "http://example.com/unique_test_file.bin", "file.bin",
+                                  tmp.path().toUtf8().constData(), 4, id2, sizeof(id2));
+        QCOMPARE(rc2, DF_OK);
+
+        // Contract P4-2: Engine returns the existing ID for duplicate active URL
+        QCOMPARE(QString::fromUtf8(id1), QString::fromUtf8(id2));
+
+        df_engine_destroy(engine);
+    }
+
+    void probeUrlUnreachableHandledCleanly()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        df_engine_handle_t engine = df_engine_create(tmp.path().toUtf8().constData());
+        QVERIFY(engine != nullptr);
+
+        df_probe_result_t res;
+        std::memset(&res, 0, sizeof(res));
+        int rc = df_probe_url(engine, "http://127.0.0.1:9/unreachable_port", &res);
+        // df_probe_url handles unreachable network without crashing and marks success = 0
+        QCOMPARE(res.success, 0);
+        df_probe_result_free(&res);
+
+        df_engine_destroy(engine);
+    }
 };
 
 QTEST_GUILESS_MAIN(DesktopUnits)

@@ -51,10 +51,9 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v5 (Phase 3): Speed limiter (df_set_global_speed_limit, df_set_job_speed_limit),
- * URL refresh (df_download_refresh_url), settings service, and checksums.
+ * v6 (Phase 4): Live resolved filename in df_progress_data_t.
  */
-#define DF_ABI_VERSION         5
+#define DF_ABI_VERSION         6
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -113,6 +112,7 @@ typedef struct df_progress_data {
     const char* error_code;             /**< Stable code when status is ERROR (e.g. "HTTP_404", "NET_TIMEOUT",
                                              "INTEGRITY", "IO_DISK_FULL"); NULL otherwise */
     const char* error_message;          /**< Human-readable error description when status is ERROR; NULL otherwise */
+    const char* filename;               /**< Resolved or current filename (ABI v6) */
 } df_progress_data_t;
 
 /**

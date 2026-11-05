@@ -39,7 +39,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 5;
+pub const DF_ABI_VERSION: u32 = 6;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -100,6 +100,8 @@ pub struct DfProgressData {
     pub error_code: *const c_char,
     /// Human-readable error description; NULL unless status is ERROR.
     pub error_message: *const c_char,
+    /// Resolved or current filename (ABI v6).
+    pub filename: *const c_char,
 }
 
 pub type DfProgressCallback =
@@ -217,6 +219,7 @@ struct Snapshot {
     downloaded: u64,
     percent: f64,
     segments: Vec<Segment>,
+    filename: Option<String>,
 }
 
 impl Snapshot {
@@ -226,6 +229,7 @@ impl Snapshot {
             downloaded: e.downloaded_bytes,
             percent: e.percent,
             segments: e.segments.clone(),
+            filename: e.filename.clone(),
         }
     }
 }
@@ -263,6 +267,11 @@ fn emit(shared: &Shared, job_id: &str, r: &Report) {
         ),
         None => (None, None),
     };
+    let c_fname = r
+        .snap
+        .filename
+        .as_deref()
+        .and_then(|f| CString::new(f).ok());
     let data = DfProgressData {
         job_id: c_jid.as_ptr(),
         total_bytes: r.snap.total,
@@ -279,6 +288,7 @@ fn emit(shared: &Shared, job_id: &str, r: &Report) {
         },
         error_code: code.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         error_message: msg.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        filename: c_fname.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
     };
     // SAFETY: the callback contract is documented in downloadforge.h; all pointers outlive the call.
     unsafe { cb(&data, user_data as *mut c_void) };
@@ -644,6 +654,7 @@ async fn run_adaptive(
                     0.0
                 },
                 segments: v.as_ref().map(|e| e.segments.clone()).unwrap_or_default(),
+                filename: None,
             };
             let any_terminal = v.as_ref().is_some_and(|e| is_terminal(e.status))
                 || a.as_ref().is_some_and(|e| is_terminal(e.status));
@@ -731,6 +742,7 @@ async fn run_adaptive(
                 downloaded: size,
                 percent: 100.0,
                 segments: last.segments.clone(),
+                filename: None,
             };
             emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
             if let Ok(storage) = shared.storage.lock() {
@@ -1403,25 +1415,23 @@ pub unsafe extern "C" fn df_download_add_with_headers(
         };
     let ctx = &*(handle as *const EngineContext);
 
-    // P3-4: If same URL is already actively downloading, return its existing ID and focus it
+    // P3-4 & P4-2: If same URL is already actively downloading or preparing, return its existing ID
     {
-        let active_ids: Vec<String> = {
-            let active = ctx.active_jobs.lock().unwrap();
-            active.keys().cloned().collect()
-        };
-        if !active_ids.is_empty() {
-            let jobs = ctx.jobs.lock().unwrap();
-            for id in active_ids {
-                if let Some(entry) = jobs.get(&id) {
-                    let matches_url = match &entry.kind {
-                        JobKind::Plain(s) => s.url == url_str,
-                        JobKind::Adaptive { video, .. } => video.url == url_str,
-                        _ => false,
-                    };
-                    if matches_url {
-                        write_job_id(&id, out_job_id, out_job_id_size);
-                        return DF_OK;
-                    }
+        let active = ctx.active_jobs.lock().unwrap();
+        let jobs = ctx.jobs.lock().unwrap();
+        for (id, entry) in jobs.iter() {
+            let is_active_or_prep = active.contains_key(id)
+                || entry.phase == Phase::Preparing
+                || entry.start_when_ready;
+            if is_active_or_prep {
+                let matches_url = match &entry.kind {
+                    JobKind::Plain(s) => s.url == url_str,
+                    JobKind::Adaptive { video, .. } => video.url == url_str,
+                    _ => false,
+                };
+                if matches_url {
+                    write_job_id(id, out_job_id, out_job_id_size);
+                    return DF_OK;
                 }
             }
         }

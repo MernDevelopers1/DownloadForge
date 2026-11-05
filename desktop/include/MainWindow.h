@@ -41,7 +41,8 @@ signals:
         quint32 activeConnections,
         std::vector<VisualizerSegment> segments,
         QString errorCode,
-        QString errorMessage
+        QString errorMessage,
+        QString filename = QString()
     );
 
 private slots:
@@ -71,7 +72,8 @@ private slots:
         quint32 activeConnections,
         std::vector<VisualizerSegment> segments,
         QString errorCode,
-        QString errorMessage
+        QString errorMessage,
+        QString filename = QString()
     );
 
     void onPauseJob(const QString& jobId);

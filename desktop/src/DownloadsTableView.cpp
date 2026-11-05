@@ -137,6 +137,18 @@ QString DownloadsTableView::selectedJobId() const
     return item ? item->data(Qt::UserRole).toString() : QString();
 }
 
+void DownloadsTableView::selectRowByJobId(const QString& jobId)
+{
+    for (int r = 0; r < rowCount(); ++r) {
+        auto *item = this->item(r, ColFileName);
+        if (item && item->data(Qt::UserRole).toString() == jobId) {
+            selectRow(r);
+            scrollToItem(item);
+            return;
+        }
+    }
+}
+
 void DownloadsTableView::filterByCategory(const QString& category)
 {
     m_activeFilter = category;

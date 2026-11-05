@@ -111,6 +111,8 @@ pub struct ProgressEvent {
     pub error_code: Option<String>,
     #[serde(default)]
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -756,6 +758,7 @@ impl DownloadEngine {
             segments: chunker.segments.clone(),
             error_code: None,
             error_message: None,
+            filename: Some(job.filename.clone()),
         }
     }
 
@@ -1370,6 +1373,7 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
             segments: chunker_snap.segments.clone(),
             error_code: Some(err.code()),
             error_message: Some(err.to_string()),
+            filename: None,
         });
         tokio::select! {
             _ = t.token.cancelled() => return Ok(()),

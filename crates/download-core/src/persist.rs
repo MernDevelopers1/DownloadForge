@@ -309,6 +309,7 @@ impl JobStore {
                                             segments: Vec::new(),
                                             error_code: Some("ENGINE_DB".to_string()),
                                             error_message: Some(err_msg),
+                                            filename: None,
                                         };
                                         let _ = sink.try_send(evt);
                                     }
@@ -345,6 +346,7 @@ impl JobStore {
                                             segments: segs,
                                             error_code: Some("ENGINE_DB".to_string()),
                                             error_message: Some(err_msg),
+                                            filename: None,
                                         };
                                         let _ = sink.try_send(evt);
                                     }

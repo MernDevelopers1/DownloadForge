@@ -271,7 +271,8 @@ void MainWindow::ffiProgressCallback(const df_progress_data_t* data, void* userD
         data->active_connections,
         segs,
         QString::fromUtf8(data->error_code ? data->error_code : ""),
-        QString::fromUtf8(data->error_message ? data->error_message : "")
+        QString::fromUtf8(data->error_message ? data->error_message : ""),
+        QString::fromUtf8(data->filename ? data->filename : "")
     );
 }
 
@@ -285,10 +286,14 @@ void MainWindow::onProgressEvent(
     quint32 activeConnections,
     std::vector<VisualizerSegment> segments,
     QString errorCode,
-    QString errorMessage)
+    QString errorMessage,
+    QString filename)
 {
     TableDownloadEntry entry;
     entry.jobId = jobId;
+    if (!filename.isEmpty()) {
+        entry.filename = filename;
+    }
     entry.totalBytes = totalBytes;
     entry.downloadedBytes = downloadedBytes;
     entry.speedBytesPerSec = speedBytesPerSec;
@@ -376,7 +381,7 @@ void MainWindow::onProgressEvent(
 
 void MainWindow::onAddUrl()
 {
-    AddDownloadDialog dlg(this);
+    AddDownloadDialog dlg(m_engineHandle, this);
     if (dlg.exec() == QDialog::Accepted) {
         QString url = dlg.url();
         // Send a name only if the user chose one; otherwise the engine names the file from
@@ -403,6 +408,15 @@ void MainWindow::onAddUrl()
 
         if (rc == DF_OK) {
             QString jobId = QString::fromUtf8(jobIdBuf);
+
+            // Duplicate URL check: if already active and in table, focus it instead of duplicating
+            const TableDownloadEntry* existing = m_downloadsTable->findEntry(jobId);
+            if (existing) {
+                m_downloadsTable->selectRowByJobId(jobId);
+                statusBar()->showMessage(QString("URL is already actively downloading: focused '%1'").arg(existing->filename), 5000);
+                statusDialogFor(jobId, existing->filename)->show();
+                return;
+            }
 
             TableDownloadEntry entry;
             entry.jobId = jobId;
