@@ -5,20 +5,7 @@
 #include <QString>
 #include <cstdint>
 #include <vector>
-
-struct TableDownloadEntry {
-    QString jobId;
-    QString filename;
-    uint64_t totalBytes{0};
-    uint64_t downloadedBytes{0};
-    uint64_t speedBytesPerSec{0};
-    double percent{0.0};
-    int status{0};
-    QString lastTryDate;
-    QString description;
-    QString category;
-    QString errorMessage;
-};
+#include "DownloadEntryMapper.h"
 
 class DownloadsTableView : public QTableWidget {
     Q_OBJECT
@@ -52,6 +39,7 @@ signals:
 
 private slots:
     void onCellDoubleClicked(int row, int column);
+    void onContextMenu(const QPoint& pos);
 
 private:
     void setupColumns();

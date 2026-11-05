@@ -1,13 +1,20 @@
 #include "DownloadsTableView.h"
 #include <QHeaderView>
 #include <QDateTime>
+#include <QMenu>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QFileInfo>
+#include <QFile>
 #include <algorithm>
 
 DownloadsTableView::DownloadsTableView(QWidget *parent)
     : QTableWidget(parent)
 {
     setupColumns();
+    setContextMenuPolicy(Qt::CustomContextMenu);
     connect(this, &QTableWidget::cellDoubleClicked, this, &DownloadsTableView::onCellDoubleClicked);
+    connect(this, &QTableWidget::customContextMenuRequested, this, &DownloadsTableView::onContextMenu);
 }
 
 void DownloadsTableView::setupColumns()
@@ -72,6 +79,7 @@ void DownloadsTableView::upsertDownload(const TableDownloadEntry& entry)
         }
         it->status = entry.status;
         if (!entry.lastTryDate.isEmpty()) it->lastTryDate = entry.lastTryDate;
+        if (!entry.finalPath.isEmpty()) it->finalPath = entry.finalPath;
 
         updateRowInPlace(*it);
         return;
@@ -356,5 +364,32 @@ void DownloadsTableView::updateRowInPlace(const TableDownloadEntry& entry)
 
     // Fallback: row not currently visible in filtered table, trigger refresh
     refreshTable();
+}
+
+void DownloadsTableView::onContextMenu(const QPoint& pos)
+{
+    int row = rowAt(pos.y());
+    if (row < 0 || row >= rowCount()) return;
+
+    QString jobId = selectedJobId();
+    const TableDownloadEntry* entry = findEntry(jobId);
+    if (!entry) return;
+
+    QMenu menu(this);
+    QAction* openAction = menu.addAction("Open");
+    QAction* openFolderAction = menu.addAction("Open containing folder");
+
+    bool hasFinalPath = !entry->finalPath.isEmpty();
+    bool fileExists = hasFinalPath && QFile::exists(entry->finalPath);
+    openAction->setEnabled(entry->status == 5 && fileExists);
+    openFolderAction->setEnabled(entry->status == 5 && hasFinalPath);
+
+    QAction* selected = menu.exec(viewport()->mapToGlobal(pos));
+    if (selected == openAction && fileExists) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(entry->finalPath));
+    } else if (selected == openFolderAction && hasFinalPath) {
+        QFileInfo fi(entry->finalPath);
+        QDesktopServices::openUrl(QUrl::fromLocalFile(fi.absolutePath()));
+    }
 }
 
