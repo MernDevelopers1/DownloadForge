@@ -3,7 +3,7 @@
 //! Owns the SQLite connection on a dedicated thread, batching writes into single transactions
 //! per tick and ensuring Tokio workers are never blocked on database I/O (Design Decision D3).
 
-use crate::engine::DownloadJob;
+use crate::engine::{DownloadJob, ProgressEvent};
 use crate::segment::Segment;
 use crate::state::DownloadStatus;
 use download_http::RequestAuth;
@@ -165,12 +165,15 @@ pub enum Persist {
         message: String,
     },
     Flush(oneshot::Sender<()>),
+    MakeReadOnlyForTest,
 }
 
 #[derive(Clone)]
 pub struct JobStoreHandle {
     tx: mpsc::UnboundedSender<Persist>,
     segment_write_counts: Arc<Mutex<HashMap<String, usize>>>,
+    job_sinks: Arc<Mutex<HashMap<String, mpsc::Sender<ProgressEvent>>>>,
+    job_errors: Arc<Mutex<HashMap<String, String>>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -218,6 +221,24 @@ impl JobStoreHandle {
         let counts = self.segment_write_counts.lock().unwrap();
         counts.get(id).copied().unwrap_or(0)
     }
+
+    pub fn register_sink(&self, id: &str, tx: mpsc::Sender<ProgressEvent>) {
+        self.job_sinks.lock().unwrap().insert(id.to_string(), tx);
+    }
+
+    pub fn unregister_sink(&self, id: &str) {
+        self.job_sinks.lock().unwrap().remove(id);
+    }
+
+    pub fn get_job_error(&self, id: &str) -> Option<String> {
+        self.job_errors.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn make_read_only_for_test(&self) {
+        if !self.closed.load(Ordering::Relaxed) {
+            let _ = self.tx.send(Persist::MakeReadOnlyForTest);
+        }
+    }
 }
 
 pub struct JobStore;
@@ -231,6 +252,11 @@ impl JobStore {
         let (tx, mut rx) = mpsc::unbounded_channel::<Persist>();
         let segment_write_counts = Arc::new(Mutex::new(HashMap::new()));
         let counts_clone = Arc::clone(&segment_write_counts);
+        let job_sinks: Arc<Mutex<HashMap<String, mpsc::Sender<ProgressEvent>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let sinks_clone = Arc::clone(&job_sinks);
+        let job_errors: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let errors_clone = Arc::clone(&job_errors);
         let closed = Arc::new(AtomicBool::new(false));
         let closed_clone = Arc::clone(&closed);
 
@@ -256,9 +282,31 @@ impl JobStore {
                     for item in batch {
                         match item {
                             Persist::Upsert(snapshot) => {
+                                let id = snapshot.id.clone();
+                                let total_bytes = snapshot.total_bytes;
                                 let record = snapshot.to_record();
                                 if let Err(e) = storage.upsert_download(&record) {
-                                    eprintln!("[DownloadForge Storage] Upsert error: {}", e);
+                                    let err_msg = e.to_string();
+                                    eprintln!(
+                                        "[DownloadForge Storage] ENGINE_DB Upsert error for {}: {}",
+                                        id, err_msg
+                                    );
+                                    errors_clone.lock().unwrap().insert(id.clone(), err_msg.clone());
+                                    if let Some(sink) = sinks_clone.lock().unwrap().get(&id) {
+                                        let evt = ProgressEvent {
+                                            job_id: id,
+                                            total_bytes,
+                                            downloaded_bytes: 0,
+                                            speed_bytes_per_sec: 0,
+                                            percent: 0.0,
+                                            status: DownloadStatus::Error,
+                                            active_connections: 0,
+                                            segments: Vec::new(),
+                                            error_code: Some("ENGINE_DB".to_string()),
+                                            error_message: Some(err_msg),
+                                        };
+                                        let _ = sink.try_send(evt);
+                                    }
                                 }
                             }
                             Persist::Segments(id, segs) => {
@@ -274,7 +322,27 @@ impl JobStore {
                                     })
                                     .collect();
                                 if let Err(e) = storage.replace_segments(&id, &seg_records) {
-                                    eprintln!("[DownloadForge Storage] Segments error: {}", e);
+                                    let err_msg = e.to_string();
+                                    eprintln!(
+                                        "[DownloadForge Storage] ENGINE_DB Segments error for {}: {}",
+                                        id, err_msg
+                                    );
+                                    errors_clone.lock().unwrap().insert(id.clone(), err_msg.clone());
+                                    if let Some(sink) = sinks_clone.lock().unwrap().get(&id) {
+                                        let evt = ProgressEvent {
+                                            job_id: id,
+                                            total_bytes: None,
+                                            downloaded_bytes: segs.iter().map(|s| s.downloaded).sum(),
+                                            speed_bytes_per_sec: 0,
+                                            percent: 0.0,
+                                            status: DownloadStatus::Error,
+                                            active_connections: 0,
+                                            segments: segs,
+                                            error_code: Some("ENGINE_DB".to_string()),
+                                            error_message: Some(err_msg),
+                                        };
+                                        let _ = sink.try_send(evt);
+                                    }
                                 } else {
                                     let mut counts = counts_clone.lock().unwrap();
                                     *counts.entry(id).or_insert(0) += 1;
@@ -282,7 +350,12 @@ impl JobStore {
                             }
                             Persist::Delete(id) => {
                                 if let Err(e) = storage.delete_download(&id) {
-                                    eprintln!("[DownloadForge Storage] Delete error: {}", e);
+                                    let err_msg = e.to_string();
+                                    eprintln!(
+                                        "[DownloadForge Storage] ENGINE_DB Delete error for {}: {}",
+                                        id, err_msg
+                                    );
+                                    errors_clone.lock().unwrap().insert(id, err_msg);
                                 }
                             }
                             Persist::Attempt {
@@ -292,17 +365,25 @@ impl JobStore {
                                 message,
                             } => {
                                 let attempt = AttemptRecord {
-                                    download_id,
+                                    download_id: download_id.clone(),
                                     at,
                                     code,
                                     message,
                                 };
                                 if let Err(e) = storage.record_attempt(&attempt) {
-                                    eprintln!("[DownloadForge Storage] Attempt error: {}", e);
+                                    let err_msg = e.to_string();
+                                    eprintln!(
+                                        "[DownloadForge Storage] ENGINE_DB Attempt error for {}: {}",
+                                        download_id, err_msg
+                                    );
+                                    errors_clone.lock().unwrap().insert(download_id, err_msg);
                                 }
                             }
                             Persist::Flush(responder) => {
                                 flush_responders.push(responder);
+                            }
+                            Persist::MakeReadOnlyForTest => {
+                                let _ = storage.make_read_only();
                             }
                         }
                     }
@@ -320,6 +401,8 @@ impl JobStore {
         Ok(JobStoreHandle {
             tx,
             segment_write_counts,
+            job_sinks,
+            job_errors,
             closed,
         })
     }

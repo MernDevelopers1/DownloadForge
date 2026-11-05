@@ -439,6 +439,8 @@ impl SabrDownloader {
                                         downloaded: total_downloaded,
                                         done: false,
                                     }],
+                                    error_code: None,
+                                    error_message: None,
                                 };
                                 let _ = progress_tx.try_send(evt);
                             }
@@ -492,6 +494,8 @@ impl SabrDownloader {
             status: DownloadStatus::Assembling,
             active_connections: 0,
             segments: Vec::new(),
+            error_code: None,
+            error_message: None,
         };
         let _ = progress_tx.send(assembling_evt).await;
 
@@ -519,6 +523,8 @@ impl SabrDownloader {
             status: DownloadStatus::Complete,
             active_connections: 0,
             segments: Vec::new(),
+            error_code: None,
+            error_message: None,
         };
         let _ = progress_tx.send(complete_evt).await;
 

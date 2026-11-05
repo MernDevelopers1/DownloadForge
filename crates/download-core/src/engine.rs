@@ -92,6 +92,10 @@ pub struct ProgressEvent {
     pub status: DownloadStatus,
     pub active_connections: usize,
     pub segments: Vec<Segment>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -488,6 +492,8 @@ impl DownloadEngine {
             status,
             active_connections: active,
             segments: chunker.segments.clone(),
+            error_code: None,
+            error_message: None,
         }
     }
 
@@ -509,9 +515,17 @@ impl DownloadEngine {
         self.update_job(job_id, |j| j.status = DownloadStatus::Downloading)
             .await;
         if let Some(store) = &self.store {
+            store.register_sink(&job.id, progress_tx.clone());
             let mut snap = crate::persist::JobSnapshot::from_job(&job);
             snap.status = DownloadStatus::Downloading;
             store.upsert(snap);
+            store.flush().await;
+            if let Some(err) = store.get_job_error(&job.id) {
+                self.update_job(job_id, |j| j.status = DownloadStatus::Error)
+                    .await;
+                store.unregister_sink(&job.id);
+                return Err(EngineError::Database(err));
+            }
         }
 
         let mut restarts = 0;
@@ -521,6 +535,15 @@ impl DownloadEngine {
             let snapshot = job.chunker.clone();
             self.update_job(job_id, |j| j.chunker = snapshot).await;
 
+            if let Some(store) = &self.store {
+                if let Some(err) = store.get_job_error(&job.id) {
+                    self.update_job(job_id, |j| j.status = DownloadStatus::Error)
+                        .await;
+                    store.unregister_sink(&job.id);
+                    return Err(EngineError::Database(err));
+                }
+            }
+
             if cancel_token.is_cancelled() {
                 self.update_job(job_id, |j| j.status = DownloadStatus::Paused)
                     .await;
@@ -529,6 +552,7 @@ impl DownloadEngine {
                     snap.status = DownloadStatus::Paused;
                     store.upsert(snap);
                     store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+                    store.unregister_sink(&job.id);
                 }
                 let _ = progress_tx
                     .send(Self::event(
@@ -563,6 +587,7 @@ impl DownloadEngine {
                 snap.error_message = Some(failure.to_string());
                 store.upsert(snap);
                 store.replace_segments(job.id.clone(), job.chunker.segments.clone());
+                store.unregister_sink(&job.id);
             }
             let _ = progress_tx
                 .send(Self::event(&job, &job.chunker, DownloadStatus::Error, 0, 0))
@@ -571,6 +596,9 @@ impl DownloadEngine {
         }
 
         let result = self.finalize(&job, &progress_tx).await;
+        if let Some(store) = &self.store {
+            store.unregister_sink(&job.id);
+        }
         if let Err(ref e) = result {
             self.update_job(job_id, |j| j.status = DownloadStatus::Error)
                 .await;
@@ -677,6 +705,10 @@ impl DownloadEngine {
             snap.completed_at = Some(crate::persist::iso8601_now());
             store.upsert(snap);
             store.replace_segments(job.id.clone(), chunker.segments.clone());
+            store.flush().await;
+            if let Some(err) = store.get_job_error(&job.id) {
+                return Err(EngineError::Database(err));
+            }
         }
 
         let mut final_evt = Self::event(job, chunker, DownloadStatus::Complete, 0, 0);
@@ -812,6 +844,10 @@ async fn reporter(
             if now.duration_since(last_segment_persist) >= Duration::from_secs(2) {
                 store.replace_segments(job.id.clone(), snapshot.segments.clone());
                 last_segment_persist = now;
+            }
+            if store.get_job_error(&job.id).is_some() {
+                t.token.cancel();
+                return;
             }
         }
 

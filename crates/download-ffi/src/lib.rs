@@ -292,6 +292,12 @@ fn emit_status(
 
 fn emit_event(shared: &Shared, job_id: &str, e: &ProgressEvent) {
     let snap = Snapshot::of(e);
+    let err = match (e.error_code.as_deref(), e.error_message.as_deref()) {
+        (Some(c), Some(m)) => Some((c, m)),
+        (Some(c), None) => Some((c, "")),
+        (None, Some(m)) => Some(("", m)),
+        (None, None) => None,
+    };
     emit(
         shared,
         job_id,
@@ -300,7 +306,7 @@ fn emit_event(shared: &Shared, job_id: &str, e: &ProgressEvent) {
             speed: e.speed_bytes_per_sec,
             status: status_code(e.status),
             active: e.active_connections as u32,
-            error: None,
+            error: err,
         },
     );
 }

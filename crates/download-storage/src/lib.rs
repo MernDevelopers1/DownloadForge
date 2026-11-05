@@ -310,6 +310,12 @@ impl Storage {
         Ok(affected > 0)
     }
 
+    /// Enforces read-only mode on the database connection for testing error handling.
+    pub fn make_read_only(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(())
+    }
+
     /// Records a diagnostic download attempt.
     pub fn record_attempt(&self, attempt: &AttemptRecord) -> Result<(), StorageError> {
         self.conn.execute(

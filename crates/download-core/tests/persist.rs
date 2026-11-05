@@ -190,3 +190,54 @@ async fn test_progress_writes_are_throttled() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn db_write_failure_surfaces_as_engine_db() {
+    let dir = test_dir("persist-db-err");
+    let db_path = dir.join("downloads.db");
+    let store = JobStore::spawn(&db_path).unwrap();
+
+    let parts_dir = dir.join("parts");
+    let engine = DownloadEngine::new(&parts_dir)
+        .unwrap()
+        .with_store(store.clone());
+
+    let server =
+        MockServer::start(vec![0xAA; 256 * 1024], download_testkit::Faults::default()).await;
+    let dest_dir = dir.join("dest");
+    fs::create_dir_all(&dest_dir).unwrap();
+
+    let job = engine
+        .prepare_job("err-job-1", &server.url, "file.bin", dest_dir, 2)
+        .await
+        .unwrap();
+
+    // Make database read-only after startup
+    store.make_read_only_for_test();
+    store.flush().await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(50);
+    let cancel = CancellationToken::new();
+
+    let res = engine.start_download(&job.id, cancel, tx).await;
+
+    // Must return an EngineError::Database error
+    assert!(res.is_err(), "Expected database error, got: {:?}", res);
+    let err = res.unwrap_err();
+    assert_eq!(err.code(), "ENGINE_DB");
+
+    // Must surface as a ProgressEvent with error_code = "ENGINE_DB"
+    let mut saw_engine_db_event = false;
+    while let Ok(event) = rx.try_recv() {
+        if event.error_code.as_deref() == Some("ENGINE_DB") {
+            saw_engine_db_event = true;
+            assert_eq!(event.status, DownloadStatus::Error);
+        }
+    }
+    assert!(
+        saw_engine_db_event,
+        "Expected a ProgressEvent with error_code == ENGINE_DB"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
