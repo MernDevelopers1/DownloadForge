@@ -38,7 +38,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 2;
+pub const DF_ABI_VERSION: u32 = 3;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -103,6 +103,21 @@ pub struct DfProbeResult {
     pub ranges_supported: c_int,
     pub validator: *mut c_char,
     pub error_message: *mut c_char,
+}
+
+#[repr(C)]
+pub struct DfJobInfo {
+    pub id: *const c_char,
+    pub url: *const c_char,
+    pub filename: *const c_char,
+    pub directory: *const c_char,
+    pub final_path: *const c_char,
+    pub total_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub status: c_int,
+    pub error_code: *const c_char,
+    pub error_message: *const c_char,
+    pub category: *const c_char,
 }
 
 // --- Engine Context ---
@@ -710,10 +725,42 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             Ok(s) => Arc::new(Mutex::new(s)),
             Err(_) => return std::ptr::null_mut(),
         };
-        let engine = match DownloadEngine::new(&parts_path) {
+        let store = download_core::persist::JobStore::spawn(&db_path).ok();
+        let mut engine = match DownloadEngine::new(&parts_path) {
             Ok(eng) => eng,
             Err(_) => return std::ptr::null_mut(),
         };
+        if let Some(s) = store {
+            engine = engine.with_store(s);
+        }
+
+        // Run recovery and populate Shared.jobs
+        let recovered =
+            runtime.block_on(async { engine.recover(&db_path).await.unwrap_or_default() });
+
+        let mut initial_jobs = HashMap::new();
+        for rec in recovered {
+            let spec = PlainSpec {
+                url: rec.job.url.clone(),
+                filename: rec.job.filename.clone(),
+                dir: rec.job.directory.clone(),
+                connections: rec.job.chunker.max_connections,
+                auth: rec.job.auth.clone(),
+            };
+            let phase = match rec.job.status {
+                DownloadStatus::Error => Phase::Failed,
+                _ => Phase::Ready,
+            };
+            initial_jobs.insert(
+                rec.job.id.clone(),
+                JobEntry {
+                    kind: JobKind::Plain(spec),
+                    phase,
+                    start_when_ready: false,
+                },
+            );
+        }
+
         let http_client = match HttpClient::new() {
             Ok(hc) => hc,
             Err(_) => return std::ptr::null_mut(),
@@ -727,7 +774,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                 scheduler: QueueScheduler::new(),
                 storage,
                 active_jobs: Mutex::new(HashMap::new()),
-                jobs: Mutex::new(HashMap::new()),
+                jobs: Mutex::new(initial_jobs),
                 callback: Mutex::new(None),
             }),
         });
@@ -1368,6 +1415,7 @@ pub unsafe extern "C" fn df_download_remove(
             a.resume_requested.store(false, Ordering::SeqCst);
             a.cancel_token.cancel();
         });
+    let _ = ctx.storage.lock().unwrap().delete_download(id);
     let Some(entry) = ctx.jobs.lock().expect("jobs lock").remove(id) else {
         return if running.is_some() {
             DF_OK
@@ -1406,6 +1454,147 @@ pub unsafe extern "C" fn df_download_remove(
         }
     });
     DF_OK
+}
+
+/// Returns an array of snapshots for all downloads (both active and persisted).
+///
+/// # Safety
+/// Pointer arguments must be valid. `out_list` must be freed with `df_download_list_free`.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_list(
+    handle: DfEngineHandle,
+    out_list: *mut *mut DfJobInfo,
+    out_count: *mut u32,
+) -> c_int {
+    if handle.is_null() || out_list.is_null() || out_count.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let storage = ctx.storage.lock().unwrap();
+    let rows = match storage.load_all() {
+        Ok(r) => r,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+
+    let mut list = Vec::with_capacity(rows.len());
+    for (rec, segs) in rows {
+        let total = rec.total_bytes.unwrap_or(0);
+        let downloaded: u64 = segs.iter().map(|s| s.downloaded).sum();
+        let status = status_code(
+            DownloadStatus::from_str_opt(&rec.status).unwrap_or(DownloadStatus::Paused),
+        );
+
+        let id = CString::new(rec.id).unwrap_or_default().into_raw();
+        let url = CString::new(rec.url).unwrap_or_default().into_raw();
+        let filename = CString::new(rec.filename).unwrap_or_default().into_raw();
+        let directory = CString::new(rec.directory).unwrap_or_default().into_raw();
+        let final_path = rec
+            .final_path
+            .map(|p| CString::new(p).unwrap_or_default().into_raw())
+            .unwrap_or(std::ptr::null_mut());
+        let error_code = rec
+            .error_code
+            .map(|c| CString::new(c).unwrap_or_default().into_raw())
+            .unwrap_or(std::ptr::null_mut());
+        let error_message = rec
+            .error_message
+            .map(|m| CString::new(m).unwrap_or_default().into_raw())
+            .unwrap_or(std::ptr::null_mut());
+        let category = CString::new(rec.category).unwrap_or_default().into_raw();
+
+        list.push(DfJobInfo {
+            id,
+            url,
+            filename,
+            directory,
+            final_path,
+            total_bytes: total,
+            downloaded_bytes: downloaded,
+            status,
+            error_code,
+            error_message,
+            category,
+        });
+    }
+
+    if list.is_empty() {
+        *out_list = std::ptr::null_mut();
+        *out_count = 0;
+        return DF_OK;
+    }
+
+    *out_count = list.len() as u32;
+    let mut boxed_slice = list.into_boxed_slice();
+    *out_list = boxed_slice.as_mut_ptr();
+    std::mem::forget(boxed_slice);
+    DF_OK
+}
+
+/// Frees a download list allocated by `df_download_list`.
+///
+/// # Safety
+/// `list` must be a pointer returned by `df_download_list` with corresponding `count`.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_list_free(list: *mut DfJobInfo, count: u32) {
+    if list.is_null() || count == 0 {
+        return;
+    }
+    let len = count as usize;
+    let slice = std::slice::from_raw_parts_mut(list, len);
+    for item in slice.iter_mut() {
+        if !item.id.is_null() {
+            let _ = CString::from_raw(item.id as *mut c_char);
+        }
+        if !item.url.is_null() {
+            let _ = CString::from_raw(item.url as *mut c_char);
+        }
+        if !item.filename.is_null() {
+            let _ = CString::from_raw(item.filename as *mut c_char);
+        }
+        if !item.directory.is_null() {
+            let _ = CString::from_raw(item.directory as *mut c_char);
+        }
+        if !item.final_path.is_null() {
+            let _ = CString::from_raw(item.final_path as *mut c_char);
+        }
+        if !item.error_code.is_null() {
+            let _ = CString::from_raw(item.error_code as *mut c_char);
+        }
+        if !item.error_message.is_null() {
+            let _ = CString::from_raw(item.error_message as *mut c_char);
+        }
+        if !item.category.is_null() {
+            let _ = CString::from_raw(item.category as *mut c_char);
+        }
+    }
+    let ptr = std::ptr::slice_from_raw_parts_mut(list, len);
+    let _ = Box::from_raw(ptr);
+}
+
+/// Updates the category of a download job in database storage.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_set_category(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    category: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || category.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (id_str, cat_str) = match (req_str(job_id), req_str(category)) {
+        (Ok(i), Ok(c)) => (i, c),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let storage = ctx.storage.lock().unwrap();
+    match storage.set_category(id_str, cat_str) {
+        Ok(true) => DF_OK,
+        Ok(false) => DF_ERR_NOT_FOUND,
+        Err(_) => DF_ERR_ENGINE,
+    }
 }
 
 /// Creates or updates a named queue with a concurrency limit.

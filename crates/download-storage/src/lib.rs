@@ -301,6 +301,15 @@ impl Storage {
         Ok(affected > 0)
     }
 
+    /// Updates the category for a download.
+    pub fn set_category(&self, id: &str, category: &str) -> Result<bool, StorageError> {
+        let affected = self.conn.execute(
+            "UPDATE downloads SET category = ?1 WHERE id = ?2;",
+            params![category, id],
+        )?;
+        Ok(affected > 0)
+    }
+
     /// Records a diagnostic download attempt.
     pub fn record_attempt(&self, attempt: &AttemptRecord) -> Result<(), StorageError> {
         self.conn.execute(
