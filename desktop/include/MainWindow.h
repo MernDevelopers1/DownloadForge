@@ -51,6 +51,7 @@ private slots:
     void onPauseSelected();
     void onStopSelected();
     void onStopAll();
+    void onResumeAll();
     void onDeleteSelected();
     void onDeleteCompleted();
     void onOptions();

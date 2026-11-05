@@ -214,9 +214,32 @@ void MainWindow::setupSystemTray()
 {
     m_trayIcon = new QSystemTrayIcon(QIcon(":/branding/tray-idle.png"), this);
     auto *trayMenu = new QMenu(this);
-    trayMenu->addAction("Show DownloadForge", this, &MainWindow::bringToFront);
+    trayMenu->addAction(tr("Show DownloadForge"), this, &MainWindow::bringToFront);
     trayMenu->addSeparator();
-    trayMenu->addAction("Exit", this, &MainWindow::quitApplication);
+    trayMenu->addAction(tr("Pause all"), this, &MainWindow::onStopAll);
+    trayMenu->addAction(tr("Resume all"), this, &MainWindow::onResumeAll);
+    trayMenu->addSeparator();
+
+    auto *speedMenu = trayMenu->addMenu(tr("Speed limit"));
+    speedMenu->addAction(tr("Turn Off (Unlimited)"), [this]() { applyGlobalSpeedLimit(0); });
+    speedMenu->addSeparator();
+    speedMenu->addAction("50 KB/s", [this]() { applyGlobalSpeedLimit(50); });
+    speedMenu->addAction("100 KB/s", [this]() { applyGlobalSpeedLimit(100); });
+    speedMenu->addAction("250 KB/s", [this]() { applyGlobalSpeedLimit(250); });
+    speedMenu->addAction("500 KB/s", [this]() { applyGlobalSpeedLimit(500); });
+    speedMenu->addAction("1000 KB/s (1 MB/s)", [this]() { applyGlobalSpeedLimit(1000); });
+    speedMenu->addAction("2000 KB/s (2 MB/s)", [this]() { applyGlobalSpeedLimit(2000); });
+    speedMenu->addSeparator();
+    speedMenu->addAction(tr("Custom limit..."), [this]() {
+        bool ok = false;
+        int val = QInputDialog::getInt(this, tr("Global Speed Limit"), tr("Speed limit in KB/s (0 = unlimited):"), 500, 0, 1000000, 50, &ok);
+        if (ok) {
+            applyGlobalSpeedLimit(static_cast<uint64_t>(val));
+        }
+    });
+
+    trayMenu->addSeparator();
+    trayMenu->addAction(tr("Exit"), this, &MainWindow::quitApplication);
     m_trayIcon->setContextMenu(trayMenu);
     m_trayIcon->setToolTip("DownloadForge - Idle");
 
@@ -474,6 +497,13 @@ void MainWindow::onProgressEvent(
             playCompletionSound();
 
             if (existing && existing->status != 5) {
+                m_trayIcon->showMessage(
+                    tr("Download Complete"),
+                    tr("Finished downloading %1").arg(entry.filename.isEmpty() ? jobId : entry.filename),
+                    QSystemTrayIcon::Information,
+                    5000
+                );
+
                 char showBuf[16] = {0};
                 df_setting_get(m_engineHandle, "downloads.show_complete_dialog", showBuf, sizeof(showBuf));
                 if (strcmp(showBuf, "false") != 0) {
@@ -482,6 +512,14 @@ void MainWindow::onProgressEvent(
                     compDlg->show();
                 }
             }
+        } else if (status == 6 /* error */ && (!existing || existing->status != 6)) {
+            m_trayIcon->setIcon(QIcon(":/branding/tray-idle.png"));
+            m_trayIcon->showMessage(
+                tr("Download Failed"),
+                tr("Download failed for %1: %2").arg(entry.filename.isEmpty() ? jobId : entry.filename, entry.errorMessage),
+                QSystemTrayIcon::Critical,
+                7000
+            );
         }
     }
 }
@@ -584,6 +622,19 @@ void MainWindow::onStopAll()
     }
     for (const QString& id : streamIds) {
         onStopJob(id);
+    }
+}
+
+void MainWindow::onResumeAll()
+{
+    if (!m_downloadsTable) return;
+    QStringList pausedIds = m_downloadsTable->jobIdsWithStatus(3); // Paused
+    QStringList stoppedIds = m_downloadsTable->jobIdsWithStatus(7); // Stopped
+    for (const QString& id : pausedIds) {
+        onResumeJob(id);
+    }
+    for (const QString& id : stoppedIds) {
+        onResumeJob(id);
     }
 }
 
