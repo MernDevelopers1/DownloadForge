@@ -12,7 +12,7 @@ use crate::retry::RetryPolicy;
 use crate::segment::Segment;
 use crate::state::DownloadStatus;
 use download_files::{
-    resolve_unique_path, sanitize_filename, FileError, FileManager, PositionalWriter,
+    resolve_download_filename, resolve_unique_path, FileError, FileManager, PositionalWriter,
 };
 use download_http::{HttpClient, HttpError, ProbeInfo, RequestAuth};
 use futures_util::StreamExt;
@@ -532,11 +532,17 @@ impl DownloadEngine {
         auth: Option<RequestAuth>,
     ) -> Result<DownloadJob, EngineError> {
         let probe = self.probe_with_retry(url, auth.as_ref()).await?;
+        let resolved_filename = resolve_download_filename(
+            filename,
+            probe.content_disposition.as_deref(),
+            &probe.final_url,
+            probe.content_type.as_deref(),
+        );
         let job = DownloadJob {
             id: id.to_string(),
             parent_id,
             url: url.to_string(),
-            filename: sanitize_filename(filename),
+            filename: resolved_filename,
             directory,
             total_bytes: probe.total_bytes,
             status: DownloadStatus::Queued,

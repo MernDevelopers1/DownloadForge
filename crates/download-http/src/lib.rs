@@ -10,8 +10,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION,
-    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
-    RETRY_AFTER,
+    CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    IF_RANGE, LAST_MODIFIED, RANGE, RETRY_AFTER,
 };
 use reqwest::{Client, StatusCode};
 use std::collections::HashMap;
@@ -152,9 +152,12 @@ fn check_identity_encoding(headers: &HeaderMap) -> Result<(), HttpError> {
 #[derive(Debug, Clone)]
 pub struct ProbeInfo {
     pub url: String,
+    pub final_url: String,
     pub total_bytes: Option<u64>,
     pub ranges: bool,
     pub validator: Option<String>,
+    pub content_disposition: Option<String>,
+    pub content_type: Option<String>,
 }
 
 /// Optional site authentication credentials passed into HTTP client methods.
@@ -322,6 +325,9 @@ impl HttpClient {
 
         let headers = response.headers();
         let content_range = header_str(headers, CONTENT_RANGE).and_then(parse_content_range);
+        let final_url = response.url().to_string();
+        let content_disposition = header_str(headers, CONTENT_DISPOSITION).map(|s| s.to_string());
+        let content_type = header_str(headers, CONTENT_TYPE).map(|s| s.to_string());
 
         // On a 206 the Content-Length is the size of the *slice* (e.g. 1 byte for `bytes=0-0`);
         // the full size is only in Content-Range's `/TOTAL`.
@@ -338,9 +344,12 @@ impl HttpClient {
 
         Ok(ProbeInfo {
             url: url.to_string(),
+            final_url,
             total_bytes,
             ranges,
             validator: validator_of(headers),
+            content_disposition,
+            content_type,
         })
     }
 

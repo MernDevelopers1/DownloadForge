@@ -1,5 +1,10 @@
 //! DownloadForge Files: Safe chunk writes, sparse allocation, and segment assembly.
 
+pub mod filename;
+pub use filename::{
+    extension_from_mime, limit_filename_len, parse_content_disposition, resolve_download_filename,
+};
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;

@@ -37,6 +37,8 @@ pub struct Faults {
     pub fake_gzip: bool,
     /// Send `Content-Disposition` with this raw header value.
     pub content_disposition: Option<String>,
+    /// Send `Content-Type` with this raw header value.
+    pub content_type: Option<String>,
     /// Redirect the first request of every path through this many 302 hops.
     pub redirect_hops: u32,
     /// Omit `Accept-Ranges` and `ETag` (server with no range support advertised).
@@ -268,6 +270,9 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
         }
         if let Some(cd) = &f.content_disposition {
             extra.push_str(&format!("Content-Disposition: {}\r\n", cd));
+        }
+        if let Some(ct) = &f.content_type {
+            extra.push_str(&format!("Content-Type: {}\r\n", ct));
         }
 
         if is_head {
