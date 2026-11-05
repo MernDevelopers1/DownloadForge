@@ -148,3 +148,4 @@ QString DownloadCompleteDialog::formatBytes(quint64 bytes) const
     if (bytes >= k) return QString("%1 KB").arg(bytes / k, 0, 'f', 2);
     return QString("%1 B").arg(bytes);
 }
+

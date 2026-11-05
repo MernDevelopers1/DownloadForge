@@ -4,6 +4,8 @@
 #include "SiteManagerDialog.h"
 #include "OptionsDialog.h"
 #include "DownloadCompleteDialog.h"
+#include <QLineEdit>
+#include <QShortcut>
 #include <QSettings>
 #include <QMenuBar>
 #include <QMenu>
@@ -98,9 +100,44 @@ void MainWindow::setupUi()
     m_storageWarningBanner->setVisible(false);
     tableLayout->addWidget(m_storageWarningBanner);
 
+    m_searchEdit = new QLineEdit(tableContainer);
+    m_searchEdit->setPlaceholderText(tr("Search downloads (Ctrl+F)..."));
+    m_searchEdit->setClearButtonEnabled(true);
+    m_searchEdit->setStyleSheet(
+        "QLineEdit { background-color: #161B22; color: #FFFFFF; border: 1px solid #30363D; "
+        "border-radius: 4px; padding: 5px 8px; margin: 4px; font-size: 13px; }"
+        "QLineEdit:focus { border: 1px solid #00E5FF; }"
+    );
+    tableLayout->addWidget(m_searchEdit);
+
     m_downloadsTable = new DownloadsTableView(tableContainer);
     connect(m_downloadsTable, &DownloadsTableView::downloadDoubleClicked, this, &MainWindow::onDownloadDoubleClicked);
+    connect(m_searchEdit, &QLineEdit::textChanged, m_downloadsTable, &DownloadsTableView::setSearchFilter);
+    connect(m_downloadsTable, &DownloadsTableView::searchShortcutTriggered, this, [this]() {
+        if (m_searchEdit) {
+            m_searchEdit->setFocus();
+            m_searchEdit->selectAll();
+        }
+    });
+    connect(m_downloadsTable, &DownloadsTableView::deleteRequested, this, &MainWindow::onDeleteSelected);
+    connect(m_downloadsTable, &DownloadsTableView::redownloadRequested, this, [this](const QString& jobId) {
+        const TableDownloadEntry* entry = m_downloadsTable->findEntry(jobId);
+        if (!entry) return;
+        QString url = entry->description;
+        QString filename = entry->filename;
+        QString cat = entry->category;
+        removeJob(jobId);
+        handleIncomingDownload(url, filename, cat);
+    });
     tableLayout->addWidget(m_downloadsTable);
+
+    auto *findShortcut = new QShortcut(QKeySequence::Find, this);
+    connect(findShortcut, &QShortcut::activated, this, [this]() {
+        if (m_searchEdit) {
+            m_searchEdit->setFocus();
+            m_searchEdit->selectAll();
+        }
+    });
 
     m_splitter->addWidget(m_categoryTree);
     m_splitter->addWidget(tableContainer);
@@ -161,9 +198,9 @@ void MainWindow::createMenus()
     auto *menuBar = this->menuBar();
 
     auto *tasksMenu = menuBar->addMenu("&Tasks");
-    tasksMenu->addAction("&Add new download...", this, &MainWindow::onAddUrl, QKeySequence::New);
+    tasksMenu->addAction("&Add new download...", QKeySequence::New, this, &MainWindow::onAddUrl);
     tasksMenu->addSeparator();
-    tasksMenu->addAction("&Exit", this, &MainWindow::quitApplication, QKeySequence::Quit);
+    tasksMenu->addAction("&Exit", QKeySequence::Quit, this, &MainWindow::quitApplication);
 
     auto *fileMenu = menuBar->addMenu("&File");
     fileMenu->addAction("&Pause download", this, &MainWindow::onPauseSelected);
@@ -206,6 +243,7 @@ void MainWindow::setupEngine()
     const QString partsDir = AppPaths::partsDir();
     m_engineHandle = df_engine_create(partsDir.toUtf8().constData());
     if (m_engineHandle) {
+        m_downloadsTable->setEngineHandle(m_engineHandle);
         df_set_progress_callback(m_engineHandle, MainWindow::ffiProgressCallback, this);
         m_statusEngineState->setText("Engine: Connected (Tokio Runtime)");
 
@@ -513,19 +551,32 @@ void MainWindow::removeJob(const QString& jobId)
 
 void MainWindow::onDeleteSelected()
 {
-    const QString jobId = m_downloadsTable->selectedJobId();
-    if (jobId.isEmpty()) return;
+    const QStringList jobIds = m_downloadsTable->selectedJobIds();
+    if (jobIds.isEmpty()) return;
 
-    const TableDownloadEntry* entry = m_downloadsTable->findEntry(jobId);
-    const QString name = entry ? entry->filename : jobId;
-    const bool finished = entry && entry->status == 5;
-    QMessageBox box(QMessageBox::Question, "Delete download",
-        finished ? QString("Remove \"%1\" from the list?\nThe downloaded file stays on disk.").arg(name)
-                 : QString("Delete \"%1\"?\nIts partially downloaded data will be deleted.").arg(name),
-        QMessageBox::Yes | QMessageBox::No, this);
-    box.setDefaultButton(QMessageBox::No);
-    if (box.exec() == QMessageBox::Yes) {
-        removeJob(jobId);
+    if (jobIds.size() == 1) {
+        const QString jobId = jobIds.first();
+        const TableDownloadEntry* entry = m_downloadsTable->findEntry(jobId);
+        const QString name = entry ? entry->filename : jobId;
+        const bool finished = entry && entry->status == 5;
+        QMessageBox box(QMessageBox::Question, "Delete download",
+            finished ? QString("Remove \"%1\" from the list?\nThe downloaded file stays on disk.").arg(name)
+                     : QString("Delete \"%1\"?\nIts partially downloaded data will be deleted.").arg(name),
+            QMessageBox::Yes | QMessageBox::No, this);
+        box.setDefaultButton(QMessageBox::No);
+        if (box.exec() == QMessageBox::Yes) {
+            removeJob(jobId);
+        }
+    } else {
+        QMessageBox box(QMessageBox::Question, "Delete downloads",
+            QString("Delete/remove the %1 selected download(s)?").arg(jobIds.size()),
+            QMessageBox::Yes | QMessageBox::No, this);
+        box.setDefaultButton(QMessageBox::No);
+        if (box.exec() == QMessageBox::Yes) {
+            for (const QString& id : jobIds) {
+                removeJob(id);
+            }
+        }
     }
 }
 
@@ -898,12 +949,18 @@ void MainWindow::handleIncomingDownload(
 
 void MainWindow::quitApplication()
 {
+    if (m_downloadsTable) {
+        m_downloadsTable->saveLayoutState();
+    }
     m_isQuitting = true;
     QApplication::quit();
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (m_downloadsTable) {
+        m_downloadsTable->saveLayoutState();
+    }
     if (!m_isQuitting && m_trayIcon && m_trayIcon->isVisible()) {
         hide();
         m_trayIcon->showMessage(

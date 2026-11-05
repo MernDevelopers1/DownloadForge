@@ -137,6 +137,7 @@ private:
     ToolbarView *m_toolbar{nullptr};
     QSplitter *m_splitter{nullptr};
     CategoryTreeView *m_categoryTree{nullptr};
+    class QLineEdit *m_searchEdit{nullptr};
     DownloadsTableView *m_downloadsTable{nullptr};
     QLabel *m_storageWarningBanner{nullptr};
 

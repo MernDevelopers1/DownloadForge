@@ -12,6 +12,7 @@
 #include "Categories.h"
 #include "IpcProtocol.h"
 #include "DownloadEntryMapper.h"
+#include "DownloadsTableModel.h"
 #include <downloadforge.h>
 #include <QSettings>
 
@@ -281,6 +282,159 @@ private slots:
         QCOMPARE(QString::fromUtf8(buf), QString("true"));
 
         df_engine_destroy(engine);
+    }
+
+    void downloadsTableModelRowAndColumnCount()
+    {
+        DownloadsTableModel model;
+        QCOMPARE(model.rowCount(), 0);
+        QCOMPARE(model.columnCount(), DownloadsTableModel::ColCount);
+        QCOMPARE(model.headerData(DownloadsTableModel::ColFileName, Qt::Horizontal).toString(), QString("File Name"));
+        QCOMPARE(model.headerData(DownloadsTableModel::ColSize, Qt::Horizontal).toString(), QString("Size"));
+        QCOMPARE(model.headerData(DownloadsTableModel::ColStatus, Qt::Horizontal).toString(), QString("Status"));
+    }
+
+    void downloadsTableModelUpsertAndRemove()
+    {
+        DownloadsTableModel model;
+        TableDownloadEntry entry;
+        entry.jobId = "job-101";
+        entry.filename = "archive.zip";
+        entry.category = "Compressed";
+        entry.totalBytes = 10485760; // 10 MB
+        entry.downloadedBytes = 1048576; // 1 MB
+        entry.speedBytesPerSec = 524288; // 512 KB/s
+        entry.percent = 10.0;
+        entry.status = 2; // Downloading
+        entry.description = "https://example.com/archive.zip";
+
+        model.upsertDownload(entry);
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColFileName)).toString(), QString("archive.zip"));
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColSize)).toString(), QString("10.00 MB"));
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColDownloaded)).toString(), QString("1.00 MB"));
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColStatus)).toString(), QString("Downloading (10.0%)"));
+
+        // Live update in place
+        entry.downloadedBytes = 10485760;
+        entry.percent = 100.0;
+        entry.status = 5; // Complete
+        model.upsertDownload(entry);
+
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColDownloaded)).toString(), QString("10.00 MB"));
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColStatus)).toString(), QString("Complete"));
+
+        // Remove
+        QVERIFY(model.removeDownload("job-101"));
+        QCOMPARE(model.rowCount(), 0);
+        QVERIFY(!model.removeDownload("non-existent"));
+    }
+
+    void downloadsProxyModelFilteringAndSorting()
+    {
+        DownloadsTableModel model;
+        DownloadsFilterProxyModel proxy;
+        proxy.setSourceModel(&model);
+
+        TableDownloadEntry e1;
+        e1.jobId = "j1";
+        e1.filename = "report.pdf";
+        e1.category = "Documents";
+        e1.totalBytes = 20971520; // 20 MB
+        e1.downloadedBytes = 20971520;
+        e1.speedBytesPerSec = 0;
+        e1.status = 5; // Complete
+        e1.description = "https://example.com/report.pdf";
+
+        TableDownloadEntry e2;
+        e2.jobId = "j2";
+        e2.filename = "installer.deb";
+        e2.category = "Programs";
+        e2.totalBytes = 524288000; // 500 MB
+        e2.downloadedBytes = 52428800; // 50 MB
+        e2.speedBytesPerSec = 1048576; // 1 MB/s
+        e2.status = 2; // Downloading
+        e2.description = "https://example.com/installer.deb";
+
+        TableDownloadEntry e3;
+        e3.jobId = "j3";
+        e3.filename = "notes.txt";
+        e3.category = "Documents";
+        e3.totalBytes = 1024; // 1 KB
+        e3.downloadedBytes = 0;
+        e3.speedBytesPerSec = 0;
+        e3.status = 3; // Paused
+        e3.description = "https://example.com/notes.txt";
+
+        model.upsertDownload(e1);
+        model.upsertDownload(e2);
+        model.upsertDownload(e3);
+
+        QCOMPARE(proxy.rowCount(), 3);
+
+        // 1. Filter by category
+        proxy.setCategoryFilter("Documents");
+        QCOMPARE(proxy.rowCount(), 2);
+
+        proxy.setCategoryFilter("Programs");
+        QCOMPARE(proxy.rowCount(), 1);
+        QCOMPARE(proxy.data(proxy.index(0, DownloadsTableModel::ColFileName)).toString(), QString("installer.deb"));
+
+        // 2. Filter by status: finished / unfinished
+        proxy.setCategoryFilter("finished");
+        QCOMPARE(proxy.rowCount(), 1);
+        QCOMPARE(proxy.data(proxy.index(0, DownloadsTableModel::ColFileName)).toString(), QString("report.pdf"));
+
+        proxy.setCategoryFilter("unfinished");
+        QCOMPARE(proxy.rowCount(), 2);
+
+        // Reset category filter
+        proxy.setCategoryFilter("all");
+        QCOMPARE(proxy.rowCount(), 3);
+
+        // 3. Search filter
+        proxy.setSearchFilter("notes");
+        QCOMPARE(proxy.rowCount(), 1);
+        QCOMPARE(proxy.data(proxy.index(0, DownloadsTableModel::ColFileName)).toString(), QString("notes.txt"));
+
+        proxy.setSearchFilter("nonexistent-query");
+        QCOMPARE(proxy.rowCount(), 0);
+
+        proxy.setSearchFilter("");
+        QCOMPARE(proxy.rowCount(), 3);
+
+        // 4. Numeric sorting by size
+        proxy.sort(DownloadsTableModel::ColSize, Qt::AscendingOrder);
+        // Smallest is notes.txt (1 KB), then report.pdf (20 MB), then installer.deb (500 MB)
+        QCOMPARE(proxy.data(proxy.index(0, DownloadsTableModel::ColFileName)).toString(), QString("notes.txt"));
+        QCOMPARE(proxy.data(proxy.index(1, DownloadsTableModel::ColFileName)).toString(), QString("report.pdf"));
+        QCOMPARE(proxy.data(proxy.index(2, DownloadsTableModel::ColFileName)).toString(), QString("installer.deb"));
+
+        proxy.sort(DownloadsTableModel::ColSize, Qt::DescendingOrder);
+        QCOMPARE(proxy.data(proxy.index(0, DownloadsTableModel::ColFileName)).toString(), QString("installer.deb"));
+    }
+
+    void downloadsTableResolvedFilenameLiveUpdate()
+    {
+        DownloadsTableModel model;
+        TableDownloadEntry entry;
+        entry.jobId = "live-1";
+        entry.filename = ""; // Initially unresolved
+        entry.description = "https://example.com/download?id=42";
+        entry.status = 1; // Connecting
+
+        model.upsertDownload(entry);
+        QCOMPARE(model.rowCount(), 1);
+        // Fallback to jobId when filename is empty
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColFileName)).toString(), QString("live-1"));
+
+        // Engine resolves filename from Content-Disposition
+        entry.filename = "actual-package-v1.0.tar.gz";
+        entry.status = 2; // Downloading
+        model.upsertDownload(entry);
+
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColFileName)).toString(), QString("actual-package-v1.0.tar.gz"));
     }
 };
 

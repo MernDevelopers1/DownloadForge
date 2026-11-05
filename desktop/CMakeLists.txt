@@ -42,6 +42,14 @@ set(CORE_SOURCES
     src/AppPaths.cpp
     src/Categories.cpp
     src/IpcProtocol.cpp
+    src/DownloadsTableModel.cpp
+)
+
+set(CORE_HEADERS
+    include/AppPaths.h
+    include/Categories.h
+    include/IpcProtocol.h
+    include/DownloadsTableModel.h
 )
 
 set(SOURCES
@@ -67,6 +75,7 @@ set(HEADERS
     include/MainWindow.h
     include/ToolbarView.h
     include/CategoryTreeView.h
+    include/DownloadsTableModel.h
     include/DownloadsTableView.h
     include/SegmentVisualizerWidget.h
     include/AddDownloadDialog.h
@@ -124,7 +133,7 @@ add_test(NAME c_abi COMMAND test_c_abi)
 
 find_package(Qt6 COMPONENTS Test QUIET)
 if (Qt6Test_FOUND)
-    add_executable(test_desktop_units tests/test_desktop_units.cpp ${CORE_SOURCES})
+    add_executable(test_desktop_units tests/test_desktop_units.cpp ${CORE_SOURCES} ${CORE_HEADERS})
     target_link_directories(test_desktop_units PRIVATE ${DOWNLOADFORGE_LIB_DIR})
     target_link_libraries(test_desktop_units PRIVATE ${QT_LIBRARIES} Qt6::Test download_ffi pthread dl m)
     set_target_properties(test_desktop_units PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
