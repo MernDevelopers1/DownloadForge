@@ -2,6 +2,7 @@
 
 pub mod dynamic_chunker;
 pub mod engine;
+pub mod hooks;
 pub mod host_limiter;
 pub mod limiter;
 pub mod muxer;
