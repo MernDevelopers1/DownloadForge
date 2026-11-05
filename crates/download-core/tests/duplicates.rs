@@ -155,3 +155,53 @@ async fn test_file_exists_policy_ask_fails_with_already_exists() {
     let err = res.unwrap_err();
     assert_eq!(err.code(), "FILE_ALREADY_EXISTS");
 }
+
+/// P4-2 review: the user answered `Ask` with "Overwrite" before the job started. The per-job
+/// override must win over the engine-wide `Ask`, and the file must be complete and correct.
+#[tokio::test]
+async fn per_job_overwrite_beats_global_ask() {
+    let data = fixture(256 * 1024);
+    let expected_hash = sha256_hex(&data);
+    let server = MockServer::start(data, Default::default()).await;
+
+    let dir = scratch();
+    let out_dir = dir.join("out");
+    let target_file = out_dir.join("answered.dat");
+    std::fs::write(&target_file, b"older copy").unwrap();
+
+    let engine = DownloadEngine::new(dir.join("parts")).unwrap();
+    engine.set_file_exists_policy(FileExistsPolicy::Ask);
+
+    let job = engine
+        .prepare_job(
+            "job-answered",
+            &server.url,
+            "answered.dat",
+            out_dir.clone(),
+            4,
+        )
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .set_job_file_exists_policy(&job.id, Some(FileExistsPolicy::Overwrite))
+            .await
+    );
+    assert!(
+        !engine
+            .set_job_file_exists_policy("no-such-job", Some(FileExistsPolicy::Overwrite))
+            .await
+    );
+
+    let (tx, mut rx) = mpsc::channel(100);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let dest = engine
+        .start_download(&job.id, CancellationToken::new(), tx)
+        .await
+        .expect("per-job overwrite must complete");
+
+    assert_eq!(dest, target_file);
+    assert_eq!(sha256_hex(&std::fs::read(&dest).unwrap()), expected_hash);
+    // The override is per job: the engine-wide policy is still Ask.
+    assert_eq!(engine.file_exists_policy(), FileExistsPolicy::Ask);
+}

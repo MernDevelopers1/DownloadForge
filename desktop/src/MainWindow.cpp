@@ -2,6 +2,19 @@
 #include "AddDownloadDialog.h"
 #include "SchedulerDialog.h"
 #include "SiteManagerDialog.h"
+#include "OptionsDialog.h"
+#include "DownloadCompleteDialog.h"
+#include "SoundManager.h"
+#include "EngineSettings.h"
+#include "DownloadSubmit.h"
+#include "Autostart.h"
+#include <QDesktopServices>
+#include <QCoreApplication>
+#include <QLineEdit>
+#include <QShortcut>
+#include <QToolButton>
+#include <QInputDialog>
+#include <QSettings>
 #include <QMenuBar>
 #include <QMenu>
 #include <QMessageBox>
@@ -95,9 +108,42 @@ void MainWindow::setupUi()
     m_storageWarningBanner->setVisible(false);
     tableLayout->addWidget(m_storageWarningBanner);
 
+    m_searchEdit = new QLineEdit(tableContainer);
+    m_searchEdit->setPlaceholderText(tr("Search downloads (Ctrl+F)..."));
+    m_searchEdit->setClearButtonEnabled(true);
+    m_searchEdit->setStyleSheet(
+        "QLineEdit { background-color: #161B22; color: #FFFFFF; border: 1px solid #30363D; "
+        "border-radius: 4px; padding: 5px 8px; margin: 4px; font-size: 13px; }"
+        "QLineEdit:focus { border: 1px solid #00E5FF; }"
+    );
+    m_searchEdit->setAccessibleName(tr("Search downloads"));
+    tableLayout->addWidget(m_searchEdit);
+
     m_downloadsTable = new DownloadsTableView(tableContainer);
     connect(m_downloadsTable, &DownloadsTableView::downloadDoubleClicked, this, &MainWindow::onDownloadDoubleClicked);
+    connect(m_searchEdit, &QLineEdit::textChanged, m_downloadsTable, &DownloadsTableView::setSearchFilter);
+    connect(m_downloadsTable, &DownloadsTableView::searchShortcutTriggered, this, [this]() {
+        if (m_searchEdit) {
+            m_searchEdit->setFocus();
+            m_searchEdit->selectAll();
+        }
+    });
+    connect(m_downloadsTable, &DownloadsTableView::deleteRequested, this, &MainWindow::onDeleteSelected);
+    connect(m_downloadsTable, &DownloadsTableView::redownloadRequested, this, &MainWindow::onRedownload);
+    connect(m_downloadsTable, &DownloadsTableView::filtersReset, this, [this]() {
+        if (m_searchEdit) m_searchEdit->clear();
+    });
+    m_downloadsTable->setAccessibleName(tr("Downloads"));
+    m_categoryTree->setAccessibleName(tr("Categories and queues"));
     tableLayout->addWidget(m_downloadsTable);
+
+    auto *findShortcut = new QShortcut(QKeySequence::Find, this);
+    connect(findShortcut, &QShortcut::activated, this, [this]() {
+        if (m_searchEdit) {
+            m_searchEdit->setFocus();
+            m_searchEdit->selectAll();
+        }
+    });
 
     m_splitter->addWidget(m_categoryTree);
     m_splitter->addWidget(tableContainer);
@@ -109,11 +155,51 @@ void MainWindow::setupUi()
 
     // Status Bar
     m_statusActiveCount = new QLabel("Active: 0", this);
-    m_statusTotalSpeed = new QLabel("Speed: 0 KB/s", this);
+    m_statusTotalSpeed = new QLabel("Speed: 0.00 B/s", this);
+
+    m_btnSpeedLimiterToggle = new QToolButton(this);
+    m_btnSpeedLimiterToggle->setIcon(QIcon(":/toolbar/tb-speed-limiter.png"));
+    m_btnSpeedLimiterToggle->setText("Limiter: Off");
+    m_btnSpeedLimiterToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_btnSpeedLimiterToggle->setCheckable(true);
+    m_btnSpeedLimiterToggle->setAccessibleName(tr("Speed limiter"));
+    m_btnSpeedLimiterToggle->setPopupMode(QToolButton::MenuButtonPopup);
+    m_btnSpeedLimiterToggle->setToolTip(tr("Speed Limiter: Click to toggle global download bandwidth throttling"));
+    m_btnSpeedLimiterToggle->setStyleSheet(
+        "QToolButton { background-color: #161B22; color: #C9D1D9; border: 1px solid #30363D; border-radius: 3px; padding: 2px 6px; font-size: 11px; }"
+        "QToolButton:hover { border-color: #00E5FF; color: #FFFFFF; }"
+        "QToolButton:checked { background-color: #0D2D3A; border-color: #00E5FF; color: #00E5FF; font-weight: bold; }"
+    );
+
+    auto *limiterMenu = new QMenu(m_btnSpeedLimiterToggle);
+    auto *actOff = limiterMenu->addAction(tr("Turn Off (Unlimited)"), [this]() { applyGlobalSpeedLimit(0); });
+    limiterMenu->addSeparator();
+    limiterMenu->addAction("50 KB/s", [this]() { applyGlobalSpeedLimit(50); });
+    limiterMenu->addAction("100 KB/s", [this]() { applyGlobalSpeedLimit(100); });
+    limiterMenu->addAction("250 KB/s", [this]() { applyGlobalSpeedLimit(250); });
+    limiterMenu->addAction("500 KB/s", [this]() { applyGlobalSpeedLimit(500); });
+    limiterMenu->addAction("1000 KB/s (1 MB/s)", [this]() { applyGlobalSpeedLimit(1000); });
+    limiterMenu->addAction("2000 KB/s (2 MB/s)", [this]() { applyGlobalSpeedLimit(2000); });
+    limiterMenu->addSeparator();
+    limiterMenu->addAction(tr("Custom limit..."), [this]() {
+        bool ok = false;
+        int val = QInputDialog::getInt(this, tr("Global Speed Limit"), tr("Speed limit in KB/s (0 = unlimited):"), 500, 0, 1000000, 50, &ok);
+        if (ok) {
+            applyGlobalSpeedLimit(static_cast<uint64_t>(val));
+        }
+    });
+    m_btnSpeedLimiterToggle->setMenu(limiterMenu);
+
+    connect(m_btnSpeedLimiterToggle, &QToolButton::clicked, this, [this](bool checked) {
+        // Switching off keeps the last limit in memory so switching on restores it.
+        applyGlobalSpeedLimit(checked ? m_lastSpeedLimitKbps : 0);
+    });
+
     m_statusEngineState = new QLabel("Engine: Ready (Rust C-ABI)", this);
 
     statusBar()->addPermanentWidget(m_statusActiveCount, 1);
     statusBar()->addPermanentWidget(m_statusTotalSpeed, 1);
+    statusBar()->addPermanentWidget(m_btnSpeedLimiterToggle, 0);
     statusBar()->addPermanentWidget(m_statusEngineState, 2);
 
     setupSystemTray();
@@ -124,9 +210,32 @@ void MainWindow::setupSystemTray()
 {
     m_trayIcon = new QSystemTrayIcon(QIcon(":/branding/tray-idle.png"), this);
     auto *trayMenu = new QMenu(this);
-    trayMenu->addAction("Show DownloadForge", this, &MainWindow::bringToFront);
+    trayMenu->addAction(tr("Show DownloadForge"), this, &MainWindow::bringToFront);
     trayMenu->addSeparator();
-    trayMenu->addAction("Exit", this, &MainWindow::quitApplication);
+    trayMenu->addAction(tr("Pause all"), this, &MainWindow::onStopAll);
+    trayMenu->addAction(tr("Resume all"), this, &MainWindow::onResumeAll);
+    trayMenu->addSeparator();
+
+    auto *speedMenu = trayMenu->addMenu(tr("Speed limit"));
+    speedMenu->addAction(tr("Turn Off (Unlimited)"), [this]() { applyGlobalSpeedLimit(0); });
+    speedMenu->addSeparator();
+    speedMenu->addAction("50 KB/s", [this]() { applyGlobalSpeedLimit(50); });
+    speedMenu->addAction("100 KB/s", [this]() { applyGlobalSpeedLimit(100); });
+    speedMenu->addAction("250 KB/s", [this]() { applyGlobalSpeedLimit(250); });
+    speedMenu->addAction("500 KB/s", [this]() { applyGlobalSpeedLimit(500); });
+    speedMenu->addAction("1000 KB/s (1 MB/s)", [this]() { applyGlobalSpeedLimit(1000); });
+    speedMenu->addAction("2000 KB/s (2 MB/s)", [this]() { applyGlobalSpeedLimit(2000); });
+    speedMenu->addSeparator();
+    speedMenu->addAction(tr("Custom limit..."), [this]() {
+        bool ok = false;
+        int val = QInputDialog::getInt(this, tr("Global Speed Limit"), tr("Speed limit in KB/s (0 = unlimited):"), 500, 0, 1000000, 50, &ok);
+        if (ok) {
+            applyGlobalSpeedLimit(static_cast<uint64_t>(val));
+        }
+    });
+
+    trayMenu->addSeparator();
+    trayMenu->addAction(tr("Exit"), this, &MainWindow::quitApplication);
     m_trayIcon->setContextMenu(trayMenu);
     m_trayIcon->setToolTip("DownloadForge - Idle");
 
@@ -140,17 +249,9 @@ void MainWindow::setupSystemTray()
     m_trayIcon->show();
 }
 
-// In MERN / Web terms: Plays the completion audio chime (like `new Audio(...).play()`)
 void MainWindow::playCompletionSound()
 {
-    const QString soundPath = AppPaths::assetFile("sounds/download-complete.wav");
-    if (!soundPath.isEmpty()) {
-        #if defined(Q_OS_LINUX)
-        QProcess::startDetached("paplay", {soundPath});
-        #elif defined(Q_OS_WIN)
-        QProcess::startDetached("powershell", {"-c", QString("(New-Object Media.SoundPlayer '%1').PlaySync()").arg(soundPath)});
-        #endif
-    }
+    SoundManager::instance().playEventSound(SoundManager::Complete);
 }
 
 void MainWindow::createMenus()
@@ -158,9 +259,9 @@ void MainWindow::createMenus()
     auto *menuBar = this->menuBar();
 
     auto *tasksMenu = menuBar->addMenu("&Tasks");
-    tasksMenu->addAction("&Add new download...", this, &MainWindow::onAddUrl, QKeySequence::New);
+    tasksMenu->addAction("&Add new download...", QKeySequence::New, this, &MainWindow::onAddUrl);
     tasksMenu->addSeparator();
-    tasksMenu->addAction("&Exit", this, &MainWindow::quitApplication, QKeySequence::Quit);
+    tasksMenu->addAction("&Exit", QKeySequence::Quit, this, &MainWindow::quitApplication);
 
     auto *fileMenu = menuBar->addMenu("&File");
     fileMenu->addAction("&Pause download", this, &MainWindow::onPauseSelected);
@@ -203,8 +304,26 @@ void MainWindow::setupEngine()
     const QString partsDir = AppPaths::partsDir();
     m_engineHandle = df_engine_create(partsDir.toUtf8().constData());
     if (m_engineHandle) {
+        m_downloadsTable->setEngineHandle(m_engineHandle);
+        m_categoryTree->setEngineHandle(m_engineHandle);
+        SoundManager::instance().setEngineHandle(m_engineHandle);
         df_set_progress_callback(m_engineHandle, MainWindow::ffiProgressCallback, this);
         m_statusEngineState->setText("Engine: Connected (Tokio Runtime)");
+
+        // Migrate legacy QSettings (paths/downloads) once on start
+        QSettings settings;
+        if (settings.contains("paths/downloads")) {
+            QString legacyDl = settings.value("paths/downloads").toString();
+            if (!legacyDl.isEmpty()) {
+                char currentDir[1024] = {0};
+                df_setting_get(m_engineHandle, "downloads.default_directory", currentDir, sizeof(currentDir));
+                if (strlen(currentDir) == 0) {
+                    df_setting_set(m_engineHandle, "downloads.default_directory", legacyDl.toUtf8().constData());
+                }
+            }
+            settings.remove("paths/downloads");
+        }
+        applyUiSettings();
 
         // Check for persistent storage failures
         char storageErr[512] = {0};
@@ -255,7 +374,9 @@ void MainWindow::ffiProgressCallback(const df_progress_data_t* data, void* userD
         data->active_connections,
         segs,
         QString::fromUtf8(data->error_code ? data->error_code : ""),
-        QString::fromUtf8(data->error_message ? data->error_message : "")
+        QString::fromUtf8(data->error_message ? data->error_message : ""),
+        QString::fromUtf8(data->filename ? data->filename : ""),
+        QString::fromUtf8(data->final_path ? data->final_path : "")
     );
 }
 
@@ -269,10 +390,18 @@ void MainWindow::onProgressEvent(
     quint32 activeConnections,
     std::vector<VisualizerSegment> segments,
     QString errorCode,
-    QString errorMessage)
+    QString errorMessage,
+    QString filename,
+    QString finalPath)
 {
     TableDownloadEntry entry;
     entry.jobId = jobId;
+    if (!filename.isEmpty()) {
+        entry.filename = filename;
+    }
+    if (!finalPath.isEmpty()) {
+        entry.finalPath = finalPath;
+    }
     entry.totalBytes = totalBytes;
     entry.downloadedBytes = downloadedBytes;
     entry.speedBytesPerSec = speedBytesPerSec;
@@ -321,25 +450,18 @@ void MainWindow::onProgressEvent(
         );
     }
 
+    // Read the previous state *before* the upsert: findEntry() points into the model, and the
+    // upsert overwrites that row in place.
     const TableDownloadEntry* existing = m_downloadsTable->findEntry(jobId);
-    if (existing && !existing->finalPath.isEmpty()) {
+    const int previousStatus = existing ? existing->status : -1;
+    if (entry.finalPath.isEmpty() && existing && !existing->finalPath.isEmpty()) {
         entry.finalPath = existing->finalPath;
     }
 
     m_downloadsTable->upsertDownload(entry);
-
-    if (speedBytesPerSec > 1024 * 1024) {
-        m_statusTotalSpeed->setText(QString::asprintf("Speed: %.2f MB/s", (double)speedBytesPerSec / (1024.0 * 1024.0)));
-    } else if (speedBytesPerSec > 1024) {
-        m_statusTotalSpeed->setText(QString::asprintf("Speed: %.1f KB/s", (double)speedBytesPerSec / 1024.0));
-    } else if (speedBytesPerSec > 0) {
-        m_statusTotalSpeed->setText(QString::asprintf("Speed: %llu B/s", (unsigned long long)speedBytesPerSec));
-    } else if (status == 2 /* downloading */) {
-        // Active downloading: maintain smooth speed display
-    } else {
-        m_statusTotalSpeed->setText("Speed: 0 KB/s");
-    }
     updateStatusBarCounts();
+    const bool becameComplete = status == 5 && previousStatus != 5;
+    const bool becameError = status == 6 && previousStatus != 6;
 
 
     // Dynamic System Tray Icon states & Audio Chime
@@ -353,61 +475,85 @@ void MainWindow::onProgressEvent(
         } else if (status == 5 /* complete */) {
             m_trayIcon->setIcon(QIcon(":/branding/tray-idle.png"));
             m_trayIcon->setToolTip("DownloadForge: Idle");
-            playCompletionSound();
+        } else if (becameError) {
+            m_trayIcon->setIcon(QIcon(":/branding/tray-idle.png"));
+            m_trayIcon->showMessage(
+                tr("Download Failed"),
+                tr("Download failed for %1: %2").arg(entry.filename.isEmpty() ? jobId : entry.filename, entry.errorMessage),
+                QSystemTrayIcon::Critical,
+                7000
+            );
+            SoundManager::instance().playEventSound(SoundManager::Error);
+        }
+    }
+
+    if (becameComplete) {
+        const TableDownloadEntry* row = m_downloadsTable->findEntry(jobId);
+        const QString name = row && !row->filename.isEmpty() ? row->filename : jobId;
+        const QString path = row ? row->finalPath : entry.finalPath;
+        playCompletionSound();
+        if (m_trayIcon) {
+            m_trayIcon->showMessage(tr("Download Complete"), tr("Finished downloading %1").arg(name),
+                                    QSystemTrayIcon::Information, 5000);
+        }
+        // Per-job "On completion" choices from the progress dialog. The global options of the
+        // same name are run by the engine (post-download hooks), so they are not repeated here.
+        auto dlgIt = m_statusDialogs.find(jobId);
+        if (dlgIt != m_statusDialogs.end() && dlgIt->second && !path.isEmpty()) {
+            if (dlgIt->second->openFileOnComplete()
+                && !EngineSettings::getBool(m_engineHandle, "downloads.open_file_on_complete", false)) {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+            }
+            if (dlgIt->second->openFolderOnComplete()
+                && !EngineSettings::getBool(m_engineHandle, "downloads.open_folder_on_complete", false)) {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+            }
+        }
+        if (EngineSettings::getBool(m_engineHandle, "downloads.show_complete_dialog", true)) {
+            auto *compDlg = new DownloadCompleteDialog(m_engineHandle, path, name, row ? row->totalBytes : totalBytes, this);
+            compDlg->setAttribute(Qt::WA_DeleteOnClose);
+            compDlg->show();
         }
     }
 }
 
 void MainWindow::onAddUrl()
 {
-    AddDownloadDialog dlg(this);
+    AddDownloadDialog dlg(m_engineHandle, this);
     if (dlg.exec() == QDialog::Accepted) {
-        QString url = dlg.url();
-        // Send a name only if the user chose one; otherwise the engine names the file from
-        // the server's Content-Disposition, the final URL or the MIME type.
-        QString filename = dlg.filenameEdited() ? dlg.filename() : QString();
-        QString destDir = dlg.destinationDir();
-        uint32_t conn = dlg.connections();
+        addFromDialog(dlg, QByteArray());
+    }
+}
 
-        if (url.isEmpty()) {
-            QMessageBox::warning(this, "Invalid URL", "Please specify a valid download address.");
-            return;
-        }
+void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headersJson)
+{
+    DownloadRequest req;
+    req.url = dlg.url();
+    // Send a name only if the user typed one (or the browser supplied it); otherwise the engine
+    // names the file from Content-Disposition, the final URL or the MIME type.
+    req.filename = dlg.requestedFilename();
+    req.provisionalName = dlg.filename();
+    req.directory = dlg.destinationDir();
+    req.category = dlg.category();
+    req.connections = dlg.connections();
+    req.headersJson = headersJson;
+    req.fileExistsOverride = dlg.fileExistsOverride();
+    req.start = dlg.startImmediately();
 
-        char jobIdBuf[64] = {0};
-        int32_t rc = df_download_add(
-            m_engineHandle,
-            url.toUtf8().constData(),
-            filename.isEmpty() ? nullptr : filename.toUtf8().constData(),
-            destDir.toUtf8().constData(),
-            conn,
-            jobIdBuf,
-            sizeof(jobIdBuf)
-        );
-
-        if (rc == DF_OK) {
-            QString jobId = QString::fromUtf8(jobIdBuf);
-
-            TableDownloadEntry entry;
-            entry.jobId = jobId;
-            // Provisional label until the engine's resolved name is shown (Phase 4: live rename).
-            const QString shown = filename.isEmpty() ? dlg.filename() : filename;
-            entry.filename = shown.isEmpty() ? "Detecting..." : shown;
-            entry.category = dlg.category();
-            entry.status = 0; // DF_STATUS_QUEUED
-            entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
-            entry.description = url;
-            m_downloadsTable->upsertDownload(entry);
-
-            if (dlg.startImmediately()) {
-                df_download_start(m_engineHandle, jobIdBuf);
-
-                // Show Download Status Dialog with Connection Visualizer
-                statusDialogFor(jobId, entry.filename)->show();
-            }
-        } else {
-            QMessageBox::critical(this, "Engine Error", QString("Failed to add download (error code: %1)").arg(rc));
-        }
+    const SubmitResult r = submitDownload(m_engineHandle, m_downloadsTable, req);
+    if (r.rc != DF_OK) {
+        QMessageBox::critical(this, tr("Engine Error"), tr("Failed to add download (error code: %1)").arg(r.rc));
+        return;
+    }
+    const TableDownloadEntry* row = m_downloadsTable->findEntry(r.jobId);
+    const QString name = row ? row->filename : req.provisionalName;
+    if (r.focusedExisting) {
+        statusBar()->showMessage(tr("This address is already downloading: \"%1\"").arg(name), 5000);
+        bringToFront();
+        return;
+    }
+    if (req.start) {
+        statusDialogFor(r.jobId, name)->show();
     }
 }
 
@@ -450,6 +596,19 @@ void MainWindow::onStopAll()
     }
 }
 
+void MainWindow::onResumeAll()
+{
+    if (!m_downloadsTable) return;
+    QStringList pausedIds = m_downloadsTable->jobIdsWithStatus(3); // Paused
+    QStringList stoppedIds = m_downloadsTable->jobIdsWithStatus(7); // Stopped
+    for (const QString& id : pausedIds) {
+        onResumeJob(id);
+    }
+    for (const QString& id : stoppedIds) {
+        onResumeJob(id);
+    }
+}
+
 void MainWindow::removeJob(const QString& jobId)
 {
     auto stream = m_streamJobs.find(jobId);
@@ -472,19 +631,32 @@ void MainWindow::removeJob(const QString& jobId)
 
 void MainWindow::onDeleteSelected()
 {
-    const QString jobId = m_downloadsTable->selectedJobId();
-    if (jobId.isEmpty()) return;
+    const QStringList jobIds = m_downloadsTable->selectedJobIds();
+    if (jobIds.isEmpty()) return;
 
-    const TableDownloadEntry* entry = m_downloadsTable->findEntry(jobId);
-    const QString name = entry ? entry->filename : jobId;
-    const bool finished = entry && entry->status == 5;
-    QMessageBox box(QMessageBox::Question, "Delete download",
-        finished ? QString("Remove \"%1\" from the list?\nThe downloaded file stays on disk.").arg(name)
-                 : QString("Delete \"%1\"?\nIts partially downloaded data will be deleted.").arg(name),
-        QMessageBox::Yes | QMessageBox::No, this);
-    box.setDefaultButton(QMessageBox::No);
-    if (box.exec() == QMessageBox::Yes) {
-        removeJob(jobId);
+    if (jobIds.size() == 1) {
+        const QString jobId = jobIds.first();
+        const TableDownloadEntry* entry = m_downloadsTable->findEntry(jobId);
+        const QString name = entry ? entry->filename : jobId;
+        const bool finished = entry && entry->status == 5;
+        QMessageBox box(QMessageBox::Question, "Delete download",
+            finished ? QString("Remove \"%1\" from the list?\nThe downloaded file stays on disk.").arg(name)
+                     : QString("Delete \"%1\"?\nIts partially downloaded data will be deleted.").arg(name),
+            QMessageBox::Yes | QMessageBox::No, this);
+        box.setDefaultButton(QMessageBox::No);
+        if (box.exec() == QMessageBox::Yes) {
+            removeJob(jobId);
+        }
+    } else {
+        QMessageBox box(QMessageBox::Question, "Delete downloads",
+            QString("Delete/remove the %1 selected download(s)?").arg(jobIds.size()),
+            QMessageBox::Yes | QMessageBox::No, this);
+        box.setDefaultButton(QMessageBox::No);
+        if (box.exec() == QMessageBox::Yes) {
+            for (const QString& id : jobIds) {
+                removeJob(id);
+            }
+        }
     }
 }
 
@@ -499,13 +671,10 @@ void MainWindow::onDeleteCompleted()
 
 void MainWindow::onOptions()
 {
-    // Minimal settings until the full Options dialog (Master Plan P4-1): the download folder.
-    const QString current = AppPaths::downloadsDir();
-    const QString chosen = QFileDialog::getExistingDirectory(this, "Default download folder", current);
-    if (!chosen.isEmpty() && chosen != current) {
-        AppPaths::setDownloadsDir(chosen);
-        statusBar()->showMessage(QString("Downloads will be saved to %1").arg(chosen), 5000);
-    }
+    // Full tabbed options dialog driven by the engine settings service (P4-1)
+    OptionsDialog dlg(m_engineHandle, this);
+    connect(&dlg, &OptionsDialog::settingsApplied, this, &MainWindow::applyUiSettings);
+    dlg.exec();
 }
 
 // In React terms: When the user clicks the "Scheduler" toolbar icon (onClick handler)
@@ -555,7 +724,10 @@ DownloadStatusDialog* MainWindow::statusDialogFor(const QString& jobId, const QS
     if (it != m_statusDialogs.end() && it->second) {
         return it->second;
     }
-    auto *dlg = new DownloadStatusDialog(jobId, filename, this);
+    auto *dlg = new DownloadStatusDialog(m_engineHandle, jobId, filename, this);
+    dlg->setGlobalCompletionActions(
+        EngineSettings::getBool(m_engineHandle, "downloads.open_file_on_complete", false),
+        EngineSettings::getBool(m_engineHandle, "downloads.open_folder_on_complete", false));
     connect(dlg, &DownloadStatusDialog::pauseRequested, this, &MainWindow::onPauseJob);
     connect(dlg, &DownloadStatusDialog::resumeRequested, this, &MainWindow::onResumeJob);
     connect(dlg, &DownloadStatusDialog::cancelRequested, this, &MainWindow::onCancelJob);
@@ -760,113 +932,155 @@ void MainWindow::handleIncomingDownload(
 {
     if (!m_engineHandle || (url.isEmpty() && sabr.isEmpty())) return;
 
-    QString cleanName = filename.trimmed();
-    if (cleanName.isEmpty()) {
-        if (!sabr.isEmpty()) {
-            cleanName = sabr["videoId"].toString();
-            if (cleanName.isEmpty()) cleanName = "youtube_video";
-        } else {
-            QString pathPart = QUrl(url).path();
-            cleanName = QFileInfo(pathPart).fileName();
-            if (cleanName.isEmpty()) {
-                cleanName = "video";
-            }
-        }
-    }
-    if (cleanName.endsWith(".m3u8", Qt::CaseInsensitive)) {
-        cleanName = cleanName.left(cleanName.length() - 5) + ".mp4";
-    }
-    if (!cleanName.contains('.')) {
-        cleanName += ".mp4";
-    }
-
-    const QString destDir = AppPaths::downloadsDir();
-
     // Always non-NULL: this is the browser path, which the engine restricts to public destinations.
     const QByteArray headersBytes = QJsonDocument(headers).toJson(QJsonDocument::Compact);
-    const char* headersJsonPtr = headersBytes.constData();
+    const uint32_t conns = static_cast<uint32_t>(
+        qMax(1, EngineSettings::get(m_engineHandle, "connection.max_connections_per_download", "8").toInt()));
+    const bool isHls = QUrl(url).path().endsWith(".m3u8", Qt::CaseInsensitive);
+    const bool isMedia = !sabr.isEmpty() || !audioUrl.isEmpty() || isHls;
 
-    char jobIdBuf[64] = {0};
+    QString cleanName = filename.trimmed();
+    QString cat = category;
     int32_t rc = DF_ERR_ENGINE;
 
-    if (!sabr.isEmpty()) {
-        QByteArray sabrBytes = QJsonDocument(sabr).toJson(QJsonDocument::Compact);
-        rc = df_download_add_sabr(
-            m_engineHandle,
-            sabrBytes.constData(),
-            cleanName.toUtf8().constData(),
-            destDir.toUtf8().constData(),
-            headersJsonPtr,
-            jobIdBuf,
-            sizeof(jobIdBuf)
-        );
-    } else if (!audioUrl.isEmpty()) {
-        rc = df_download_add_adaptive_with_headers(
-            m_engineHandle,
-            url.toUtf8().constData(),
-            audioUrl.toUtf8().constData(),
-            cleanName.toUtf8().constData(),
-            destDir.toUtf8().constData(),
-            8,
-            headersJsonPtr,
-            jobIdBuf,
-            sizeof(jobIdBuf)
-        );
+    if (!isMedia) {
+        // Plain file: pass the browser's name as is, or none so the engine resolves it (P3-3).
+        if (cat.isEmpty() && !cleanName.isEmpty()) cat = categoryForFilename(cleanName);
+        const QString dir = EngineSettings::destinationFor(m_engineHandle, cat);
+        const bool askNow = EngineSettings::get(m_engineHandle, "downloads.duplicate_policy", "rename") == "ask"
+                            && !cleanName.isEmpty() && QFile::exists(QDir(dir).filePath(cleanName));
+        const bool showInfo = EngineSettings::getBool(m_engineHandle, "general.show_file_info_dialog", true)
+                              && !EngineSettings::getBool(m_engineHandle, "downloads.start_immediately", false);
+        if (askNow || showInfo) {
+            showFileInfoForBrowser(url, cleanName, cat, headersBytes);
+            return;
+        }
+
+        DownloadRequest req;
+        req.url = url;
+        req.filename = cleanName;
+        req.provisionalName = cleanName.isEmpty() ? QFileInfo(QUrl(url).path()).fileName() : cleanName;
+        req.directory = dir;
+        req.category = cat.isEmpty() ? categoryForFilename(req.provisionalName) : cat;
+        req.connections = conns;
+        req.headersJson = headersBytes;
+        const SubmitResult r = submitDownload(m_engineHandle, m_downloadsTable, req);
+        rc = r.rc;
+        if (rc == DF_OK) {
+            if (r.focusedExisting) {
+                statusBar()->showMessage(tr("This address is already downloading"), 5000);
+            }
+            bringToFront();
+            return;
+        }
+        if (cleanName.isEmpty()) cleanName = req.provisionalName;
     } else {
-        rc = df_download_add_with_headers(
-            m_engineHandle,
-            url.toUtf8().constData(),
-            cleanName.toUtf8().constData(),
-            destDir.toUtf8().constData(),
-            8,
-            headersJsonPtr,
-            jobIdBuf,
-            sizeof(jobIdBuf)
-        );
+        // Media (SABR, adaptive video+audio, HLS): these paths still need a container name.
+        if (cleanName.isEmpty()) {
+            if (!sabr.isEmpty()) {
+                cleanName = sabr["videoId"].toString();
+                if (cleanName.isEmpty()) cleanName = "youtube_video";
+            } else {
+                cleanName = QFileInfo(QUrl(url).path()).fileName();
+                if (cleanName.isEmpty()) cleanName = "video";
+            }
+        }
+        if (cleanName.endsWith(".m3u8", Qt::CaseInsensitive)) {
+            cleanName = cleanName.left(cleanName.length() - 5) + ".mp4";
+        }
+        if (!cleanName.contains('.')) {
+            cleanName += ".mp4";
+        }
+        if (cat.isEmpty()) cat = categoryForFilename(cleanName);
+        const QString destDir = EngineSettings::destinationFor(m_engineHandle, cat);
+        const char* headersJsonPtr = headersBytes.constData();
+
+        char jobIdBuf[64] = {0};
+        if (!sabr.isEmpty()) {
+            QByteArray sabrBytes = QJsonDocument(sabr).toJson(QJsonDocument::Compact);
+            rc = df_download_add_sabr(
+                m_engineHandle,
+                sabrBytes.constData(),
+                cleanName.toUtf8().constData(),
+                destDir.toUtf8().constData(),
+                headersJsonPtr,
+                jobIdBuf,
+                sizeof(jobIdBuf)
+            );
+        } else if (!audioUrl.isEmpty()) {
+            rc = df_download_add_adaptive_with_headers(
+                m_engineHandle,
+                url.toUtf8().constData(),
+                audioUrl.toUtf8().constData(),
+                cleanName.toUtf8().constData(),
+                destDir.toUtf8().constData(),
+                conns,
+                headersJsonPtr,
+                jobIdBuf,
+                sizeof(jobIdBuf)
+            );
+        } else {
+            rc = df_download_add_with_headers(
+                m_engineHandle,
+                url.toUtf8().constData(),
+                cleanName.toUtf8().constData(),
+                destDir.toUtf8().constData(),
+                conns,
+                headersJsonPtr,
+                jobIdBuf,
+                sizeof(jobIdBuf)
+            );
+        }
+
+        if (rc == DF_OK) {
+            const QString jobId = QString::fromUtf8(jobIdBuf);
+            // Same URL already running: focus that row instead of restarting it.
+            if (!m_downloadsTable->focusJob(jobId)) {
+                TableDownloadEntry entry;
+                entry.jobId = jobId;
+                entry.filename = cleanName;
+                entry.category = cat;
+                entry.status = 1; // DF_STATUS_PROBING (Connecting...)
+                entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
+                entry.description = url;
+                m_downloadsTable->upsertDownload(entry);
+                df_download_start(m_engineHandle, jobIdBuf);
+            }
+            bringToFront();
+            return;
+        }
     }
 
-    if (rc == DF_OK) {
-        QString jobId = QString::fromUtf8(jobIdBuf);
+    QString failedId = explicitJobId.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : explicitJobId;
+    TableDownloadEntry entry;
+    entry.jobId = failedId;
+    entry.filename = cleanName;
+    entry.category = cat.isEmpty() ? categoryForFilename(cleanName) : cat;
+    entry.status = 6; // DF_STATUS_ERROR
+    entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
+    entry.description = url;
+    entry.errorMessage = QString("Server rejected download connection (engine error code %1)").arg(rc);
 
-        TableDownloadEntry entry;
-        entry.jobId = jobId;
-        entry.filename = cleanName;
-        entry.category = category.isEmpty() ? categoryForFilename(cleanName) : category;
-        entry.status = 1; // DF_STATUS_PROBING (Connecting...)
-        entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
-        entry.description = url;
+    m_downloadsTable->upsertDownload(entry);
+    bringToFront();
 
-        m_downloadsTable->upsertDownload(entry);
-
-        df_download_start(m_engineHandle, jobIdBuf);
-
-        bringToFront();
-    } else {
-        QString failedId = explicitJobId.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : explicitJobId;
-        TableDownloadEntry entry;
-        entry.jobId = failedId;
-        entry.filename = cleanName;
-        entry.category = category.isEmpty() ? categoryForFilename(cleanName) : category;
-        entry.status = 6; // DF_STATUS_ERROR
-        entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
-        entry.description = url;
-        entry.errorMessage = QString("Server rejected download connection (engine error code %1)").arg(rc);
-
-        m_downloadsTable->upsertDownload(entry);
-        bringToFront();
-
-        statusBar()->showMessage(QString("Cannot start download: %1 (code %2)").arg(entry.filename).arg(rc), 10000);
-    }
+    statusBar()->showMessage(QString("Cannot start download: %1 (code %2)").arg(entry.filename).arg(rc), 10000);
 }
 
 void MainWindow::quitApplication()
 {
+    if (m_downloadsTable) {
+        m_downloadsTable->saveLayoutState();
+    }
     m_isQuitting = true;
     QApplication::quit();
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (m_downloadsTable) {
+        m_downloadsTable->saveLayoutState();
+    }
     if (!m_isQuitting && m_trayIcon && m_trayIcon->isVisible()) {
         hide();
         m_trayIcon->showMessage(
@@ -883,10 +1097,108 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
 void MainWindow::updateStatusBarCounts()
 {
-    if (m_statusActiveCount && m_downloadsTable) {
-        int count = m_downloadsTable->activeDownloadCount();
+    if (!m_downloadsTable) return;
+    int count = m_downloadsTable->activeDownloadCount();
+    uint64_t totalSpeed = m_downloadsTable->totalSpeedBytesPerSec();
+
+    if (m_statusActiveCount) {
         m_statusActiveCount->setText(QString("Active: %1").arg(count));
     }
+    if (m_statusTotalSpeed) {
+        m_statusTotalSpeed->setText(QString("Speed: %1").arg(DownloadsTableModel::formatSpeed(totalSpeed, 2)));
+    }
+}
+
+void MainWindow::applyGlobalSpeedLimit(uint64_t kbps)
+{
+    if (kbps > 0) m_lastSpeedLimitKbps = kbps;
+    if (m_engineHandle) {
+        // Persisting it through the settings service also applies it to the engine.
+        EngineSettings::set(m_engineHandle, "connection.global_speed_limit_kbps", QString::number(kbps));
+    }
+
+    if (m_btnSpeedLimiterToggle) {
+        bool enabled = (kbps > 0);
+        m_btnSpeedLimiterToggle->setChecked(enabled);
+        if (enabled) {
+            m_btnSpeedLimiterToggle->setText(QString("Limiter: %1 KB/s").arg(kbps));
+            statusBar()->showMessage(QString("Global speed limiter enabled: %1 KB/s").arg(kbps), 4000);
+        } else {
+            m_btnSpeedLimiterToggle->setText("Limiter: Off");
+            statusBar()->showMessage("Global speed limiter disabled (unlimited)", 4000);
+        }
+    }
+}
+
+void MainWindow::applyUiSettings()
+{
+    if (!m_engineHandle) return;
+    // Download folder: the browser path and the dialogs read it through AppPaths.
+    const QString dir = EngineSettings::get(m_engineHandle, "downloads.default_directory").trimmed();
+    AppPaths::setDownloadsDir(dir);
+
+    // Start on login: keep the OS entry in step with the setting.
+    const bool login = EngineSettings::getBool(m_engineHandle, "general.start_on_login", false);
+    if (login != Autostart::isEnabled()) {
+        if (!Autostart::apply(login, QCoreApplication::applicationFilePath())) {
+            statusBar()->showMessage(tr("Could not update the start-on-login entry"), 6000);
+        }
+    }
+
+    // Limiter button mirrors the stored global limit (the engine already applies it).
+    const uint64_t limit = EngineSettings::get(m_engineHandle, "connection.global_speed_limit_kbps", "0").toULongLong();
+    if (limit > 0) m_lastSpeedLimitKbps = limit;
+    if (m_btnSpeedLimiterToggle) {
+        m_btnSpeedLimiterToggle->setChecked(limit > 0);
+        m_btnSpeedLimiterToggle->setText(limit > 0 ? tr("Limiter: %1 KB/s").arg(limit) : tr("Limiter: Off"));
+    }
+}
+
+void MainWindow::onRedownload(const QString& jobId)
+{
+    const TableDownloadEntry* entry = m_downloadsTable->findEntry(jobId);
+    if (!entry || !m_engineHandle) return;
+    const TableDownloadEntry old = *entry;
+    if (QMessageBox::question(this, tr("Redownload"),
+            tr("Download \"%1\" again from the start?\nThe old entry is removed from the list; a finished file stays on disk.").arg(old.filename),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+        return;
+    }
+    // The engine copies the job's request (including its browser-origin restriction, A5.15).
+    char newId[64] = {0};
+    const int rc = df_download_redownload(m_engineHandle, jobId.toUtf8().constData(), newId, sizeof(newId));
+    if (rc != DF_OK) {
+        QMessageBox::warning(this, tr("Redownload"),
+            rc == DF_ERR_ENGINE ? tr("Redownload is available for regular downloads only.")
+                                : tr("Could not redownload (error code %1).").arg(rc));
+        return;
+    }
+    removeJob(jobId);
+    TableDownloadEntry fresh;
+    fresh.jobId = QString::fromUtf8(newId);
+    fresh.filename = old.filename;
+    fresh.category = old.category;
+    fresh.description = old.description;
+    fresh.status = 0;
+    fresh.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
+    m_downloadsTable->upsertDownload(fresh);
+    df_download_start(m_engineHandle, newId);
+    m_downloadsTable->focusJob(fresh.jobId);
+}
+
+void MainWindow::showFileInfoForBrowser(const QString& url, const QString& filename, const QString& category,
+                                        const QByteArray& headersJson)
+{
+    auto *dlg = new AddDownloadDialog(m_engineHandle, this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setSuggestedFilename(filename);
+    dlg->setInitialUrl(url);
+    if (!category.isEmpty()) dlg->setInitialCategory(category);
+    connect(dlg, &QDialog::accepted, this, [this, dlg, headersJson]() { addFromDialog(*dlg, headersJson); });
+    bringToFront();
+    dlg->show();
+    dlg->raise();
+    dlg->activateWindow();
 }
 
 void MainWindow::startStreamJob(

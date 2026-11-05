@@ -41,7 +41,9 @@ signals:
         quint32 activeConnections,
         std::vector<VisualizerSegment> segments,
         QString errorCode,
-        QString errorMessage
+        QString errorMessage,
+        QString filename = QString(),
+        QString finalPath = QString()
     );
 
 private slots:
@@ -50,6 +52,7 @@ private slots:
     void onPauseSelected();
     void onStopSelected();
     void onStopAll();
+    void onResumeAll();
     void onDeleteSelected();
     void onDeleteCompleted();
     void onOptions();
@@ -71,7 +74,9 @@ private slots:
         quint32 activeConnections,
         std::vector<VisualizerSegment> segments,
         QString errorCode,
-        QString errorMessage
+        QString errorMessage,
+        QString filename = QString(),
+        QString finalPath = QString()
     );
 
     void onPauseJob(const QString& jobId);
@@ -135,12 +140,26 @@ private:
     ToolbarView *m_toolbar{nullptr};
     QSplitter *m_splitter{nullptr};
     CategoryTreeView *m_categoryTree{nullptr};
+    class QLineEdit *m_searchEdit{nullptr};
     DownloadsTableView *m_downloadsTable{nullptr};
     QLabel *m_storageWarningBanner{nullptr};
 
     QLabel *m_statusActiveCount{nullptr};
     QLabel *m_statusTotalSpeed{nullptr};
+    class QToolButton *m_btnSpeedLimiterToggle{nullptr};
     QLabel *m_statusEngineState{nullptr};
+
+    void applyGlobalSpeedLimit(uint64_t kbps);
+    // Re-applies the settings the desktop itself consumes (download folder, start on login,
+    // limiter button) after start-up and after the Options dialog saved.
+    void applyUiSettings();
+    // Opens the Download File Info dialog for a browser click (general.show_file_info_dialog).
+    void showFileInfoForBrowser(const QString& url, const QString& filename, const QString& category,
+                                const QByteArray& headersJson);
+    void addFromDialog(class AddDownloadDialog& dlg, const QByteArray& headersJson);
+    void onRedownload(const QString& jobId);
+    // Last non-zero global limit, so the status-bar toggle can switch it back on.
+    uint64_t m_lastSpeedLimitKbps{500};
 
     std::map<QString, DownloadStatusDialog*> m_statusDialogs;
 

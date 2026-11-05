@@ -8,7 +8,7 @@
 //
 //   dataDir()      Linux: ~/.local/share/DownloadForge      Windows: %LOCALAPPDATA%\DownloadForge
 //   partsDir()     <dataDir>/parts   (engine .part files and downloads.db)
-//   downloadsDir() user setting "paths/downloads", default: the OS Downloads folder
+//   downloadsDir() setDownloadsDir() value (from setting downloads.default_directory), default: the OS Downloads folder
 //   ipcSocket()    Linux: $XDG_RUNTIME_DIR/downloadforge/ipc.sock   Windows: named pipe downloadforge-<user>
 //   ipcInfoFile()  <dataDir>/ipc.json  (socket + token, read by downloadforge-bridge; mode 0600)
 namespace AppPaths {

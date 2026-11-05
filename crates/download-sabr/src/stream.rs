@@ -441,6 +441,8 @@ impl SabrDownloader {
                                     }],
                                     error_code: None,
                                     error_message: None,
+                                    filename: None,
+                                    final_path: None,
                                 };
                                 let _ = progress_tx.try_send(evt);
                             }
@@ -496,6 +498,8 @@ impl SabrDownloader {
             segments: Vec::new(),
             error_code: None,
             error_message: None,
+            filename: None,
+            final_path: None,
         };
         let _ = progress_tx.send(assembling_evt).await;
 
@@ -525,6 +529,8 @@ impl SabrDownloader {
             segments: Vec::new(),
             error_code: None,
             error_message: None,
+            filename: None,
+            final_path: None,
         };
         let _ = progress_tx.send(complete_evt).await;
 

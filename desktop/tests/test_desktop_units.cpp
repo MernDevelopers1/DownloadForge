@@ -7,19 +7,75 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <QSignalSpy>
 
 #include "AppPaths.h"
 #include "Categories.h"
 #include "IpcProtocol.h"
 #include "DownloadEntryMapper.h"
+#include "DownloadsTableModel.h"
+#include "SoundManager.h"
+#include "EngineSettings.h"
+#include "Autostart.h"
+#include "DownloadSubmit.h"
+#include "DownloadsTableView.h"
+#include "AddDownloadDialog.h"
+#include "OptionsDialog.h"
+#include "DownloadCompleteDialog.h"
+#include "MainWindow.h"
+#include <downloadforge.h>
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QElapsedTimer>
+#include <QLabel>
+#include <QLineEdit>
+#include <QSettings>
+#include <QSpinBox>
+#include <QTcpServer>
+#include <QTimer>
+#include <atomic>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+#include "TestHttpServer.h"
+
+namespace {
+
+// RAII engine in a temporary directory (a real engine: settings, probing, downloads).
+struct TempEngine {
+    QTemporaryDir dir;
+    df_engine_handle_t h{nullptr};
+    TempEngine() { h = df_engine_create(dir.filePath("parts").toUtf8().constData()); }
+    ~TempEngine() { if (h) df_engine_destroy(h); }
+    QString get(const char* key) const { return EngineSettings::get(h, key); }
+};
+
+
+// Accepts TCP connections and never answers: a download of its URL stays "connecting".
+struct SilentServer {
+    QTcpServer server;
+    SilentServer() { server.listen(QHostAddress::LocalHost, 0); }
+    QString url(const QString& path) const { return QString("http://127.0.0.1:%1/%2").arg(server.serverPort()).arg(path); }
+};
+
+} // namespace
 
 class DesktopUnits : public QObject {
     Q_OBJECT
+    QTemporaryDir m_runtime;
 
 private slots:
     void initTestCase()
     {
         QStandardPaths::setTestModeEnabled(true); // never touch the real user's folders
+        // Test mode does not redirect the runtime dir; without this a MainWindow under test would
+        // replace the IPC socket of a DownloadForge the user has running.
+        QVERIFY(m_runtime.isValid());
+        QFile::setPermissions(m_runtime.path(), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        qputenv("XDG_RUNTIME_DIR", m_runtime.path().toUtf8());
+        QVERIFY(AppPaths::ipcSocket().startsWith(m_runtime.path()));
         QCoreApplication::setOrganizationName("DownloadForgeTest");
         QCoreApplication::setApplicationName("DownloadForgeTest");
     }
@@ -140,14 +196,614 @@ private slots:
         QCOMPARE(entry.percent, 100.0);
     }
 
-    void storageWarningBannerFormatting()
+    void optionsSettingsRoundTripAndValidation()
     {
-        const QString reason = "Database cannot open /tmp/parts/downloads.db: permission denied; persistence disabled";
-        const QString bannerText = QString("History is not being saved: %1").arg(reason);
-        QVERIFY(bannerText.startsWith("History is not being saved: "));
-        QVERIFY(bannerText.contains("permission denied"));
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        df_engine_handle_t engine = df_engine_create(tmp.path().toUtf8().constData());
+        QVERIFY(engine != nullptr);
+
+        char buf[256] = {0};
+        // 1. Check default theme is dark
+        QCOMPARE(df_setting_get(engine, "appearance.theme", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("dark"));
+
+        // 2. Set theme to light
+        QCOMPARE(df_setting_set(engine, "appearance.theme", "light"), DF_OK);
+        QCOMPARE(df_setting_get(engine, "appearance.theme", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("light"));
+
+        // 3. Reject invalid theme
+        QCOMPARE(df_setting_set(engine, "appearance.theme", "neon_pink"), DF_ERR_ENGINE);
+
+        // 4. Test connection timeout
+        QCOMPARE(df_setting_get(engine, "connection.timeout_seconds", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("30"));
+        QCOMPARE(df_setting_set(engine, "connection.timeout_seconds", "0"), DF_ERR_ENGINE);
+        QCOMPARE(df_setting_set(engine, "connection.timeout_seconds", "45"), DF_OK);
+        QCOMPARE(df_setting_get(engine, "connection.timeout_seconds", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("45"));
+
+        // 5. Test category paths
+        QCOMPARE(df_setting_set(engine, "paths.category.video", "/custom/videos"), DF_OK);
+        QCOMPARE(df_setting_get(engine, "paths.category.video", buf, sizeof(buf)), DF_OK);
+        QCOMPARE(QString::fromUtf8(buf), QString("/custom/videos"));
+
+        df_engine_destroy(engine);
     }
+
+    void probeUrlUnreachableHandledCleanly()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        df_engine_handle_t engine = df_engine_create(tmp.path().toUtf8().constData());
+        QVERIFY(engine != nullptr);
+
+        df_probe_result_t res;
+        std::memset(&res, 0, sizeof(res));
+        int rc = df_probe_url(engine, "http://127.0.0.1:9/unreachable_port", &res);
+        // df_probe_url handles unreachable network without crashing and marks success = 0
+        QCOMPARE(res.success, 0);
+        df_probe_result_free(&res);
+
+        df_engine_destroy(engine);
+    }
+
+    void downloadsTableModelRowAndColumnCount()
+    {
+        DownloadsTableModel model;
+        QCOMPARE(model.rowCount(), 0);
+        QCOMPARE(model.columnCount(), DownloadsTableModel::ColCount);
+        QCOMPARE(model.headerData(DownloadsTableModel::ColFileName, Qt::Horizontal).toString(), QString("File Name"));
+        QCOMPARE(model.headerData(DownloadsTableModel::ColSize, Qt::Horizontal).toString(), QString("Size"));
+        QCOMPARE(model.headerData(DownloadsTableModel::ColStatus, Qt::Horizontal).toString(), QString("Status"));
+    }
+
+    void downloadsTableModelUpsertAndRemove()
+    {
+        DownloadsTableModel model;
+        TableDownloadEntry entry;
+        entry.jobId = "job-101";
+        entry.filename = "archive.zip";
+        entry.category = "Compressed";
+        entry.totalBytes = 10485760; // 10 MB
+        entry.downloadedBytes = 1048576; // 1 MB
+        entry.speedBytesPerSec = 524288; // 512 KB/s
+        entry.percent = 10.0;
+        entry.status = 2; // Downloading
+        entry.description = "https://example.com/archive.zip";
+
+        model.upsertDownload(entry);
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColFileName)).toString(), QString("archive.zip"));
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColSize)).toString(), QString("10.00 MB"));
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColDownloaded)).toString(), QString("1.00 MB"));
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColStatus)).toString(), QString("Downloading (10.0%)"));
+
+        // Live update in place
+        entry.downloadedBytes = 10485760;
+        entry.percent = 100.0;
+        entry.status = 5; // Complete
+        model.upsertDownload(entry);
+
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColDownloaded)).toString(), QString("10.00 MB"));
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColStatus)).toString(), QString("Complete"));
+
+        // Remove
+        QVERIFY(model.removeDownload("job-101"));
+        QCOMPARE(model.rowCount(), 0);
+        QVERIFY(!model.removeDownload("non-existent"));
+    }
+
+    void downloadsProxyModelFilteringAndSorting()
+    {
+        DownloadsTableModel model;
+        DownloadsFilterProxyModel proxy;
+        proxy.setSourceModel(&model);
+
+        TableDownloadEntry e1;
+        e1.jobId = "j1";
+        e1.filename = "report.pdf";
+        e1.category = "Documents";
+        e1.totalBytes = 20971520; // 20 MB
+        e1.downloadedBytes = 20971520;
+        e1.speedBytesPerSec = 0;
+        e1.status = 5; // Complete
+        e1.description = "https://example.com/report.pdf";
+
+        TableDownloadEntry e2;
+        e2.jobId = "j2";
+        e2.filename = "installer.deb";
+        e2.category = "Programs";
+        e2.totalBytes = 524288000; // 500 MB
+        e2.downloadedBytes = 52428800; // 50 MB
+        e2.speedBytesPerSec = 1048576; // 1 MB/s
+        e2.status = 2; // Downloading
+        e2.description = "https://example.com/installer.deb";
+
+        TableDownloadEntry e3;
+        e3.jobId = "j3";
+        e3.filename = "notes.txt";
+        e3.category = "Documents";
+        e3.totalBytes = 1024; // 1 KB
+        e3.downloadedBytes = 0;
+        e3.speedBytesPerSec = 0;
+        e3.status = 3; // Paused
+        e3.description = "https://example.com/notes.txt";
+
+        model.upsertDownload(e1);
+        model.upsertDownload(e2);
+        model.upsertDownload(e3);
+
+        QCOMPARE(proxy.rowCount(), 3);
+
+        // 1. Filter by category
+        proxy.setCategoryFilter("Documents");
+        QCOMPARE(proxy.rowCount(), 2);
+
+        proxy.setCategoryFilter("Programs");
+        QCOMPARE(proxy.rowCount(), 1);
+        QCOMPARE(proxy.data(proxy.index(0, DownloadsTableModel::ColFileName)).toString(), QString("installer.deb"));
+
+        // 2. Filter by status: finished / unfinished
+        proxy.setCategoryFilter("finished");
+        QCOMPARE(proxy.rowCount(), 1);
+        QCOMPARE(proxy.data(proxy.index(0, DownloadsTableModel::ColFileName)).toString(), QString("report.pdf"));
+
+        proxy.setCategoryFilter("unfinished");
+        QCOMPARE(proxy.rowCount(), 2);
+
+        // Reset category filter
+        proxy.setCategoryFilter("all");
+        QCOMPARE(proxy.rowCount(), 3);
+
+        // 3. Search filter
+        proxy.setSearchFilter("notes");
+        QCOMPARE(proxy.rowCount(), 1);
+        QCOMPARE(proxy.data(proxy.index(0, DownloadsTableModel::ColFileName)).toString(), QString("notes.txt"));
+
+        proxy.setSearchFilter("nonexistent-query");
+        QCOMPARE(proxy.rowCount(), 0);
+
+        proxy.setSearchFilter("");
+        QCOMPARE(proxy.rowCount(), 3);
+
+        // 4. Numeric sorting by size
+        proxy.sort(DownloadsTableModel::ColSize, Qt::AscendingOrder);
+        // Smallest is notes.txt (1 KB), then report.pdf (20 MB), then installer.deb (500 MB)
+        QCOMPARE(proxy.data(proxy.index(0, DownloadsTableModel::ColFileName)).toString(), QString("notes.txt"));
+        QCOMPARE(proxy.data(proxy.index(1, DownloadsTableModel::ColFileName)).toString(), QString("report.pdf"));
+        QCOMPARE(proxy.data(proxy.index(2, DownloadsTableModel::ColFileName)).toString(), QString("installer.deb"));
+
+        proxy.sort(DownloadsTableModel::ColSize, Qt::DescendingOrder);
+        QCOMPARE(proxy.data(proxy.index(0, DownloadsTableModel::ColFileName)).toString(), QString("installer.deb"));
+    }
+
+    void downloadsTableResolvedFilenameLiveUpdate()
+    {
+        DownloadsTableModel model;
+        TableDownloadEntry entry;
+        entry.jobId = "live-1";
+        entry.filename = ""; // Initially unresolved
+        entry.description = "https://example.com/download?id=42";
+        entry.status = 1; // Connecting
+
+        model.upsertDownload(entry);
+        QCOMPARE(model.rowCount(), 1);
+        // Fallback to jobId when filename is empty
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColFileName)).toString(), QString("live-1"));
+
+        // Engine resolves filename from Content-Disposition
+        entry.filename = "actual-package-v1.0.tar.gz";
+        entry.status = 2; // Downloading
+        model.upsertDownload(entry);
+
+        QCOMPARE(model.data(model.index(0, DownloadsTableModel::ColFileName)).toString(), QString("actual-package-v1.0.tar.gz"));
+    }
+
+    void userDefinedCategoriesAndAutoAssignment()
+    {
+        CategoryManager& mgr = CategoryManager::instance();
+        mgr.clear();
+
+        CustomCategory cat;
+        cat.name = "Code";
+        cat.extensions = {"rs", "py", "cpp", "go"};
+        cat.folder = "/home/test/Code";
+
+        mgr.addCategory(cat);
+
+        // Custom category matches take precedence
+        QCOMPARE(categoryForFilename("engine.rs"), QString("Code"));
+        QCOMPARE(categoryForFilename("SCRIPT.PY"), QString("Code"));
+        QCOMPARE(categoryForFilename("server.go"), QString("Code"));
+
+        // Built-ins still work as fallbacks
+        QCOMPARE(categoryForFilename("song.mp3"), QString("Music"));
+        QCOMPARE(categoryForFilename("archive.zip"), QString("Compressed"));
+
+        // JSON serialization round-trip
+        QString json = mgr.saveToJson();
+        QVERIFY(json.contains("\"name\":\"Code\""));
+        QVERIFY(json.contains("\"extensions\":[\"rs\",\"py\",\"cpp\",\"go\"]"));
+
+        mgr.clear();
+        QCOMPARE(categoryForFilename("engine.rs"), QString("Other"));
+
+        mgr.loadFromJson(json);
+        QCOMPARE(categoryForFilename("engine.rs"), QString("Code"));
+        QCOMPARE(mgr.defaultFolderForCategory("Code"), QString("/home/test/Code"));
+
+        // Remove category
+        QVERIFY(mgr.removeCategoryByName("Code"));
+        QCOMPARE(categoryForFilename("engine.rs"), QString("Other"));
+    }
+
+    void soundManagerRespectsSettings()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        df_engine_handle_t engine = df_engine_create(tmp.path().toUtf8().constData());
+        QVERIFY(engine != nullptr);
+
+        SoundManager& sm = SoundManager::instance();
+        sm.setEngineHandle(engine);
+
+        // Default: enabled
+        QVERIFY(sm.isEnabled());
+
+        // Toggle via engine setting
+        df_setting_set(engine, "sounds.enabled", "false");
+        QVERIFY(!sm.isEnabled());
+
+        df_setting_set(engine, "sounds.enabled", "true");
+        QVERIFY(sm.isEnabled());
+
+        // Play event sounds shouldn't crash
+        sm.playEventSound(SoundManager::Complete);
+        sm.playEventSound(SoundManager::Error);
+        sm.playEventSound(SoundManager::QueueFinished);
+
+        sm.setEngineHandle(nullptr);
+        df_engine_destroy(engine);
+    }
+
+
+    // --- Phase 4 review: tests that drive the real widgets and the real add path ---
+
+    // P4-1: the dialog's widgets write through the settings service and read back on reopen.
+    void optionsDialogRoundTripThroughWidgets()
+    {
+        TempEngine e;
+        QVERIFY(e.h);
+        const QString dl = e.dir.filePath("dl");
+        QSettings().remove("paths/downloads"); // left by builds before the settings service
+        {
+            OptionsDialog dlg(e.h);
+            dlg.findChild<QSpinBox*>("spinTimeoutSeconds")->setValue(45);
+            dlg.findChild<QSpinBox*>("spinMaxRetries")->setValue(2);
+            dlg.findChild<QSpinBox*>("spinMaxConnPerDownload")->setValue(6);
+            dlg.findChild<QLineEdit*>("editDefaultDir")->setText(dl);
+            auto* policy = dlg.findChild<QComboBox*>("comboDuplicatePolicy");
+            policy->setCurrentIndex(policy->findData("ask"));
+            dlg.findChild<QCheckBox*>("chkStartOnLogin")->setChecked(false);
+            QVERIFY(dlg.saveSettings());
+        }
+        QCOMPARE(e.get("connection.timeout_seconds"), QString("45"));
+        QCOMPARE(e.get("connection.max_retries"), QString("2"));
+        QCOMPARE(e.get("connection.max_connections_per_download"), QString("6"));
+        QCOMPARE(e.get("downloads.default_directory"), dl);
+        QCOMPARE(e.get("downloads.duplicate_policy"), QString("ask"));
+        QCOMPARE(EngineSettings::defaultDirectory(e.h), dl);
+
+        OptionsDialog again(e.h);
+        QCOMPARE(again.findChild<QSpinBox*>("spinTimeoutSeconds")->value(), 45);
+        QCOMPARE(again.findChild<QComboBox*>("comboDuplicatePolicy")->currentData().toString(), QString("ask"));
+        // Controls whose consumer is a later phase are visibly disabled, not silently dead.
+        QVERIFY(!again.findChild<QCheckBox*>("chkMonitorClipboard")->isEnabled());
+        QVERIFY(!again.findChild<QCheckBox*>("chkBrowserIntegration")->isEnabled());
+        QVERIFY(!again.findChild<QLineEdit*>("editMonitoredExtensions")->isEnabled());
+        QVERIFY(!again.findChild<QLineEdit*>("editTempDir")->isEnabled());
+        QCOMPARE(again.findChild<QComboBox*>("comboTheme")->count(), 1);
+        // No SCHEMA option leaked into QSettings (A5.17), not even through AppPaths.
+        AppPaths::setDownloadsDir(dl);
+        QSettings qs;
+        QVERIFY(!qs.contains("paths/downloads"));
+    }
+
+    // P4-2: under "ask" the dialog asks before the start and reports the answer.
+    void addDialogAsksBeforeStartUnderAskPolicy()
+    {
+        TempEngine e;
+        QCOMPARE(EngineSettings::set(e.h, "downloads.duplicate_policy", "ask"), DF_OK);
+        const QString dir = e.dir.filePath("out");
+        QDir().mkpath(dir);
+        QFile f(dir + "/file.bin");
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("old");
+        f.close();
+
+        int asked = 0;
+        auto run = [&](AddDownloadDialog::ExistsChoice answer, bool* accepted) {
+            auto* dlg = new AddDownloadDialog(e.h);
+            dlg->setInitialUrl("http://127.0.0.1:9/file.bin");
+            dlg->findChild<QLineEdit*>("editSaveTo")->setText(dir);
+            dlg->findChild<QCheckBox*>("chkRememberCategory")->setChecked(false);
+            dlg->setExistsPrompt([&, answer](const QString& name, const QString&) {
+                ++asked;
+                return name == "file.bin" ? answer : AddDownloadDialog::ExistsChoice::Cancel;
+            });
+            *accepted = dlg->confirm(true);
+            return dlg;
+        };
+
+        bool ok = false;
+        auto* d1 = run(AddDownloadDialog::ExistsChoice::Overwrite, &ok);
+        QVERIFY(ok);
+        QCOMPARE(d1->fileExistsOverride(), QString("overwrite"));
+        QCOMPARE(d1->requestedFilename(), QString()); // untouched name: the engine resolves it
+        delete d1;
+
+        auto* d2 = run(AddDownloadDialog::ExistsChoice::Rename, &ok);
+        QVERIFY(ok);
+        QCOMPARE(d2->requestedFilename(), QString("file (1).bin"));
+        QCOMPARE(d2->fileExistsOverride(), QString("rename"));
+        delete d2;
+
+        auto* d3 = run(AddDownloadDialog::ExistsChoice::Cancel, &ok);
+        QVERIFY(!ok);
+        delete d3;
+        QCOMPARE(asked, 3);
+
+        // Rename policy: no question.
+        QCOMPARE(EngineSettings::set(e.h, "downloads.duplicate_policy", "rename"), DF_OK);
+        auto* d4 = run(AddDownloadDialog::ExistsChoice::Overwrite, &ok);
+        QVERIFY(ok);
+        QCOMPARE(asked, 3);
+        QCOMPARE(d4->existsChoice(), AddDownloadDialog::ExistsChoice::None);
+        delete d4;
+    }
+
+    // A typed name is sent even when the URL has no file name (Phase 4 regression), and a
+    // browser-supplied name is sent as given.
+    void addDialogSendsTypedOrBrowserName()
+    {
+        TempEngine e;
+        AddDownloadDialog typed(e.h);
+        typed.setInitialUrl("https://example.com/");
+        typed.findChild<QLineEdit*>("editFilename")->setText("typed.zip");
+        QVERIFY(typed.filenameEdited());
+        QCOMPARE(typed.requestedFilename(), QString("typed.zip"));
+
+        AddDownloadDialog derived(e.h);
+        derived.setInitialUrl("https://example.com/files/report.pdf");
+        QCOMPARE(derived.filename(), QString("report.pdf"));
+        QVERIFY(!derived.filenameEdited());
+        QCOMPARE(derived.requestedFilename(), QString());
+
+        AddDownloadDialog browser(e.h);
+        browser.setSuggestedFilename("browser-name.pdf");
+        browser.setInitialUrl("https://example.com/download?id=7");
+        QCOMPARE(browser.filename(), QString("browser-name.pdf"));
+        QCOMPARE(browser.requestedFilename(), QString("browser-name.pdf"));
+        QCOMPARE(browser.category(), QString("Documents"));
+    }
+
+    // P4-6: user categories reach the Add dialog, and their folder is used and remembered.
+    void customCategoryFolderIsUsedAndRemembered()
+    {
+        TempEngine e;
+        CategoryManager& mgr = CategoryManager::instance();
+        mgr.clear();
+        mgr.addCategory(CustomCategory{"Code", {"rs", "cpp"}, e.dir.filePath("code")});
+        QCOMPARE(EngineSettings::set(e.h, "categories.custom", mgr.saveToJson()), DF_OK);
+
+        AddDownloadDialog dlg(e.h);
+        QVERIFY(dlg.findChild<QComboBox*>("comboCategory")->findText("Code") >= 0);
+        dlg.setInitialUrl("https://example.com/src/main.rs");
+        QCOMPARE(dlg.category(), QString("Code"));
+        QCOMPARE(dlg.destinationDir(), e.dir.filePath("code"));
+
+        QVERIFY(EngineSettings::rememberFolderForCategory(e.h, "Code", e.dir.filePath("elsewhere")));
+        QVERIFY(e.get("categories.custom").contains("elsewhere"));
+        QVERIFY(EngineSettings::rememberFolderForCategory(e.h, "Video", e.dir.filePath("vids")));
+        QCOMPARE(e.get("paths.category.video"), e.dir.filePath("vids"));
+        QVERIFY(!EngineSettings::rememberFolderForCategory(e.h, "Other", e.dir.path()));
+        mgr.clear();
+    }
+
+    // Settings longer than a fixed buffer are read in full (categories.custom was read into
+    // 8 KiB and silently replaced by an empty list when it grew past that).
+    void longSettingValuesAreReadInFull()
+    {
+        TempEngine e;
+        QString big = "[";
+        for (int i = 0; i < 400; ++i) {
+            if (i) big += ",";
+            big += QString("{\"name\":\"Cat%1\",\"extensions\":[\"x%1\"],\"folder\":\"/data/folder-number-%1\"}").arg(i);
+        }
+        big += "]";
+        QVERIFY(big.size() > 16 * 1024);
+        QCOMPARE(EngineSettings::set(e.h, "categories.custom", big), DF_OK);
+        QCOMPARE(e.get("categories.custom"), big);
+    }
+
+    // P4-1 "start on login": the XDG autostart entry follows the setting, with a quoted Exec.
+    void autostartEntryFollowsTheSetting()
+    {
+#if defined(Q_OS_LINUX)
+        const QString exe = "/opt/Down Forge/bin/downloadforge";
+        QVERIFY(Autostart::apply(true, exe));
+        QVERIFY(Autostart::isEnabled());
+        QFile f(Autostart::entryPath());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString content = QString::fromUtf8(f.readAll());
+        QVERIFY2(content.contains("Exec=\"/opt/Down Forge/bin/downloadforge\""), qPrintable(content));
+        f.close();
+        QVERIFY(Autostart::apply(false, exe));
+        QVERIFY(!Autostart::isEnabled());
+#else
+        QSKIP("XDG autostart is Linux-only; Windows is verified in Phase 9");
+#endif
+    }
+
+    // P4-2 / exit gate: adding a URL that is already downloading focuses its row instead of
+    // adding a second one. Drives submitDownload(), the path MainWindow uses for every add.
+    void duplicateUrlFocusesExistingRow()
+    {
+        SilentServer srv;
+        TempEngine e;
+        DownloadsTableView view;
+        view.setEngineHandle(e.h);
+        view.resize(800, 300);
+        view.show();
+
+        DownloadRequest req;
+        req.url = srv.url("busy.bin");
+        req.directory = e.dir.filePath("out");
+        req.provisionalName = "busy.bin";
+        const SubmitResult first = submitDownload(e.h, &view, req);
+        QCOMPARE(first.rc, DF_OK);
+        QVERIFY(!first.focusedExisting);
+        QCOMPARE(view.sourceModel()->rowCount(), 1);
+
+        // Another row, selected, so focusing has to move the selection.
+        TableDownloadEntry other;
+        other.jobId = "other";
+        other.filename = "other.zip";
+        other.status = 5;
+        view.upsertDownload(other);
+        view.focusJob("other");
+        QCOMPARE(view.selectedJobIds(), QStringList{"other"});
+
+        // Hide the busy row behind a search filter: focusing must still reveal it.
+        view.setSearchFilter("zzz-no-match");
+        QSignalSpy reset(&view, &DownloadsTableView::filtersReset);
+
+        const SubmitResult again = submitDownload(e.h, &view, req);
+        QCOMPARE(again.rc, DF_OK);
+        QVERIFY(again.focusedExisting);
+        QCOMPARE(again.jobId, first.jobId);
+        QCOMPARE(view.sourceModel()->rowCount(), 2);
+        QCOMPARE(view.selectedJobIds(), QStringList{first.jobId});
+        QCOMPARE(reset.count(), 1);
+    }
+
+    // P4-4: the Download Complete dialog appears when a job turns Complete (it never did: the
+    // transition check read the row after it had been overwritten), with the engine's final path.
+    void completeDialogAppearsOnCompletion()
+    {
+        MainWindow win; // test-mode data folders (initTestCase)
+        const QString path = QDir::tempPath() + "/df-complete-test/done.iso";
+        emit win.progressReceived("job-c", 100, 50, 10, 50.0, 2, 1, {}, QString(), QString(), "done.iso", QString());
+        QTRY_VERIFY(true);
+        QCoreApplication::processEvents();
+        emit win.progressReceived("job-c", 100, 100, 0, 100.0, 5, 0, {}, QString(), QString(), "done.iso", path);
+        DownloadCompleteDialog* shown = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((shown = [&]() -> DownloadCompleteDialog* {
+            for (QWidget* w : QApplication::topLevelWidgets()) {
+                if (auto* d = qobject_cast<DownloadCompleteDialog*>(w); d && d->isVisible()) return d;
+            }
+            return nullptr;
+        }()) != nullptr, 2000);
+        bool hasPath = false;
+        for (QLabel* l : shown->findChildren<QLabel*>()) hasPath = hasPath || l->text() == path;
+        QVERIFY2(hasPath, "Complete dialog does not show the final path");
+        shown->close();
+        // A repeated COMPLETE event for the same job does not open a second dialog.
+        emit win.progressReceived("job-c", 100, 100, 0, 100.0, 5, 0, {}, QString(), QString(), "done.iso", path);
+        QCoreApplication::processEvents();
+        int visible = 0;
+        for (QWidget* w : QApplication::topLevelWidgets()) {
+            if (qobject_cast<DownloadCompleteDialog*>(w) && w->isVisible()) ++visible;
+        }
+        QCOMPARE(visible, 0);
+    }
+
+    // P4-9: no two actions share a shortcut (an ambiguous one fires neither), and the main
+    // widgets have accessible names.
+    void mainWindowShortcutsAreUniqueAndWidgetsNamed()
+    {
+        MainWindow win;
+        QHash<QString, QString> seen;
+        for (QAction* a : win.findChildren<QAction*>()) {
+            for (const QKeySequence& k : a->shortcuts()) {
+                const QString key = k.toString();
+                QVERIFY2(!seen.contains(key), qPrintable(QString("%1 used by '%2' and '%3'").arg(key, seen.value(key), a->text())));
+                seen.insert(key, a->text());
+            }
+        }
+        QVERIFY(seen.contains(QKeySequence(QKeySequence::New).toString()));
+        QVERIFY(!win.findChild<DownloadsTableView*>()->accessibleName().isEmpty());
+        QVERIFY(!win.findChild<CategoryTreeView*>()->accessibleName().isEmpty());
+        for (QLineEdit* e : win.findChildren<QLineEdit*>()) {
+            QVERIFY2(!e->accessibleName().isEmpty() || !e->isVisible(), qPrintable(e->placeholderText()));
+        }
+    }
+
+    // Responsiveness (exit gate): with 10 real downloads running through the engine and their
+    // progress applied to a visible table, the GUI event loop never stalls for more than 16 ms.
+    void eventLoopStaysResponsiveWithTenDownloads()
+    {
+#if defined(Q_OS_UNIX)
+        ThrottledServer srv(2 * 1024 * 1024, 8); // ~2 MB per job at ~2 MB/s, about 1 s each
+        TempEngine e;
+        DownloadsTableView view;
+        view.resize(1000, 400);
+        view.show();
+
+        struct Feed { DownloadsTableView* view; std::atomic<int> done{0}; std::atomic<int> events{0}; } feed{&view};
+        df_set_progress_callback(e.h, [](const df_progress_data_t* d, void* user) {
+            auto* f = static_cast<Feed*>(user);
+            TableDownloadEntry entry;
+            entry.jobId = QString::fromUtf8(d->job_id);
+            entry.totalBytes = d->total_bytes;
+            entry.downloadedBytes = d->downloaded_bytes;
+            entry.speedBytesPerSec = d->speed_bytes_per_sec;
+            entry.percent = d->percent;
+            entry.status = d->status;
+            if (d->filename) entry.filename = QString::fromUtf8(d->filename);
+            if (d->status == DF_STATUS_COMPLETE) f->done++;
+            f->events++;
+            DownloadsTableView* v = f->view;
+            QMetaObject::invokeMethod(v, [v, entry]() { v->upsertDownload(entry); }, Qt::QueuedConnection);
+        }, &feed);
+
+        for (int i = 0; i < 10; ++i) {
+            DownloadRequest req;
+            req.url = srv.url(QString("file-%1.bin").arg(i));
+            req.directory = e.dir.filePath("out");
+            req.connections = 1;
+            QCOMPARE(submitDownload(e.h, &view, req).rc, DF_OK);
+        }
+
+        QElapsedTimer clock;
+        clock.start();
+        qint64 last = 0, worst = 0;
+        QTimer probe;
+        probe.setTimerType(Qt::PreciseTimer);
+        probe.setInterval(1);
+        QObject::connect(&probe, &QTimer::timeout, [&]() {
+            const qint64 now = clock.elapsed();
+            worst = std::max(worst, now - last);
+            last = now;
+        });
+        probe.start();
+        QTRY_VERIFY_WITH_TIMEOUT(feed.done.load() == 10, 30000);
+        probe.stop();
+        df_set_progress_callback(e.h, nullptr, nullptr);
+        QCoreApplication::processEvents();
+
+        qInfo("10 downloads: %d progress events, longest event-loop gap %lld ms", feed.events.load(), worst);
+        QVERIFY(feed.events.load() > 50);
+        QVERIFY2(worst <= 16, qPrintable(QString("event loop stalled for %1 ms").arg(worst)));
+#else
+        QSKIP("POSIX test server");
+#endif
+    }
+
 };
 
-QTEST_GUILESS_MAIN(DesktopUnits)
+QTEST_MAIN(DesktopUnits)
 #include "test_desktop_units.moc"

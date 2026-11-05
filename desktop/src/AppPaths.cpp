@@ -44,11 +44,9 @@ QString downloadsDir()
     if (!s_overrideDownloadsDir.isEmpty()) {
         return ensureDir(s_overrideDownloadsDir);
     }
-    QSettings settings;
-    QString dir = settings.value("paths/downloads").toString();
-    if (dir.isEmpty()) {
-        dir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
-    }
+    // The user's folder lives in the settings service (downloads.default_directory); MainWindow
+    // passes it in with setDownloadsDir() at start-up and after Options is saved.
+    QString dir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
     if (dir.isEmpty()) {
         dir = QDir::homePath() + "/Downloads";
     }
@@ -58,9 +56,6 @@ QString downloadsDir()
 void setDownloadsDir(const QString& dir)
 {
     s_overrideDownloadsDir = dir;
-    QSettings settings;
-    settings.setValue("paths/downloads", dir);
-    settings.sync();
 }
 
 QString ipcSocket()

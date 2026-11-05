@@ -17,6 +17,8 @@ pub enum SettingKind {
     Bool,
     /// One of `rename`, `overwrite`, `ask`.
     FileExistsPolicy,
+    /// One of `dark`, `light`.
+    Theme,
     Text,
 }
 
@@ -41,6 +43,16 @@ const SCHEMA: &[(&str, &[&str], SettingKind)] = &[
         },
     ),
     (
+        "connection.timeout_seconds",
+        &["timeout_seconds"],
+        SettingKind::UInt { min: 1, max: 3600 },
+    ),
+    (
+        "connection.max_retries",
+        &["max_retries"],
+        SettingKind::UInt { min: 0, max: 100 },
+    ),
+    (
         "downloads.duplicate_policy",
         &["file_exists_policy", "duplicate_policy"],
         SettingKind::FileExistsPolicy,
@@ -55,8 +67,23 @@ const SCHEMA: &[(&str, &[&str], SettingKind)] = &[
         &["temporary_directory"],
         SettingKind::Text,
     ),
+    (
+        "downloads.start_immediately",
+        &["start_immediately"],
+        SettingKind::Bool,
+    ),
+    (
+        "downloads.show_complete_dialog",
+        &["show_complete_dialog"],
+        SettingKind::Bool,
+    ),
     ("downloads.open_file_on_complete", &[], SettingKind::Bool),
     ("downloads.open_folder_on_complete", &[], SettingKind::Bool),
+    (
+        "general.browser_integration",
+        &["browser_integration"],
+        SettingKind::Bool,
+    ),
     (
         "general.monitor_clipboard",
         &["monitor_clipboard"],
@@ -72,6 +99,45 @@ const SCHEMA: &[(&str, &[&str], SettingKind)] = &[
         &["start_on_login"],
         SettingKind::Bool,
     ),
+    (
+        "file_types.monitored_extensions",
+        &["monitored_extensions"],
+        SettingKind::Text,
+    ),
+    (
+        "file_types.min_size_bytes",
+        &["min_file_size_bytes"],
+        SettingKind::UInt {
+            min: 0,
+            max: u64::MAX,
+        },
+    ),
+    (
+        "file_types.excluded_sites",
+        &["excluded_sites"],
+        SettingKind::Text,
+    ),
+    ("paths.category.compressed", &[], SettingKind::Text),
+    ("paths.category.documents", &[], SettingKind::Text),
+    ("paths.category.music", &[], SettingKind::Text),
+    ("paths.category.programs", &[], SettingKind::Text),
+    ("paths.category.video", &[], SettingKind::Text),
+    ("paths.remember_category_folder", &[], SettingKind::Bool),
+    (
+        "categories.custom",
+        &["custom_categories"],
+        SettingKind::Text,
+    ),
+    ("sounds.enabled", &["sounds_enabled"], SettingKind::Bool),
+    ("sounds.complete", &["sound_complete"], SettingKind::Text),
+    ("sounds.error", &["sound_error"], SettingKind::Text),
+    (
+        "sounds.queue_finished",
+        &["sound_queue_finished"],
+        SettingKind::Text,
+    ),
+    ("appearance.theme", &["theme"], SettingKind::Theme),
+    ("appearance.language", &["language"], SettingKind::Text),
     (
         "antivirus.enabled",
         &["antivirus_enabled"],
@@ -111,14 +177,35 @@ pub struct TypedSettings {
     pub max_connections_per_download: u32,
     pub max_connections_per_server: u32,
     pub global_speed_limit_kbps: u64,
+    pub timeout_seconds: u32,
+    pub max_retries: u32,
     pub file_exists_policy: String, // "rename", "overwrite", "ask"
     pub default_download_directory: String,
     pub temporary_directory: String,
+    pub start_immediately: bool,
+    pub show_complete_dialog: bool,
     pub open_file_on_complete: bool,
     pub open_folder_on_complete: bool,
+    pub browser_integration: bool,
     pub monitor_clipboard: bool,
     pub show_file_info_dialog: bool,
     pub start_on_login: bool,
+    pub monitored_extensions: String,
+    pub min_file_size_bytes: u64,
+    pub excluded_sites: String,
+    pub category_compressed_path: String,
+    pub category_documents_path: String,
+    pub category_music_path: String,
+    pub category_programs_path: String,
+    pub category_video_path: String,
+    pub remember_category_folder: bool,
+    pub custom_categories: String,
+    pub sounds_enabled: bool,
+    pub sound_complete: String,
+    pub sound_error: String,
+    pub sound_queue_finished: String,
+    pub theme: String,
+    pub language: String,
     pub antivirus_enabled: bool,
     pub antivirus_command: String,
     pub antivirus_args: String,
@@ -130,14 +217,35 @@ impl Default for TypedSettings {
             max_connections_per_download: 8,
             max_connections_per_server: 4,
             global_speed_limit_kbps: 0,
+            timeout_seconds: 30,
+            max_retries: 8,
             file_exists_policy: "rename".to_string(),
             default_download_directory: String::new(),
             temporary_directory: String::new(),
+            start_immediately: false,
+            show_complete_dialog: true,
             open_file_on_complete: false,
             open_folder_on_complete: false,
+            browser_integration: true,
             monitor_clipboard: true,
             show_file_info_dialog: true,
             start_on_login: false,
+            monitored_extensions: "3GP 7Z AAC ACE AIF ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT PPTX QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF TS WAV WMA WMV Z ZIP".to_string(),
+            min_file_size_bytes: 0,
+            excluded_sites: String::new(),
+            category_compressed_path: String::new(),
+            category_documents_path: String::new(),
+            category_music_path: String::new(),
+            category_programs_path: String::new(),
+            category_video_path: String::new(),
+            remember_category_folder: true,
+            custom_categories: "[]".to_string(),
+            sounds_enabled: true,
+            sound_complete: String::new(),
+            sound_error: String::new(),
+            sound_queue_finished: String::new(),
+            theme: "dark".to_string(),
+            language: "en".to_string(),
             antivirus_enabled: false,
             antivirus_command: String::new(),
             antivirus_args: String::new(),
@@ -182,6 +290,10 @@ impl TypedSettings {
                 p @ ("rename" | "overwrite" | "ask") => p.to_string(),
                 _ => return Err(invalid()),
             },
+            SettingKind::Theme => match v.to_ascii_lowercase().as_str() {
+                t @ ("dark" | "light") => t.to_string(),
+                _ => return Err(invalid()),
+            },
             SettingKind::Text => value.to_string(),
         };
         Ok((canon, normalised))
@@ -196,14 +308,35 @@ impl TypedSettings {
             }
             "connection.max_connections_per_server" => def.max_connections_per_server.to_string(),
             "connection.global_speed_limit_kbps" => def.global_speed_limit_kbps.to_string(),
+            "connection.timeout_seconds" => def.timeout_seconds.to_string(),
+            "connection.max_retries" => def.max_retries.to_string(),
             "downloads.duplicate_policy" => def.file_exists_policy,
             "downloads.default_directory" => def.default_download_directory,
             "downloads.temporary_directory" => def.temporary_directory,
+            "downloads.start_immediately" => def.start_immediately.to_string(),
+            "downloads.show_complete_dialog" => def.show_complete_dialog.to_string(),
             "downloads.open_file_on_complete" => def.open_file_on_complete.to_string(),
             "downloads.open_folder_on_complete" => def.open_folder_on_complete.to_string(),
+            "general.browser_integration" => def.browser_integration.to_string(),
             "general.monitor_clipboard" => def.monitor_clipboard.to_string(),
             "general.show_file_info_dialog" => def.show_file_info_dialog.to_string(),
             "general.start_on_login" => def.start_on_login.to_string(),
+            "file_types.monitored_extensions" => def.monitored_extensions,
+            "file_types.min_size_bytes" => def.min_file_size_bytes.to_string(),
+            "file_types.excluded_sites" => def.excluded_sites,
+            "paths.category.compressed" => def.category_compressed_path,
+            "paths.category.documents" => def.category_documents_path,
+            "paths.category.music" => def.category_music_path,
+            "paths.category.programs" => def.category_programs_path,
+            "paths.category.video" => def.category_video_path,
+            "paths.remember_category_folder" => def.remember_category_folder.to_string(),
+            "categories.custom" => def.custom_categories,
+            "sounds.enabled" => def.sounds_enabled.to_string(),
+            "sounds.complete" => def.sound_complete,
+            "sounds.error" => def.sound_error,
+            "sounds.queue_finished" => def.sound_queue_finished,
+            "appearance.theme" => def.theme,
+            "appearance.language" => def.language,
             "antivirus.enabled" => def.antivirus_enabled.to_string(),
             "antivirus.command" => def.antivirus_command,
             "antivirus.args" => def.antivirus_args,
@@ -233,6 +366,9 @@ impl TypedSettings {
             "connection.global_speed_limit_kbps",
             def.global_speed_limit_kbps,
         )?;
+        let timeout = num("connection.timeout_seconds", def.timeout_seconds as u64)?;
+        let retries = num("connection.max_retries", def.max_retries as u64)?;
+        let min_size = num("file_types.min_size_bytes", def.min_file_size_bytes)?;
         let mut flag = |k: &str, d: bool| -> Result<bool, E> {
             Ok(get(k)?.and_then(|s| s.trim().parse().ok()).unwrap_or(d))
         };
@@ -241,28 +377,64 @@ impl TypedSettings {
             "downloads.open_folder_on_complete",
             def.open_folder_on_complete,
         )?;
+        let start_imm = flag("downloads.start_immediately", def.start_immediately)?;
+        let show_comp = flag("downloads.show_complete_dialog", def.show_complete_dialog)?;
+        let browser_int = flag("general.browser_integration", def.browser_integration)?;
         let clip = flag("general.monitor_clipboard", def.monitor_clipboard)?;
         let info = flag("general.show_file_info_dialog", def.show_file_info_dialog)?;
         let login = flag("general.start_on_login", def.start_on_login)?;
+        let rem_cat = flag(
+            "paths.remember_category_folder",
+            def.remember_category_folder,
+        )?;
+        let snd_on = flag("sounds.enabled", def.sounds_enabled)?;
         let av = flag("antivirus.enabled", def.antivirus_enabled)?;
+        let mut text = |k: &str, d: String| -> Result<String, E> { Ok(get(k)?.unwrap_or(d)) };
         Ok(Self {
             max_connections_per_download: max_conn_dl as u32,
             max_connections_per_server: max_conn_srv as u32,
             global_speed_limit_kbps: speed,
-            file_exists_policy: get("downloads.duplicate_policy")?
-                .unwrap_or(def.file_exists_policy),
-            default_download_directory: get("downloads.default_directory")?
-                .unwrap_or(def.default_download_directory),
-            temporary_directory: get("downloads.temporary_directory")?
-                .unwrap_or(def.temporary_directory),
+            timeout_seconds: timeout as u32,
+            max_retries: retries as u32,
+            file_exists_policy: text("downloads.duplicate_policy", def.file_exists_policy)?,
+            default_download_directory: text(
+                "downloads.default_directory",
+                def.default_download_directory,
+            )?,
+            temporary_directory: text("downloads.temporary_directory", def.temporary_directory)?,
+            start_immediately: start_imm,
+            show_complete_dialog: show_comp,
             open_file_on_complete: open_file,
             open_folder_on_complete: open_folder,
+            browser_integration: browser_int,
             monitor_clipboard: clip,
             show_file_info_dialog: info,
             start_on_login: login,
+            monitored_extensions: text(
+                "file_types.monitored_extensions",
+                def.monitored_extensions,
+            )?,
+            min_file_size_bytes: min_size,
+            excluded_sites: text("file_types.excluded_sites", def.excluded_sites)?,
+            category_compressed_path: text(
+                "paths.category.compressed",
+                def.category_compressed_path,
+            )?,
+            category_documents_path: text("paths.category.documents", def.category_documents_path)?,
+            category_music_path: text("paths.category.music", def.category_music_path)?,
+            category_programs_path: text("paths.category.programs", def.category_programs_path)?,
+            category_video_path: text("paths.category.video", def.category_video_path)?,
+            remember_category_folder: rem_cat,
+            custom_categories: text("categories.custom", def.custom_categories)?,
+            sounds_enabled: snd_on,
+            sound_complete: text("sounds.complete", def.sound_complete)?,
+            sound_error: text("sounds.error", def.sound_error)?,
+            sound_queue_finished: text("sounds.queue_finished", def.sound_queue_finished)?,
+            theme: text("appearance.theme", def.theme)?,
+            language: text("appearance.language", def.language)?,
             antivirus_enabled: av,
-            antivirus_command: get("antivirus.command")?.unwrap_or(def.antivirus_command),
-            antivirus_args: get("antivirus.args")?.unwrap_or(def.antivirus_args),
+            antivirus_command: text("antivirus.command", def.antivirus_command)?,
+            antivirus_args: text("antivirus.args", def.antivirus_args)?,
         })
     }
 
@@ -282,6 +454,11 @@ impl TypedSettings {
                 self.global_speed_limit_kbps.to_string(),
             ),
             (
+                "connection.timeout_seconds",
+                self.timeout_seconds.to_string(),
+            ),
+            ("connection.max_retries", self.max_retries.to_string()),
+            (
                 "downloads.duplicate_policy",
                 self.file_exists_policy.clone(),
             ),
@@ -294,12 +471,24 @@ impl TypedSettings {
                 self.temporary_directory.clone(),
             ),
             (
+                "downloads.start_immediately",
+                self.start_immediately.to_string(),
+            ),
+            (
+                "downloads.show_complete_dialog",
+                self.show_complete_dialog.to_string(),
+            ),
+            (
                 "downloads.open_file_on_complete",
                 self.open_file_on_complete.to_string(),
             ),
             (
                 "downloads.open_folder_on_complete",
                 self.open_folder_on_complete.to_string(),
+            ),
+            (
+                "general.browser_integration",
+                self.browser_integration.to_string(),
             ),
             (
                 "general.monitor_clipboard",
@@ -310,6 +499,40 @@ impl TypedSettings {
                 self.show_file_info_dialog.to_string(),
             ),
             ("general.start_on_login", self.start_on_login.to_string()),
+            (
+                "file_types.monitored_extensions",
+                self.monitored_extensions.clone(),
+            ),
+            (
+                "file_types.min_size_bytes",
+                self.min_file_size_bytes.to_string(),
+            ),
+            ("file_types.excluded_sites", self.excluded_sites.clone()),
+            (
+                "paths.category.compressed",
+                self.category_compressed_path.clone(),
+            ),
+            (
+                "paths.category.documents",
+                self.category_documents_path.clone(),
+            ),
+            ("paths.category.music", self.category_music_path.clone()),
+            (
+                "paths.category.programs",
+                self.category_programs_path.clone(),
+            ),
+            ("paths.category.video", self.category_video_path.clone()),
+            (
+                "paths.remember_category_folder",
+                self.remember_category_folder.to_string(),
+            ),
+            ("categories.custom", self.custom_categories.clone()),
+            ("sounds.enabled", self.sounds_enabled.to_string()),
+            ("sounds.complete", self.sound_complete.clone()),
+            ("sounds.error", self.sound_error.clone()),
+            ("sounds.queue_finished", self.sound_queue_finished.clone()),
+            ("appearance.theme", self.theme.clone()),
+            ("appearance.language", self.language.clone()),
             ("antivirus.enabled", self.antivirus_enabled.to_string()),
             ("antivirus.command", self.antivirus_command.clone()),
             ("antivirus.args", self.antivirus_args.clone()),

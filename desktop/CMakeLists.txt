@@ -14,6 +14,15 @@ find_package(Qt6 COMPONENTS Widgets Core Gui Network QUIET)
 if (Qt6_FOUND)
     message(STATUS "Found Qt6: ${Qt6_VERSION}")
     set(QT_LIBRARIES Qt6::Widgets Qt6::Core Qt6::Gui Qt6::Network)
+    find_package(Qt6 COMPONENTS Multimedia QUIET)
+    if (TARGET Qt6::Multimedia)
+        message(STATUS "Found Qt6::Multimedia - enabling native QSoundEffect")
+        add_compile_definitions(HAVE_QT_MULTIMEDIA)
+        list(APPEND QT_LIBRARIES Qt6::Multimedia)
+    elseif (NOT WIN32)
+        message(WARNING "Qt6 Multimedia not found: event sounds are silent on this build. "
+                        "Install it (Ubuntu/Debian: qt6-multimedia-dev) and re-run CMake.")
+    endif()
 else()
     find_package(Qt5 COMPONENTS Widgets Core Gui Network QUIET)
     if (Qt5_FOUND)
@@ -42,11 +51,23 @@ set(CORE_SOURCES
     src/AppPaths.cpp
     src/Categories.cpp
     src/IpcProtocol.cpp
+    src/DownloadsTableModel.cpp
+    src/SoundManager.cpp
+    src/EngineSettings.cpp
+    src/Autostart.cpp
 )
 
-set(SOURCES
-    ${CORE_SOURCES}
-    src/main.cpp
+set(CORE_HEADERS
+    include/AppPaths.h
+    include/Categories.h
+    include/IpcProtocol.h
+    include/DownloadsTableModel.h
+    include/SoundManager.h
+    include/EngineSettings.h
+    include/Autostart.h
+)
+
+set(APP_SOURCES
     src/MainWindow.cpp
     src/ToolbarView.cpp
     src/CategoryTreeView.cpp
@@ -56,6 +77,16 @@ set(SOURCES
     src/DownloadStatusDialog.cpp
     src/SchedulerDialog.cpp
     src/SiteManagerDialog.cpp
+    src/OptionsDialog.cpp
+    src/DownloadCompleteDialog.cpp
+    src/DownloadSubmit.cpp
+    src/AppTheme.cpp
+)
+
+set(SOURCES
+    ${CORE_SOURCES}
+    src/main.cpp
+    ${APP_SOURCES}
 )
 
 set(HEADERS
@@ -65,12 +96,18 @@ set(HEADERS
     include/MainWindow.h
     include/ToolbarView.h
     include/CategoryTreeView.h
+    include/DownloadsTableModel.h
     include/DownloadsTableView.h
     include/SegmentVisualizerWidget.h
     include/AddDownloadDialog.h
     include/DownloadStatusDialog.h
     include/SchedulerDialog.h
     include/SiteManagerDialog.h
+    include/OptionsDialog.h
+    include/DownloadCompleteDialog.h
+    include/SoundManager.h
+    include/DownloadSubmit.h
+    include/AppTheme.h
 )
 
 # Desktop executable
@@ -118,9 +155,20 @@ set_target_properties(test_c_abi PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR
 add_dependencies(test_c_abi download_ffi_rust)
 add_test(NAME c_abi COMMAND test_c_abi)
 
+add_executable(capture_screenshots tests/capture_screenshots.cpp ${CORE_SOURCES} ${APP_SOURCES} ${HEADERS} resources.qrc)
+target_link_directories(capture_screenshots PRIVATE ${DOWNLOADFORGE_LIB_DIR})
+target_link_libraries(capture_screenshots PRIVATE ${QT_LIBRARIES} download_ffi pthread dl m)
+set_target_properties(capture_screenshots PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
+add_dependencies(capture_screenshots download_ffi_rust)
+
 find_package(Qt6 COMPONENTS Test QUIET)
 if (Qt6Test_FOUND)
-    add_executable(test_desktop_units tests/test_desktop_units.cpp ${CORE_SOURCES})
-    target_link_libraries(test_desktop_units PRIVATE ${QT_LIBRARIES} Qt6::Test)
+    # Widgets are tested for real (offscreen): dialogs, the table view and the add/focus path.
+    add_executable(test_desktop_units tests/test_desktop_units.cpp ${CORE_SOURCES} ${APP_SOURCES} ${HEADERS} resources.qrc)
+    target_link_directories(test_desktop_units PRIVATE ${DOWNLOADFORGE_LIB_DIR})
+    target_link_libraries(test_desktop_units PRIVATE ${QT_LIBRARIES} Qt6::Test download_ffi pthread dl m)
+    set_target_properties(test_desktop_units PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
+    add_dependencies(test_desktop_units download_ffi_rust)
     add_test(NAME desktop_units COMMAND test_desktop_units)
+    set_tests_properties(desktop_units PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
 endif()

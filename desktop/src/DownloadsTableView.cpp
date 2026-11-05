@@ -1,399 +1,348 @@
 #include "DownloadsTableView.h"
 #include <QHeaderView>
-#include <QDateTime>
 #include <QMenu>
 #include <QDesktopServices>
 #include <QUrl>
 #include <QFileInfo>
 #include <QFile>
-#include <algorithm>
+#include <QGuiApplication>
+#include <QClipboard>
+#include <QInputDialog>
+#include <QMessageBox>
+#include <QKeyEvent>
+#include <QSettings>
 
 DownloadsTableView::DownloadsTableView(QWidget *parent)
-    : QTableWidget(parent)
+    : QTableView(parent)
+    , m_sourceModel(new DownloadsTableModel(this))
+    , m_proxyModel(new DownloadsFilterProxyModel(this))
 {
+    m_proxyModel->setSourceModel(m_sourceModel);
+    setModel(m_proxyModel);
+
     setupColumns();
     setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(this, &QTableWidget::cellDoubleClicked, this, &DownloadsTableView::onCellDoubleClicked);
-    connect(this, &QTableWidget::customContextMenuRequested, this, &DownloadsTableView::onContextMenu);
+
+    connect(this, &QTableView::doubleClicked, this, &DownloadsTableView::onDoubleClicked);
+    connect(this, &QTableView::customContextMenuRequested, this, &DownloadsTableView::onContextMenu);
 }
 
 void DownloadsTableView::setupColumns()
 {
-    setColumnCount(ColCount);
-    QStringList headers;
-    headers << "File Name" << "Size" << "Downloaded" << "Status" << "Time Left" << "Transfer Rate" << "Last Try Date" << "Description";
-    setHorizontalHeaderLabels(headers);
-
     horizontalHeader()->setStretchLastSection(true);
-    horizontalHeader()->setSectionResizeMode(ColFileName, QHeaderView::Interactive);
-    horizontalHeader()->resizeSection(ColFileName, 220);
-    horizontalHeader()->resizeSection(ColSize, 90);
-    horizontalHeader()->resizeSection(ColDownloaded, 95);
-    horizontalHeader()->resizeSection(ColStatus, 115);
-    horizontalHeader()->resizeSection(ColTimeLeft, 90);
-    horizontalHeader()->resizeSection(ColTransferRate, 105);
-    horizontalHeader()->resizeSection(ColLastTryDate, 140);
-
+    // Columns can be reordered by dragging and hidden from the header's context menu; both are
+    // part of the header state saved in saveLayoutState() (UI layout, not a SCHEMA setting).
+    horizontalHeader()->setSectionsMovable(true);
+    horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(horizontalHeader(), &QHeaderView::customContextMenuRequested, this, &DownloadsTableView::onHeaderContextMenu);
+    horizontalHeader()->setSectionResizeMode(Column::ColFileName, QHeaderView::Interactive);
+    horizontalHeader()->resizeSection(Column::ColFileName, 220);
+    horizontalHeader()->resizeSection(Column::ColSize, 90);
+    horizontalHeader()->resizeSection(Column::ColDownloaded, 95);
+    horizontalHeader()->resizeSection(Column::ColStatus, 150);
+    horizontalHeader()->resizeSection(Column::ColTimeLeft, 90);
+    horizontalHeader()->resizeSection(Column::ColTransferRate, 105);
+    horizontalHeader()->resizeSection(Column::ColLastTryDate, 140);
 
     setSelectionBehavior(QAbstractItemView::SelectRows);
-    setSelectionMode(QAbstractItemView::SingleSelection);
+    setSelectionMode(QAbstractItemView::ExtendedSelection);
     setEditTriggers(QAbstractItemView::NoEditTriggers);
     verticalHeader()->setVisible(false);
     setShowGrid(true);
     setAlternatingRowColors(true);
+    setSortingEnabled(true);
+    sortByColumn(Column::ColLastTryDate, Qt::DescendingOrder);
+
+    restoreLayoutState();
+}
+
+void DownloadsTableView::saveLayoutState()
+{
+    QSettings settings;
+    settings.setValue("ui/table_header_state", horizontalHeader()->saveState());
+}
+
+void DownloadsTableView::restoreLayoutState()
+{
+    QSettings settings;
+    QByteArray state = settings.value("ui/table_header_state").toByteArray();
+    if (!state.isEmpty()) {
+        horizontalHeader()->restoreState(state);
+    }
 }
 
 void DownloadsTableView::upsertDownload(const TableDownloadEntry& entry)
 {
-    auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const TableDownloadEntry& e) {
-        return e.jobId == entry.jobId;
-    });
-
-    if (it != m_entries.end()) {
-        if (!entry.filename.isEmpty()) it->filename = entry.filename;
-        if (!entry.category.isEmpty()) it->category = entry.category;
-        if (!entry.description.isEmpty()) it->description = entry.description;
-        if (entry.status == 3 || entry.status == 7 || entry.status == 2 || entry.status == 5) {
-            it->errorMessage = "";
-        } else if (!entry.errorMessage.isEmpty()) {
-            if (it->errorMessage.isEmpty() || !entry.errorMessage.startsWith("Download process terminated")) {
-                it->errorMessage = entry.errorMessage;
-            }
-        }
-        if (entry.totalBytes > 0) it->totalBytes = entry.totalBytes;
-        if (entry.downloadedBytes > 0) {
-            it->downloadedBytes = entry.downloadedBytes;
-        } else if (entry.status == 5 && it->totalBytes > 0) {
-            it->downloadedBytes = it->totalBytes;
-        } else if (entry.status != 6 && entry.status != 7 && entry.status != 5 && entry.status != 4 && entry.status != 3) {
-            it->downloadedBytes = entry.downloadedBytes;
-        }
-        // If download ended (error, complete, cancelled, paused), immediately zero the transfer rate
-        if (entry.status == 6 || entry.status == 5 || entry.status == 7 || entry.status == 3) {
-            it->speedBytesPerSec = 0;
-        } else if (entry.speedBytesPerSec > 0 || entry.status != 2) {
-            it->speedBytesPerSec = entry.speedBytesPerSec;
-        }
-        if (entry.percent > 0.0 || (entry.status != 6 && entry.status != 7)) {
-            it->percent = entry.percent;
-        }
-        it->status = entry.status;
-        if (!entry.lastTryDate.isEmpty()) it->lastTryDate = entry.lastTryDate;
-        if (!entry.finalPath.isEmpty()) it->finalPath = entry.finalPath;
-
-        updateRowInPlace(*it);
-        return;
-    } else {
-        m_entries.push_back(entry);
-    }
-
-    refreshTable();
-}
-
-int DownloadsTableView::activeDownloadCount() const
-{
-    int count = 0;
-    for (const auto& e : m_entries) {
-        if (e.status == 1 || e.status == 2 || e.status == 4) {
-            count++;
-        }
-    }
-    return count;
-}
-
-QStringList DownloadsTableView::jobIdsWithStatus(int status) const
-{
-    QStringList ids;
-    for (const auto& e : m_entries) {
-        if (e.status == status) ids << e.jobId;
-    }
-    return ids;
-}
-
-const TableDownloadEntry* DownloadsTableView::findEntry(const QString& jobId) const
-{
-    auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const TableDownloadEntry& e) { return e.jobId == jobId; });
-    return it == m_entries.end() ? nullptr : &*it;
+    m_sourceModel->upsertDownload(entry);
 }
 
 void DownloadsTableView::removeDownload(const QString& jobId)
 {
-    m_entries.erase(
-        std::remove_if(m_entries.begin(), m_entries.end(), [&](const TableDownloadEntry& e) {
-            return e.jobId == jobId;
-        }),
-        m_entries.end()
-    );
-    refreshTable();
+    m_sourceModel->removeDownload(jobId);
+}
+
+int DownloadsTableView::activeDownloadCount() const
+{
+    return m_sourceModel->activeDownloadCount();
+}
+
+uint64_t DownloadsTableView::totalSpeedBytesPerSec() const
+{
+    return m_sourceModel->totalSpeedBytesPerSec();
+}
+
+QStringList DownloadsTableView::jobIdsWithStatus(int status) const
+{
+    return m_sourceModel->jobIdsWithStatus(status);
+}
+
+const TableDownloadEntry* DownloadsTableView::findEntry(const QString& jobId) const
+{
+    return m_sourceModel->findEntry(jobId);
 }
 
 QString DownloadsTableView::selectedJobId() const
 {
-    int row = currentRow();
-    if (row < 0 || row >= rowCount()) {
-        return QString();
+    QModelIndex current = currentIndex();
+    if (!current.isValid()) {
+        QModelIndexList selected = selectionModel()->selectedRows();
+        if (!selected.isEmpty()) {
+            current = selected.first();
+        }
     }
-    auto *item = this->item(row, ColFileName);
-    return item ? item->data(Qt::UserRole).toString() : QString();
+    if (!current.isValid()) return QString();
+
+    QModelIndex sourceIdx = m_proxyModel->mapToSource(current);
+    return m_sourceModel->data(sourceIdx, DownloadsTableModel::JobIdRole).toString();
+}
+
+QStringList DownloadsTableView::selectedJobIds() const
+{
+    QStringList ids;
+    QModelIndexList selectedRows = selectionModel()->selectedRows();
+    for (const auto& proxyIdx : selectedRows) {
+        QModelIndex sourceIdx = m_proxyModel->mapToSource(proxyIdx);
+        QString id = m_sourceModel->data(sourceIdx, DownloadsTableModel::JobIdRole).toString();
+        if (!id.isEmpty() && !ids.contains(id)) {
+            ids.append(id);
+        }
+    }
+    return ids;
+}
+
+void DownloadsTableView::selectRowByJobId(const QString& jobId)
+{
+    int sourceRow = m_sourceModel->findRow(jobId);
+    if (sourceRow < 0) return;
+
+    QModelIndex sourceIdx = m_sourceModel->index(sourceRow, 0);
+    QModelIndex proxyIdx = m_proxyModel->mapFromSource(sourceIdx);
+    if (proxyIdx.isValid()) {
+        selectRow(proxyIdx.row());
+        scrollTo(proxyIdx);
+    }
+}
+
+bool DownloadsTableView::focusJob(const QString& jobId)
+{
+    if (jobId.isEmpty() || m_sourceModel->findRow(jobId) < 0) return false;
+    // A search or category filter may hide the row; clear them so the row can be shown.
+    QModelIndex proxyIdx = m_proxyModel->mapFromSource(m_sourceModel->index(m_sourceModel->findRow(jobId), 0));
+    if (!proxyIdx.isValid()) {
+        m_proxyModel->setSearchFilter(QString());
+        m_proxyModel->setCategoryFilter("all");
+        emit filtersReset();
+        proxyIdx = m_proxyModel->mapFromSource(m_sourceModel->index(m_sourceModel->findRow(jobId), 0));
+    }
+    if (!proxyIdx.isValid()) return false;
+    selectionModel()->setCurrentIndex(proxyIdx, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    scrollTo(proxyIdx);
+    setFocus(Qt::OtherFocusReason);
+    return true;
+}
+
+void DownloadsTableView::onHeaderContextMenu(const QPoint& pos)
+{
+    QMenu menu(this);
+    auto* header = horizontalHeader();
+    int visible = 0;
+    for (int col = 0; col < m_sourceModel->columnCount(); ++col) {
+        if (!header->isSectionHidden(col)) ++visible;
+    }
+    for (int col = 0; col < m_sourceModel->columnCount(); ++col) {
+        QAction* a = menu.addAction(m_sourceModel->headerData(col, Qt::Horizontal).toString());
+        a->setCheckable(true);
+        a->setChecked(!header->isSectionHidden(col));
+        // The file name column and the last visible column cannot be hidden.
+        a->setEnabled(col != Column::ColFileName && !(visible == 1 && !header->isSectionHidden(col)));
+        connect(a, &QAction::toggled, this, [header, col](bool on) { header->setSectionHidden(col, !on); });
+    }
+    menu.exec(header->mapToGlobal(pos));
 }
 
 void DownloadsTableView::filterByCategory(const QString& category)
 {
-    m_activeFilter = category;
-    refreshTable();
+    m_proxyModel->setCategoryFilter(category);
 }
 
-void DownloadsTableView::onCellDoubleClicked(int row, int column)
+void DownloadsTableView::setSearchFilter(const QString& text)
 {
-    Q_UNUSED(column);
-    if (row >= 0 && row < rowCount()) {
-        auto *item = this->item(row, ColFileName);
-        if (item) {
-            emit downloadDoubleClicked(item->data(Qt::UserRole).toString());
-        }
-    }
+    m_proxyModel->setSearchFilter(text);
 }
 
-void DownloadsTableView::refreshTable()
+void DownloadsTableView::keyPressEvent(QKeyEvent *event)
 {
-    setRowCount(0);
-
-    for (const auto& entry : m_entries) {
-        if (m_activeFilter == "unfinished" && entry.status == 5 /* DF_STATUS_COMPLETE */) {
-            continue;
-        }
-        if (m_activeFilter == "finished" && entry.status != 5) {
-            continue;
-        }
-        if (m_activeFilter != "all" && m_activeFilter != "unfinished" && m_activeFilter != "finished" &&
-            !m_activeFilter.startsWith("queue_") && m_activeFilter != "queues") {
-            if (entry.category.toLower() != m_activeFilter.toLower()) {
-                continue;
-            }
-        }
-
-        int row = rowCount();
-        insertRow(row);
-
-        auto *itemFileName = new QTableWidgetItem(entry.filename);
-        itemFileName->setData(Qt::UserRole, entry.jobId);
-        if (entry.status == 6 /* DF_STATUS_ERROR */ && !entry.errorMessage.isEmpty()) {
-            itemFileName->setToolTip(QString("%1\nError: %2").arg(entry.filename, entry.errorMessage));
-        }
-        setItem(row, ColFileName, itemFileName);
-
-        setItem(row, ColSize, new QTableWidgetItem(formatBytes(entry.totalBytes)));
-        setItem(row, ColDownloaded, new QTableWidgetItem(formatDownloaded(entry.downloadedBytes)));
-
-        auto *itemStatus = new QTableWidgetItem(formatStatus(entry.status, entry.percent));
-
-        if (entry.status == 6) {
-            itemStatus->setForeground(QBrush(QColor("#FF5252"))); // Red
-            if (!entry.errorMessage.isEmpty()) {
-                itemStatus->setToolTip(QString("Failure reason: %1").arg(entry.errorMessage));
-            }
-        } else if (entry.status == 5) {
-            itemStatus->setForeground(QBrush(QColor("#4CAF50"))); // Green
-        } else if (entry.status == 2) {
-            itemStatus->setForeground(QBrush(QColor("#00E5FF"))); // Cyan
-        } else if (entry.status == 3) {
-            itemStatus->setForeground(QBrush(QColor("#FFB74D"))); // Amber/Orange
-        } else if (entry.status == 7) {
-            itemStatus->setForeground(QBrush(QColor("#EF5350"))); // Coral/Muted Red
-        }
-        setItem(row, ColStatus, itemStatus);
-
-        setItem(row, ColTimeLeft, new QTableWidgetItem(calculateTimeLeft(entry.totalBytes, entry.downloadedBytes, entry.speedBytesPerSec, entry.status)));
-        setItem(row, ColTransferRate, new QTableWidgetItem(formatSpeed(entry.speedBytesPerSec, entry.status)));
-        setItem(row, ColLastTryDate, new QTableWidgetItem(entry.lastTryDate));
-
-        QString descText = entry.description;
-        if (entry.status == 6 && !entry.errorMessage.isEmpty()) {
-            descText = QString("Error: %1").arg(entry.errorMessage);
-        }
-        auto *itemDescription = new QTableWidgetItem(descText);
-        if (entry.status == 6) {
-            itemDescription->setForeground(QBrush(QColor("#FF8A65")));
-            if (!entry.errorMessage.isEmpty()) {
-                itemDescription->setToolTip(entry.errorMessage);
-            }
-        }
-        setItem(row, ColDescription, itemDescription);
-    }
-}
-
-QString DownloadsTableView::formatBytes(uint64_t bytes) const
-{
-    if (bytes == 0) return "Unknown";
-    const char* units[] = {"B", "KB", "MB", "GB", "TB"};
-    int idx = 0;
-    double d = static_cast<double>(bytes);
-    while (d >= 1024.0 && idx < 4) {
-        d /= 1024.0;
-        idx++;
-    }
-    return QString::asprintf("%.2f %s", d, units[idx]);
-}
-
-QString DownloadsTableView::formatDownloaded(uint64_t bytes) const
-{
-    if (bytes == 0) return "0.00 B";
-    return formatBytes(bytes);
-}
-
-QString DownloadsTableView::formatSpeed(uint64_t bytesPerSec, int status) const
-
-{
-    if (status == 2 /* Downloading */ || status == 1 /* Connecting */ || status == 4 /* Assembling */) {
-        if (bytesPerSec == 0) return "0.00 KB/s";
-        return formatBytes(bytesPerSec) + "/s";
-    }
-    if (bytesPerSec == 0) return "-";
-    return formatBytes(bytesPerSec) + "/s";
-}
-
-QString DownloadsTableView::formatStatus(int status, double percent) const
-{
-    switch (status) {
-        case 0: return "Queued";
-        case 1: return "Connecting...";
-        case 2: return QString::asprintf("Downloading (%.1f%%)", percent);
-        case 3: return percent > 0.0 ? QString::asprintf("Paused (%.1f%%)", percent) : "Paused";
-        case 4: return "Assembling...";
-        case 5: return "Complete";
-        case 6: return "Error";
-        case 7: return percent > 0.0 ? QString::asprintf("Stopped (%.1f%%)", percent) : "Stopped";
-        case 8: return "Retrying...";
-        case 9: return "Verifying...";
-        case 10: return "Created";
-        case 11: return "Removed";
-        default: return "Unknown";
-    }
-}
-
-QString DownloadsTableView::calculateTimeLeft(uint64_t total, uint64_t downloaded, uint64_t speed, int status) const
-{
-    if (status == 5 /* complete */) {
-        return "00:00";
-    }
-    if (status != 2 /* downloading */) {
-        return "-";
-    }
-    if (total == 0 || downloaded >= total) {
-        return "-";
-    }
-    if (speed == 0) {
-        return "Calculating...";
-    }
-    uint64_t remainingBytes = total - downloaded;
-    uint64_t seconds = remainingBytes / speed;
-    if (seconds > 3600) {
-        return QString::asprintf("%02llu:%02llu:%02llu", (unsigned long long)(seconds / 3600), (unsigned long long)((seconds % 3600) / 60), (unsigned long long)(seconds % 60));
-    }
-    return QString::asprintf("%02llu:%02llu", (unsigned long long)(seconds / 60), (unsigned long long)(seconds % 60));
-}
-
-void DownloadsTableView::updateRowInPlace(const TableDownloadEntry& entry)
-{
-    for (int r = 0; r < rowCount(); ++r) {
-        auto *itemFile = item(r, ColFileName);
-        if (itemFile && itemFile->data(Qt::UserRole).toString() == entry.jobId) {
-            // ColSize
-            auto *itemSize = item(r, ColSize);
-            if (itemSize) {
-                QString szStr = formatBytes(entry.totalBytes);
-                if (itemSize->text() != szStr) itemSize->setText(szStr);
-            }
-
-            // ColDownloaded
-            auto *itemDl = item(r, ColDownloaded);
-            if (itemDl) {
-                QString dlStr = formatDownloaded(entry.downloadedBytes);
-                if (itemDl->text() != dlStr) itemDl->setText(dlStr);
-            }
-
-            // ColStatus
-
-            auto *itemStatus = item(r, ColStatus);
-            if (itemStatus) {
-                QString stStr = formatStatus(entry.status, entry.percent);
-                if (itemStatus->text() != stStr) itemStatus->setText(stStr);
-                if (entry.status == 6) {
-                    itemStatus->setForeground(QBrush(QColor("#FF5252")));
-                } else if (entry.status == 5) {
-                    itemStatus->setForeground(QBrush(QColor("#4CAF50")));
-                } else if (entry.status == 2) {
-                    itemStatus->setForeground(QBrush(QColor("#00E5FF")));
-                } else if (entry.status == 3) {
-                    itemStatus->setForeground(QBrush(QColor("#FFB74D")));
-                } else if (entry.status == 7) {
-                    itemStatus->setForeground(QBrush(QColor("#EF5350")));
-                }
-            }
-
-            // ColTimeLeft
-            auto *itemTime = item(r, ColTimeLeft);
-            if (itemTime) {
-                QString tlStr = calculateTimeLeft(entry.totalBytes, entry.downloadedBytes, entry.speedBytesPerSec, entry.status);
-                if (itemTime->text() != tlStr) itemTime->setText(tlStr);
-            }
-
-            // ColTransferRate
-            auto *itemSpeed = item(r, ColTransferRate);
-            if (itemSpeed) {
-                QString spStr = formatSpeed(entry.speedBytesPerSec, entry.status);
-                if (itemSpeed->text() != spStr) itemSpeed->setText(spStr);
-            }
-
-            // ColLastTryDate
-            auto *itemDate = item(r, ColLastTryDate);
-            if (itemDate && !entry.lastTryDate.isEmpty() && itemDate->text() != entry.lastTryDate) {
-                itemDate->setText(entry.lastTryDate);
-            }
-
-            // ColDescription
-            auto *itemDesc = item(r, ColDescription);
-            if (itemDesc) {
-                QString descText = entry.description;
-                if (entry.status == 6 && !entry.errorMessage.isEmpty()) {
-                    descText = QString("Error: %1").arg(entry.errorMessage);
-                }
-                if (!descText.isEmpty() && itemDesc->text() != descText) {
-                    itemDesc->setText(descText);
-                }
-            }
+    if (event->key() == Qt::Key_Delete) {
+        QStringList ids = selectedJobIds();
+        if (!ids.isEmpty()) {
+            emit deleteRequested(ids);
+            event->accept();
             return;
         }
+    } else if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+        QString id = selectedJobId();
+        if (!id.isEmpty()) {
+            emit downloadDoubleClicked(id);
+            event->accept();
+            return;
+        }
+    } else if (event->modifiers() & Qt::ControlModifier && event->key() == Qt::Key_F) {
+        emit searchShortcutTriggered();
+        event->accept();
+        return;
     }
 
-    // Fallback: row not currently visible in filtered table, trigger refresh
-    refreshTable();
+    QTableView::keyPressEvent(event);
+}
+
+void DownloadsTableView::onDoubleClicked(const QModelIndex &index)
+{
+    if (!index.isValid()) return;
+    QModelIndex sourceIdx = m_proxyModel->mapToSource(index);
+    QString jobId = m_sourceModel->data(sourceIdx, DownloadsTableModel::JobIdRole).toString();
+    if (!jobId.isEmpty()) {
+        emit downloadDoubleClicked(jobId);
+    }
 }
 
 void DownloadsTableView::onContextMenu(const QPoint& pos)
 {
-    int row = rowAt(pos.y());
-    if (row < 0 || row >= rowCount()) return;
+    QModelIndex proxyIdx = indexAt(pos);
+    if (!proxyIdx.isValid()) return;
 
-    QString jobId = selectedJobId();
-    const TableDownloadEntry* entry = findEntry(jobId);
+    QModelIndex sourceIdx = m_proxyModel->mapToSource(proxyIdx);
+    QString jobId = m_sourceModel->data(sourceIdx, DownloadsTableModel::JobIdRole).toString();
+    const TableDownloadEntry* entry = m_sourceModel->findEntry(jobId);
     if (!entry) return;
 
     QMenu menu(this);
-    QAction* openAction = menu.addAction("Open");
-    QAction* openFolderAction = menu.addAction("Open containing folder");
+    QAction* openAction = menu.addAction(tr("Open"));
+    QAction* openFolderAction = menu.addAction(tr("Open containing folder"));
+    menu.addSeparator();
+    QAction* copyUrlAction = menu.addAction(tr("Copy URL"));
+    QAction* redownloadAction = menu.addAction(tr("Redownload"));
+    QAction* refreshAddressAction = menu.addAction(tr("Refresh address..."));
+
+    // Queues are scheduled and persisted in Phase 5; until then the entry is shown but disabled.
+    QMenu* queueMenu = menu.addMenu(tr("Move to queue"));
+    queueMenu->setEnabled(false);
+    queueMenu->setToolTip(tr("Queues arrive in Phase 5"));
+    QAction* qMainAction = queueMenu->addAction(tr("Main download queue"));
+    QAction* qSyncAction = queueMenu->addAction(tr("Synchronization queue"));
+
+    menu.addSeparator();
+    QAction* propertiesAction = menu.addAction(tr("Properties"));
+    QAction* deleteAction = menu.addAction(tr("Delete"));
 
     bool hasFinalPath = !entry->finalPath.isEmpty();
     bool fileExists = hasFinalPath && QFile::exists(entry->finalPath);
     openAction->setEnabled(entry->status == 5 && fileExists);
     openFolderAction->setEnabled(entry->status == 5 && hasFinalPath);
 
+    bool isRunning = (entry->status == 1 || entry->status == 2 || entry->status == 4
+                      || entry->status == 8 || entry->status == 9);
+    refreshAddressAction->setEnabled(!isRunning && entry->status != 5);
+
     QAction* selected = menu.exec(viewport()->mapToGlobal(pos));
+    if (!selected) return;
+
     if (selected == openAction && fileExists) {
         QDesktopServices::openUrl(QUrl::fromLocalFile(entry->finalPath));
     } else if (selected == openFolderAction && hasFinalPath) {
         QFileInfo fi(entry->finalPath);
         QDesktopServices::openUrl(QUrl::fromLocalFile(fi.absolutePath()));
+    } else if (selected == copyUrlAction) {
+        QGuiApplication::clipboard()->setText(entry->description);
+    } else if (selected == redownloadAction) {
+        emit redownloadRequested(jobId);
+    } else if (selected == refreshAddressAction) {
+        onRefreshAddress(jobId);
+    } else if (selected == qMainAction) {
+        emit moveToQueueRequested(jobId, "Main download queue");
+    } else if (selected == qSyncAction) {
+        emit moveToQueueRequested(jobId, "Synchronization queue");
+    } else if (selected == propertiesAction) {
+        emit downloadDoubleClicked(jobId);
+    } else if (selected == deleteAction) {
+        emit deleteRequested(selectedJobIds());
     }
 }
 
+void DownloadsTableView::onRefreshAddress(const QString& jobId)
+{
+    const TableDownloadEntry* entry = m_sourceModel->findEntry(jobId);
+    if (!entry) return;
+
+    if (entry->status == 1 || entry->status == 2 || entry->status == 4 || entry->status == 8 || entry->status == 9) {
+        QMessageBox::warning(this, tr("Download Active"),
+            tr("The download is currently active. Please pause the download before refreshing its address."));
+        return;
+    }
+
+    bool ok = false;
+    QString newUrl = QInputDialog::getText(
+        this,
+        tr("Refresh Download Address"),
+        tr("Enter the new URL for this download:"),
+        QLineEdit::Normal,
+        entry->description,
+        &ok
+    );
+
+    if (!ok || newUrl.trimmed().isEmpty()) return;
+    newUrl = newUrl.trimmed();
+
+    if (!m_engineHandle) {
+        QMessageBox::warning(this, tr("Engine Error"), tr("Engine handle is not available."));
+        return;
+    }
+
+    int32_t rc = df_download_refresh_url(
+        m_engineHandle,
+        jobId.toUtf8().constData(),
+        newUrl.toUtf8().constData(),
+        nullptr
+    );
+
+    if (rc == DF_OK) {
+        // Keep the table's address in step with the engine's.
+        TableDownloadEntry updated = *entry;
+        updated.description = newUrl;
+        updated.status = 0; // DF_STATUS_QUEUED
+        m_sourceModel->upsertDownload(updated);
+        QMessageBox::information(this, tr("Address Refreshed"),
+            tr("Download address was successfully refreshed. You can now resume the download."));
+    } else if (rc == DF_ERR_ALREADY_RUNNING) {
+        QMessageBox::warning(this, tr("Download Active"),
+            tr("Cannot refresh address while the download is running. Please pause the job first."));
+    } else if (rc == DF_ERR_ENGINE) {
+        // Catalogue text (A5.14); the FFI owns the user-facing wording.
+        const char* msg = df_error_catalog_message("REFRESH_MISMATCH");
+        QMessageBox::critical(this, tr("Refresh Mismatch"),
+            msg && *msg ? QString::fromUtf8(msg)
+                        : tr("The refreshed link points to a different file or size and cannot be used."));
+    } else {
+        QMessageBox::warning(this, tr("Refresh Failed"),
+            tr("Failed to refresh download address (code %1).").arg(rc));
+    }
+}

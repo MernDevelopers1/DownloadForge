@@ -493,3 +493,46 @@ async fn matrix_under_speed_limit() {
         assert_exact(&run, &body, &format!("limited/{name}"));
     }
 }
+
+/// P4-1 review: the Options dialog's "max retries" reaches the engine at runtime. Three transient
+/// 503s exhaust a budget of one retry, but a budget of eight completes with the right bytes.
+#[tokio::test]
+async fn max_retries_setting_applies_at_runtime() {
+    let data = fixture(128 * 1024);
+    let faults = || Faults {
+        transient: Some((503, 0, 3)),
+        ..Default::default()
+    };
+
+    let server = MockServer::start(data.clone(), faults()).await;
+    let dir = scratch();
+    let engine = DownloadEngine::new(dir.join("parts")).unwrap();
+    engine.set_max_retries(1);
+    assert_eq!(engine.max_retries(), 1);
+    let job = engine
+        .prepare_job("retry-low", &server.url, "f.bin", dir.join("out"), 1)
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(256);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let res = engine
+        .start_download(&job.id, CancellationToken::new(), tx)
+        .await;
+    assert!(res.is_err(), "one retry cannot survive three 503s");
+
+    let server = MockServer::start(data.clone(), faults()).await;
+    let dir = scratch();
+    let engine = DownloadEngine::new(dir.join("parts")).unwrap();
+    engine.set_max_retries(8);
+    let job = engine
+        .prepare_job("retry-high", &server.url, "f.bin", dir.join("out"), 1)
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(256);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let dest = engine
+        .start_download(&job.id, CancellationToken::new(), tx)
+        .await
+        .expect("eight retries survive three 503s");
+    assert_eq!(sha256_hex(&std::fs::read(dest).unwrap()), sha256_hex(&data));
+}
