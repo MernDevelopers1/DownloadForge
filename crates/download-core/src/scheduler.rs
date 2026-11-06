@@ -40,6 +40,10 @@ pub struct QueueScheduleConfig {
     pub retry_count_on_failure: u32,
     /// Power action when all downloads finish
     pub power_action: PowerAction,
+    /// Whether this queue acts as a synchronization queue (periodic remote checks)
+    pub is_sync: bool,
+    /// Interval in seconds for periodic synchronization checks
+    pub sync_interval_secs: u32,
 }
 
 impl Default for QueueScheduleConfig {
@@ -52,6 +56,8 @@ impl Default for QueueScheduleConfig {
             max_simultaneous: 1,
             retry_count_on_failure: 0,
             power_action: PowerAction::None,
+            is_sync: false,
+            sync_interval_secs: 300,
         }
     }
 }
@@ -82,12 +88,15 @@ pub struct NamedQueue {
 
 impl NamedQueue {
     pub fn new(name: impl Into<String>, max_simultaneous: usize) -> Self {
+        let name_str = name.into();
+        let is_sync = name_str == "Synchronization queue";
         let config = QueueScheduleConfig {
             max_simultaneous: max_simultaneous.max(1),
+            is_sync,
             ..Default::default()
         };
         Self {
-            name: name.into(),
+            name: name_str,
             config,
             job_queue: VecDeque::new(),
             active_jobs: Vec::new(),
@@ -97,6 +106,21 @@ impl NamedQueue {
             is_running: false,
             executed_once: false,
             last_start_day: None,
+        }
+    }
+
+    pub fn is_sync_queue(&self) -> bool {
+        self.name == "Synchronization queue" || self.config.is_sync
+    }
+
+    /// Re-enqueues a completed job for redownload because its remote content/validator changed.
+    pub fn reenqueue_changed_job(&mut self, job_id: &str) -> bool {
+        if let Some(pos) = self.completed_jobs.iter().position(|id| id == job_id) {
+            self.completed_jobs.remove(pos);
+            self.job_queue.push_back(job_id.to_string());
+            true
+        } else {
+            false
         }
     }
 
@@ -295,6 +319,29 @@ impl QueueScheduler {
     pub fn get_queue(&self, name: &str) -> Option<NamedQueue> {
         let map = self.queues.lock().unwrap();
         map.get(name).cloned()
+    }
+
+    /// Returns the list of completed job IDs for a given queue.
+    pub fn get_completed_jobs(&self, queue_name: &str) -> Option<Vec<String>> {
+        let map = self.queues.lock().unwrap();
+        map.get(queue_name).map(|q| q.completed_jobs.clone())
+    }
+
+    /// Re-enqueues a completed job when remote validator/content changes.
+    /// Returns `(was_reenqueued, next_jobs_to_start)`.
+    pub fn reenqueue_changed_job(&self, queue_name: &str, job_id: &str) -> (bool, Vec<String>) {
+        let mut map = self.queues.lock().unwrap();
+        if let Some(q) = map.get_mut(queue_name) {
+            let readded = q.reenqueue_changed_job(job_id);
+            let next_jobs = if q.is_running {
+                q.pull_next_jobs()
+            } else {
+                Vec::new()
+            };
+            (readded, next_jobs)
+        } else {
+            (false, Vec::new())
+        }
     }
 
     /// Creates or updates a named queue.

@@ -140,7 +140,9 @@ pub fn transition(from: DownloadStatus, to: DownloadStatus) -> Result<(), StateT
                 | DownloadStatus::Error
                 | DownloadStatus::Removed
         ),
-        DownloadStatus::Complete => matches!(to, DownloadStatus::Removed),
+        DownloadStatus::Complete => {
+            matches!(to, DownloadStatus::Queued | DownloadStatus::Removed)
+        }
         DownloadStatus::Paused => matches!(
             to,
             DownloadStatus::Queued

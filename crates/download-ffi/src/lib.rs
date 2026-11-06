@@ -2977,6 +2977,8 @@ pub unsafe extern "C" fn df_queue_configure_full(
         max_simultaneous: (max_simultaneous as usize).max(1),
         retry_count_on_failure: retry_count,
         power_action: action,
+        is_sync: q_str == "Synchronization queue",
+        sync_interval_secs: 300,
     };
     let ctx = &*(handle as *const EngineContext);
     if ctx.scheduler.configure_full_schedule(q_str, config) {
@@ -3057,6 +3059,88 @@ pub unsafe extern "C" fn df_queue_list_free(queues: *mut DfQueueInfo, count: u32
         }
     }
     let _ = Box::from_raw(slice as *mut [DfQueueInfo]);
+}
+
+/// Checks all completed downloads in a synchronization queue for remote changes (ETag / Last-Modified / Size).
+/// If any resource has changed, resets and re-enqueues it for download.
+///
+/// # Safety
+/// `handle` and `queue_name` must be valid. `out_changed_count` can be NULL or writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn df_queue_sync_check(
+    handle: DfEngineHandle,
+    queue_name: *const c_char,
+    out_changed_count: *mut u32,
+) -> c_int {
+    if handle.is_null() || queue_name.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let q_str = match CStr::from_ptr(queue_name).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+
+    let completed_jobs = match ctx.scheduler.get_completed_jobs(q_str) {
+        Some(jobs) => jobs,
+        None => return DF_ERR_NOT_FOUND,
+    };
+
+    let mut changed_count = 0u32;
+    let mut changed_jobs = Vec::new();
+
+    for job_id in completed_jobs {
+        let (url, cur_validator, cur_total) =
+            match ctx.runtime.block_on(ctx.engine.get_job(&job_id)) {
+                Some(j) => (j.url, j.validator, j.total_bytes),
+                None => continue,
+            };
+
+        if let Ok(probe) = ctx.runtime.block_on(ctx.http_client.probe(&url)) {
+            let validator_changed = match (&cur_validator, &probe.validator) {
+                (Some(old_v), Some(new_v)) => old_v != new_v,
+                (Some(_), None) => true,
+                (None, Some(_)) => true,
+                (None, None) => false,
+            };
+            let size_changed = match (cur_total, probe.total_bytes) {
+                (Some(old_s), Some(new_s)) => old_s != new_s,
+                _ => false,
+            };
+
+            if validator_changed || size_changed {
+                changed_count += 1;
+                changed_jobs.push((job_id, probe));
+            }
+        }
+    }
+
+    for (job_id, probe) in changed_jobs {
+        {
+            let mut jobs_guard = ctx.jobs.lock().unwrap();
+            if let Some(entry) = jobs_guard.get_mut(&job_id) {
+                entry.phase = Phase::Ready;
+            }
+        }
+        let _ = ctx
+            .runtime
+            .block_on(ctx.engine.restart_job_for_sync(&job_id, &probe));
+
+        let (readded, mut next_jobs) = ctx.scheduler.reenqueue_changed_job(q_str, &job_id);
+        if readded {
+            if next_jobs.is_empty() {
+                next_jobs = ctx.scheduler.start_queue(q_str);
+            }
+            for next_id in next_jobs {
+                start_job_internal(&ctx.shared, ctx.runtime.handle(), next_id);
+            }
+        }
+    }
+
+    if !out_changed_count.is_null() {
+        *out_changed_count = changed_count;
+    }
+    DF_OK
 }
 
 /// Executes a system power action (Shutdown, Sleep, Hibernate, Exit).

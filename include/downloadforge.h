@@ -672,6 +672,20 @@ DF_API void df_queue_list_free(
 );
 
 /**
+ * @brief Checks completed downloads in a synchronization queue for remote changes (ETag/Size)
+ * and re-enqueues changed files for download.
+ * @param handle Engine handle.
+ * @param queue_name Name of the queue (e.g. "Synchronization queue").
+ * @param out_changed_count Output pointer to store number of changed files detected (or NULL).
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_queue_sync_check(
+    df_engine_handle_t handle,
+    const char* queue_name,
+    uint32_t* out_changed_count
+);
+
+/**
  * @brief Executes a system power action (Shutdown, Sleep, Hibernate, Exit).
  */
 DF_API int32_t df_power_execute(
