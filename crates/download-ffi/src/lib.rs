@@ -190,6 +190,9 @@ enum JobKind {
     Sabr(Option<Arc<download_sabr::SabrDownloader>>),
     Hls(Option<Arc<download_hls::HlsDownloader>>),
     Dash(Option<Arc<download_dash::DashDownloader>>),
+    /// FTP/FTPS (P7-3). The job and its `public_only` policy; the downloader is built per run
+    /// with the current Site Manager login and file-exists policy.
+    Ftp(download_ftp::FtpJob, bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -216,6 +219,9 @@ struct Shared {
     scheduler: QueueScheduler,
     storage: Arc<Mutex<Storage>>,
     storage_error: Mutex<Option<String>>,
+    /// The engine's data directory for partial files (HLS/DASH/FTP state lives here, not in /tmp,
+    /// so it survives a reboot).
+    parts_dir: PathBuf,
     /// Lock order: `active_jobs` before `jobs`.
     active_jobs: Mutex<HashMap<String, Arc<ActiveJob>>>,
     jobs: Mutex<HashMap<String, JobEntry>>,
@@ -483,6 +489,7 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             JobKind::Sabr(_) => Ok(()),
             JobKind::Hls(_) => Ok(()),
             JobKind::Dash(_) => Ok(()),
+            JobKind::Ftp(..) => Ok(()),
         };
         // The engine writes its record through the async store; make sure it exists before the
         // user's overrides and queue membership (set while probing) are attached to it.
@@ -617,6 +624,9 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
                 Snapshot::default(),
             ),
             JobKind::Dash(Some(d)) => run_dash(&shared, &job_id, d, token.clone()).await,
+            JobKind::Ftp(job, public_only) => {
+                run_ftp(&shared, &job_id, job, public_only, token.clone()).await
+            }
             JobKind::Dash(None) => (
                 Outcome::Failed(
                     "SESSION_EXPIRED".into(),
@@ -942,6 +952,146 @@ async fn run_sabr(
     (outcome, last)
 }
 
+/// Runs an FTP/FTPS job (P7-3) with the current Site Manager login and file-exists policy.
+async fn run_ftp(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    mut job: download_ftp::FtpJob,
+    public_only: bool,
+    token: CancellationToken,
+) -> (Outcome, Snapshot) {
+    if let Ok(target) = download_ftp::Target::parse(&job.url, None) {
+        if let Ok(storage) = shared.storage.lock() {
+            if let Ok(Some(c)) = storage.find_credential_for_host(&target.host) {
+                job.site_login = Some((c.username, c.password));
+            }
+        }
+    }
+    job.file_exists = shared
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(job_id).and_then(|e| e.file_exists_policy))
+        .unwrap_or_else(|| shared.engine.file_exists_policy());
+    set_record_status(shared, job_id, "downloading", None);
+    let (tx, rx) = mpsc::channel(256);
+    let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
+    let downloader =
+        download_ftp::FtpDownloader::new(job, download_ftp::ClientOptions::new(public_only));
+    let res = downloader
+        .execute(job_id, &shared.parts_dir, token, tx)
+        .await;
+    let last = fwd.await.unwrap_or_default();
+    let outcome = match res {
+        Ok(final_path) => {
+            let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "complete".to_string();
+                    r.filename = final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(r.filename);
+                    r.final_path = Some(final_path.to_string_lossy().to_string());
+                    r.total_bytes = Some(size);
+                    r.error_code = None;
+                    r.error_message = None;
+                    r.completed_at = Some(iso8601_now());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Done
+        }
+        Err(download_ftp::FtpError::Cancelled) => {
+            set_record_status(shared, job_id, "paused", None);
+            Outcome::Cancelled
+        }
+        Err(e) => {
+            let (code, msg) = (e.code().to_string(), e.to_string());
+            set_record_status(shared, job_id, "error", Some((&code, &msg)));
+            Outcome::Failed(code, msg)
+        }
+    };
+    (outcome, last)
+}
+
+fn set_record_status(shared: &Shared, job_id: &str, status: &str, error: Option<(&str, &str)>) {
+    if let Ok(storage) = shared.storage.lock() {
+        if let Ok(Some(mut r)) = storage.get_download(job_id) {
+            r.status = status.to_string();
+            r.error_code = error.map(|(c, _)| c.to_string());
+            r.error_message = error.map(|(_, m)| m.to_string());
+            r.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&r);
+        }
+    }
+}
+
+fn is_ftp_url(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["ftp://", "ftps://", "ftpes://"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+/// Adds an FTP/FTPS job: persisted at once (kind `ftp`) and ready to start; there is no separate
+/// probe step, the run itself checks size, modification time and resume support.
+fn add_ftp(
+    ctx: &EngineContext,
+    url: &str,
+    filename: &str,
+    dest_dir: &str,
+    connections: u32,
+    public_only: bool,
+) -> Result<String, c_int> {
+    let target = download_ftp::Target::parse(url, None).map_err(|_| DF_ERR_ENGINE)?;
+    let name = if filename.trim().is_empty() {
+        target.file_name()
+    } else {
+        filename.trim().to_string()
+    };
+    let job = download_ftp::FtpJob {
+        url: url.to_string(),
+        dest_dir: PathBuf::from(dest_dir),
+        filename: download_files::sanitize_filename(&name),
+        connections: connections.clamp(1, 16) as usize,
+        site_login: None,
+        file_exists: download_files::FileExistsPolicy::Rename,
+    };
+    let job_id = Uuid::new_v4().to_string();
+    let rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Ftp,
+        parent_id: None,
+        url: url.to_string(),
+        filename: job.filename.clone(),
+        directory: dest_dir.to_string(),
+        category: String::new(),
+        connections: job.connections as u32,
+        total_bytes: None,
+        status: "queued".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json: String::new(),
+        public_only,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    };
+    if let Ok(storage) = ctx.storage.lock() {
+        storage.upsert_download(&rec).map_err(|_| DF_ERR_ENGINE)?;
+    }
+    register(ctx, &job_id, JobKind::Ftp(job, public_only), Phase::Ready);
+    Ok(job_id)
+}
+
 async fn run_hls(
     shared: &Arc<Shared>,
     job_id: &str,
@@ -955,7 +1105,7 @@ async fn run_hls(
             let _ = storage.upsert_download(&r);
         }
     }
-    let parts_dir = std::env::temp_dir().join("downloadforge").join("parts");
+    let parts_dir = shared.parts_dir.clone();
     let (tx, rx) = mpsc::channel(256);
     let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
     let res = d.execute(job_id, &parts_dir, token, tx).await;
@@ -1026,7 +1176,7 @@ async fn run_dash(
             let _ = storage.upsert_download(&r);
         }
     }
-    let parts_dir = std::env::temp_dir().join("downloadforge").join("parts");
+    let parts_dir = shared.parts_dir.clone();
     let (tx, mut rx) = mpsc::channel::<download_dash::DashProgress>(256);
     let shared_fwd = Arc::clone(shared);
     let jid = job_id.to_string();
@@ -1303,6 +1453,30 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                         },
                     );
                 }
+                DownloadKind::Ftp => {
+                    let job = download_ftp::FtpJob {
+                        url: rec.url.clone(),
+                        dest_dir: PathBuf::from(&rec.directory),
+                        filename: rec.filename.clone(),
+                        connections: rec.connections.max(1) as usize,
+                        site_login: None,
+                        file_exists: download_files::FileExistsPolicy::Rename,
+                    };
+                    let phase = match rec.status.as_str() {
+                        "error" => Phase::Failed,
+                        _ => Phase::Ready,
+                    };
+                    initial_jobs.insert(
+                        id.clone(),
+                        JobEntry {
+                            kind: JobKind::Ftp(job, rec.public_only),
+                            phase,
+                            start_when_ready: false,
+                            speed_limit: job_speed_limit,
+                            file_exists_policy: job_file_exists_policy,
+                        },
+                    );
+                }
                 DownloadKind::Hls => {
                     let headers: HashMap<String, String> =
                         serde_json::from_str(&rec.safe_headers_json).unwrap_or_default();
@@ -1355,7 +1529,6 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                         },
                     );
                 }
-                DownloadKind::Ftp => {}
                 DownloadKind::Plain => {
                     let spec = PlainSpec {
                         url: rec.url.clone(),
@@ -1472,6 +1645,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             scheduler,
             storage,
             storage_error: Mutex::new(storage_error),
+            parts_dir: parts_path.clone(),
             active_jobs: Mutex::new(HashMap::new()),
             jobs: Mutex::new(initial_jobs),
             callback: Mutex::new(None),
@@ -1864,6 +2038,25 @@ pub unsafe extern "C" fn df_download_add_with_headers(
             _ => return DF_ERR_INVALID_UTF8,
         };
     let ctx = &*(handle as *const EngineContext);
+
+    // P7-3: FTP/FTPS URLs go to the FTP downloader; a browser origin (headers given) keeps
+    // public_only as for HTTP (A5.15).
+    if is_ftp_url(url_str) {
+        return match add_ftp(
+            ctx,
+            url_str,
+            filename_str,
+            dest_dir_str,
+            connections,
+            !headers_json.is_null(),
+        ) {
+            Ok(id) => {
+                write_job_id(&id, out_job_id, out_job_id_size);
+                DF_OK
+            }
+            Err(rc) => rc,
+        };
+    }
 
     // P3-4 & P4-2: If same URL is already actively downloading or preparing, return its existing ID
     {
@@ -2375,6 +2568,26 @@ fn start_job_internal(shared: &Arc<Shared>, rt: &tokio::runtime::Handle, id: Str
             return DF_ERR_ALREADY_RUNNING;
         }
     }
+    // The core engine refuses to restart a Complete plain job (A5.13). Stream and FTP jobs do not
+    // go through it, so their finished state is checked here: a restored finished job must not
+    // download again (A5.20). Storage is read before `jobs` is locked.
+    let finished = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_download(&id).ok().flatten())
+        .is_some_and(|r| r.status == "complete");
+    if finished {
+        let engine_tracked = shared
+            .jobs
+            .lock()
+            .expect("jobs lock")
+            .get(&id)
+            .is_some_and(|e| matches!(e.kind, JobKind::Plain(_) | JobKind::Adaptive { .. }));
+        if !engine_tracked {
+            return DF_ERR_ENGINE;
+        }
+    }
     enum Action {
         Run,
         Probe,
@@ -2751,6 +2964,7 @@ pub unsafe extern "C" fn df_download_remove(
             DF_ERR_NOT_FOUND
         };
     };
+    let is_ftp = matches!(entry.kind, JobKind::Ftp(..));
     let engine_ids = match entry.kind {
         JobKind::Plain(_) => vec![id.to_string()],
         JobKind::Adaptive {
@@ -2761,6 +2975,7 @@ pub unsafe extern "C" fn df_download_remove(
         JobKind::Sabr(_) => vec![],
         JobKind::Hls(_) => vec![],
         JobKind::Dash(_) => vec![],
+        JobKind::Ftp(..) => vec![],
     };
     let shared = Arc::clone(&ctx.shared);
     let id = id.to_string();
@@ -2776,6 +2991,9 @@ pub unsafe extern "C" fn df_download_remove(
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if is_ftp {
+            download_ftp::FtpDownloader::discard(&shared.parts_dir, &id);
         }
         for eid in engine_ids {
             if let Err(e) = shared.engine.remove_job(&eid).await {

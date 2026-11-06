@@ -994,6 +994,22 @@ private slots:
         QTRY_VERIFY2_WITH_TIMEOUT(refused(), "a browser link reached a loopback host", 5000);
     }
 
+    // P7-3: an ftp:// URL is a valid download in the Add URL dialog (the FTP run checks size and
+    // resume support itself), not "Invalid or missing URL".
+    void addDialogAcceptsFtpUrls()
+    {
+        TempEngine e;
+        AddDownloadDialog dlg(e.h);
+        auto* url = dlg.findChild<QLineEdit*>("editUrl");
+        auto* status = dlg.findChild<QLabel*>("lblProbeStatus");
+        QVERIFY(url && status);
+        url->setText("ftp://mirror.example/pub/disc.iso");
+        QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("FTP"), 3000);
+        QVERIFY(!status->text().contains("Invalid"));
+        QCOMPARE(dlg.findChild<QLineEdit*>("editFilename")->text(), QString("disc.iso"));
+        QVERIFY(url->placeholderText().contains("ftp://"));
+    }
+
     // P6-2: with "show Download File Info" on and "start immediately" off, a browser click opens
     // the dialog instead of starting; with "start immediately" on, it starts at once.
     void browserClickAsksFirstWhenFileInfoDialogIsOn()

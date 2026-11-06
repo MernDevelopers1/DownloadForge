@@ -62,7 +62,7 @@ void AddDownloadDialog::setupUi()
     formLayout->addWidget(lblUrl, 0, 0);
     m_editUrl = new QLineEdit();
     m_editUrl->setObjectName("editUrl");
-    m_editUrl->setPlaceholderText("http:// or https://");
+    m_editUrl->setPlaceholderText("http://, https:// or ftp://");
     m_editUrl->setAccessibleName(tr("Download address"));
     lblUrl->setBuddy(m_editUrl);
     connect(m_editUrl, &QLineEdit::textChanged, this, &AddDownloadDialog::onUrlChanged);
@@ -166,6 +166,7 @@ void AddDownloadDialog::setupUi()
     pLayout->addRow(tr("Resume Support:"), m_lblResumable);
 
     m_lblProbeStatus = new QLabel(tr("Waiting for valid URL..."), probeGroup);
+    m_lblProbeStatus->setObjectName("lblProbeStatus");
     m_lblProbeStatus->setStyleSheet("color: #8B949E; font-style: italic;");
     pLayout->addRow(tr("Status:"), m_lblProbeStatus);
 
@@ -254,6 +255,16 @@ void AddDownloadDialog::onCategoryChanged(const QString& cat)
 void AddDownloadDialog::triggerProbe()
 {
     const QString url = m_editUrl->text().trimmed();
+    // P7-3: FTP has no separate probe; the download itself checks size and resume support.
+    for (const char* scheme : {"ftp://", "ftps://", "ftpes://"}) {
+        if (url.startsWith(scheme, Qt::CaseInsensitive) && QUrl(url).isValid() && !QUrl(url).host().isEmpty()) {
+            ++*m_probeGen; // discard any HTTP probe still running for an earlier URL
+            m_lblFileSize->setText(tr("Checked when the download starts"));
+            m_lblResumable->setText(tr("Checked when the download starts"));
+            m_lblProbeStatus->setText(tr("FTP link: size and resume support are checked when the download starts."));
+            return;
+        }
+    }
     if (!m_engineHandle || (!url.startsWith("http://", Qt::CaseInsensitive) && !url.startsWith("https://", Qt::CaseInsensitive))) {
         m_lblFileSize->setText(tr("Unknown"));
         m_lblResumable->setText(tr("Unknown"));

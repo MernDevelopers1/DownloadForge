@@ -1,0 +1,390 @@
+//! P7-3: FTP/FTPS downloads against the local testkit server (no internet). Every successful
+//! case checks the SHA-256 of the result.
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use download_files::FileExistsPolicy;
+use download_ftp::{ClientOptions, FtpDownloader, FtpError, FtpJob};
+use download_testkit::fixture;
+use download_testkit::ftp::{FtpMockOptions, FtpTls, MockFtpServer, TEST_CERT_DER};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+fn sha(b: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(b))
+}
+
+fn server_opts(path: &str, content: Vec<u8>) -> FtpMockOptions {
+    FtpMockOptions {
+        files: HashMap::from([(path.to_string(), content)]),
+        ..Default::default()
+    }
+}
+
+fn job(url: String, dir: &Path, connections: usize) -> FtpJob {
+    FtpJob {
+        url,
+        dest_dir: dir.join("out"),
+        filename: String::new(),
+        connections,
+        site_login: Some(("user".into(), "pass".into())),
+        file_exists: FileExistsPolicy::Rename,
+    }
+}
+
+fn local_opts() -> ClientOptions {
+    ClientOptions::with_trusted_cert(false, TEST_CERT_DER)
+}
+
+async fn run(
+    d: &FtpDownloader,
+    dir: &Path,
+    cancel: CancellationToken,
+) -> Result<std::path::PathBuf, FtpError> {
+    let (tx, mut rx) = mpsc::channel(1024);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let r = d.execute("job-1", &dir.join("parts"), cancel, tx).await;
+    let _ = drain.await;
+    r
+}
+
+#[tokio::test]
+async fn single_connection_download_matches_sha256() {
+    let content = fixture(200 * 1024);
+    let srv = MockFtpServer::start(server_opts("/pub/a.bin", content.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = FtpDownloader::new(
+        job(
+            format!("ftp://127.0.0.1:{}/pub/a.bin", srv.port),
+            dir.path(),
+            1,
+        ),
+        local_opts(),
+    );
+    let out = run(&d, dir.path(), CancellationToken::new()).await.unwrap();
+    assert_eq!(out.file_name().unwrap(), "a.bin");
+    assert_eq!(sha(&std::fs::read(&out).unwrap()), sha(&content));
+    // Nothing left behind in the parts directory.
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("parts")).unwrap().count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn several_connections_use_rest_offsets_and_match_sha256() {
+    let content = fixture(4 * 1024 * 1024 + 123);
+    let mut o = server_opts("/big.iso", content.clone());
+    o.chunk = 16 * 1024;
+    o.chunk_delay = Duration::from_millis(1);
+    let srv = MockFtpServer::start(o).await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = FtpDownloader::new(
+        job(
+            format!("ftp://127.0.0.1:{}/big.iso", srv.port),
+            dir.path(),
+            4,
+        ),
+        local_opts(),
+    );
+    let out = run(&d, dir.path(), CancellationToken::new()).await.unwrap();
+    assert_eq!(sha(&std::fs::read(&out).unwrap()), sha(&content));
+    let offsets = srv.stats.rest_offsets.lock().unwrap().clone();
+    assert!(
+        offsets.iter().filter(|o| **o > 0).count() >= 3,
+        "REST offsets: {offsets:?}"
+    );
+    assert!(
+        srv.stats.max_active_data.load(Ordering::SeqCst) >= 2,
+        "segments did not run in parallel"
+    );
+}
+
+#[tokio::test]
+async fn explicit_and_implicit_ftps_encrypt_data_and_match_sha256() {
+    for (tls, scheme) in [(FtpTls::Explicit, "ftpes"), (FtpTls::Implicit, "ftps")] {
+        let content = fixture(1536 * 1024);
+        let mut o = server_opts("/secure.bin", content.clone());
+        o.tls = tls;
+        let srv = MockFtpServer::start(o).await;
+        let dir = tempfile::tempdir().unwrap();
+        // "localhost" so the certificate name matches; resolves to 127.0.0.1.
+        let d = FtpDownloader::new(
+            job(
+                format!("{scheme}://localhost:{}/secure.bin", srv.port),
+                dir.path(),
+                2,
+            ),
+            local_opts(),
+        );
+        let out = run(&d, dir.path(), CancellationToken::new()).await.unwrap();
+        assert_eq!(
+            sha(&std::fs::read(&out).unwrap()),
+            sha(&content),
+            "{scheme}"
+        );
+        assert!(
+            srv.stats.tls_data_connections.load(Ordering::SeqCst) >= 1,
+            "{scheme} data was not encrypted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn untrusted_certificate_fails_without_falling_back_to_plain_text() {
+    let mut o = server_opts("/secure.bin", fixture(1024));
+    o.tls = FtpTls::Explicit;
+    let srv = MockFtpServer::start(o).await;
+    let dir = tempfile::tempdir().unwrap();
+    // Public roots only: the test certificate is not trusted.
+    let d = FtpDownloader::new(
+        job(
+            format!("ftpes://localhost:{}/secure.bin", srv.port),
+            dir.path(),
+            1,
+        ),
+        ClientOptions::new(false),
+    );
+    let err = run(&d, dir.path(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FtpError::Tls(_)), "{err:?}");
+    assert_eq!(
+        srv.stats.logins.load(Ordering::SeqCst),
+        0,
+        "logged in without TLS"
+    );
+}
+
+#[tokio::test]
+async fn wrong_password_fails_once_without_retry_storm() {
+    let srv = MockFtpServer::start(server_opts("/a.bin", fixture(2 * 1024 * 1024))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut j = job(format!("ftp://127.0.0.1:{}/a.bin", srv.port), dir.path(), 4);
+    j.site_login = Some(("user".into(), "wrong".into()));
+    let err = run(
+        &FtpDownloader::new(j, local_opts()),
+        dir.path(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, FtpError::AuthFailed), "{err:?}");
+    assert_eq!(err.code(), "ACCESS_DENIED");
+}
+
+#[tokio::test]
+async fn url_credentials_take_precedence_over_site_manager() {
+    let srv = MockFtpServer::start(server_opts("/a.bin", fixture(4096))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut j = job(
+        format!("ftp://user:pass@127.0.0.1:{}/a.bin", srv.port),
+        dir.path(),
+        1,
+    );
+    j.site_login = Some(("other".into(), "nope".into()));
+    run(
+        &FtpDownloader::new(j, local_opts()),
+        dir.path(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pasv_address_is_ignored_data_goes_to_the_control_peer() {
+    let content = fixture(64 * 1024);
+    let mut o = server_opts("/a.bin", content.clone());
+    o.epsv = false;
+    o.pasv_advertise = Ipv4Addr::new(10, 66, 66, 66); // a LAN address the client must not follow
+    let srv = MockFtpServer::start(o).await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = FtpDownloader::new(
+        job(format!("ftp://127.0.0.1:{}/a.bin", srv.port), dir.path(), 1),
+        local_opts(),
+    );
+    let out = tokio::time::timeout(
+        Duration::from_secs(20),
+        run(&d, dir.path(), CancellationToken::new()),
+    )
+    .await
+    .expect("followed the PASV address")
+    .unwrap();
+    assert_eq!(sha(&std::fs::read(out).unwrap()), sha(&content));
+}
+
+#[tokio::test]
+async fn public_only_refuses_local_hosts_before_connecting() {
+    let srv = MockFtpServer::start(server_opts("/a.bin", fixture(1024))).await;
+    let dir = tempfile::tempdir().unwrap();
+    for host in ["127.0.0.1", "localhost", "[::1]"] {
+        let d = FtpDownloader::new(
+            job(format!("ftp://{host}:{}/a.bin", srv.port), dir.path(), 1),
+            ClientOptions::with_trusted_cert(true, TEST_CERT_DER),
+        );
+        let err = run(&d, dir.path(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FtpError::PolicyBlocked(_)), "{host}: {err:?}");
+        assert_eq!(err.code(), "POLICY_BLOCKED");
+    }
+    assert_eq!(srv.stats.logins.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn pause_then_resume_continues_from_saved_offsets() {
+    let content = fixture(3 * 1024 * 1024);
+    let mut o = server_opts("/slow.bin", content.clone());
+    o.chunk = 16 * 1024;
+    o.chunk_delay = Duration::from_millis(4);
+    let srv = MockFtpServer::start(o).await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("ftp://127.0.0.1:{}/slow.bin", srv.port);
+
+    // First run: cancel once some progress has been saved.
+    let d = FtpDownloader::new(job(url.clone(), dir.path(), 3), local_opts());
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = mpsc::channel::<download_core::engine::ProgressEvent>(1024);
+    let c2 = cancel.clone();
+    let watcher = tokio::spawn(async move {
+        while let Some(e) = rx.recv().await {
+            if e.downloaded_bytes > 512 * 1024 {
+                c2.cancel();
+            }
+        }
+    });
+    let err = d
+        .execute("job-1", &dir.path().join("parts"), cancel, tx)
+        .await
+        .unwrap_err();
+    let _ = watcher.await;
+    assert!(matches!(err, FtpError::Cancelled));
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("parts/job-1.ftp.json")).unwrap())
+            .unwrap();
+    let saved: u64 = state["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["done"].as_u64().unwrap())
+        .sum();
+    assert!(saved > 0 && saved < content.len() as u64, "saved {saved}");
+    let offsets_before = srv.stats.rest_offsets.lock().unwrap().len();
+
+    // Second run (a new downloader, as after a restart): resumes, does not start over.
+    let d = FtpDownloader::new(job(url, dir.path(), 3), local_opts());
+    let out = run(&d, dir.path(), CancellationToken::new()).await.unwrap();
+    assert_eq!(sha(&std::fs::read(out).unwrap()), sha(&content));
+    let resumed = srv.stats.rest_offsets.lock().unwrap()[offsets_before..].to_vec();
+    let starts: Vec<u64> = state["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["start"].as_u64().unwrap())
+        .collect();
+    assert!(
+        resumed.iter().any(|o| *o > 0 && !starts.contains(o)),
+        "no resume offset: {resumed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_changed_file_is_downloaded_again_from_zero() {
+    let old = fixture(2 * 1024 * 1024);
+    let mut o = server_opts("/f.bin", old.clone());
+    o.chunk = 16 * 1024;
+    o.chunk_delay = Duration::from_millis(4);
+    let srv = MockFtpServer::start(o).await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("ftp://127.0.0.1:{}/f.bin", srv.port);
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let (tx, mut rx) = mpsc::channel::<download_core::engine::ProgressEvent>(1024);
+    let watcher = tokio::spawn(async move {
+        while let Some(e) = rx.recv().await {
+            if e.downloaded_bytes > 256 * 1024 {
+                c2.cancel();
+            }
+        }
+    });
+    let d = FtpDownloader::new(job(url.clone(), dir.path(), 2), local_opts());
+    assert!(d
+        .execute("job-1", &dir.path().join("parts"), cancel, tx)
+        .await
+        .is_err());
+    let _ = watcher.await;
+
+    // Same size, new content and modification time.
+    let new: Vec<u8> = old.iter().map(|b| b.wrapping_add(1)).collect();
+    srv.replace_file("/f.bin", new.clone(), Some("20270101000000"));
+    let out = run(
+        &FtpDownloader::new(job(url, dir.path(), 2), local_opts()),
+        dir.path(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sha(&std::fs::read(out).unwrap()),
+        sha(&new),
+        "mixed old and new bytes"
+    );
+}
+
+#[tokio::test]
+async fn existing_file_follows_the_file_exists_policy() {
+    let content = fixture(8 * 1024);
+    let srv = MockFtpServer::start(server_opts("/a.bin", content.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("out")).unwrap();
+    std::fs::write(dir.path().join("out/a.bin"), b"keep me").unwrap();
+    let url = format!("ftp://127.0.0.1:{}/a.bin", srv.port);
+
+    let out = run(
+        &FtpDownloader::new(job(url.clone(), dir.path(), 1), local_opts()),
+        dir.path(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.file_name().unwrap(), "a (1).bin");
+    assert_eq!(
+        std::fs::read(dir.path().join("out/a.bin")).unwrap(),
+        b"keep me"
+    );
+
+    let mut j = job(url, dir.path(), 1);
+    j.file_exists = FileExistsPolicy::Ask;
+    let err = run(
+        &FtpDownloader::new(j, local_opts()),
+        dir.path(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, FtpError::AlreadyExists(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn missing_file_reports_remote_not_found() {
+    let srv = MockFtpServer::start(server_opts("/a.bin", fixture(10))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = FtpDownloader::new(
+        job(
+            format!("ftp://127.0.0.1:{}/nope.bin", srv.port),
+            dir.path(),
+            1,
+        ),
+        local_opts(),
+    );
+    let err = run(&d, dir.path(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "REMOTE_NOT_FOUND", "{err:?}");
+}

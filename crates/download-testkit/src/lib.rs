@@ -3,6 +3,8 @@
 //! Each `Faults` flag reproduces a real-world server behaviour that a download manager must
 //! survive without corrupting data (see DOCS/DownloadForge_Master_Implementation_Plan.md, P0-T1).
 
+pub mod ftp;
+
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
