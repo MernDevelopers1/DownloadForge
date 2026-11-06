@@ -46,6 +46,7 @@ pub enum ErrorCode {
     PolicyBlocked,
     SabrFailed,
     HlsFailed,
+    DashFailed,
     InvalidState,
     FileAlreadyExists,
     RefreshMismatch,
@@ -54,7 +55,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every variant, for exhaustive tests and catalogue tables.
-    pub const ALL: [ErrorCode; 31] = [
+    pub const ALL: [ErrorCode; 32] = [
         ErrorCode::UrlInvalid,
         ErrorCode::PathInvalid,
         ErrorCode::Network,
@@ -82,6 +83,7 @@ impl ErrorCode {
         ErrorCode::PolicyBlocked,
         ErrorCode::SabrFailed,
         ErrorCode::HlsFailed,
+        ErrorCode::DashFailed,
         ErrorCode::InvalidState,
         ErrorCode::FileAlreadyExists,
         ErrorCode::RefreshMismatch,
@@ -118,6 +120,7 @@ impl ErrorCode {
             ErrorCode::PolicyBlocked => "POLICY_BLOCKED",
             ErrorCode::SabrFailed => "SABR_FAILED",
             ErrorCode::HlsFailed => "HLS_FAILED",
+            ErrorCode::DashFailed => "DASH_FAILED",
             ErrorCode::InvalidState => "INVALID_STATE",
             ErrorCode::FileAlreadyExists => "FILE_ALREADY_EXISTS",
             ErrorCode::RefreshMismatch => "REFRESH_MISMATCH",
@@ -170,6 +173,7 @@ impl ErrorCode {
             "POLICY_BLOCKED" => ErrorCode::PolicyBlocked,
             "SABR_FAILED" | "SABR_ERROR" => ErrorCode::SabrFailed,
             "HLS_FAILED" | "HLS_ERROR" => ErrorCode::HlsFailed,
+            "DASH_FAILED" | "DASH_ERROR" => ErrorCode::DashFailed,
             "INVALID_STATE" => ErrorCode::InvalidState,
             "FILE_ALREADY_EXISTS" => ErrorCode::FileAlreadyExists,
             "REFRESH_MISMATCH" => ErrorCode::RefreshMismatch,
@@ -221,6 +225,7 @@ impl ErrorCode {
             }
             ErrorCode::SabrFailed => "The YouTube stream download failed.",
             ErrorCode::HlsFailed => "The HLS stream download failed.",
+            ErrorCode::DashFailed => "The DASH stream download failed.",
             ErrorCode::ProbeFailed => "Could not reach the server to check the file.",
             ErrorCode::PolicyBlocked => {
                 "Blocked for safety: a browser link pointed to this computer or a private network."

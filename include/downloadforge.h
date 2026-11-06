@@ -318,6 +318,30 @@ DF_API int32_t df_download_add_hls(
 );
 
 /**
+ * @brief Adds a native MPEG-DASH stream download job to the engine queue.
+ * Parses MPD manifest, downloads video and audio tracks in parallel, and muxes them via FFmpeg.
+ * @param handle Engine handle.
+ * @param mpd_url URL of the .mpd manifest.
+ * @param filename Target filename (or NULL to auto-detect/infer .mp4).
+ * @param destination_dir Destination directory on disk.
+ * @param connections Number of concurrent segment download connections (1 - 16).
+ * @param headers_json JSON string of custom HTTP headers, or NULL.
+ * @param out_job_id Buffer to receive the generated UUID job identifier.
+ * @param out_job_id_size Size of out_job_id buffer in bytes (at least 37 bytes).
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_add_dash(
+    df_engine_handle_t handle,
+    const char* mpd_url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    const char* headers_json,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
  * @brief Adds a native YouTube SABR streaming download job to the engine queue.
  * Decodes the Protobuf binary streaming session and fetches UMP media chunks natively in Rust.
  * @param handle Engine handle.

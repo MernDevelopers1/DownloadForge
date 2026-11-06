@@ -174,8 +174,5 @@ async fn test_hls_public_only_refuses_loopback_segments() {
         .execute("job_policy", &parts_dir, CancellationToken::new(), tx)
         .await;
 
-    assert!(
-        res.is_err(),
-        "Public only policy must refuse loopback playlist/segments"
-    );
+    assert!(res.is_err(), "Public only policy must refuse loopback playlist/segments");
 }

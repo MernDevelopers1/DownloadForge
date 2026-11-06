@@ -16,6 +16,7 @@ download-files = { path = "../download-files" }
 download-storage = { path = "../download-storage" }
 download-sabr = { path = "../download-sabr" }
 download-hls = { path = "../download-hls" }
+download-dash = { path = "../download-dash" }
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true

@@ -1,0 +1,89 @@
+use download_dash::{DashDownloader, MockDashServer};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+async fn test_dash_segment_template_download_sha256() {
+    let mpd = r#"<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" minBufferTime="PT1.5S" type="static" mediaPresentationDuration="PT10S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" contentType="video">
+      <SegmentTemplate timescale="1000" initialization="video_init.mp4" media="video_seg_$Number$.m4s" startNumber="0">
+        <SegmentTimeline>
+          <S t="0" d="1000" r="1" />
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v1080" bandwidth="2000000" width="1920" height="1080" />
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+    let v_init = b"DASH_VIDEO_INIT_HEADER_BIN".to_vec();
+    let v_seg0 = b"DASH_VIDEO_SEGMENT_CHUNK_0".to_vec();
+    let v_seg1 = b"DASH_VIDEO_SEGMENT_CHUNK_1".to_vec();
+
+    let mut expected_bytes = Vec::new();
+    expected_bytes.extend_from_slice(&v_init);
+    expected_bytes.extend_from_slice(&v_seg0);
+    expected_bytes.extend_from_slice(&v_seg1);
+    let expected_sha256 = format!("{:x}", Sha256::digest(&expected_bytes));
+
+    let server =
+        MockDashServer::start(mpd.to_string(), v_init, vec![v_seg0, v_seg1], None, vec![]).await;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let parts_dir = temp_dir.path().join("parts");
+    let out_dir = temp_dir.path().join("out");
+    tokio::fs::create_dir_all(&parts_dir).await.unwrap();
+    tokio::fs::create_dir_all(&out_dir).await.unwrap();
+
+    let downloader = DashDownloader::new(
+        format!("{}/manifest.mpd", server.base_url),
+        out_dir.clone(),
+        "video.mp4".to_string(),
+        HashMap::new(),
+        4,
+        false, // not public only for local test server
+    );
+
+    let (tx, _rx) = mpsc::channel(32);
+    let out_path = downloader
+        .execute("test_dash_job", &parts_dir, CancellationToken::new(), tx)
+        .await
+        .expect("DASH download should succeed");
+
+    assert!(out_path.exists());
+    let actual_bytes = tokio::fs::read(&out_path).await.unwrap();
+    let actual_sha256 = format!("{:x}", Sha256::digest(&actual_bytes));
+    assert_eq!(actual_sha256, expected_sha256);
+}
+
+#[tokio::test]
+async fn test_dash_public_only_refuses_loopback() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let parts_dir = temp_dir.path().join("parts");
+    let out_dir = temp_dir.path().join("out");
+    tokio::fs::create_dir_all(&parts_dir).await.unwrap();
+    tokio::fs::create_dir_all(&out_dir).await.unwrap();
+
+    let downloader = DashDownloader::new(
+        "http://127.0.0.1:9999/manifest.mpd".to_string(),
+        out_dir,
+        "video.mp4".to_string(),
+        HashMap::new(),
+        4,
+        true, // SSRF protection enabled
+    );
+
+    let (tx, _rx) = mpsc::channel(32);
+    let res = downloader
+        .execute("job_policy", &parts_dir, CancellationToken::new(), tx)
+        .await;
+
+    assert!(
+        res.is_err(),
+        "Public only policy must refuse loopback DASH manifest/segments"
+    );
+}

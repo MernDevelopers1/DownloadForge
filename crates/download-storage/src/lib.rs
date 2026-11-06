@@ -26,6 +26,8 @@ pub enum DownloadKind {
     Adaptive,
     Sabr,
     Hls,
+    Dash,
+    Ftp,
 }
 
 impl DownloadKind {
@@ -35,6 +37,8 @@ impl DownloadKind {
             DownloadKind::Adaptive => "adaptive",
             DownloadKind::Sabr => "sabr",
             DownloadKind::Hls => "hls",
+            DownloadKind::Dash => "dash",
+            DownloadKind::Ftp => "ftp",
         }
     }
 
@@ -44,6 +48,8 @@ impl DownloadKind {
             "adaptive" => Some(DownloadKind::Adaptive),
             "sabr" => Some(DownloadKind::Sabr),
             "hls" => Some(DownloadKind::Hls),
+            "dash" => Some(DownloadKind::Dash),
+            "ftp" => Some(DownloadKind::Ftp),
             _ => None,
         }
     }
