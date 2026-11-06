@@ -195,6 +195,11 @@ int main() {
     // Verify Checksum Configuration export (ABI v5)
     CHECK(df_download_set_expected_checksum(engine, "no-such-job", "sha256", "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592") == DF_ERR_NOT_FOUND);
 
+    // Verify Power Action exports (ABI v7)
+    CHECK(df_power_set_test_mode(engine, 1) == DF_OK);
+    CHECK(df_power_execute(engine, DF_POWER_SLEEP) == DF_OK);
+    CHECK(df_power_get_last_test_action(engine) == DF_POWER_SLEEP);
+
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;

@@ -22,6 +22,7 @@
 #include "AddDownloadDialog.h"
 #include "OptionsDialog.h"
 #include "DownloadCompleteDialog.h"
+#include "PowerActionCountdownDialog.h"
 #include "MainWindow.h"
 #include <downloadforge.h>
 #include <QApplication>
@@ -740,6 +741,37 @@ private slots:
         for (QLineEdit* e : win.findChildren<QLineEdit*>()) {
             QVERIFY2(!e->accessibleName().isEmpty() || !e->isVisible(), qPrintable(e->placeholderText()));
         }
+    }
+
+    void powerActionCountdownCanBeCancelled()
+    {
+        PowerActionCountdownDialog dlg(DF_POWER_SHUTDOWN, 30);
+        QSignalSpy spyCancel(&dlg, &PowerActionCountdownDialog::countdownCancelled);
+        QSignalSpy spyExpired(&dlg, &PowerActionCountdownDialog::countdownExpired);
+
+        dlg.tickCountdown();
+        QCOMPARE(dlg.remainingSeconds(), 29);
+
+        // Cancel countdown
+        dlg.reject();
+
+        QVERIFY(dlg.wasCancelled());
+        QCOMPARE(spyCancel.count(), 1);
+        QCOMPARE(spyExpired.count(), 0);
+    }
+
+    void powerActionCountdownExpiresToExecute()
+    {
+        PowerActionCountdownDialog dlg(DF_POWER_SLEEP, 2);
+        QSignalSpy spyExpired(&dlg, &PowerActionCountdownDialog::countdownExpired);
+
+        dlg.tickCountdown();
+        QCOMPARE(dlg.remainingSeconds(), 1);
+        dlg.tickCountdown();
+        QCOMPARE(dlg.remainingSeconds(), 0);
+
+        QCOMPARE(spyExpired.count(), 1);
+        QCOMPARE(spyExpired.at(0).at(0).toInt(), static_cast<int>(DF_POWER_SLEEP));
     }
 
     // Responsiveness (exit gate): with 10 real downloads running through the engine and their

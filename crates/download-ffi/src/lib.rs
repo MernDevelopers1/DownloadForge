@@ -220,6 +220,8 @@ struct Shared {
     callback: Mutex<Option<(DfProgressCallback, usize)>>, // function pointer and user_data as usize
     settings_callback: Mutex<Option<(DfSettingsChangeCallback, usize)>>,
     queue_finished_callback: Mutex<Option<(DfQueueFinishedCallback, usize)>>,
+    mock_power: Arc<download_core::power::MockPowerExecutor>,
+    use_mock_power: std::sync::atomic::AtomicBool,
 }
 
 struct EngineContext {
@@ -632,7 +634,7 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
                         if let Some((cb, user_data)) = *cb_guard {
                             let q_c = CString::new(queue_name).unwrap();
                             unsafe {
-                                cb(q_c.as_ptr(), action as c_int, user_data as *mut c_void);
+                                cb(q_c.as_ptr(), action.to_u32() as c_int, user_data as *mut c_void);
                             }
                         }
                     }
@@ -1147,6 +1149,8 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             callback: Mutex::new(None),
             settings_callback: Mutex::new(None),
             queue_finished_callback: Mutex::new(None),
+            mock_power: Arc::new(download_core::power::MockPowerExecutor::new()),
+            use_mock_power: std::sync::atomic::AtomicBool::new(false),
         });
 
         // 1-second background queue scheduler tick task (P5-2)
@@ -2904,12 +2908,7 @@ pub unsafe extern "C" fn df_queue_configure_schedule(
         Ok(s) => s,
         Err(_) => return DF_ERR_INVALID_UTF8,
     };
-    let action = match power_action {
-        1 => PowerAction::Shutdown,
-        2 => PowerAction::Sleep,
-        3 => PowerAction::ExitApp,
-        _ => PowerAction::None,
-    };
+    let action = PowerAction::from_u32(power_action as u32);
     let start_opt = if start_at_sec > 0 {
         Some(start_at_sec)
     } else {
@@ -2961,12 +2960,7 @@ pub unsafe extern "C" fn df_queue_configure_full(
         3 => download_core::scheduler::ScheduleType::Weekly,
         _ => download_core::scheduler::ScheduleType::Manual,
     };
-    let action = match power_action {
-        1 => PowerAction::Shutdown,
-        2 => PowerAction::Sleep,
-        3 => PowerAction::ExitApp,
-        _ => PowerAction::None,
-    };
+    let action = PowerAction::from_u32(power_action as u32);
     let config = download_core::scheduler::QueueScheduleConfig {
         schedule_type: stype,
         start_time_secs: if start_time_secs > 0 {
@@ -3023,12 +3017,7 @@ pub unsafe extern "C" fn df_queue_list(
             download_core::scheduler::ScheduleType::Daily => 2,
             download_core::scheduler::ScheduleType::Weekly => 3,
         };
-        let paction = match q.config.power_action {
-            PowerAction::None => 0,
-            PowerAction::Shutdown => 1,
-            PowerAction::Sleep => 2,
-            PowerAction::ExitApp => 3,
-        };
+        let paction = q.config.power_action.to_u32() as i32;
         list.push(DfQueueInfo {
             name: name_c,
             schedule_type: stype,
@@ -3068,6 +3057,69 @@ pub unsafe extern "C" fn df_queue_list_free(queues: *mut DfQueueInfo, count: u32
         }
     }
     let _ = Box::from_raw(slice as *mut [DfQueueInfo]);
+}
+
+/// Executes a system power action (Shutdown, Sleep, Hibernate, Exit).
+///
+/// # Safety
+/// `handle` must be a valid live engine handle.
+#[no_mangle]
+pub unsafe extern "C" fn df_power_execute(
+    handle: DfEngineHandle,
+    power_action: c_int,
+) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let action = PowerAction::from_u32(power_action as u32);
+    if ctx.use_mock_power.load(std::sync::atomic::Ordering::SeqCst) {
+        use download_core::power::PowerExecutor;
+        let _ = ctx.runtime.block_on(ctx.mock_power.execute(action));
+        return DF_OK;
+    }
+    use download_core::power::PowerExecutor;
+    let executor = download_core::power::SystemPowerExecutor;
+    match ctx.runtime.block_on(executor.execute(action)) {
+        Ok(()) => DF_OK,
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Sets whether power actions run in safe test mock mode.
+///
+/// # Safety
+/// `handle` must be a valid live engine handle.
+#[no_mangle]
+pub unsafe extern "C" fn df_power_set_test_mode(
+    handle: DfEngineHandle,
+    enabled: c_int,
+) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    ctx.use_mock_power
+        .store(enabled != 0, std::sync::atomic::Ordering::SeqCst);
+    DF_OK
+}
+
+/// Returns the last intercepted power action in test mode.
+///
+/// # Safety
+/// `handle` must be a valid live engine handle.
+#[no_mangle]
+pub unsafe extern "C" fn df_power_get_last_test_action(
+    handle: DfEngineHandle,
+) -> c_int {
+    if handle.is_null() {
+        return 0;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    ctx.mock_power
+        .last_action()
+        .map(|a| a.to_u32() as c_int)
+        .unwrap_or(0)
 }
 
 /// Losslessly muxes separate video and audio streams using system FFmpeg.

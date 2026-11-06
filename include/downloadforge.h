@@ -531,7 +531,8 @@ typedef enum df_power_action {
     DF_POWER_SHUTDOWN  = 1,
     DF_POWER_SLEEP     = 2,
     DF_POWER_EXIT_APP  = 3,
-    DF_POWER_HIBERNATE = 4
+    DF_POWER_HIBERNATE = 4,
+    DF_POWER_EXIT      = 3
 } df_power_action_t;
 
 typedef enum df_schedule_type {
@@ -668,6 +669,29 @@ DF_API int32_t df_queue_list(
 DF_API void df_queue_list_free(
     df_queue_info_t* queues,
     uint32_t count
+);
+
+/**
+ * @brief Executes a system power action (Shutdown, Sleep, Hibernate, Exit).
+ */
+DF_API int32_t df_power_execute(
+    df_engine_handle_t handle,
+    int32_t power_action
+);
+
+/**
+ * @brief Sets whether power actions run in safe test mock mode.
+ */
+DF_API int32_t df_power_set_test_mode(
+    df_engine_handle_t handle,
+    int32_t enabled
+);
+
+/**
+ * @brief Returns the last intercepted power action in test mode.
+ */
+DF_API int32_t df_power_get_last_test_action(
+    df_engine_handle_t handle
 );
 
 /* --- Media Muxing & Extraction API --- */

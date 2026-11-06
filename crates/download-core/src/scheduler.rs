@@ -8,18 +8,10 @@
 //! - `PowerAction` is like a post-process webhook or system hook when `on("drained")` fires!
 
 use crate::clock::{Clock, SystemClock};
+pub use crate::power::PowerAction;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-
-/// Power actions that can be triggered when a queue finishes all its downloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PowerAction {
-    None,
-    Shutdown,
-    Sleep,
-    ExitApp,
-}
 
 /// The mode / cadence of queue scheduling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -524,46 +516,6 @@ impl QueueScheduler {
                 // Starts once per day when start_sec is reached
                 q.is_running = true;
                 q.last_start_day = Some(day_num);
-            }
-        }
-    }
-
-    /// Executes system power action on Linux / Windows.
-    pub fn execute_power_action(action: PowerAction) -> std::io::Result<()> {
-        match action {
-            PowerAction::None => Ok(()),
-            PowerAction::Shutdown => {
-                #[cfg(target_os = "linux")]
-                {
-                    std::process::Command::new("systemctl")
-                        .arg("poweroff")
-                        .spawn()?;
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    std::process::Command::new("shutdown")
-                        .args(["/s", "/t", "30"])
-                        .spawn()?;
-                }
-                Ok(())
-            }
-            PowerAction::Sleep => {
-                #[cfg(target_os = "linux")]
-                {
-                    std::process::Command::new("systemctl")
-                        .arg("suspend")
-                        .spawn()?;
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    std::process::Command::new("rundll32.exe")
-                        .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-                        .spawn()?;
-                }
-                Ok(())
-            }
-            PowerAction::ExitApp => {
-                std::process::exit(0);
             }
         }
     }

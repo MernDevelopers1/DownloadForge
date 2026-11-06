@@ -76,6 +76,7 @@ set(APP_SOURCES
     src/AddDownloadDialog.cpp
     src/DownloadStatusDialog.cpp
     src/SchedulerDialog.cpp
+    src/PowerActionCountdownDialog.cpp
     src/SiteManagerDialog.cpp
     src/OptionsDialog.cpp
     src/DownloadCompleteDialog.cpp
@@ -102,6 +103,7 @@ set(HEADERS
     include/AddDownloadDialog.h
     include/DownloadStatusDialog.h
     include/SchedulerDialog.h
+    include/PowerActionCountdownDialog.h
     include/SiteManagerDialog.h
     include/OptionsDialog.h
     include/DownloadCompleteDialog.h
