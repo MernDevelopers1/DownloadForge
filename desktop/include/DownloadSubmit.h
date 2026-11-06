@@ -23,6 +23,7 @@ struct DownloadRequest {
     QByteArray headersJson;
     // "overwrite" / "rename" when the user already answered the "ask" duplicate prompt.
     QString fileExistsOverride;
+    QString queueName;
     bool start{true};
 };
 

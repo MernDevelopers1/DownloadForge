@@ -51,10 +51,9 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v6 (Phase 4): live resolved filename and final_path in df_progress_data_t; per-job file-exists policy
- * (df_download_set_file_exists_policy); df_download_redownload.
+ * v7 (Phase 5): queue scheduling, automation, queue info query, and queue finished callback.
  */
-#define DF_ABI_VERSION         6
+#define DF_ABI_VERSION         7
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -420,6 +419,24 @@ DF_API int32_t df_set_job_speed_limit(df_engine_handle_t handle, const char* job
 DF_API int32_t df_download_set_file_exists_policy(df_engine_handle_t handle, const char* job_id, const char* policy);
 
 /**
+ * @brief Retrieves the speed limit for a job in KB/s (0 = unlimited).
+ * @return DF_OK on success, DF_ERR_NOT_FOUND if unknown job.
+ */
+DF_API int32_t df_download_get_speed_limit(df_engine_handle_t handle, const char* job_id, uint64_t* out_kbps);
+
+/**
+ * @brief Retrieves the file-exists policy for a job ("rename", "overwrite", "ask", or "" if none).
+ * @return DF_OK on success, DF_ERR_NOT_FOUND if unknown job.
+ */
+DF_API int32_t df_download_get_file_exists_policy(df_engine_handle_t handle, const char* job_id, char* out_buf, uint32_t out_size);
+
+/**
+ * @brief Retrieves the queue name assigned to a job (or "" if not in a queue).
+ * @return DF_OK on success, DF_ERR_NOT_FOUND if unknown job.
+ */
+DF_API int32_t df_download_get_queue_name(df_engine_handle_t handle, const char* job_id, char* out_buf, uint32_t out_size);
+
+/**
  * @brief Adds a fresh copy of an existing plain job (ABI v6): same URL, folder, requested name,
  * connections and request context, including the browser-origin restriction to public
  * destinations. The new job is probed in the background; call df_download_start to run it.
@@ -528,11 +545,61 @@ DF_API int32_t df_download_set_expected_checksum(
  * @brief Power actions executable on queue completion.
  */
 typedef enum df_power_action {
-    DF_POWER_NONE     = 0,
-    DF_POWER_SHUTDOWN = 1,
-    DF_POWER_SLEEP    = 2,
-    DF_POWER_EXIT_APP = 3
+    DF_POWER_NONE      = 0,
+    DF_POWER_SHUTDOWN  = 1,
+    DF_POWER_SLEEP     = 2,
+    DF_POWER_EXIT_APP  = 3,
+    DF_POWER_HIBERNATE = 4,
+    DF_POWER_EXIT      = 3
 } df_power_action_t;
+
+typedef enum df_schedule_type {
+    DF_SCHEDULE_MANUAL = 0,
+    DF_SCHEDULE_ONCE   = 1,
+    DF_SCHEDULE_DAILY  = 2,
+    DF_SCHEDULE_WEEKLY = 3
+} df_schedule_type_t;
+
+/** "Not set" for start/stop times (0 is midnight). Start: UINT64_MAX; stop: UINT32_MAX. */
+#define DF_TIME_NONE   UINT64_MAX
+#define DF_TIME_NONE32 UINT32_MAX
+
+/**
+ * @brief Queue snapshot information. Times are LOCAL wall-clock seconds after midnight
+ * (0..86399), or a local epoch second for DF_SCHEDULE_ONCE; DF_TIME_NONE / DF_TIME_NONE32 when
+ * unset. The local offset comes from df_scheduler_set_utc_offset.
+ */
+typedef struct df_queue_info {
+    char* name;
+    int32_t schedule_type;
+    uint64_t start_time_secs;
+    uint32_t stop_time_secs;
+    uint32_t days_mask;
+    uint32_t max_simultaneous;
+    uint32_t retry_count;
+    int32_t power_action;
+    int32_t is_running;
+    uint32_t queued_count;
+    uint32_t active_count;
+    uint32_t completed_count;
+} df_queue_info_t;
+
+typedef void (*df_queue_finished_callback_t)(
+    const char* queue_name,
+    int32_t power_action,
+    void* user_data
+);
+
+/**
+ * @brief Registers a callback invoked once each time a running queue drains (all its jobs
+ * finished or failed for good). power_action is the queue's configured action, possibly
+ * DF_POWER_NONE. Called on an engine thread; the desktop runs any action after a countdown.
+ */
+DF_API int32_t df_set_queue_finished_callback(
+    df_engine_handle_t handle,
+    df_queue_finished_callback_t cb,
+    void* user_data
+);
 
 /**
  * @brief Creates or updates a named queue with a concurrency limit.
@@ -544,12 +611,34 @@ DF_API int32_t df_queue_create(
 );
 
 /**
- * @brief Assigns a download job to a specific named queue.
+ * @brief Moves a download job into a named queue (it leaves any other queue). A finished job is
+ * listed as completed (a synchronization queue checks those) and is never downloaded again by
+ * the queue; a running job keeps running and counts against the new queue.
+ * @return DF_OK; DF_ERR_NOT_FOUND for an unknown queue or job.
  */
 DF_API int32_t df_queue_add_job(
     df_engine_handle_t handle,
     const char* queue_name,
     const char* job_id
+);
+
+/**
+ * @brief Removes a download job from a queue.
+ */
+DF_API int32_t df_queue_remove_job(
+    df_engine_handle_t handle,
+    const char* queue_name,
+    const char* job_id
+);
+
+/**
+ * @brief Reorders a pending download job within a queue.
+ */
+DF_API int32_t df_queue_reorder_job(
+    df_engine_handle_t handle,
+    const char* queue_name,
+    const char* job_id,
+    uint32_t new_position
 );
 
 /**
@@ -561,7 +650,9 @@ DF_API int32_t df_queue_start(
 );
 
 /**
- * @brief Pauses a named download queue.
+ * @brief Stops a named queue: nothing new starts, and its running downloads are paused and wait
+ * at the front of the queue. Inside a scheduled time window the window does not restart the
+ * queue until the window has ended.
  */
 DF_API int32_t df_queue_stop(
     df_engine_handle_t handle,
@@ -577,6 +668,88 @@ DF_API int32_t df_queue_configure_schedule(
     uint64_t start_at_sec,
     uint64_t stop_at_sec,
     int32_t power_action
+);
+
+/**
+ * @brief Configures full schedule parameters for a queue. Times are local (see df_queue_info_t);
+ * pass DF_TIME_NONE / DF_TIME_NONE32 for "not set". Daily/weekly times must be below 86400.
+ * days_mask: bit 0 = Sunday ... bit 6 = Saturday (weekly). A window that runs past midnight
+ * belongs to the day it opens on.
+ * @return DF_OK; DF_ERR_NOT_FOUND for an unknown queue; DF_ERR_ENGINE for an invalid time.
+ */
+DF_API int32_t df_queue_configure_full(
+    df_engine_handle_t handle,
+    const char* queue_name,
+    int32_t schedule_type,
+    uint64_t start_time_secs,
+    uint32_t stop_time_secs,
+    uint32_t days_mask,
+    uint32_t max_simultaneous,
+    uint32_t retry_count,
+    int32_t power_action
+);
+
+/**
+ * @brief Lists all queues and their configurations from the engine.
+ */
+DF_API int32_t df_queue_list(
+    df_engine_handle_t handle,
+    df_queue_info_t** out_queues,
+    uint32_t* out_count
+);
+
+/**
+ * @brief Frees memory allocated by df_queue_list.
+ */
+DF_API void df_queue_list_free(
+    df_queue_info_t* queues,
+    uint32_t count
+);
+
+/**
+ * @brief Starts a background check of a synchronization queue's finished downloads and returns
+ * immediately. Each file whose validator (ETag/Last-Modified) or size changed is downloaded again
+ * over the same file; progress events report it. The engine also runs this check every
+ * sync interval (300 s by default) on its own. Probes use the job's own request context, so a
+ * browser job stays restricted to public destinations.
+ * @return DF_OK; DF_ERR_NOT_FOUND for an unknown queue.
+ */
+DF_API int32_t df_queue_sync_check(
+    df_engine_handle_t handle,
+    const char* queue_name
+);
+
+/**
+ * @brief Sets the local time zone's current offset from UTC in seconds (DST included), e.g.
+ * +18000 for UTC+5. Schedules are local times; call at start-up and periodically.
+ * @return DF_OK; DF_ERR_ENGINE outside -14 h .. +14 h.
+ */
+DF_API int32_t df_scheduler_set_utc_offset(df_engine_handle_t handle, int32_t offset_secs);
+
+/**
+ * @brief Executes a system power action now: Shutdown, Sleep or Hibernate (Linux: logind over
+ * D-Bus; Windows: not supported until Phase 9). DF_POWER_EXIT_APP is handled by the app itself
+ * and is a no-op here. Blocking; the desktop calls it after the cancellable countdown.
+ * @return DF_OK; DF_ERR_ENGINE when the system refused or the action is not supported.
+ */
+DF_API int32_t df_power_execute(
+    df_engine_handle_t handle,
+    int32_t power_action
+);
+
+/**
+ * @brief Sets whether power actions run in safe test mock mode.
+ */
+DF_API int32_t df_power_set_test_mode(
+    df_engine_handle_t handle,
+    int32_t enabled
+);
+
+/**
+ * @brief Returns the last intercepted power action in test mode.
+ */
+DF_API int32_t df_power_get_last_test_action(
+    df_engine_handle_t handle
 );
 
 /* --- Media Muxing & Extraction API --- */

@@ -484,10 +484,15 @@ impl DownloadEngine {
                 ranges: record.ranges,
                 chunker,
                 auth,
-                speed_limit: 0,
-                limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
+                speed_limit: record.speed_limit,
+                limiter: Arc::new(crate::limiter::RateLimiter::new(record.speed_limit)),
                 expected_checksum: None,
-                file_exists_policy: None,
+                file_exists_policy: record.file_exists_policy.as_deref().and_then(|s| match s {
+                    "rename" => Some(FileExistsPolicy::Rename),
+                    "overwrite" => Some(FileExistsPolicy::Overwrite),
+                    "ask" => Some(FileExistsPolicy::Ask),
+                    _ => None,
+                }),
             };
 
             // If status changed or SABR expired, update store
@@ -618,6 +623,34 @@ impl DownloadEngine {
             .ok_or_else(|| EngineError::NotFound(job_id.to_string()))?;
         job.expected_checksum = Some(checksum);
         Ok(())
+    }
+
+    /// Resets a completed job for redownload when remote content/validator changes (P5-5 synchronization queue).
+    pub async fn restart_job_for_sync(
+        &self,
+        job_id: &str,
+        probe: &download_http::ProbeInfo,
+    ) -> Result<bool, EngineError> {
+        let _ = self.file_manager.cleanup_job_parts(job_id).await;
+        self.set_status(job_id, DownloadStatus::Queued).await?;
+        let mut jobs = self.jobs.write().await;
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
+            j.total_bytes = probe.total_bytes;
+            j.validator = probe.validator.clone();
+            j.ranges = probe.ranges && probe.total_bytes.is_some();
+            let conns = j.chunker.max_connections;
+            j.chunker = Self::chunker_for(probe, conns);
+            // Synchronizing updates the same file; the rename policy would leave "name (1).ext".
+            j.file_exists_policy = Some(FileExistsPolicy::Overwrite);
+            if let Some(store) = &self.store {
+                store.upsert(crate::persist::JobSnapshot::from_job(j));
+                store.replace_segments(j.id.clone(), j.chunker.segments.clone());
+                store.flush().await;
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Prepares a new download job by probing the URL for Range support and Content-Length.

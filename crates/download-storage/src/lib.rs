@@ -69,6 +69,24 @@ pub struct DownloadRecord {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    pub speed_limit: u64,
+    pub file_exists_policy: Option<String>,
+    pub queue_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueRecord {
+    pub name: String,
+    pub schedule_type: i32,
+    pub start_time_secs: Option<u64>,
+    pub stop_time_secs: Option<u32>,
+    pub days_mask: u32,
+    pub max_simultaneous: u32,
+    pub retry_count: u32,
+    pub power_action: i32,
+    pub is_sync: bool,
+    pub sync_interval_secs: u32,
+    pub is_running: bool,
 }
 
 /// Segment progress record for dynamic chunking state.
@@ -132,17 +150,21 @@ impl Storage {
     /// `category` and `created_at` are written on insert only: they belong to the user (set via
     /// `set_category`) and to the first insert, and the engine's snapshots must not reset them.
     pub fn upsert_download(&self, record: &DownloadRecord) -> Result<(), StorageError> {
+        // speed_limit, file_exists_policy and queue_name are user-owned (A5.11): written on insert
+        // only, then changed through set_job_overrides(); engine snapshots never overwrite them.
         self.conn.execute(
             "INSERT INTO downloads (
                 id, kind, parent_id, url, filename, directory, category,
                 connections, total_bytes, status, validator, ranges,
                 safe_headers_json, public_only, error_code, error_message,
-                final_path, created_at, updated_at, completed_at
+                final_path, created_at, updated_at, completed_at,
+                speed_limit, file_exists_policy, queue_name
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20
+                ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23
             ) ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 parent_id = excluded.parent_id,
@@ -182,6 +204,9 @@ impl Storage {
                 record.created_at,
                 record.updated_at,
                 record.completed_at,
+                record.speed_limit as i64,
+                record.file_exists_policy,
+                record.queue_name,
             ],
         )?;
         Ok(())
@@ -227,7 +252,8 @@ impl Storage {
             "SELECT id, kind, parent_id, url, filename, directory, category,
                     connections, total_bytes, status, validator, ranges,
                     safe_headers_json, public_only, error_code, error_message,
-                    final_path, created_at, updated_at, completed_at
+                    final_path, created_at, updated_at, completed_at,
+                    speed_limit, file_exists_policy, queue_name
              FROM downloads ORDER BY created_at ASC;",
         )?;
 
@@ -238,6 +264,9 @@ impl Storage {
             let total_opt: Option<i64> = row.get(8)?;
             let ranges_num: i64 = row.get(11)?;
             let pub_num: i64 = row.get(13)?;
+            let speed_num: i64 = row.get(20).unwrap_or(0);
+            let policy: Option<String> = row.get(21).ok();
+            let q_name: Option<String> = row.get(22).ok();
 
             Ok(DownloadRecord {
                 id: row.get(0)?,
@@ -260,6 +289,9 @@ impl Storage {
                 created_at: row.get(17)?,
                 updated_at: row.get(18)?,
                 completed_at: row.get(19)?,
+                speed_limit: speed_num as u64,
+                file_exists_policy: policy,
+                queue_name: q_name,
             })
         })?;
 
@@ -322,7 +354,8 @@ impl Storage {
             "SELECT id, kind, parent_id, url, filename, directory, category,
                     connections, total_bytes, status, validator, ranges,
                     safe_headers_json, public_only, error_code, error_message,
-                    final_path, created_at, updated_at, completed_at
+                    final_path, created_at, updated_at, completed_at,
+                    speed_limit, file_exists_policy, queue_name
              FROM downloads WHERE id = ?1;",
         )?;
 
@@ -333,6 +366,9 @@ impl Storage {
             let total_opt: Option<i64> = row.get(8)?;
             let ranges_num: i64 = row.get(11)?;
             let pub_num: i64 = row.get(13)?;
+            let speed_num: i64 = row.get(20).unwrap_or(0);
+            let policy: Option<String> = row.get(21).ok();
+            let q_name: Option<String> = row.get(22).ok();
 
             Ok(DownloadRecord {
                 id: row.get(0)?,
@@ -355,6 +391,9 @@ impl Storage {
                 created_at: row.get(17)?,
                 updated_at: row.get(18)?,
                 completed_at: row.get(19)?,
+                speed_limit: speed_num as u64,
+                file_exists_policy: policy,
+                queue_name: q_name,
             })
         })?;
 
@@ -559,6 +598,150 @@ impl Storage {
         )?;
         Ok(affected > 0)
     }
+
+    /// Saves or updates a named queue configuration.
+    pub fn save_queue(&self, q: &QueueRecord) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO queues (
+                name, schedule_type, start_time_secs, stop_time_secs,
+                days_mask, max_simultaneous, retry_count, power_action,
+                is_sync, sync_interval_secs, is_running
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(name) DO UPDATE SET
+                schedule_type = excluded.schedule_type,
+                start_time_secs = excluded.start_time_secs,
+                stop_time_secs = excluded.stop_time_secs,
+                days_mask = excluded.days_mask,
+                max_simultaneous = excluded.max_simultaneous,
+                retry_count = excluded.retry_count,
+                power_action = excluded.power_action,
+                is_sync = excluded.is_sync,
+                sync_interval_secs = excluded.sync_interval_secs,
+                is_running = excluded.is_running;",
+            params![
+                q.name,
+                q.schedule_type,
+                q.start_time_secs.map(|s| s as i64),
+                q.stop_time_secs.map(|s| s as i64),
+                q.days_mask as i64,
+                q.max_simultaneous as i64,
+                q.retry_count as i64,
+                q.power_action,
+                if q.is_sync { 1i64 } else { 0i64 },
+                q.sync_interval_secs as i64,
+                if q.is_running { 1i64 } else { 0i64 },
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Loads all named queues.
+    pub fn load_queues(&self) -> Result<Vec<QueueRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, schedule_type, start_time_secs, stop_time_secs,
+                    days_mask, max_simultaneous, retry_count, power_action,
+                    is_sync, sync_interval_secs, is_running
+             FROM queues ORDER BY name ASC;",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let start_opt: Option<i64> = row.get(2)?;
+            let stop_opt: Option<i64> = row.get(3)?;
+            let mask: i64 = row.get(4)?;
+            let max_s: i64 = row.get(5)?;
+            let retry: i64 = row.get(6)?;
+            let is_sync_i: i64 = row.get(8)?;
+            let sync_int: i64 = row.get(9)?;
+            let is_run_i: i64 = row.get(10)?;
+            Ok(QueueRecord {
+                name: row.get(0)?,
+                schedule_type: row.get(1)?,
+                start_time_secs: start_opt.map(|s| s as u64),
+                stop_time_secs: stop_opt.map(|s| s as u32),
+                days_mask: mask as u32,
+                max_simultaneous: max_s as u32,
+                retry_count: retry as u32,
+                power_action: row.get(7)?,
+                is_sync: is_sync_i != 0,
+                sync_interval_secs: sync_int as u32,
+                is_running: is_run_i != 0,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    /// Deletes a named queue.
+    pub fn delete_queue(&self, name: &str) -> Result<bool, StorageError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM queues WHERE name = ?1;", params![name])?;
+        Ok(affected > 0)
+    }
+
+    /// Saves ordered job IDs assigned to a queue.
+    pub fn save_queue_items(&self, queue_name: &str, items: &[String]) -> Result<(), StorageError> {
+        self.conn.execute(
+            "DELETE FROM queue_items WHERE queue_name = ?1;",
+            params![queue_name],
+        )?;
+        for (pos, id) in items.iter().enumerate() {
+            self.conn.execute(
+                "INSERT INTO queue_items (queue_name, job_id, position) VALUES (?1, ?2, ?3);",
+                params![queue_name, id, pos as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Loads job IDs assigned to a queue ordered by position.
+    pub fn load_queue_items(&self, queue_name: &str) -> Result<Vec<String>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT job_id FROM queue_items WHERE queue_name = ?1 ORDER BY position ASC;",
+        )?;
+        let rows = stmt.query_map(params![queue_name], |row| row.get(0))?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    /// Updates per-job overrides (speed limit, file-exists policy, queue name).
+    pub fn set_job_overrides(
+        &self,
+        job_id: &str,
+        speed_limit: Option<u64>,
+        policy: Option<&str>,
+        queue_name: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let (set_q, q_val) = match queue_name {
+            Some("") => (true, None),
+            Some(q) => (true, Some(q)),
+            None => (false, None),
+        };
+        let affected = if set_q {
+            self.conn.execute(
+                "UPDATE downloads SET
+                    speed_limit = COALESCE(?1, speed_limit),
+                    file_exists_policy = COALESCE(?2, file_exists_policy),
+                    queue_name = ?3
+                 WHERE id = ?4;",
+                params![speed_limit.map(|s| s as i64), policy, q_val, job_id],
+            )?
+        } else {
+            self.conn.execute(
+                "UPDATE downloads SET
+                    speed_limit = COALESCE(?1, speed_limit),
+                    file_exists_policy = COALESCE(?2, file_exists_policy)
+                 WHERE id = ?3;",
+                params![speed_limit.map(|s| s as i64), policy, job_id],
+            )?
+        };
+        Ok(affected > 0)
+    }
 }
 
 fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
@@ -604,7 +787,10 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
                 final_path TEXT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                completed_at TEXT NULL
+                completed_at TEXT NULL,
+                speed_limit INT NOT NULL DEFAULT 0,
+                file_exists_policy TEXT NULL,
+                queue_name TEXT NULL
             );
 
             CREATE TABLE IF NOT EXISTS segments (
@@ -637,7 +823,63 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
-            PRAGMA user_version = 1;",
+            CREATE TABLE IF NOT EXISTS queues (
+                name TEXT PRIMARY KEY,
+                schedule_type INT NOT NULL DEFAULT 0,
+                start_time_secs INT,
+                stop_time_secs INT,
+                days_mask INT NOT NULL DEFAULT 127,
+                max_simultaneous INT NOT NULL DEFAULT 1,
+                retry_count INT NOT NULL DEFAULT 0,
+                power_action INT NOT NULL DEFAULT 0,
+                is_sync INT NOT NULL DEFAULT 0,
+                sync_interval_secs INT NOT NULL DEFAULT 300,
+                is_running INT NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS queue_items (
+                queue_name TEXT NOT NULL REFERENCES queues(name) ON DELETE CASCADE,
+                job_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                position INT NOT NULL,
+                PRIMARY KEY(queue_name, job_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_queue_items_pos ON queue_items(queue_name, position);
+
+            PRAGMA user_version = 2;",
+        )?;
+    } else if user_version < 2 {
+        conn.execute_batch(
+            "ALTER TABLE downloads ADD COLUMN speed_limit INT NOT NULL DEFAULT 0;
+             ALTER TABLE downloads ADD COLUMN file_exists_policy TEXT NULL;
+             ALTER TABLE downloads ADD COLUMN queue_name TEXT NULL;
+
+             CREATE TABLE IF NOT EXISTS queues (
+                 name TEXT PRIMARY KEY,
+                 schedule_type INT NOT NULL DEFAULT 0,
+                 start_time_secs INT,
+                 stop_time_secs INT,
+                 days_mask INT NOT NULL DEFAULT 127,
+                 max_simultaneous INT NOT NULL DEFAULT 1,
+                 retry_count INT NOT NULL DEFAULT 0,
+                 power_action INT NOT NULL DEFAULT 0,
+                 is_sync INT NOT NULL DEFAULT 0,
+                 sync_interval_secs INT NOT NULL DEFAULT 300,
+                 is_running INT NOT NULL DEFAULT 0,
+                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+             );
+
+             CREATE TABLE IF NOT EXISTS queue_items (
+                 queue_name TEXT NOT NULL REFERENCES queues(name) ON DELETE CASCADE,
+                 job_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                 position INT NOT NULL,
+                 PRIMARY KEY(queue_name, job_id)
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_queue_items_pos ON queue_items(queue_name, position);
+
+             PRAGMA user_version = 2;",
         )?;
     }
 

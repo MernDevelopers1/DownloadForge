@@ -4,6 +4,7 @@
 #include "SiteManagerDialog.h"
 #include "OptionsDialog.h"
 #include "DownloadCompleteDialog.h"
+#include "PowerActionCountdownDialog.h"
 #include "SoundManager.h"
 #include "EngineSettings.h"
 #include "DownloadSubmit.h"
@@ -130,6 +131,12 @@ void MainWindow::setupUi()
     });
     connect(m_downloadsTable, &DownloadsTableView::deleteRequested, this, &MainWindow::onDeleteSelected);
     connect(m_downloadsTable, &DownloadsTableView::redownloadRequested, this, &MainWindow::onRedownload);
+    connect(m_downloadsTable, &DownloadsTableView::moveToQueueRequested, this, [this](const QString& jobId, const QString& queueName) {
+        if (!m_engineHandle) return;
+        const int rc = df_queue_add_job(m_engineHandle, queueName.toUtf8().constData(), jobId.toUtf8().constData());
+        statusBar()->showMessage(rc == DF_OK ? tr("Moved to \"%1\"").arg(queueName)
+                                             : tr("Could not move to \"%1\" (code %2)").arg(queueName).arg(rc), 5000);
+    });
     connect(m_downloadsTable, &DownloadsTableView::filtersReset, this, [this]() {
         if (m_searchEdit) m_searchEdit->clear();
     });
@@ -308,6 +315,17 @@ void MainWindow::setupEngine()
         m_categoryTree->setEngineHandle(m_engineHandle);
         SoundManager::instance().setEngineHandle(m_engineHandle);
         df_set_progress_callback(m_engineHandle, MainWindow::ffiProgressCallback, this);
+        df_set_queue_finished_callback(m_engineHandle, MainWindow::ffiQueueFinishedCallback, this);
+        // Schedules are local times: keep the engine's UTC offset current (DST changes too).
+        auto syncOffset = [this]() {
+            if (m_engineHandle) {
+                df_scheduler_set_utc_offset(m_engineHandle, QDateTime::currentDateTime().offsetFromUtc());
+            }
+        };
+        syncOffset();
+        auto *offsetTimer = new QTimer(this);
+        connect(offsetTimer, &QTimer::timeout, this, syncOffset);
+        offsetTimer->start(60 * 1000);
         m_statusEngineState->setText("Engine: Connected (Tokio Runtime)");
 
         // Migrate legacy QSettings (paths/downloads) once on start
@@ -378,6 +396,52 @@ void MainWindow::ffiProgressCallback(const df_progress_data_t* data, void* userD
         QString::fromUtf8(data->filename ? data->filename : ""),
         QString::fromUtf8(data->final_path ? data->final_path : "")
     );
+}
+
+void MainWindow::ffiQueueFinishedCallback(const char* queueName, int32_t powerAction, void* userData)
+{
+    if (!userData) return;
+    auto *self = static_cast<MainWindow*>(userData);
+    QString qName = QString::fromUtf8(queueName ? queueName : "");
+    QMetaObject::invokeMethod(self, [self, qName, powerAction]() {
+        self->handleQueueFinished(qName, powerAction);
+    }, Qt::QueuedConnection);
+}
+
+void MainWindow::handleQueueFinished(const QString& queueName, int32_t powerAction)
+{
+    SoundManager::instance().playEventSound(SoundManager::SoundEvent::QueueFinished);
+    if (m_trayIcon) {
+        m_trayIcon->showMessage(tr("Queue Finished"),
+                                tr("Queue \"%1\" has finished all downloads").arg(queueName),
+                                QSystemTrayIcon::Information, 5000);
+    }
+    if (powerAction != DF_POWER_NONE) {
+        startPowerCountdown(powerAction);
+    }
+}
+
+void MainWindow::startPowerCountdown(int32_t powerAction)
+{
+    auto *countdown = new PowerActionCountdownDialog(powerAction, 30, this);
+    connect(countdown, &PowerActionCountdownDialog::countdownExpired, this, &MainWindow::executePowerAction);
+    countdown->setAttribute(Qt::WA_DeleteOnClose);
+    countdown->show();
+}
+
+void MainWindow::executePowerAction(int32_t act)
+{
+    if (act == DF_POWER_EXIT_APP) {
+        // "Exit DownloadForge when done" is the app's own action, not the system's.
+        quitApplication();
+        return;
+    }
+    if (!m_engineHandle) return;
+    if (df_power_execute(m_engineHandle, act) != DF_OK) {
+        const QString msg = tr("The system refused the power action (or it is not supported here).");
+        statusBar()->showMessage(msg, 10000);
+        if (m_trayIcon) m_trayIcon->showMessage(tr("Power action failed"), msg, QSystemTrayIcon::Warning, 7000);
+    }
 }
 
 void MainWindow::onProgressEvent(
@@ -499,14 +563,19 @@ void MainWindow::onProgressEvent(
         // Per-job "On completion" choices from the progress dialog. The global options of the
         // same name are run by the engine (post-download hooks), so they are not repeated here.
         auto dlgIt = m_statusDialogs.find(jobId);
-        if (dlgIt != m_statusDialogs.end() && dlgIt->second && !path.isEmpty()) {
-            if (dlgIt->second->openFileOnComplete()
-                && !EngineSettings::getBool(m_engineHandle, "downloads.open_file_on_complete", false)) {
-                QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+        if (dlgIt != m_statusDialogs.end() && dlgIt->second) {
+            if (!path.isEmpty()) {
+                if (dlgIt->second->openFileOnComplete()
+                    && !EngineSettings::getBool(m_engineHandle, "downloads.open_file_on_complete", false)) {
+                    QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+                }
+                if (dlgIt->second->openFolderOnComplete()
+                    && !EngineSettings::getBool(m_engineHandle, "downloads.open_folder_on_complete", false)) {
+                    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+                }
             }
-            if (dlgIt->second->openFolderOnComplete()
-                && !EngineSettings::getBool(m_engineHandle, "downloads.open_folder_on_complete", false)) {
-                QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+            if (dlgIt->second->turnOffComputerOnComplete()) {
+                startPowerCountdown(DF_POWER_SHUTDOWN);
             }
         }
         if (EngineSettings::getBool(m_engineHandle, "downloads.show_complete_dialog", true)) {
@@ -538,6 +607,7 @@ void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headers
     req.connections = dlg.connections();
     req.headersJson = headersJson;
     req.fileExistsOverride = dlg.fileExistsOverride();
+    req.queueName = dlg.selectedQueue();
     req.start = dlg.startImmediately();
 
     const SubmitResult r = submitDownload(m_engineHandle, m_downloadsTable, req);

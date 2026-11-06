@@ -243,12 +243,26 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
     QAction* redownloadAction = menu.addAction(tr("Redownload"));
     QAction* refreshAddressAction = menu.addAction(tr("Refresh address..."));
 
-    // Queues are scheduled and persisted in Phase 5; until then the entry is shown but disabled.
+    // Every queue the engine knows, including user-created ones.
     QMenu* queueMenu = menu.addMenu(tr("Move to queue"));
-    queueMenu->setEnabled(false);
-    queueMenu->setToolTip(tr("Queues arrive in Phase 5"));
-    QAction* qMainAction = queueMenu->addAction(tr("Main download queue"));
-    QAction* qSyncAction = queueMenu->addAction(tr("Synchronization queue"));
+    QStringList queueNames{"Main download queue", "Synchronization queue"};
+    if (m_engineHandle) {
+        df_queue_info_t* qlist = nullptr;
+        uint32_t qcount = 0;
+        if (df_queue_list(m_engineHandle, &qlist, &qcount) == DF_OK && qlist) {
+            for (uint32_t i = 0; i < qcount; ++i) {
+                const QString n = QString::fromUtf8(qlist[i].name);
+                if (!queueNames.contains(n)) queueNames << n;
+            }
+            df_queue_list_free(qlist, qcount);
+        }
+    }
+    QList<QAction*> queueActions;
+    for (const QString& n : queueNames) {
+        QAction* a = queueMenu->addAction(n);
+        a->setData(n);
+        queueActions << a;
+    }
 
     menu.addSeparator();
     QAction* propertiesAction = menu.addAction(tr("Properties"));
@@ -277,10 +291,10 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
         emit redownloadRequested(jobId);
     } else if (selected == refreshAddressAction) {
         onRefreshAddress(jobId);
-    } else if (selected == qMainAction) {
-        emit moveToQueueRequested(jobId, "Main download queue");
-    } else if (selected == qSyncAction) {
-        emit moveToQueueRequested(jobId, "Synchronization queue");
+    } else if (queueActions.contains(selected)) {
+        for (const QString& id : selectedJobIds().isEmpty() ? QStringList{jobId} : selectedJobIds()) {
+            emit moveToQueueRequested(id, selected->data().toString());
+        }
     } else if (selected == propertiesAction) {
         emit downloadDoubleClicked(jobId);
     } else if (selected == deleteAction) {

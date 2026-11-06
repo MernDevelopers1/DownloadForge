@@ -26,6 +26,7 @@ public:
     ~MainWindow() override;
     void quitApplication();
     QLabel* storageWarningBanner() const { return m_storageWarningBanner; }
+    df_engine_handle_t engineHandle() const { return m_engineHandle; }
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -134,6 +135,10 @@ private:
     std::map<QString, StreamJob> m_streamJobs;
 
     static void ffiProgressCallback(const df_progress_data_t* data, void* userData);
+    static void ffiQueueFinishedCallback(const char* queueName, int32_t powerAction, void* userData);
+    void handleQueueFinished(const QString& queueName, int32_t powerAction);
+    void startPowerCountdown(int32_t powerAction);
+    void executePowerAction(int32_t powerAction);
 
     df_engine_handle_t m_engineHandle{nullptr};
 

@@ -21,7 +21,7 @@ fn test_migration_empty_and_idempotent() {
             .connection()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
     }
 
     // Open second time (idempotent, must not fail)
@@ -31,7 +31,7 @@ fn test_migration_empty_and_idempotent() {
             .connection()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
     }
 
     let _ = fs::remove_dir_all(&test_dir);
@@ -93,7 +93,7 @@ fn test_migration_from_legacy_table() {
             .connection()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
     }
 
     let _ = fs::remove_dir_all(&test_dir);
@@ -124,6 +124,9 @@ fn test_round_trip_40_segments() {
         created_at: "2026-11-05T10:00:00Z".to_string(),
         updated_at: "2026-11-05T10:01:00Z".to_string(),
         completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
     };
 
     storage.upsert_download(&dl).unwrap();
@@ -178,6 +181,9 @@ fn test_cascade_delete() {
         created_at: "2026-11-05T10:00:00Z".to_string(),
         updated_at: "2026-11-05T10:00:00Z".to_string(),
         completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
     };
     storage.upsert_download(&dl).unwrap();
 

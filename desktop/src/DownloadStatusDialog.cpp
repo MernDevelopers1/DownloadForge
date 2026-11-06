@@ -170,8 +170,9 @@ void DownloadStatusDialog::createOnCompletionTab()
 
     m_chkOpenFileOnDone = new QCheckBox(tr("Open file when completed"), group);
     m_chkOpenFolderOnDone = new QCheckBox(tr("Open containing folder when completed"), group);
-    m_chkTurnOffComputer = new QCheckBox(tr("Hang up modem / Turn off computer when done (Phase 5)"), group);
-    m_chkTurnOffComputer->setEnabled(false);
+    m_chkTurnOffComputer = new QCheckBox(tr("Turn off computer when done"), group);
+    m_chkTurnOffComputer->setObjectName("chkTurnOffComputer");
+    m_chkTurnOffComputer->setEnabled(true);
 
     vLayout->addWidget(m_chkOpenFileOnDone);
     vLayout->addWidget(m_chkOpenFolderOnDone);

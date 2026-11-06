@@ -49,6 +49,9 @@ async fn test_flush_makes_prior_writes_durable() {
         created_at: "2026-11-05T10:00:00Z".to_string(),
         updated_at: "2026-11-05T10:00:00Z".to_string(),
         completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
     };
 
     store.upsert(snapshot);
@@ -283,5 +286,51 @@ async fn user_category_survives_engine_upserts() {
         rec.category, "Video",
         "engine upsert overwrote the category"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Phase 5 review (A5.11): per-job overrides and queue membership are user-owned. Phase 5 wrote
+/// them in every engine upsert, so the first progress snapshot reset `queue_name` to NULL.
+#[tokio::test]
+async fn user_overrides_and_queue_survive_engine_upserts() {
+    let dir = test_dir("overrides");
+    let db = dir.join("downloads.db");
+    let srv = MockServer::start(
+        download_testkit::fixture(256 * 1024),
+        download_testkit::Faults::default(),
+    )
+    .await;
+    let store = JobStore::spawn(&db).unwrap();
+    let engine = DownloadEngine::new(dir.join("parts"))
+        .unwrap()
+        .with_store(store.clone());
+    let job = engine
+        .prepare_job("ovr-job", &srv.url, "f.bin", dir.join("out"), 2)
+        .await
+        .unwrap();
+    store.flush().await;
+
+    let other = Storage::open(&db).unwrap();
+    assert!(other
+        .set_job_overrides(&job.id, Some(512), Some("overwrite"), Some("Nightly"))
+        .unwrap());
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1000);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    engine
+        .start_download(&job.id, CancellationToken::new(), tx)
+        .await
+        .unwrap();
+    store.flush().await;
+
+    let rec = other.get_download(&job.id).unwrap().unwrap();
+    assert_eq!(rec.status, "complete");
+    assert_eq!(
+        rec.queue_name.as_deref(),
+        Some("Nightly"),
+        "engine upsert cleared the queue"
+    );
+    assert_eq!(rec.speed_limit, 512);
+    assert_eq!(rec.file_exists_policy.as_deref(), Some("overwrite"));
     let _ = fs::remove_dir_all(&dir);
 }
