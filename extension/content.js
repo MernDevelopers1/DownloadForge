@@ -40,60 +40,10 @@
     catch(error){if(/extension context invalidated/i.test(error?.message||''))shutdown();throw error;}
   }
   function findInstagramMediaNodes(root, shortcode) {
-    const results = [];
-    function walk(node, depth = 0) {
-      if (!node || depth > 20 || results.length > 0) return;
-      if (typeof node !== 'object') return;
-
-      if (Array.isArray(node)) {
-        for (const item of node) walk(item, depth + 1);
-        return;
-      }
-
-      const matchesShortcode = shortcode ? (node.code === shortcode || node.shortcode === shortcode) : false;
-
-      if (Array.isArray(node.video_versions) && node.video_versions.length > 0 && matchesShortcode) {
-        const sorted = [...node.video_versions].sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0));
-        for (const v of sorted) {
-          if (v.url) {
-            results.push({
-              url: v.url,
-              format: 'MP4',
-              outputFormat: 'mp4',
-              quality: v.height ? `${Math.min(v.width || v.height, v.height)}p` : 'HD',
-              audioState: 'Video + audio',
-              codecs: 'avc1,mp4a'
-            });
-          }
-        }
-        return;
-      }
-
-      if (typeof node.video_dash_manifest === 'string' && matchesShortcode) {
-        const vMatch = node.video_dash_manifest.match(/<AdaptationSet[^>]*contentType=["']video["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
-        const aMatch = node.video_dash_manifest.match(/<AdaptationSet[^>]*contentType=["']audio["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
-        const unescapeXml = s => s ? s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').trim() : '';
-        const videoUrl = unescapeXml(vMatch?.[1]);
-        const audioUrl = unescapeXml(aMatch?.[1]);
-        if (videoUrl) {
-          results.push({
-            url: videoUrl,
-            audioUrl: audioUrl || undefined,
-            format: 'MP4',
-            outputFormat: 'mp4',
-            quality: 'HD',
-            audioState: audioUrl ? 'Video + audio' : 'Audio not verified'
-          });
-        }
-        return;
-      }
-
-      for (const key of Object.keys(node)) {
-        walk(node[key], depth + 1);
-      }
+    if (globalThis.instagramAdapter?.enabled && typeof globalThis.instagramAdapter.findInstagramMediaNodes === 'function') {
+      return globalThis.instagramAdapter.findInstagramMediaNodes(root, shortcode);
     }
-    walk(root);
-    return results;
+    return [];
   }
 
   function ensureInstagramPage() {

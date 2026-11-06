@@ -1,0 +1,18 @@
+{
+  "shortcode": "C1234567890",
+  "username": "example_creator",
+  "caption": "Exploring nature and mountains #adventure #travel",
+  "video_versions": [
+    {
+      "width": 1080,
+      "height": 1920,
+      "url": "https://instagram.fna.fbcdn.net/v/t50.2886-16/1080_mountain_nature.mp4?_nc_cat=100&ccb=1-7&_nc_sid=000000"
+    },
+    {
+      "width": 720,
+      "height": 1280,
+      "url": "https://instagram.fna.fbcdn.net/v/t50.2886-16/720_mountain_nature.mp4?_nc_cat=100&ccb=1-7&_nc_sid=000000"
+    }
+  ],
+  "dash_manifest": "<MPD><Period><AdaptationSet contentType=\"video\"><BaseURL>https://instagram.fna.fbcdn.net/v/t50.2886-16/dash_video.mp4?_nc_cat=100</BaseURL></AdaptationSet><AdaptationSet contentType=\"audio\"><BaseURL>https://instagram.fna.fbcdn.net/v/t50.2886-16/dash_audio.mp4?_nc_cat=100</BaseURL></AdaptationSet></Period></MPD>"
+}
