@@ -2,6 +2,7 @@
 #include "AddDownloadDialog.h"
 #include "SchedulerDialog.h"
 #include "SiteManagerDialog.h"
+#include "LinkPickerDialog.h"
 #include "OptionsDialog.h"
 #include "DownloadCompleteDialog.h"
 #include "PowerActionCountdownDialog.h"
@@ -65,6 +66,12 @@ MainWindow::~MainWindow()
         m_localServer->close();
         QFile::remove(AppPaths::ipcInfoFile());
     }
+    // ~QWidget deletes the client sockets after m_ipcBuffers is gone; their `disconnected`
+    // handler erases from that map, so cut it loose now (a connected bridge crashed the app on quit).
+    for (const auto& entry : m_ipcBuffers) {
+        QObject::disconnect(entry.first, nullptr, this, nullptr);
+    }
+    m_ipcBuffers.clear();
     if (m_engineHandle) {
         df_engine_destroy(m_engineHandle);
         m_engineHandle = nullptr;
@@ -940,6 +947,9 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
             } else {
                 handleIncomingDownload(url, filename, category, audioUrl, headers, sabr, jobId);
             }
+        } else if (action == "batch_links") {
+            QJsonArray links = obj["links"].toArray();
+            showLinkPicker(links);
         } else if (action == "progress") {
             QString jobId = obj["job_id"].toString();
             TableDownloadEntry entry;
@@ -1265,6 +1275,49 @@ void MainWindow::showFileInfoForBrowser(const QString& url, const QString& filen
     dlg->setInitialUrl(url);
     if (!category.isEmpty()) dlg->setInitialCategory(category);
     connect(dlg, &QDialog::accepted, this, [this, dlg, headersJson]() { addFromDialog(*dlg, headersJson); });
+    bringToFront();
+    dlg->show();
+    dlg->raise();
+    dlg->activateWindow();
+}
+
+void MainWindow::showLinkPicker(const QJsonArray& linksArray)
+{
+    if (linksArray.isEmpty()) return;
+
+    QList<PickedLink> links;
+    for (const auto& val : linksArray) {
+        QJsonObject o = val.toObject();
+        QString url = o["url"].toString();
+        if (url.isEmpty()) continue;
+        PickedLink item;
+        item.url = url;
+        item.title = o["title"].toString();
+        item.filename = o["filename"].toString();
+        item.checked = true;
+        links.append(item);
+    }
+    if (links.isEmpty()) return;
+
+    auto *dlg = new LinkPickerDialog(m_engineHandle, this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setLinks(links);
+    connect(dlg, &QDialog::accepted, this, [this, dlg]() {
+        const auto chosen = dlg->selectedLinks();
+        for (const auto& item : chosen) {
+            DownloadRequest req;
+            req.url = item.url;
+            req.filename = item.filename;
+            req.provisionalName = item.filename.isEmpty() ? QFileInfo(QUrl(item.url).path()).fileName() : item.filename;
+            req.category = categoryForFilename(req.provisionalName);
+            req.directory = EngineSettings::destinationFor(m_engineHandle, req.category);
+            req.connections = static_cast<uint32_t>(qMax(1, EngineSettings::get(m_engineHandle, "connection.max_connections_per_download", "8").toInt()));
+            // The links come from a web page: keep the browser policy (public_only, A5.15).
+            req.headersJson = "{}";
+            submitDownload(m_engineHandle, m_downloadsTable, req);
+        }
+    });
+
     bringToFront();
     dlg->show();
     dlg->raise();

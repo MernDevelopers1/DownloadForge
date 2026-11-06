@@ -1,0 +1,11 @@
+{
+  "description": "Canonical single source of truth for allowed extension IDs across browsers and native messaging hosts",
+  "chromium": [
+    "knldjmfmopnpolahpmmgbagdohdnhkik",
+    "enfndmailbgoackchcchkpnemhakhoci"
+  ],
+  "firefox": [
+    "downloadforge@native.local",
+    "awesome-downloader@morluto.local"
+  ]
+}

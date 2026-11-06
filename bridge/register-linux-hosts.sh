@@ -10,8 +10,17 @@ if [[ ! -x "$HOST_SH" ]]; then
 fi
 
 # Chrome does NOT allow wildcards in allowed_origins (e.g. chrome-extension://*/ is rejected).
-# We detect the local unpacked extension ID directly from browser preferences and include known IDs.
-EXT_IDS=("enfndmailbgoackchcchkpnemhakhoci" "knldjmfmopnpolahpmmgbagdohdnhkik")
+# Read allowed Chromium IDs from extension/allowed-ids.json (single source of truth).
+ALLOWED_JSON="$SCRIPT_DIR/../extension/allowed-ids.json"
+EXT_IDS=()
+if [ -f "$ALLOWED_JSON" ]; then
+    while IFS= read -r id; do
+        if [ -n "$id" ]; then EXT_IDS+=("$id"); fi
+    done < <(grep -oE '"[a-p]{32}"' "$ALLOWED_JSON" | tr -d '"')
+fi
+if [ ${#EXT_IDS[@]} -eq 0 ]; then
+    EXT_IDS=("enfndmailbgoackchcchkpnemhakhoci" "knldjmfmopnpolahpmmgbagdohdnhkik")
+fi
 
 # Dynamically discover any other unpacked IDs from Preferences
 for pref in "$HOME"/.config/google-chrome/*/Preferences "$HOME"/.config/chromium/*/Preferences "$HOME"/.config/BraveSoftware/Brave-Browser/*/Preferences "$HOME"/.config/microsoft-edge/*/Preferences; do
@@ -53,14 +62,31 @@ CHROME_COMPAT_MANIFEST="{
   ]
 }"
 
+FF_EXTS=()
+if [ -f "$ALLOWED_JSON" ]; then
+    while IFS= read -r id; do
+        if [ -n "$id" ]; then FF_EXTS+=("$id"); fi
+    done < <(grep -oE '"[^"]+@[^"]+"' "$ALLOWED_JSON" | tr -d '"')
+fi
+if [ ${#FF_EXTS[@]} -eq 0 ]; then
+    FF_EXTS=("downloadforge@native.local" "awesome-downloader@morluto.local")
+fi
+
+FF_EXTS_JSON=""
+for id in "${FF_EXTS[@]}"; do
+    if [ -n "$FF_EXTS_JSON" ]; then
+        FF_EXTS_JSON="${FF_EXTS_JSON},"
+    fi
+    FF_EXTS_JSON="${FF_EXTS_JSON}
+    \"${id}\""
+done
+
 FIREFOX_MANIFEST="{
   \"name\": \"com.downloadforge.nativehost\",
   \"description\": \"DownloadForge Browser Integration Bridge\",
   \"path\": \"$HOST_SH\",
   \"type\": \"stdio\",
-  \"allowed_extensions\": [
-    \"downloadforge@native.local\",
-    \"awesome-downloader@morluto.local\"
+  \"allowed_extensions\": [${FF_EXTS_JSON}
   ]
 }"
 
@@ -69,9 +95,7 @@ FIREFOX_COMPAT_MANIFEST="{
   \"description\": \"DownloadForge Compatibility Bridge\",
   \"path\": \"$HOST_SH\",
   \"type\": \"stdio\",
-  \"allowed_extensions\": [
-    \"downloadforge@native.local\",
-    \"awesome-downloader@morluto.local\"
+  \"allowed_extensions\": [${FF_EXTS_JSON}
   ]
 }"
 

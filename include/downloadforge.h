@@ -51,9 +51,9 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v7 (Phase 5): queue scheduling, automation, queue info query, and queue finished callback.
+ * v8 (Phase 6): browser integration parity, adaptive/SABR refresh, and link picker protocol.
  */
-#define DF_ABI_VERSION         7
+#define DF_ABI_VERSION         8
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -467,6 +467,23 @@ DF_API int32_t df_download_refresh_url(
     df_engine_handle_t handle,
     const char* job_id,
     const char* new_url,
+    const char* headers_json
+);
+
+/**
+ * @brief Refreshes the streaming links for an adaptive video+audio job while preserving downloaded bytes.
+ * @param handle Engine handle.
+ * @param job_id UUID of the adaptive job to refresh.
+ * @param new_video_url New video stream URL.
+ * @param new_audio_url New audio stream URL.
+ * @param headers_json Optional JSON headers or NULL.
+ * @return DF_OK, DF_ERR_ALREADY_RUNNING, DF_ERR_NOT_FOUND, or DF_ERR_ENGINE.
+ */
+DF_API int32_t df_download_refresh_adaptive(
+    df_engine_handle_t handle,
+    const char* job_id,
+    const char* new_video_url,
+    const char* new_audio_url,
     const char* headers_json
 );
 

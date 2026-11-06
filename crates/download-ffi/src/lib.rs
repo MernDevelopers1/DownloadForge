@@ -39,7 +39,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 7;
+pub const DF_ABI_VERSION: u32 = 8;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -1802,7 +1802,8 @@ pub unsafe extern "C" fn df_download_add_adaptive_with_headers(
         validator: None,
         ranges: true,
         safe_headers_json: String::new(),
-        public_only: false,
+        // Browser jobs (headers given) are public_only like their tracks; refresh reads this (A5.15).
+        public_only: !headers_json.is_null(),
         error_code: None,
         error_message: None,
         final_path: None,
@@ -2952,6 +2953,144 @@ pub unsafe extern "C" fn df_download_refresh_url(
         if let Ok(Some(mut rec)) = storage.get_download(id_str) {
             rec.url = new_url_str.to_string();
             let (safe_json, pub_only) = extract_safe_headers_and_public_only(new_auth.as_ref());
+            rec.safe_headers_json = safe_json;
+            rec.public_only = pub_only;
+            rec.status = "queued".to_string();
+            rec.error_code = None;
+            rec.error_message = None;
+            rec.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&rec);
+        }
+    }
+
+    emit_status(
+        &ctx.shared,
+        id_str,
+        &Snapshot::default(),
+        DF_STATUS_QUEUED,
+        None,
+    );
+
+    DF_OK
+}
+
+/// Refreshes the streaming links for an adaptive video+audio job while preserving downloaded bytes.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_refresh_adaptive(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    new_video_url: *const c_char,
+    new_audio_url: *const c_char,
+    headers_json: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || new_video_url.is_null() || new_audio_url.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (id_str, video_url, audio_url) = match (
+        req_str(job_id),
+        req_str(new_video_url),
+        req_str(new_audio_url),
+    ) {
+        (Ok(i), Ok(v), Ok(a)) => (i, v, a),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+
+    if ctx
+        .active_jobs
+        .lock()
+        .map(|a| a.contains_key(id_str))
+        .unwrap_or(false)
+    {
+        return DF_ERR_ALREADY_RUNNING;
+    }
+
+    let (v_id, a_id) = match ctx
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(id_str).map(|e| e.kind.clone()))
+    {
+        Some(JobKind::Adaptive {
+            video_job_id,
+            audio_job_id,
+            ..
+        }) => (video_job_id, audio_job_id),
+        Some(_) => return DF_ERR_ENGINE,
+        None => return DF_ERR_NOT_FOUND,
+    };
+
+    let existing_public_only = {
+        let storage = match ctx.storage.lock() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        match storage.get_download(id_str) {
+            Ok(Some(rec)) => rec.public_only,
+            _ => return DF_ERR_NOT_FOUND,
+        }
+    };
+
+    let mut v_auth = parse_auth_from_headers_json(video_url, headers_json);
+    let mut a_auth = parse_auth_from_headers_json(audio_url, headers_json);
+    if existing_public_only {
+        if let Some(ref mut a) = v_auth {
+            a.public_only = true;
+        } else {
+            v_auth = Some(RequestAuth {
+                public_only: true,
+                ..Default::default()
+            });
+        }
+        if let Some(ref mut a) = a_auth {
+            a.public_only = true;
+        } else {
+            a_auth = Some(RequestAuth {
+                public_only: true,
+                ..Default::default()
+            });
+        }
+    }
+
+    if let Err(_e) =
+        ctx.runtime
+            .block_on(ctx.engine.refresh_job_url(&v_id, video_url, v_auth.clone()))
+    {
+        return DF_ERR_ENGINE;
+    }
+    if let Err(_e) =
+        ctx.runtime
+            .block_on(ctx.engine.refresh_job_url(&a_id, audio_url, a_auth.clone()))
+    {
+        return DF_ERR_ENGINE;
+    }
+
+    {
+        let mut jobs = ctx.jobs.lock().expect("jobs lock");
+        if let Some(entry) = jobs.get_mut(id_str) {
+            if let JobKind::Adaptive {
+                ref mut video,
+                ref mut audio,
+                ..
+            } = entry.kind
+            {
+                video.url = video_url.to_string();
+                video.auth = v_auth.clone();
+                audio.url = audio_url.to_string();
+                audio.auth = a_auth.clone();
+            }
+            entry.phase = Phase::Ready;
+        }
+    }
+
+    {
+        let storage = ctx.storage.lock().unwrap();
+        if let Ok(Some(mut rec)) = storage.get_download(id_str) {
+            rec.url = video_url.to_string();
+            let (safe_json, pub_only) = extract_safe_headers_and_public_only(v_auth.as_ref());
             rec.safe_headers_json = safe_json;
             rec.public_only = pub_only;
             rec.status = "queued".to_string();

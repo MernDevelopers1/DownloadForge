@@ -1,5 +1,13 @@
 (() => {
   const api = globalThis.browser || chrome;
+  let siteDisabled = false;
+  // Promise form: Firefox's browser.* API ignores callbacks.
+  try {
+    Promise.resolve(api.storage.local.get('hidden_sites')).then(data => {
+      const sites = data?.hidden_sites || [];
+      if (Array.isArray(sites) && sites.includes(location.hostname)) siteDisabled = true;
+    }).catch(() => {});
+  } catch {}
   const seen = new WeakSet();
   const records = new Set();
   let pending = false;
@@ -31,60 +39,10 @@
     catch(error){if(/extension context invalidated/i.test(error?.message||''))shutdown();throw error;}
   }
   function findInstagramMediaNodes(root, shortcode) {
-    const results = [];
-    function walk(node, depth = 0) {
-      if (!node || depth > 20 || results.length > 0) return;
-      if (typeof node !== 'object') return;
-
-      if (Array.isArray(node)) {
-        for (const item of node) walk(item, depth + 1);
-        return;
-      }
-
-      const matchesShortcode = shortcode ? (node.code === shortcode || node.shortcode === shortcode) : false;
-
-      if (Array.isArray(node.video_versions) && node.video_versions.length > 0 && matchesShortcode) {
-        const sorted = [...node.video_versions].sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0));
-        for (const v of sorted) {
-          if (v.url) {
-            results.push({
-              url: v.url,
-              format: 'MP4',
-              outputFormat: 'mp4',
-              quality: v.height ? `${Math.min(v.width || v.height, v.height)}p` : 'HD',
-              audioState: 'Video + audio',
-              codecs: 'avc1,mp4a'
-            });
-          }
-        }
-        return;
-      }
-
-      if (typeof node.video_dash_manifest === 'string' && matchesShortcode) {
-        const vMatch = node.video_dash_manifest.match(/<AdaptationSet[^>]*contentType=["']video["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
-        const aMatch = node.video_dash_manifest.match(/<AdaptationSet[^>]*contentType=["']audio["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
-        const unescapeXml = s => s ? s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').trim() : '';
-        const videoUrl = unescapeXml(vMatch?.[1]);
-        const audioUrl = unescapeXml(aMatch?.[1]);
-        if (videoUrl) {
-          results.push({
-            url: videoUrl,
-            audioUrl: audioUrl || undefined,
-            format: 'MP4',
-            outputFormat: 'mp4',
-            quality: 'HD',
-            audioState: audioUrl ? 'Video + audio' : 'Audio not verified'
-          });
-        }
-        return;
-      }
-
-      for (const key of Object.keys(node)) {
-        walk(node[key], depth + 1);
-      }
+    if (globalThis.instagramAdapter?.enabled && typeof globalThis.instagramAdapter.findInstagramMediaNodes === 'function') {
+      return globalThis.instagramAdapter.findInstagramMediaNodes(root, shortcode);
     }
-    walk(root);
-    return results;
+    return [];
   }
 
   function ensureInstagramPage() {
@@ -336,7 +294,24 @@
                 }catch(error){hint.textContent=friendlyError(error.message);}
                 row.disabled=!!item.unsupported;
               };chooser.append(row);
-            }); position();
+            });
+            const hideRow=document.createElement('button');
+            hideRow.className='row';hideRow.type='button';
+            hideRow.style.color='#8b949e';hideRow.style.borderTop='1px solid rgba(255,255,255,0.1)';hideRow.style.marginTop='4px';
+            hideRow.textContent='🚫 Hide DownloadForge panel on this site';
+            hideRow.onclick=event=>{
+              event.preventDefault();event.stopPropagation();
+              siteDisabled=true;
+              try {
+                Promise.resolve(api.storage.local.get('hidden_sites')).then(data=>{
+                  const current = Array.isArray(data?.hidden_sites) ? data.hidden_sites : [];
+                  return api.storage.local.set({hidden_sites: Array.from(new Set([...current, location.hostname]))});
+                }).catch(()=>{});
+              } catch {}
+              for(const rec of records){rec.host.style.display='none';}
+            };
+            chooser.append(hideRow);
+            position();
           } catch(error) {hint.textContent=error.message;}
           return;
         }
@@ -360,7 +335,7 @@
       const parent=fullscreen && fullscreen !== record.video && fullscreen.contains(record.video) ? fullscreen : document.documentElement;
       if(record.host.parentNode !== parent) parent.appendChild(record.host);
       const rect = record.video.getBoundingClientRect();
-      const visible = !scrolling && !record.dismissed && !/tiktok_web_login_static/i.test(record.video.currentSrc || record.video.src || '') && rect.width > 100 && rect.height > 60 && rect.top >= 0 && rect.top < innerHeight-30 && rect.right > 0 && rect.left < innerWidth;
+      const visible = !siteDisabled && !scrolling && !record.dismissed && !/tiktok_web_login_static/i.test(record.video.currentSrc || record.video.src || '') && rect.width > 100 && rect.height > 60 && rect.top >= 0 && rect.top < innerHeight-30 && rect.right > 0 && rect.left < innerWidth;
       record.host.style.display = visible ? 'block' : 'none';
       if(!visible)continue;
       const width = record.host.offsetWidth || 180, height = record.host.offsetHeight || 27;
@@ -395,9 +370,16 @@
   function onMessage(message, sender, respond) {
     if (!connected() || sender.id !== api.runtime.id || message.action !== 'collectLinks') return;
     const items = Array.from(document.querySelectorAll('a[href]')).slice(0, 1000).map(a => ({url:direct(a.href), title:a.textContent.trim()})).filter(item => item.url);
-    send({action:'remember', items:items.slice(0, 100)}).then(respond,error=>{try{respond({ok:false,error:error.message});}catch{}}).catch(()=>{});
+    send({action:'remember', items:items.slice(0, 100)}).catch(()=>{});
+    send({action:'batch_links', links:items.slice(0, 500)}).then(respond,error=>{try{respond({ok:false,error:error.message});}catch{}}).catch(()=>{});
     return true;
   }
   api.runtime.onMessage.addListener(onMessage);
+  document.addEventListener('click', event => {
+    // isTrusted: a page script cannot fake an Alt-click to keep its downloads away from DownloadForge.
+    if (event.altKey && event.isTrusted) {
+      send({action: 'bypassNext'}).catch(() => {});
+    }
+  }, {capture: true, signal: listeners.signal});
   scan();
 })();

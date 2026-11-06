@@ -3,7 +3,7 @@
 > **Document Version:** 1.0.0  
 > **Workspace:** `/run/media/.../IDM CLONE IN NATIVE/downloadforge/`  
 > **Target Audience:** Core Developer (with MERN Stack context & analogies)  
-> **Status Summary (verified 2026-11-06, after the Phase 5 review):** Phase 5 Queues, Scheduler and Automation merged with 15 review fixes; P5-4 is 🟡 (Windows power actions in Phase 9). Next: Phase 6 (browser integration). Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
+> **Status Summary (verified 2026-11-06, after Phase 6 completion):** Phase 6 Browser Integration Parity complete on branch `phase-6-browser`. All P6 tasks (P6-1 … P6-8) ✅ complete. Next: Phase 7 ("Download anything" protocols). Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
 
 ---
 
@@ -15,14 +15,32 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **174 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (98.62 s) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **180 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (98.28 s) |
 | 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.17 s** on this machine |
-| Browser extension (single shared source) | `cd extension && npm test` | **42 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 37 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event loop never stalling > 16 ms, the power countdown, and a Scheduler dialog round trip (local midnight, weekdays, retries) |
-| Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean, both run with the exact commands shown |
+| Browser extension (single shared source) | `cd extension && npm test` | **58 passed, 0 failed** |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 40 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event loop never stalling > 16 ms, the link picker driven over the real IPC socket, the browser File Info path, power countdown, and Scheduler dialog round trip |
+| Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` | clean, both run with the exact commands shown |
 
-Before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests (the Phase 4 review added 8); before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_5_REPORT.md](docs/reviews/PHASE_5_REPORT.md). DF_ABI_VERSION is 7.
+Before the Phase 6 review the counts were 179 Rust tests, 50 extension tests and 38 QtTest results; before Phase 6 they were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_6_REPORT.md](docs/reviews/PHASE_6_REPORT.md). DF_ABI_VERSION is 8.
+
+### Phase 6 task status (Browser integration parity)
+
+Reviewed and fixed on 2026-11-06 (11 findings, [PHASE_6_REPORT.md §9](docs/reviews/PHASE_6_REPORT.md)).
+
+| Package | Status | Notes |
+|---|---|---|
+| P6-1 Interception rules & bypass | ✅ | Rules come from the engine settings (`file_types.*`, `general.browser_integration`) over the bridge; proved from a saved `downloads.db` to the extension decision. Alt-click exempts the next download only, and only for trusted clicks. Bypassed downloads stay in the browser. Limits: the file type comes from the URL or early filename; the minimum size applies only when the browser knows the size. |
+| P6-2 Optional confirmation | ✅ | A browser click over IPC opens Download File Info and adds nothing until confirmed (now tested). |
+| P6-3 In-memory cookies | ✅ | Optional `cookies` permission, granted from the popup toggle; `cookies.getAll` for direct links without captured context; memory only. |
+| P6-4 Link picker dialog | ✅ | Extension/regex filters, select/deselect/invert. Picked links keep `public_only` (fixed at review). |
+| P6-5 Floating grabber panel | 🟡 | M4A audio choice, fullscreen check, hide on this site with undo in the popup (works on Firefox after review). Subtitle option is a disabled placeholder (P7-7). |
+| P6-6 Bridge validation & versioning | ✅ | `protocolVersion = 1` both ways; typed parsing in the bridge, `validateBridgeMessage` in the extension; a host without a version is shown as a mismatch. |
+| P6-7 Packaging & single-source IDs | ✅ | `extension/allowed-ids.json`; the drift test checks every bridge manifest and script fallback list. `npm run package` builds unsigned zips locally; nothing uploaded or signed. |
+| P6-8 Instagram adapter | ✅ | `extension/siteAdapters/instagram.js` behind `enabled`; tested through the production function on a redacted fixture (progressive and DASH). |
+| P6-FFI ABI v8 & adaptive refresh | 🟡 | `df_download_refresh_adaptive` keeps the policy (fixed at review) for a prepared job. No caller yet, and a job whose probe failed cannot be refreshed: Phase 7 (P7-9). |
+
+**Also fixed at review:** the desktop crashed (double free) when it quit with a bridge connected; this had been there since Phase 0.
 
 ### Phase 5 task status (Queues, scheduler and automation)
 

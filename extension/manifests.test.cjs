@@ -9,7 +9,7 @@ const chrome = load('manifest.json');
 const firefox = load('manifest.firefox.json');
 
 test('identity and version match across browsers', () => {
-  for (const key of ['name', 'version', 'description', 'permissions', 'host_permissions', 'manifest_version']) {
+  for (const key of ['name', 'version', 'description', 'permissions', 'optional_permissions', 'host_permissions', 'manifest_version']) {
     assert.deepEqual(firefox[key], chrome[key], key);
   }
   assert.equal(firefox.browser_specific_settings.gecko.id, 'downloadforge@native.local');
@@ -35,4 +35,40 @@ test('Firefox background loads the same globals the service worker imports', () 
   const imported = [...sw.matchAll(/importScripts\(([^)]*)\)/g)].flatMap((m) => m[1].match(/['"][^'"]+['"]/g) || []).map((s) => s.slice(1, -1));
   for (const f of imported) assert.ok(firefox.background.scripts.includes(f), `firefox background missing ${f}`);
   assert.equal(firefox.background.scripts.at(-1), 'background.js');
+});
+
+test('allowed-ids.json is single source of truth and synced with bridge configs', () => {
+  const allowed = load('allowed-ids.json');
+  assert.ok(Array.isArray(allowed.chromium) && allowed.chromium.length > 0);
+  assert.ok(Array.isArray(allowed.firefox) && allowed.firefox.length > 0);
+
+  // Firefox manifest gecko ID must be listed in allowed-ids.json
+  assert.ok(allowed.firefox.includes(firefox.browser_specific_settings.gecko.id));
+
+  // Bridge templates / manifests must reference the allowed IDs
+  const bridgeFirefoxJson = JSON.parse(fs.readFileSync(path.join(__dirname, '../bridge/com.downloadforge.nativehost.firefox.json'), 'utf8'));
+  for (const id of allowed.firefox) {
+    assert.ok(bridgeFirefoxJson.allowed_extensions.includes(id), `com.downloadforge.nativehost.firefox.json missing ${id}`);
+  }
+
+  const registerLinuxSh = fs.readFileSync(path.join(__dirname, '../bridge/register-linux-hosts.sh'), 'utf8');
+  assert.ok(registerLinuxSh.includes('allowed-ids.json'));
+
+  const registerWinPs1 = fs.readFileSync(path.join(__dirname, '../bridge/register-windows-host.ps1'), 'utf8');
+  assert.ok(registerWinPs1.includes('allowed-ids.json'));
+
+  // P6 review: the scripts keep a fallback list for when the JSON is not shipped next to them.
+  // Every list must hold exactly the canonical IDs, Chromium included.
+  const sorted = list => [...list].sort().join(',');
+  const quoted = text => [...text.matchAll(/['"]([^'"]+)['"]/g)].map(m => m[1]);
+  const shChromium = registerLinuxSh.match(/EXT_IDS=\(("[a-p]{32}"\s*)+\)/g);
+  const shFirefox = registerLinuxSh.match(/FF_EXTS=\(("[^"]+@[^"]+"\s*)+\)/g);
+  assert.equal(shChromium.length, 1, 'one Chromium fallback list in register-linux-hosts.sh');
+  assert.equal(sorted(quoted(shChromium[0])), sorted(allowed.chromium), 'register-linux-hosts.sh Chromium fallback drifted');
+  assert.equal(sorted(quoted(shFirefox[0])), sorted(allowed.firefox), 'register-linux-hosts.sh Firefox fallback drifted');
+  const psChromium = registerWinPs1.match(/\$crList = .*else \{ @\(([^)]*)\)/);
+  const psFirefox = registerWinPs1.match(/\$ffList = .*else \{ @\(([^)]*)\)/);
+  assert.equal(sorted(quoted(psChromium[1])), sorted(allowed.chromium), 'register-windows-host.ps1 Chromium fallback drifted');
+  assert.equal(sorted(quoted(psFirefox[1])), sorted(allowed.firefox), 'register-windows-host.ps1 Firefox fallback drifted');
+  for (const id of allowed.chromium) assert.match(id, /^[a-p]{32}$/, `not a Chromium extension ID: ${id}`);
 });

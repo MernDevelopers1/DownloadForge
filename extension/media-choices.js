@@ -202,6 +202,9 @@
       const variants=[video];
       if(item.audioUrl && !isInstagramSite) {
         variants.push({...item,url:item.audioUrl,audioUrl:undefined,format:'MP3',outputFormat:'mp3',quality:'',bitrate:0,audioState:'Audio only',asset:assetKey(item.url)});
+        if(context.includeM4a) {
+          variants.push({...item,url:item.audioUrl,audioUrl:undefined,format:'M4A',outputFormat:'m4a',quality:'',bitrate:0,audioState:'Audio only',asset:assetKey(item.url)});
+        }
       }
       for(const choice of variants){const key=choice.url+'|'+(choice.outputFormat||'');if(!seen.has(key)){seen.add(key);choices.push(choice);}}
     }

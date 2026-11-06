@@ -1,4 +1,120 @@
-/* Downloads require extension UI messages; page player metadata is bounded and sanitized. */
+let cachedRules = null;
+let lastRulesFetch = 0;
+// A trusted Alt-click reported by the page; it exempts only the next download, within 3 s.
+let altBypassUntil = 0;
+
+function parseRules(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      browser_integration: true,
+      monitored_extensions: new Set(['3GP','7Z','AAC','ACE','AIF','ARJ','ASF','AVI','BIN','BZ2','EXE','GZ','GZIP','IMG','ISO','LZH','M4A','M4V','MKV','MOV','MP3','MP4','MPA','MPE','MPEG','MPG','MSI','MSU','OGG','OGV','PDF','PLJ','PPS','PPT','PPTX','QT','R0*','R1*','RA','RAR','RM','RMVB','SEA','SIT','SITX','TAR','TIF','TIFF','TS','WAV','WMA','WMV','Z','ZIP']),
+      min_size_bytes: 0,
+      excluded_sites: []
+    };
+  }
+  const monitored = new Set(
+    String(raw.monitored_extensions || '')
+      .toUpperCase()
+      .split(/\s+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+  );
+  const excluded = String(raw.excluded_sites || '')
+    .toLowerCase()
+    .split(/\s+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  return {
+    browser_integration: raw.browser_integration !== false,
+    monitored_extensions: monitored,
+    min_size_bytes: Number(raw.min_size_bytes) || 0,
+    excluded_sites: excluded
+  };
+}
+
+async function getRules() {
+  const now = Date.now();
+  if (cachedRules && now - lastRulesFetch < 10000) {
+    return cachedRules;
+  }
+  try {
+    const res = await nativeSend({action: 'rules'});
+    if (res?.ok && res.rules) {
+      cachedRules = parseRules(res.rules);
+      lastRulesFetch = now;
+      return cachedRules;
+    }
+  } catch {}
+  if (!cachedRules) {
+    cachedRules = parseRules(null);
+  }
+  return cachedRules;
+}
+
+function matchHostPattern(hostname, pattern) {
+  const host = hostname.toLowerCase();
+  const pat = pattern.toLowerCase();
+  if (pat.startsWith('*.')) {
+    const root = pat.slice(2);
+    return host === root || host.endsWith('.' + root);
+  }
+  return host === pat;
+}
+
+function shouldIntercept(item, rules, isAltBypass = false) {
+  if (!rules || !rules.browser_integration) return false;
+  if (isAltBypass) return false;
+
+  const urlStr = item.finalUrl || item.url || '';
+  let urlObj;
+  try {
+    urlObj = new URL(urlStr);
+  } catch {
+    return false;
+  }
+
+  // Check excluded sites
+  if (rules.excluded_sites && rules.excluded_sites.length > 0) {
+    for (const site of rules.excluded_sites) {
+      if (matchHostPattern(urlObj.hostname, site)) {
+        return false;
+      }
+    }
+  }
+
+  // Check minimum file size if known (> 0)
+  const size = item.fileSize || item.totalBytes || 0;
+  if (size > 0 && rules.min_size_bytes > 0 && size < rules.min_size_bytes) {
+    return false;
+  }
+
+  // Check monitored extensions
+  const pathname = urlObj.pathname.toLowerCase();
+  const filename = (item.filename || pathname.split('/').pop() || '').toLowerCase();
+  const match = filename.match(/\.([a-z0-9_*]+)(?:[?#]|$)/i);
+  if (!match) return false;
+
+  const ext = match[1].toUpperCase();
+  for (const monitored of rules.monitored_extensions) {
+    if (monitored.endsWith('*')) {
+      const prefix = monitored.slice(0, -1);
+      if (ext.startsWith(prefix)) return true;
+    } else if (ext === monitored) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.parseRules = parseRules;
+  globalThis.shouldIntercept = shouldIntercept;
+}
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { parseRules, shouldIntercept };
+}
 if(typeof importScripts==='function') importScripts('hls.js','youtube-media.js','media-choices.js');
 const api = globalThis.browser || chrome;
 const HOST = 'com.downloadforge.nativehost';
@@ -90,23 +206,63 @@ async function discoverHls(tabId,url) {
     if(hlsSeen.get(tabId)===seen)await remember(tabId,variants.map(item=>({...item,title})));
   } catch {} finally {clearTimeout(timer);hlsActive--;}
 }
+const PROTOCOL_VERSION = 1;
+
+function validateBridgeMessage(payload) {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Bridge message must be an object');
+  }
+  if (!payload.action || typeof payload.action !== 'string') {
+    throw new Error('Bridge message requires a valid action');
+  }
+  if (payload.action === 'download') {
+    if (!payload.url || typeof payload.url !== 'string') {
+      throw new Error('Download message requires a string url');
+    }
+  } else if (payload.action === 'batch_links') {
+    if (!Array.isArray(payload.links)) {
+      throw new Error('BatchLinks message requires a links array');
+    }
+  }
+}
+
 function nativeSend(payload) {
   return new Promise((resolve, reject) => {
+    try {
+      validateBridgeMessage(payload);
+    } catch (err) {
+      return reject(err);
+    }
+    const message = { protocolVersion: PROTOCOL_VERSION, ...payload };
     const trySend = (targetHost) => {
+      const handleResponse = (result) => {
+        if (!result || typeof result !== 'object') {
+          return reject(new Error('Invalid response from native host.'));
+        }
+        // A host that predates the protocol sends no version at all: that is a mismatch too.
+        if (result.protocolVersion !== PROTOCOL_VERSION) {
+          const host = result.protocolVersion === undefined ? 'older than v1' : `v${result.protocolVersion}`;
+          const err = new Error(`Bridge protocol version mismatch: extension is v${PROTOCOL_VERSION}, native host is ${host}. Rebuild and re-register the bridge.`);
+          return reject(err);
+        }
+        if (!result.ok) {
+          return reject(new Error(result.error || 'DownloadForge rejected request.'));
+        }
+        resolve(result);
+      };
+
       if (!globalThis.browser) {
-        chrome.runtime.sendNativeMessage(targetHost, payload, result => {
+        chrome.runtime.sendNativeMessage(targetHost, message, result => {
           if (chrome.runtime.lastError) {
             if (targetHost === HOST) return trySend(COMPAT_HOST);
             reject(new Error(chrome.runtime.lastError.message));
-          } else if (!result?.ok) {
-            reject(new Error(result?.error || 'DownloadForge rejected download.'));
           } else {
-            resolve(result);
+            handleResponse(result);
           }
         });
       } else {
-        browser.runtime.sendNativeMessage(targetHost, payload)
-          .then(result => result?.ok ? resolve(result) : reject(new Error(result?.error || 'DownloadForge rejected download.')))
+        browser.runtime.sendNativeMessage(targetHost, message)
+          .then(handleResponse)
           .catch(err => {
             if (targetHost === HOST) return trySend(COMPAT_HOST);
             reject(err);
@@ -146,6 +302,18 @@ async function enqueue(item, tabId) {
         }
       }
     }
+  }
+  if ((!requestHeaders || !requestHeaders.cookie) && api.cookies?.getAll) {
+    try {
+      const cookies = await api.cookies.getAll({ url });
+      if (Array.isArray(cookies) && cookies.length > 0) {
+        const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+        if (cookieHeader) {
+          if (!requestHeaders) requestHeaders = {};
+          requestHeaders.cookie = cookieHeader;
+        }
+      }
+    } catch {}
   }
   let tabUrl = '';
   if (tabId >= 0 && typeof api.tabs?.get === 'function') {
@@ -234,7 +402,11 @@ api.runtime.onInstalled.addListener(async () => {
 });
 api.contextMenus.onClicked.addListener(async (info, tab) => {
   try {
-    if (info.menuItemId === 'awesome-page') { await api.tabs.sendMessage(tab.id, {action: 'collectLinks'}); await api.action.setBadgeText({tabId: tab.id, text: 'LINK'}); return; }
+    if (info.menuItemId === 'downloadforge-page' || info.menuItemId === 'awesome-page') {
+      await api.tabs.sendMessage(tab.id, {action: 'collectLinks'});
+      await api.action.setBadgeText({tabId: tab.id, text: 'LINK'});
+      return;
+    }
     await enqueue({url: info.linkUrl || info.srcUrl, referer: tab?.url},tab?.id);
     await api.action.setBadgeText({tabId: tab.id, text: 'OK'});
   } catch (e) {
@@ -294,6 +466,14 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
       const data = await api.storage.session.get(CACHE_KEY);
       return {ok:true, items:(data[CACHE_KEY]?.[sender.tab.id] || []).filter(item => item.unsupported || item.format==='HLS' || /^(video|audio)\//i.test(item.mime) || /\.(m3u8|mp4|webm|mov|m4v|mp3|m4a|ogg|wav)(?:[?#]|$)/i.test(item.url) || /(cdninstagram\.com|fbcdn\.net)/i.test(item.url))};
     }
+    if (message.action === 'batch_links') {
+      const links = Array.isArray(message.links) ? message.links : [];
+      return nativeSend({action: 'batch_links', links});
+    }
+    if (message.action === 'bypassNext') {
+      altBypassUntil = Date.now() + 3000;
+      return {ok: true};
+    }
     throw new Error('Unsupported extension request.');
   };
   task().then(respond, error => respond({ok: false, error: error.message}));
@@ -311,6 +491,13 @@ api.downloads.onCreated.addListener(async item => {
   let paused=false,accepted=false;
   try {
     if (!httpUrl(url) || item.state==='complete') return;
+    const isAltBypass = Date.now() < altBypassUntil;
+    if (isAltBypass) altBypassUntil = 0;
+    const rules = await getRules();
+    if (!shouldIntercept(item, rules, isAltBypass)) {
+      // Bypassed: keep in browser, never touch or cancel it
+      return;
+    }
     // IDM's observed ownership model: pause during handoff, resume on failure.
     await api.downloads.pause(item.id); paused=true;
     await sharedHandoff(url,item);accepted=true;

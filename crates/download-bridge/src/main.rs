@@ -10,7 +10,7 @@ mod protocol;
 
 use download_files::sanitize_filename;
 use framing::{read_frame, write_frame};
-use protocol::{validate_url, NativeRequest, NativeResponse};
+use protocol::{validate_url, NativeRequest, NativeResponse, RulesPayload};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use tokio::io::{stdin, stdout};
@@ -120,9 +120,57 @@ fn media_filename(filename: Option<&str>, url: &str) -> String {
     clean
 }
 
+fn load_interception_rules() -> RulesPayload {
+    let defaults = download_storage::TypedSettings::default();
+    let db_path = ipc::data_dir().map(|d| d.join("parts").join("downloads.db"));
+    if let Some(path) = db_path {
+        if path.exists() {
+            if let Ok(storage) = download_storage::Storage::open(&path) {
+                let bi = storage
+                    .get_setting_or_default("general.browser_integration")
+                    .map(|v| v == "true" || v == "1")
+                    .unwrap_or(defaults.browser_integration);
+                let ext = storage
+                    .get_setting_or_default("file_types.monitored_extensions")
+                    .unwrap_or(defaults.monitored_extensions);
+                let min_s = storage
+                    .get_setting_or_default("file_types.min_size_bytes")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(defaults.min_file_size_bytes);
+                let excl = storage
+                    .get_setting_or_default("file_types.excluded_sites")
+                    .unwrap_or(defaults.excluded_sites);
+                return RulesPayload {
+                    browser_integration: bi,
+                    monitored_extensions: ext,
+                    min_size_bytes: min_s,
+                    excluded_sites: excl,
+                };
+            }
+        }
+    }
+    RulesPayload {
+        browser_integration: defaults.browser_integration,
+        monitored_extensions: defaults.monitored_extensions,
+        min_size_bytes: defaults.min_file_size_bytes,
+        excluded_sites: defaults.excluded_sites,
+    }
+}
+
 async fn handle(request: NativeRequest) -> NativeResponse {
+    if let Some(v) = request.protocol_version() {
+        if v != protocol::BRIDGE_PROTOCOL_VERSION {
+            return NativeResponse::error(format!(
+                "Bridge protocol version mismatch: extension sent {}, native host expects {}",
+                v,
+                protocol::BRIDGE_PROTOCOL_VERSION
+            ));
+        }
+    }
     match request {
-        NativeRequest::Ping => NativeResponse::success_ping(),
+        NativeRequest::Ping { .. } => NativeResponse::success_ping(),
+        NativeRequest::Rules { .. } => NativeResponse::success_rules(load_interception_rules()),
         NativeRequest::Formats { .. } => NativeResponse::success_ping(),
         NativeRequest::Download {
             url,
@@ -180,6 +228,25 @@ async fn handle(request: NativeRequest) -> NativeResponse {
                 &format!("Download added to DownloadForge:\n{}", clean_name),
             );
             NativeResponse::success_download(job_id, clean_name)
+        }
+        NativeRequest::BatchLinks { links, .. } => {
+            let valid_links: Vec<protocol::BatchLinkItem> = links
+                .into_iter()
+                .filter(|l| validate_url(&l.url).is_ok())
+                .collect();
+            if valid_links.is_empty() {
+                return NativeResponse::error("No valid HTTP/HTTPS links provided.");
+            }
+            let payload = serde_json::json!({
+                "action": "batch_links",
+                "links": valid_links,
+            });
+            if !ipc::deliver(&payload).await {
+                return NativeResponse::error(
+                    "Could not reach the DownloadForge desktop application.",
+                );
+            }
+            NativeResponse::success_ping()
         }
     }
 }

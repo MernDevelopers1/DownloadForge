@@ -211,6 +211,9 @@ int main() {
     char q_name_buf[64] = {0};
     CHECK(df_download_get_queue_name(engine, "no-such-job", q_name_buf, sizeof(q_name_buf)) == DF_ERR_NOT_FOUND);
 
+    // Verify Adaptive Refresh export (ABI v8)
+    CHECK(df_download_refresh_adaptive(engine, "no-such-job", "http://example.com/v.mp4", "http://example.com/a.mp4", nullptr) == DF_ERR_NOT_FOUND);
+
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;

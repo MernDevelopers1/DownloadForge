@@ -22,6 +22,7 @@
 #include "AppTheme.h"
 #include "DownloadCompleteDialog.h"
 #include "DownloadStatusDialog.h"
+#include "LinkPickerDialog.h"
 #include "MainWindow.h"
 #include "OptionsDialog.h"
 #include "SchedulerDialog.h"
@@ -178,6 +179,34 @@ int main(int argc, char* argv[])
     ok &= save(countdown, outDir, "p5_power_countdown.png");
     countdown->close();
     delete countdown;
+
+    // 8. Link Picker Dialog ("Download all links with DownloadForge") (Phase 6).
+    QList<PickedLink> sampleLinks = {
+        {"https://example.com/assets/report.pdf", "report.pdf", "Financial Report 2026", true},
+        {"https://example.com/assets/presentation.pptx", "presentation.pptx", "Keynote Deck", true},
+        {"https://example.com/assets/dataset.zip", "dataset.zip", "Raw Data Archive", true},
+        {"https://example.com/assets/diagram.png", "diagram.png", "Architecture Diagram", false},
+        {"https://example.com/assets/installer.tar.gz", "installer.tar.gz", "Linux Toolchain", true}
+    };
+    auto* picker = new LinkPickerDialog(win.engineHandle(), &win);
+    picker->setLinks(sampleLinks);
+    picker->show();
+    pump(300);
+    ok &= save(picker, outDir, "p6_link_picker_dialog.png");
+    picker->close();
+    delete picker;
+
+    // 9. Options dialog on File Types tab (Phase 6 interception rules).
+    QTimer::singleShot(0, [&]() {
+        if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
+            if (auto* tabs = dlg->findChild<QTabWidget*>()) tabs->setCurrentIndex(1); // File Types tab
+            QTimer::singleShot(300, dlg, [&, dlg]() {
+                ok &= save(dlg, outDir, "p6_options_file_types.png");
+                dlg->reject();
+            });
+        }
+    });
+    QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
 
     slow.setDelay(0); // let the transfers finish so the engine shuts down quickly
     std::cout << (ok ? "All screenshots captured." : "Some screenshots are missing.") << std::endl;

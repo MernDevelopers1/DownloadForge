@@ -72,7 +72,10 @@
       const key=f.height+':'+f.fps;if(seen.has(key))continue;seen.add(key);
       result.push({url:f.url,audioUrl:muxed?undefined:audio.url,provider:'youtube',format:'MP4',outputFormat:'mp4',quality:f.height+'p'+(f.fps>30?' '+f.fps+'fps':''),audioState:'Video + audio',title:data.title,filename:title+'.mp4',bitrate:f.bitrate});
     }
-    if(audio)result.push({url:audio.url,provider:'youtube',format:'MP3',outputFormat:'mp3',quality:'Audio',audioState:'Audio only',title:data.title,filename:title+'.mp3'});
+    if(audio) {
+      result.push({url:audio.url,provider:'youtube',format:'MP3',outputFormat:'mp3',quality:'Audio',audioState:'Audio only',title:data.title,filename:title+'.mp3'});
+      result.push({url:audio.url,provider:'youtube',format:'M4A',outputFormat:'m4a',quality:'Audio',audioState:'Audio only',title:data.title,filename:title+'.m4a'});
+    }
     if(!data.sabrUrl||!data.ustreamerConfig)return result;
     const sabrAudio=data.formats.filter(f=>/^audio\/mp4/i.test(f.mimeType)&&(!f.audioTrack||f.audioTrack.audioIsDefault)&&!f.isDrc&&!f.isVb).sort((a,b)=>b.bitrate-a.bitrate)[0];
     if(!sabrAudio)return result;
@@ -80,7 +83,10 @@
       const key=f.height+':'+f.fps;if(seen.has(key))continue;seen.add(key);
       result.push({url:data.sabrUrl,provider:'youtube',format:'MP4',outputFormat:'mp4',quality:f.height+'p'+(f.fps>30?' '+f.fps+'fps':''),audioState:'Video + audio',title:data.title,filename:title+'.mp4',bitrate:f.bitrate,sabrSelection:{videoItag:f.itag,audioItag:sabrAudio.itag}});
     }
-    if(!result.some(item=>item.format==='MP3'))result.push({url:data.sabrUrl,provider:'youtube',format:'MP3',outputFormat:'mp3',quality:'Audio',audioState:'Audio only',title:data.title,filename:title+'.mp3',bitrate:sabrAudio.bitrate,sabrSelection:{audioItag:sabrAudio.itag}});
+    if(!result.some(item=>item.format==='MP3')) {
+      result.push({url:data.sabrUrl,provider:'youtube',format:'MP3',outputFormat:'mp3',quality:'Audio',audioState:'Audio only',title:data.title,filename:title+'.mp3',bitrate:sabrAudio.bitrate,sabrSelection:{audioItag:sabrAudio.itag}});
+      result.push({url:data.sabrUrl,provider:'youtube',format:'M4A',outputFormat:'m4a',quality:'Audio',audioState:'Audio only',title:data.title,filename:title+'.m4a',bitrate:sabrAudio.bitrate,sabrSelection:{audioItag:sabrAudio.itag}});
+    }
     return result;
   }
   root.youtubeMedia={mediaUrl,sabrUrl,playerData,sanitizePlayer,choices};

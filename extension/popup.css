@@ -11,3 +11,7 @@ footer{border-top:1px solid #d9dfdc;padding-top:12px;color:#5a6861;font-size:11p
 
 #status.ok { color: #3fb950; }
 #status.error { color: #ff7b72; }
+
+.option { display: flex; gap: 8px; align-items: flex-start; margin: 12px 0; font-size: 12px; }
+.option input { margin-top: 2px; }
+#unhide { width: 100%; padding: 6px 8px; font: inherit; font-size: 12px; cursor: pointer; }
