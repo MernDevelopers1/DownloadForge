@@ -36,7 +36,7 @@ test('SABR metadata produces real video plus audio choices when the browser sess
   {itag:137,mimeType:'video/mp4; codecs="avc1"',height:1080,qualityLabel:'1080p',bitrate:3000000,lastModified:'1',approxDurationMs:'10000'},
   {itag:140,mimeType:'audio/mp4; codecs="mp4a.40.2"',audioQuality:'AUDIO_QUALITY_MEDIUM',bitrate:128000,lastModified:'1',approxDurationMs:'10000'}
  ]},playerConfig:{mediaCommonConfig:{mediaUstreamerRequestConfig:{videoPlaybackUstreamerConfig:'AQID'}}}});
- const result=choices(data);assert.equal(result[0].quality,'1080p');assert.deepEqual(result[0].sabrSelection,{videoItag:137,audioItag:140});assert.equal(result.at(-1).format,'MP3');
+ const result=choices(data);assert.equal(result[0].quality,'1080p');assert.deepEqual(result[0].sabrSelection,{videoItag:137,audioItag:140});assert.ok(result.some(x=>x.format==='MP3'));assert.ok(result.some(x=>x.format==='M4A'));
 });
 
 test('SABR avoids unobserved direct URLs and does not treat muxed itags as adaptive',()=>{

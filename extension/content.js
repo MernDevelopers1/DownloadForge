@@ -1,5 +1,14 @@
 (() => {
   const api = globalThis.browser || chrome;
+  let siteDisabled = false;
+  try {
+    api.storage.local.get('hidden_sites', (data) => {
+      const sites = data?.hidden_sites || [];
+      if (Array.isArray(sites) && sites.includes(location.hostname)) {
+        siteDisabled = true;
+      }
+    });
+  } catch {}
   const seen = new WeakSet();
   const records = new Set();
   let pending = false;
@@ -336,7 +345,25 @@
                 }catch(error){hint.textContent=friendlyError(error.message);}
                 row.disabled=!!item.unsupported;
               };chooser.append(row);
-            }); position();
+            });
+            const hideRow=document.createElement('button');
+            hideRow.className='row';hideRow.type='button';
+            hideRow.style.color='#8b949e';hideRow.style.borderTop='1px solid rgba(255,255,255,0.1)';hideRow.style.marginTop='4px';
+            hideRow.textContent='🚫 Hide DownloadForge panel on this site';
+            hideRow.onclick=event=>{
+              event.preventDefault();event.stopPropagation();
+              siteDisabled=true;
+              try {
+                api.storage.local.get('hidden_sites', data=>{
+                  const current = data?.hidden_sites || [];
+                  const updated = Array.from(new Set([...current, location.hostname]));
+                  api.storage.local.set({hidden_sites: updated});
+                });
+              } catch {}
+              for(const rec of records){rec.host.style.display='none';}
+            };
+            chooser.append(hideRow);
+            position();
           } catch(error) {hint.textContent=error.message;}
           return;
         }
@@ -360,7 +387,7 @@
       const parent=fullscreen && fullscreen !== record.video && fullscreen.contains(record.video) ? fullscreen : document.documentElement;
       if(record.host.parentNode !== parent) parent.appendChild(record.host);
       const rect = record.video.getBoundingClientRect();
-      const visible = !scrolling && !record.dismissed && !/tiktok_web_login_static/i.test(record.video.currentSrc || record.video.src || '') && rect.width > 100 && rect.height > 60 && rect.top >= 0 && rect.top < innerHeight-30 && rect.right > 0 && rect.left < innerWidth;
+      const visible = !siteDisabled && !scrolling && !record.dismissed && !/tiktok_web_login_static/i.test(record.video.currentSrc || record.video.src || '') && rect.width > 100 && rect.height > 60 && rect.top >= 0 && rect.top < innerHeight-30 && rect.right > 0 && rect.left < innerWidth;
       record.host.style.display = visible ? 'block' : 'none';
       if(!visible)continue;
       const width = record.host.offsetWidth || 180, height = record.host.offsetHeight || 27;
