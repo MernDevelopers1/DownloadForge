@@ -891,9 +891,14 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
             )?;
         }
         if user_version < 3 {
-            // Recreate table downloads with expanded kind check: 'plain','adaptive','sabr','hls','dash','ftp'
-            conn.execute_batch(
-                "PRAGMA foreign_keys = OFF;
+            // Rebuild `downloads` with the wider kind CHECK ('hls','dash','ftp'). SQLite cannot
+            // alter a CHECK, so the table is copied. All of it runs in one transaction: an
+            // interrupted upgrade leaves the v2 table untouched instead of losing it between DROP
+            // and RENAME. `foreign_keys` cannot change inside a transaction, hence outside.
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            let rebuilt = conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 DROP TABLE IF EXISTS downloads_new;
                  CREATE TABLE downloads_new (
                      id TEXT PRIMARY KEY,
                      kind TEXT CHECK(kind IN ('plain','adaptive','sabr','hls','dash','ftp')),
@@ -936,9 +941,14 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
 
                  DROP TABLE downloads;
                  ALTER TABLE downloads_new RENAME TO downloads;
-                 PRAGMA foreign_keys = ON;
-                 PRAGMA user_version = 3;",
-            )?;
+                 PRAGMA user_version = 3;
+                 COMMIT;",
+            );
+            if rebuilt.is_err() {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            rebuilt?;
         }
     }
 

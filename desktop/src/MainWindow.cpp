@@ -664,13 +664,6 @@ void MainWindow::onStopAll()
     if (m_engineHandle) {
         df_download_stop_all(m_engineHandle);
     }
-    QStringList streamIds;
-    for (const auto& pair : m_streamJobs) {
-        streamIds << pair.first;
-    }
-    for (const QString& id : streamIds) {
-        onStopJob(id);
-    }
 }
 
 void MainWindow::onResumeAll()
@@ -823,14 +816,7 @@ void MainWindow::onDownloadDoubleClicked(const QString& jobId)
 
 void MainWindow::onPauseJob(const QString& jobId)
 {
-    auto it = m_streamJobs.find(jobId);
-    if (it != m_streamJobs.end() && it->second.process) {
-        // FFmpeg-based HLS capture cannot resume yet (native HLS: Master Plan P7-1); be honest.
-        it->second.stoppedByUser = true;
-        it->second.process->kill();
-        statusBar()->showMessage("HLS streams cannot be paused yet; the stream was stopped.", 5000);
-        return;
-    }
+    // HLS/DASH/FTP are engine jobs now (P7-1..P7-3): pause works the same for every kind.
     if (m_engineHandle) {
         df_download_pause(m_engineHandle, jobId.toUtf8().constData());
     }
@@ -838,11 +824,6 @@ void MainWindow::onPauseJob(const QString& jobId)
 
 void MainWindow::onStopJob(const QString& jobId)
 {
-    auto it = m_streamJobs.find(jobId);
-    if (it != m_streamJobs.end() && it->second.process) {
-        it->second.stoppedByUser = true;
-        it->second.process->kill();
-    }
     if (m_engineHandle) {
         df_download_stop(m_engineHandle, jobId.toUtf8().constData());
     }

@@ -308,8 +308,8 @@ impl DashDownloader {
                 }
                 let bytes = resp.bytes().await?.to_vec();
 
-                let seg_path = parts_dir_buf
-                    .join(format!("{}.{}.seg_{}.tmp", job_id_str, track_str, idx));
+                let seg_path =
+                    parts_dir_buf.join(format!("{}.{}.seg_{}.tmp", job_id_str, track_str, idx));
                 tokio::fs::write(&seg_path, &bytes).await?;
 
                 Ok::<usize, DashError>(idx)

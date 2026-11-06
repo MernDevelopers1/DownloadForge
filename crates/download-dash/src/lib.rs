@@ -11,4 +11,3 @@ pub mod parser;
 pub use downloader::{DashDownloader, DashError, DashProgress};
 pub use mock::MockDashServer;
 pub use parser::{DashManifest, Representation, TrackKind};
-

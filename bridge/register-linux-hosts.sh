@@ -23,12 +23,36 @@ if [ ${#EXT_IDS[@]} -eq 0 ]; then
 fi
 
 # Dynamically discover any other unpacked IDs from Preferences
-for pref in "$HOME"/.config/google-chrome/*/Preferences "$HOME"/.config/chromium/*/Preferences "$HOME"/.config/BraveSoftware/Brave-Browser/*/Preferences "$HOME"/.config/microsoft-edge/*/Preferences; do
+# Chrome gives an unpacked extension an ID derived from the folder it was loaded from, so a
+# fresh "Load unpacked" usually has an ID that is in no list. The settings object nests other
+# objects before "path", so it is parsed as JSON (python3) rather than matched with a regex.
+discover_unpacked_ids() {
+    local pref="$1"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$pref" <<'PY' 2>/dev/null || true
+import json, re, sys
+try:
+    settings = json.load(open(sys.argv[1], encoding="utf-8")).get("extensions", {}).get("settings", {})
+except Exception:
+    sys.exit(0)
+for ext_id, s in settings.items():
+    path = str(s.get("path", "")) if isinstance(s, dict) else ""
+    if re.fullmatch(r"[a-p]{32}", ext_id) and re.search(r"downloadforge|awesome", path, re.I):
+        print(ext_id)
+PY
+    else
+        grep -oE '"[a-p]{32}":\{[^}]*"path":"[^"]*(downloadforge|awesome)[^"]*"' "$pref" 2>/dev/null | cut -d'"' -f2 || true
+    fi
+}
+
+for pref in "$HOME"/.config/{google-chrome,chromium,BraveSoftware/Brave-Browser,microsoft-edge}/*/{Preferences,"Secure Preferences"}; do
     if [ -f "$pref" ]; then
-        FOUND_ID=$(grep -oE '"[a-p]{32}":\{[^}]*"path":"[^"]*(downloadforge|awesome)[^"]*"' "$pref" 2>/dev/null | cut -d'"' -f2 || true)
-        if [ -n "$FOUND_ID" ]; then
-            EXT_IDS+=("$FOUND_ID")
-        fi
+        while IFS= read -r found_id; do
+            if [ -n "$found_id" ]; then
+                EXT_IDS+=("$found_id")
+                echo "[DownloadForge] Found unpacked extension $found_id in $pref"
+            fi
+        done < <(discover_unpacked_ids "$pref")
     fi
 done
 
