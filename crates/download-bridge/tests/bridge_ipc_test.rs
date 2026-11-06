@@ -95,3 +95,46 @@ async fn test_bridge_rules_action() {
     let status = child.wait().await.unwrap();
     assert!(status.success());
 }
+
+#[tokio::test]
+async fn test_bridge_batch_links_action() {
+    let bridge_bin = env!("CARGO_BIN_EXE_downloadforge-bridge");
+
+    let mut child = Command::new(bridge_bin)
+        .arg("chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn downloadforge-bridge");
+
+    let mut stdin = child.stdin.take().expect("Failed to open stdin");
+    let mut stdout = child.stdout.take().expect("Failed to open stdout");
+
+    // Send batch_links request with only invalid URLs (should error out cleanly without needing desktop IPC)
+    let batch_msg =
+        b"{\"action\":\"batch_links\",\"links\":[{\"url\":\"ftp://invalid.com/file.bin\"}]}";
+    let len_prefix = (batch_msg.len() as u32).to_le_bytes();
+
+    stdin.write_all(&len_prefix).await.unwrap();
+    stdin.write_all(batch_msg).await.unwrap();
+    stdin.flush().await.unwrap();
+
+    let mut resp_len_buf = [0u8; 4];
+    stdout.read_exact(&mut resp_len_buf).await.unwrap();
+    let resp_len = u32::from_le_bytes(resp_len_buf);
+
+    let mut resp_body = vec![0u8; resp_len as usize];
+    stdout.read_exact(&mut resp_body).await.unwrap();
+
+    let json: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+    assert_eq!(json["ok"], false);
+    assert!(json["error"]
+        .as_str()
+        .unwrap()
+        .contains("No valid HTTP/HTTPS links"));
+
+    drop(stdin);
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+}

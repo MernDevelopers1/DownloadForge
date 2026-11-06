@@ -24,6 +24,7 @@
 #include "DownloadCompleteDialog.h"
 #include "PowerActionCountdownDialog.h"
 #include "SchedulerDialog.h"
+#include "LinkPickerDialog.h"
 #include <QTimeEdit>
 #include "MainWindow.h"
 #include <downloadforge.h>
@@ -880,6 +881,63 @@ private slots:
 #else
         QSKIP("POSIX test server");
 #endif
+    }
+
+    // P6-4: LinkPickerDialog filters by extension and regex, updates selection count, and returns chosen links.
+    void linkPickerDialogFiltersAndSelects()
+    {
+        TempEngine e;
+        LinkPickerDialog dlg(e.h);
+
+        QList<PickedLink> links;
+        links.append({"https://example.com/archive.zip", "archive.zip", "Archive File", true});
+        links.append({"https://example.com/movie.mp4", "movie.mp4", "Movie Clip", true});
+        links.append({"https://example.com/document.pdf", "document.pdf", "User Manual", true});
+        links.append({"https://example.com/patch.zip", "patch.zip", "Patch V2", true});
+
+        dlg.setLinks(links);
+
+        auto *editExt = dlg.findChild<QLineEdit*>("editExtFilter");
+        auto *editRegex = dlg.findChild<QLineEdit*>("editRegexFilter");
+        auto *table = dlg.findChild<QTableWidget*>("tableLinks");
+        auto *lblSummary = dlg.findChild<QLabel*>("lblSummary");
+        auto *btnDeselectAll = dlg.findChild<QPushButton*>("btnDeselectAll");
+        auto *btnSelectAll = dlg.findChild<QPushButton*>("btnSelectAll");
+        auto *btnInvert = dlg.findChild<QPushButton*>("btnInvert");
+
+        QVERIFY(editExt && editRegex && table && lblSummary && btnDeselectAll && btnSelectAll && btnInvert);
+
+        QCOMPARE(table->rowCount(), 4);
+        QCOMPARE(dlg.selectedLinks().size(), 4);
+        QCOMPARE(lblSummary->text(), QString("4 / 4 links selected"));
+
+        // Extension filter
+        editExt->setText("zip");
+        // Hidden rows don't count towards selectedLinks
+        QCOMPARE(dlg.selectedLinks().size(), 2);
+        QCOMPARE(lblSummary->text(), QString("2 / 2 links selected"));
+
+        // Clear ext filter, set regex filter
+        editExt->clear();
+        editRegex->setText(".*manual.*|.*movie.*");
+        QCOMPARE(dlg.selectedLinks().size(), 2);
+
+        editRegex->clear();
+        QCOMPARE(dlg.selectedLinks().size(), 4);
+
+        // Deselect all
+        btnDeselectAll->click();
+        QCOMPARE(dlg.selectedLinks().size(), 0);
+        QCOMPARE(lblSummary->text(), QString("0 / 4 links selected"));
+
+        // Invert selection
+        btnInvert->click();
+        QCOMPARE(dlg.selectedLinks().size(), 4);
+
+        // Deselect single row
+        table->item(0, 0)->setCheckState(Qt::Unchecked);
+        QCOMPARE(dlg.selectedLinks().size(), 3);
+        QCOMPARE(lblSummary->text(), QString("3 / 4 links selected"));
     }
 
 };

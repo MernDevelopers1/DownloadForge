@@ -395,7 +395,8 @@
   function onMessage(message, sender, respond) {
     if (!connected() || sender.id !== api.runtime.id || message.action !== 'collectLinks') return;
     const items = Array.from(document.querySelectorAll('a[href]')).slice(0, 1000).map(a => ({url:direct(a.href), title:a.textContent.trim()})).filter(item => item.url);
-    send({action:'remember', items:items.slice(0, 100)}).then(respond,error=>{try{respond({ok:false,error:error.message});}catch{}}).catch(()=>{});
+    send({action:'remember', items:items.slice(0, 100)}).catch(()=>{});
+    send({action:'batch_links', links:items.slice(0, 500)}).then(respond,error=>{try{respond({ok:false,error:error.message});}catch{}}).catch(()=>{});
     return true;
   }
   api.runtime.onMessage.addListener(onMessage);

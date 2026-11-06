@@ -80,6 +80,7 @@ set(APP_SOURCES
     src/SiteManagerDialog.cpp
     src/OptionsDialog.cpp
     src/DownloadCompleteDialog.cpp
+    src/LinkPickerDialog.cpp
     src/DownloadSubmit.cpp
     src/AppTheme.cpp
 )
@@ -107,6 +108,7 @@ set(HEADERS
     include/SiteManagerDialog.h
     include/OptionsDialog.h
     include/DownloadCompleteDialog.h
+    include/LinkPickerDialog.h
     include/SoundManager.h
     include/DownloadSubmit.h
     include/AppTheme.h

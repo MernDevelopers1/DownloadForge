@@ -30,6 +30,19 @@ pub enum NativeRequest {
     Formats {
         url: String,
     },
+    #[serde(rename = "batch_links")]
+    BatchLinks {
+        links: Vec<BatchLinkItem>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchLinkItem {
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

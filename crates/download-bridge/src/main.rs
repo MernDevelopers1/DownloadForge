@@ -220,6 +220,25 @@ async fn handle(request: NativeRequest) -> NativeResponse {
             );
             NativeResponse::success_download(job_id, clean_name)
         }
+        NativeRequest::BatchLinks { links } => {
+            let valid_links: Vec<protocol::BatchLinkItem> = links
+                .into_iter()
+                .filter(|l| validate_url(&l.url).is_ok())
+                .collect();
+            if valid_links.is_empty() {
+                return NativeResponse::error("No valid HTTP/HTTPS links provided.");
+            }
+            let payload = serde_json::json!({
+                "action": "batch_links",
+                "links": valid_links,
+            });
+            if !ipc::deliver(&payload).await {
+                return NativeResponse::error(
+                    "Could not reach the DownloadForge desktop application.",
+                );
+            }
+            NativeResponse::success_ping()
+        }
     }
 }
 

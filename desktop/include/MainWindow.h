@@ -2,6 +2,7 @@
 #define MAINWINDOW_H
 
 #include <QMainWindow>
+#include <QJsonArray>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QLabel>
@@ -161,6 +162,7 @@ private:
     // Opens the Download File Info dialog for a browser click (general.show_file_info_dialog).
     void showFileInfoForBrowser(const QString& url, const QString& filename, const QString& category,
                                 const QByteArray& headersJson);
+    void showLinkPicker(const QJsonArray& linksArray);
     void addFromDialog(class AddDownloadDialog& dlg, const QByteArray& headersJson);
     void onRedownload(const QString& jobId);
     // Last non-zero global limit, so the status-bar toggle can switch it back on.

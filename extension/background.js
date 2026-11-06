@@ -361,7 +361,11 @@ api.runtime.onInstalled.addListener(async () => {
 });
 api.contextMenus.onClicked.addListener(async (info, tab) => {
   try {
-    if (info.menuItemId === 'awesome-page') { await api.tabs.sendMessage(tab.id, {action: 'collectLinks'}); await api.action.setBadgeText({tabId: tab.id, text: 'LINK'}); return; }
+    if (info.menuItemId === 'downloadforge-page' || info.menuItemId === 'awesome-page') {
+      await api.tabs.sendMessage(tab.id, {action: 'collectLinks'});
+      await api.action.setBadgeText({tabId: tab.id, text: 'LINK'});
+      return;
+    }
     await enqueue({url: info.linkUrl || info.srcUrl, referer: tab?.url},tab?.id);
     await api.action.setBadgeText({tabId: tab.id, text: 'OK'});
   } catch (e) {
@@ -420,6 +424,10 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
       await serial;
       const data = await api.storage.session.get(CACHE_KEY);
       return {ok:true, items:(data[CACHE_KEY]?.[sender.tab.id] || []).filter(item => item.unsupported || item.format==='HLS' || /^(video|audio)\//i.test(item.mime) || /\.(m3u8|mp4|webm|mov|m4v|mp3|m4a|ogg|wav)(?:[?#]|$)/i.test(item.url) || /(cdninstagram\.com|fbcdn\.net)/i.test(item.url))};
+    }
+    if (message.action === 'batch_links') {
+      const links = Array.isArray(message.links) ? message.links : [];
+      return nativeSend({action: 'batch_links', links});
     }
     if (message.action === 'bypassNext') {
       lastAltClickTime = Date.now();
