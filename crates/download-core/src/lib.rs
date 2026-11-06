@@ -1,5 +1,6 @@
 //! DownloadForge Core: Multi-connection dynamic segment orchestrator and state engine.
 
+pub mod clock;
 pub mod dynamic_chunker;
 pub mod engine;
 pub mod hooks;
@@ -12,6 +13,7 @@ pub mod scheduler;
 pub mod segment;
 pub mod state;
 
+pub use clock::{Clock, SystemClock, TestClock};
 pub use dynamic_chunker::DynamicChunker;
 pub use engine::{
     DownloadEngine, DownloadJob, EngineConfig, EngineError, ProgressEvent, RecoveredJob,

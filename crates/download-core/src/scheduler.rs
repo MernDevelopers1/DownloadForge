@@ -7,6 +7,7 @@
 //! - `max_simultaneous` is like the worker pool concurrency limit (e.g. `concurrency: 2`).
 //! - `PowerAction` is like a post-process webhook or system hook when `on("drained")` fires!
 
+use crate::clock::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -125,6 +126,7 @@ impl NamedQueue {
 #[derive(Debug, Clone)]
 pub struct QueueScheduler {
     queues: Arc<Mutex<HashMap<String, NamedQueue>>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for QueueScheduler {
@@ -137,7 +139,14 @@ impl QueueScheduler {
     /// Creates a new QueueScheduler pre-populated with standard IDM queues:
     /// 1. "Main download queue"
     /// 2. "Synchronization queue"
+    ///
+    /// Uses SystemClock by default.
     pub fn new() -> Self {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+
+    /// Creates a new QueueScheduler with an injected Clock (e.g. TestClock for testing).
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         let mut map = HashMap::new();
         map.insert(
             "Main download queue".to_string(),
@@ -150,7 +159,12 @@ impl QueueScheduler {
 
         Self {
             queues: Arc::new(Mutex::new(map)),
+            clock,
         }
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     /// Creates or updates a named queue.
