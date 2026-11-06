@@ -19,6 +19,7 @@ function loadBackground(rulesMock = null) {
         if (payload.action === 'rules') {
           return {
             ok: true,
+            protocolVersion: 1,
             rules: rulesMock || {
               browser_integration: true,
               monitored_extensions: 'ZIP EXE MP4',
@@ -27,7 +28,7 @@ function loadBackground(rulesMock = null) {
             }
           };
         }
-        return { ok: true };
+        return { ok: true, protocolVersion: 1 };
       }
     },
     storage: { session: storage, local: storage },
@@ -108,4 +109,35 @@ test('downloads.onCreated obeys interception rules and hands bypassed downloads 
   assert.ok(downloadCalls.some(([act, id]) => act === 'pause' && id === 2));
   assert.ok(downloadCalls.some(([act, id]) => act === 'cancel' && id === 2));
   assert.equal(nativeRequests.filter(r => r.action === 'download').length, 1);
+});
+
+// P6 review: the real Alt-click path. The page's content script reports a trusted Alt-click with
+// `bypassNext`; the download the browser then creates must stay in the browser untouched.
+test('Alt-click reported by the content script hands the next download back to the browser', async () => {
+  const { events, downloadCalls, nativeRequests, downloads } = loadBackground({
+    browser_integration: true, monitored_extensions: 'ZIP', min_size_bytes: 0, excluded_sites: ''
+  });
+  const sender = { id: 'extension-id', tab: { id: 7 } };
+  const reply = await new Promise(resolve => { if (events.message({ action: 'bypassNext' }, sender, resolve) !== true) resolve(undefined); });
+  assert.equal(reply.ok, true);
+  const item = { id: 9, url: 'https://cdn.com/file.zip', filename: 'file.zip' };
+  downloads.set(9, item);
+  await events.download(item);
+  assert.deepEqual(downloadCalls, []);
+  assert.equal(nativeRequests.filter(r => r.action === 'download').length, 0);
+  // The bypass is used once: the next monitored download is captured again.
+  const next = { id: 10, url: 'https://cdn.com/other.zip', filename: 'other.zip' };
+  downloads.set(10, next);
+  await events.download(next);
+  assert.ok(downloadCalls.some(([act, id]) => act === 'pause' && id === 10));
+});
+
+// P6 review: a native host that predates the protocol (no protocolVersion in its reply) is a
+// visible mismatch, not silently "connected".
+test('a native host without protocolVersion is reported as a version mismatch', async () => {
+  const { events, browser } = loadBackground();
+  browser.runtime.sendNativeMessage = async () => ({ ok: true, version: '0.1.0', engine: 'DownloadForge Native' });
+  const reply = await new Promise(resolve => { if (events.message({ action: 'status' }, { id: 'extension-id' }, resolve) !== true) resolve(undefined); });
+  assert.equal(reply.ok, false);
+  assert.match(reply.error, /protocol version mismatch/i);
 });

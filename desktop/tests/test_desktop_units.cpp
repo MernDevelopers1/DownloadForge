@@ -4,6 +4,9 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonArray>
+#include <QLocalSocket>
+#include <memory>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -63,6 +66,31 @@ struct SilentServer {
     SilentServer() { server.listen(QHostAddress::LocalHost, 0); }
     QString url(const QString& path) const { return QString("http://127.0.0.1:%1/%2").arg(server.serverPort()).arg(path); }
 };
+
+// Sends one message to a running MainWindow the way downloadforge-bridge does: a JSON line,
+// with the token from ipc.json, on the desktop's local socket. Keep the socket until done.
+std::unique_ptr<QLocalSocket> sendAsBridge(QJsonObject msg)
+{
+    QFile info(AppPaths::ipcInfoFile());
+    if (!info.open(QIODevice::ReadOnly)) return nullptr;
+    const QJsonObject ipc = QJsonDocument::fromJson(info.readAll()).object();
+    msg["token"] = ipc["token"].toString();
+    auto socket = std::make_unique<QLocalSocket>();
+    socket->connectToServer(ipc["socket"].toString());
+    if (!socket->waitForConnected(2000)) return nullptr;
+    socket->write(QJsonDocument(msg).toJson(QJsonDocument::Compact) + '\n');
+    socket->waitForBytesWritten(2000);
+    return socket;
+}
+
+template <typename Dialog>
+Dialog* visibleTopLevel()
+{
+    for (QWidget* w : QApplication::topLevelWidgets()) {
+        if (auto* d = qobject_cast<Dialog*>(w); d && d->isVisible()) return d;
+    }
+    return nullptr;
+}
 
 } // namespace
 
@@ -938,6 +966,58 @@ private slots:
         table->item(0, 0)->setCheckState(Qt::Unchecked);
         QCOMPARE(dlg.selectedLinks().size(), 3);
         QCOMPARE(lblSummary->text(), QString("3 / 4 links selected"));
+    }
+
+    // P6 review: "Download all links" sends links taken from a web page. They must keep the
+    // browser policy (public_only, A5.15), so a link to a LAN/loopback host is refused instead of
+    // fetched. Before the fix the picker added them as user downloads and the job sat connecting.
+    void batchLinksFromBrowserStayPublicOnly()
+    {
+        SilentServer lan;
+        MainWindow win;
+        QSignalSpy spy(&win, &MainWindow::progressReceived);
+
+        const QJsonObject link{{"url", lan.url("intranet.zip")}, {"filename", "intranet.zip"}};
+        const auto bridge = sendAsBridge({{"action", "batch_links"}, {"links", QJsonArray{link}}});
+        QVERIFY(bridge);
+        LinkPickerDialog* picker = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((picker = win.findChild<LinkPickerDialog*>()) != nullptr, 2000);
+        QCOMPARE(picker->selectedLinks().size(), 1);
+        picker->accept();
+
+        auto refused = [&]() {
+            for (const auto& args : spy) {
+                if (args.at(5).toInt() == DF_STATUS_ERROR) return true;
+            }
+            return false;
+        };
+        QTRY_VERIFY2_WITH_TIMEOUT(refused(), "a browser link reached a loopback host", 5000);
+    }
+
+    // P6-2: with "show Download File Info" on and "start immediately" off, a browser click opens
+    // the dialog instead of starting; with "start immediately" on, it starts at once.
+    void browserClickAsksFirstWhenFileInfoDialogIsOn()
+    {
+        SilentServer srv;
+        MainWindow win;
+        auto* table = win.findChild<DownloadsTableView*>();
+        QVERIFY(table);
+        QCOMPARE(df_setting_set(win.engineHandle(), "general.show_file_info_dialog", "true"), DF_OK);
+        QCOMPARE(df_setting_set(win.engineHandle(), "downloads.start_immediately", "false"), DF_OK);
+        const int rowsBefore = table->sourceModel()->rowCount();
+
+        auto bridge = sendAsBridge({{"action", "download"}, {"url", srv.url("ask.zip")}, {"filename", "ask.zip"}, {"headers", QJsonObject{}}});
+        QVERIFY(bridge);
+        AddDownloadDialog* info = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((info = visibleTopLevel<AddDownloadDialog>()) != nullptr, 2000);
+        QCOMPARE(table->sourceModel()->rowCount(), rowsBefore); // nothing added before the user confirms
+        info->close();
+
+        QCOMPARE(df_setting_set(win.engineHandle(), "downloads.start_immediately", "true"), DF_OK);
+        bridge = sendAsBridge({{"action", "download"}, {"url", srv.url("now.zip")}, {"filename", "now.zip"}, {"headers", QJsonObject{}}});
+        QVERIFY(bridge);
+        QTRY_COMPARE_WITH_TIMEOUT(table->sourceModel()->rowCount(), rowsBefore + 1, 2000);
+        QVERIFY(!visibleTopLevel<AddDownloadDialog>());
     }
 
 };

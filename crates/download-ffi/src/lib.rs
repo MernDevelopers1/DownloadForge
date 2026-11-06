@@ -1802,7 +1802,8 @@ pub unsafe extern "C" fn df_download_add_adaptive_with_headers(
         validator: None,
         ranges: true,
         safe_headers_json: String::new(),
-        public_only: false,
+        // Browser jobs (headers given) are public_only like their tracks; refresh reads this (A5.15).
+        public_only: !headers_json.is_null(),
         error_code: None,
         error_message: None,
         final_path: None,

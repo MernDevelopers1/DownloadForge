@@ -1,6 +1,7 @@
 let cachedRules = null;
 let lastRulesFetch = 0;
-let lastAltClickTime = 0;
+// A trusted Alt-click reported by the page; it exempts only the next download, within 3 s.
+let altBypassUntil = 0;
 
 function parseRules(raw) {
   if (!raw || typeof raw !== 'object') {
@@ -238,8 +239,10 @@ function nativeSend(payload) {
         if (!result || typeof result !== 'object') {
           return reject(new Error('Invalid response from native host.'));
         }
-        if (result.protocolVersion !== undefined && result.protocolVersion !== PROTOCOL_VERSION) {
-          const err = new Error(`Bridge protocol version mismatch: extension is v${PROTOCOL_VERSION}, native host is v${result.protocolVersion}. Please update.`);
+        // A host that predates the protocol sends no version at all: that is a mismatch too.
+        if (result.protocolVersion !== PROTOCOL_VERSION) {
+          const host = result.protocolVersion === undefined ? 'older than v1' : `v${result.protocolVersion}`;
+          const err = new Error(`Bridge protocol version mismatch: extension is v${PROTOCOL_VERSION}, native host is ${host}. Rebuild and re-register the bridge.`);
           return reject(err);
         }
         if (!result.ok) {
@@ -468,7 +471,7 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
       return nativeSend({action: 'batch_links', links});
     }
     if (message.action === 'bypassNext') {
-      lastAltClickTime = Date.now();
+      altBypassUntil = Date.now() + 3000;
       return {ok: true};
     }
     throw new Error('Unsupported extension request.');
@@ -488,7 +491,8 @@ api.downloads.onCreated.addListener(async item => {
   let paused=false,accepted=false;
   try {
     if (!httpUrl(url) || item.state==='complete') return;
-    const isAltBypass = Date.now() - lastAltClickTime < 3000;
+    const isAltBypass = Date.now() < altBypassUntil;
+    if (isAltBypass) altBypassUntil = 0;
     const rules = await getRules();
     if (!shouldIntercept(item, rules, isAltBypass)) {
       // Bypassed: keep in browser, never touch or cancel it

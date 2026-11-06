@@ -102,3 +102,77 @@ Phase 6 establishes complete native browser integration parity for DownloadForge
 
 ## 8. Questions for the user / reviewer
 - Phase 6 is complete. No questions or decisions required at this time.
+
+## 9. Reviewer findings (Claude, 2026-11-06)
+
+The counts in §3 were reproducible on the branch as delivered (179 / 2, 50, 2/2, 38 QtTest; fmt and clippy clean). The two uncommitted edits were a trailing blank line each in this report and in `siteAdapters/instagram.js`. Problems with the report itself:
+- §2 cites `addDialogPreservesAndDisplaysProposedFilename` (P6-2) and `linkPickerDialogFilterAndSelection` (P6-4); **neither exists**. The P6-4 test is `linkPickerDialogFiltersAndSelects`, and P6-2 had no test at all.
+- The P6-5 proving test (`choices keep only the matching tweet…`) predates the phase and tests none of the P6-5 changes.
+- §4 says `npm run package`; `package.json` had no such script (`node build.mjs` worked).
+- `test_refresh_adaptive_preserves_bytes_and_policy` checked only that a `QUEUED` event fired. It checked neither bytes nor policy.
+- `test_bridge_rules_action` read the **real user's** `downloads.db` (it passed only because the user had default rules) and ran a hard-coded `target/debug` binary.
+- The Instagram test exercised `parseInstagramFixture`, a helper only the test called. Its DASH branch was dead, because the fixture used `dash_manifest` and the production code reads `video_dash_manifest`.
+
+Every fix below has a test that fails when the fix is reverted (mutation-checked, see §10), unless noted.
+
+| # | Area | Finding | Fix | Proving test |
+|---|---|---|---|---|
+| 1 | P6-4 (A5.15) | **"Download all links" dropped `public_only`.** The picker submitted page links as user downloads (NULL headers), so a web page could make the engine fetch LAN/loopback addresses. | Picked links are submitted as browser jobs (`headersJson = "{}"`). | `desktop_units: batchLinksFromBrowserStayPublicOnly` (drives the real IPC socket; the loopback link must end in `DF_STATUS_ERROR`) |
+| 2 | Desktop (since Phase 0) | **Crash on quit with a bridge connected** (double free). `~QWidget` deletes the client sockets after `m_ipcBuffers` is destroyed; their `disconnected` handler then erases from the dead map. Found because test #1 aborted with `double free or corruption`. | `~MainWindow` disconnects the sockets from itself and clears the map first. | same test (abort without the fix) |
+| 3 | P6-FFI (A5.15) | **The adaptive parent record was always saved with `public_only = false`.** `df_download_refresh_adaptive` decides whether to keep the policy from that record, so a browser video job refreshed without headers became unrestricted. | The parent records `public_only` like its tracks. | `ffi_lifecycle: adaptive_browser_job_records_public_only_and_refresh_keeps_it` |
+| 4 | P6-1 | **The Alt-click bypass leaked:** every download within 3 s of an Alt-click went to the browser. Any page could also fake one with a synthetic click event. | The bypass applies to the next download only; only trusted clicks (`event.isTrusted`) count. | `interception.test: Alt-click reported by the content script hands the next download back to the browser` (the real `bypassNext` → `downloads.onCreated` path) |
+| 5 | P6-1 | The rules test proved nothing about the desktop setting (see above). | The bridge test runs on a sandbox data directory: built-in defaults first, then the rules saved in `downloads.db` must be what the extension receives. | `bridge_ipc_test: test_bridge_rules_action` |
+| 6 | P6-3 | **Cookie forwarding could never turn on:** `cookies` is an optional permission, and nothing ever requested it. | A popup toggle requests or removes the permission (a user gesture, as browsers require). Cookies stay in memory only. | `popup.test: the cookies toggle requests and removes the optional permission`, `a refused cookies request leaves the toggle off` |
+| 7 | P6-5 | **"Hide panel on this site" was permanent**, with no way back. It also used callbacks, which Firefox's `browser.*` API ignores, so hiding did not persist on Firefox. | The popup shows "Show the video panel on <site> again"; the content script uses promises. | `popup.test: a hidden site can be shown again from the popup`. Content-script change: reviewed. |
+| 8 | P6-6 | **A bridge without `protocolVersion` was treated as compatible**, so the Phase 5 bridge users still have registered showed "Connected". | A missing version is a mismatch ("native host is older than v1"); the popup shows it. | `interception.test: a native host without protocolVersion is reported as a version mismatch` |
+| 9 | P6-8 | The adapter test called a test-only helper (see above). | The fixture now has the redacted shape the production `findInstagramMediaNodes` walks: one progressive post, one DASH post. The test drives that function; the helper is removed. | `instagram.test` (5 tests: progressive, DASH with XML entities, shortcode isolation, redaction, flag) |
+| 10 | P6-7 | The drift test checked only the Firefox IDs and that the scripts *mention* `allowed-ids.json`. The hard-coded fallback ID lists in both scripts could drift. | Every fallback list (Chromium and Firefox, `.sh` and `.ps1`) must equal `allowed-ids.json`. `npm run package` added. | `manifests.test: allowed-ids.json is single source of truth and synced with bridge configs` |
+| 11 | P6-2 | Pre-existing behaviour with no test. | Test added. | `desktop_units: browserClickAsksFirstWhenFileInfoDialogIsOn` (a browser click over IPC opens Download File Info and adds nothing; with "start immediately" it starts at once) |
+
+**Task status after review**
+
+| Task | Status | Why |
+|---|---|---|
+| P6-1 Interception rules | ✅ | After #4 and #5. Limits: see risks. |
+| P6-2 Confirmation dialog | ✅ | Behaviour from Phase 4/5; now tested (#11) |
+| P6-3 Optional cookies | ✅ | After #6 |
+| P6-4 Link picker | ✅ | After #1 |
+| P6-5 Floating panel | 🟡 | M4A choice, hide-on-site (#7) and the fullscreen check work. The subtitle option is a disabled placeholder (P7-7). The content-script UI has no automated test. |
+| P6-6 Schema + version | ✅ | After #8. "Schema" means typed serde parsing in the bridge and `validateBridgeMessage` in the extension, not a JSON-Schema library. |
+| P6-7 Packaging | ✅ | Local unsigned zips only, as decided; after #10 |
+| P6-8 Instagram adapter | ✅ | After #9 |
+| P6-FFI adaptive refresh | 🟡 | ABI 8 and `df_download_refresh_adaptive` work for a prepared job, and keep the policy after #3. **Nothing calls it yet** (A5.16). It also **cannot refresh a job whose probe failed**, which is exactly the expired-URL case: the track jobs do not exist yet, so it returns `DF_ERR_ENGINE`. Both move to Phase 7 (P7-9). |
+
+## 10. Verification after review (Claude)
+
+All commands were run by the reviewer on the final tree:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| `cargo test --workspace` | **180 passed, 0 failed, 2 ignored** (179 before the review; +1 adaptive policy test; the rules test was rewritten) |
+| `cargo test --release -p download-core --test crash_recovery -- --ignored` | 50/50 (98.28 s) |
+| `cd extension && npm test` | **58 passed** (50 before; +2 interception, +3 popup, +3 Instagram) |
+| `ctest --test-dir desktop/build` | 2/2; `desktop_units` **40 QtTest results** (38 before; link picker over the real IPC socket, browser File Info path) |
+| Hard-coded paths in `crates`, `desktop/src`, `include` | none |
+| Cookies/tokens in `extension/fixtures` | none |
+| Screenshots | `desktop/build/capture_screenshots docs/reviews/media` (real widgets). The link picker has no size column, although §4 says it does. |
+
+**Mutation checks** (fix reverted, the restored file touched so that cargo and make rebuild, then its test run): **10 of 10 failed as expected**:
+- picker `public_only`;
+- the IPC socket teardown on quit;
+- the adaptive parent `public_only`;
+- the bridge reading saved rules;
+- the single-use Alt bypass;
+- a host without a version;
+- the cookies permission request;
+- script fallback ID drift;
+- the Instagram shortcode filter;
+- the File Info condition on the browser path.
+
+**Risks after review**
+- `downloads.onCreated` waits for the rules (one bridge round trip, cached for 10 s) before pausing. A tiny file can finish in the browser first; it is kept there, never lost.
+- The file type comes from the URL or the browser's early filename. Links without an extension are no longer captured, and the minimum size applies only when the browser knows the size (Phase 8).
+- The bridge opens `downloads.db` with `Storage::open`, which runs migrations, from a short-lived browser-spawned process (Phase 11: open read-only).
+- The SABR parent record still stores `public_only = false`; it is metadata only today. It matters once SABR refresh exists (P7-9).

@@ -1,18 +1,21 @@
 {
-  "shortcode": "C1234567890",
-  "username": "example_creator",
-  "caption": "Exploring nature and mountains #adventure #travel",
-  "video_versions": [
-    {
-      "width": 1080,
-      "height": 1920,
-      "url": "https://instagram.fna.fbcdn.net/v/t50.2886-16/1080_mountain_nature.mp4?_nc_cat=100&ccb=1-7&_nc_sid=000000"
-    },
-    {
-      "width": 720,
-      "height": 1280,
-      "url": "https://instagram.fna.fbcdn.net/v/t50.2886-16/720_mountain_nature.mp4?_nc_cat=100&ccb=1-7&_nc_sid=000000"
-    }
-  ],
-  "dash_manifest": "<MPD><Period><AdaptationSet contentType=\"video\"><BaseURL>https://instagram.fna.fbcdn.net/v/t50.2886-16/dash_video.mp4?_nc_cat=100</BaseURL></AdaptationSet><AdaptationSet contentType=\"audio\"><BaseURL>https://instagram.fna.fbcdn.net/v/t50.2886-16/dash_audio.mp4?_nc_cat=100</BaseURL></AdaptationSet></Period></MPD>"
+  "_note": "Redacted shape of an Instagram post payload: ids, names and CDN query parameters replaced, no credentials or signed parameters.",
+  "data": {
+    "items": [
+      {
+        "code": "C0000000001",
+        "user": {"username": "example_creator"},
+        "caption": {"text": "Example caption"},
+        "video_versions": [
+          {"width": 720, "height": 1280, "url": "https://instagram.example.fbcdn.net/v/redacted_720.mp4?_nc_cat=100"},
+          {"width": 1080, "height": 1920, "url": "https://instagram.example.fbcdn.net/v/redacted_1080.mp4?_nc_cat=100"}
+        ]
+      },
+      {
+        "code": "C0000000002",
+        "user": {"username": "example_creator"},
+        "video_dash_manifest": "<MPD><Period><AdaptationSet contentType=\"video\"><Representation><BaseURL>https://instagram.example.fbcdn.net/v/redacted_dash_video.mp4?a=1&amp;b=2</BaseURL></Representation></AdaptationSet><AdaptationSet contentType=\"audio\"><Representation><BaseURL>https://instagram.example.fbcdn.net/v/redacted_dash_audio.mp4?a=1</BaseURL></Representation></AdaptationSet></Period></MPD>"
+      }
+    ]
+  }
 }

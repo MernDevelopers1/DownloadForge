@@ -926,9 +926,11 @@ fn test_refresh_url_mismatch_reports_refresh_mismatch() {
     assert!(mismatch_ev.is_some(), "expected REFRESH_MISMATCH event");
 }
 
-/// Phase 6: Refreshing an adaptive video+audio job preserves already downloaded bytes and maintains public_only.
+/// Phase 6: refreshing a prepared adaptive video+audio job with new track URLs succeeds and puts
+/// the same job back in the queue. (The policy is covered by
+/// `adaptive_browser_job_records_public_only_and_refresh_keeps_it`.)
 #[test]
-fn test_refresh_adaptive_preserves_bytes_and_policy() {
+fn refresh_adaptive_requeues_a_prepared_job() {
     let srv_v_old = server(fixture(64 * 1024), Faults::default());
     let srv_a_old = server(fixture(32 * 1024), Faults::default());
     let srv_v_fresh = server(fixture(64 * 1024), Faults::default());
@@ -991,6 +993,76 @@ fn test_refresh_adaptive_preserves_bytes_and_policy() {
         queued_ev.is_some(),
         "expected queued event for refreshed job"
     );
+}
+
+/// P6 review: df_download_refresh_adaptive keeps public_only by reading the adaptive *parent*
+/// record, but that record was always saved with public_only = false, so a browser video job
+/// refreshed without headers lost the policy (A5.15). The parent must record the policy, and a
+/// refresh must not clear it.
+#[test]
+fn adaptive_browser_job_records_public_only_and_refresh_keeps_it() {
+    let srv_v = server(fixture(64 * 1024), Faults::default());
+    let srv_a = server(fixture(32 * 1024), Faults::default());
+    let f = Fixture::new("refresh-adaptive-policy");
+    let db = Fixture::root("refresh-adaptive-policy")
+        .join("parts")
+        .join("downloads.db");
+    let v = CString::new(srv_v.url.as_str()).unwrap();
+    let a = CString::new(srv_a.url.as_str()).unwrap();
+    let name = CString::new("clip.mp4").unwrap();
+    let dir = CString::new(f.out.to_str().unwrap()).unwrap();
+    let mut id = [0 as c_char; 64];
+    let add = |headers: Option<&CString>, id: &mut [c_char; 64]| unsafe {
+        df_download_add_adaptive_with_headers(
+            f.handle,
+            v.as_ptr(),
+            a.as_ptr(),
+            name.as_ptr(),
+            dir.as_ptr(),
+            2,
+            headers.map_or(std::ptr::null(), |h| h.as_ptr()),
+            id.as_mut_ptr(),
+            64,
+        )
+    };
+    let public_only = |job: &str| {
+        let r = download_storage::Storage::open(&db)
+            .unwrap()
+            .get_download(job)
+            .unwrap()
+            .expect("parent record");
+        r.public_only
+    };
+
+    let headers = CString::new("{}").unwrap();
+    assert_eq!(add(Some(&headers), &mut id), DF_OK);
+    let browser = unsafe { CStr::from_ptr(id.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        public_only(&browser),
+        "browser adaptive parent saved without public_only"
+    );
+
+    // A job the user added by hand stays unrestricted; its refresh works and keeps that.
+    assert_eq!(add(None, &mut id), DF_OK);
+    let local = unsafe { CStr::from_ptr(id.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    assert!(!public_only(&local));
+    f.wait_for(&local, DF_STATUS_QUEUED, Duration::from_secs(10));
+    let c_local = CString::new(local.as_str()).unwrap();
+    let rc = unsafe {
+        df_download_refresh_adaptive(
+            f.handle,
+            c_local.as_ptr(),
+            v.as_ptr(),
+            a.as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    assert!(!public_only(&local));
 }
 
 static LAST_CHANGED_SETTING: Mutex<Option<(String, String)>> = Mutex::new(None);

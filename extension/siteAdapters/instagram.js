@@ -59,56 +59,10 @@
     return results;
   }
 
-  function parseInstagramFixture(fixture) {
-    if (!fixture || typeof fixture !== 'object') return null;
-    const items = [];
-    if (Array.isArray(fixture.video_versions)) {
-      for (const v of fixture.video_versions) {
-        if (v.url) {
-          items.push({
-            url: v.url,
-            format: 'MP4',
-            outputFormat: 'mp4',
-            quality: v.height ? `${Math.min(v.width || v.height, v.height)}p` : 'HD',
-            audioState: 'Video + audio',
-            codecs: 'avc1,mp4a'
-          });
-        }
-      }
-    } else if (fixture.dash_manifest) {
-      const vMatch = fixture.dash_manifest.match(/<AdaptationSet[^>]*contentType=["']video["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
-      const aMatch = fixture.dash_manifest.match(/<AdaptationSet[^>]*contentType=["']audio["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
-      const videoUrl = vMatch?.[1];
-      const audioUrl = aMatch?.[1];
-      if (videoUrl) {
-        items.push({
-          url: videoUrl,
-          audioUrl: audioUrl || undefined,
-          format: 'MP4',
-          outputFormat: 'mp4',
-          quality: 'HD',
-          audioState: audioUrl ? 'Video + audio' : 'Audio not verified'
-        });
-      }
-    }
-    const username = fixture.username || '';
-    const caption = fixture.caption || '';
-    const title = username && caption ? `${username}: ${caption}` : username ? `@${username}` : caption || 'Instagram Video';
-    return {
-      isInstagram: true,
-      shortcode: fixture.shortcode || '',
-      username,
-      caption,
-      title,
-      directItems: items
-    };
-  }
-
   const adapter = {
     name: 'instagram',
     enabled: true,
     findInstagramMediaNodes,
-    parseInstagramFixture,
   };
 
   root.instagramAdapter = adapter;

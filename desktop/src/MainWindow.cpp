@@ -66,6 +66,12 @@ MainWindow::~MainWindow()
         m_localServer->close();
         QFile::remove(AppPaths::ipcInfoFile());
     }
+    // ~QWidget deletes the client sockets after m_ipcBuffers is gone; their `disconnected`
+    // handler erases from that map, so cut it loose now (a connected bridge crashed the app on quit).
+    for (const auto& entry : m_ipcBuffers) {
+        QObject::disconnect(entry.first, nullptr, this, nullptr);
+    }
+    m_ipcBuffers.clear();
     if (m_engineHandle) {
         df_engine_destroy(m_engineHandle);
         m_engineHandle = nullptr;
@@ -1306,6 +1312,8 @@ void MainWindow::showLinkPicker(const QJsonArray& linksArray)
             req.category = categoryForFilename(req.provisionalName);
             req.directory = EngineSettings::destinationFor(m_engineHandle, req.category);
             req.connections = static_cast<uint32_t>(qMax(1, EngineSettings::get(m_engineHandle, "connection.max_connections_per_download", "8").toInt()));
+            // The links come from a web page: keep the browser policy (public_only, A5.15).
+            req.headersJson = "{}";
             submitDownload(m_engineHandle, m_downloadsTable, req);
         }
     });

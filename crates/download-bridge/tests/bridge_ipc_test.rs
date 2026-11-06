@@ -4,10 +4,7 @@ use tokio::process::Command;
 
 #[tokio::test]
 async fn test_bridge_ping_and_clean_exit() {
-    let bridge_bin = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/debug/downloadforge-bridge"
-    );
+    let bridge_bin = env!("CARGO_BIN_EXE_downloadforge-bridge");
 
     let mut child = Command::new(bridge_bin)
         .arg("chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/")
@@ -48,52 +45,78 @@ async fn test_bridge_ping_and_clean_exit() {
     assert!(status.success());
 }
 
-#[tokio::test]
-async fn test_bridge_rules_action() {
-    let bridge_bin = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/debug/downloadforge-bridge"
-    );
-
-    let mut child = Command::new(bridge_bin)
+/// Sends one framed request to a bridge whose data directory is `data_home` and returns the reply.
+async fn bridge_request(data_home: &std::path::Path, msg: &[u8]) -> serde_json::Value {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_downloadforge-bridge"))
         .arg("chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/")
+        // Never read the real user's settings: point every platform's data dir at the sandbox.
+        .env("XDG_DATA_HOME", data_home)
+        .env("LOCALAPPDATA", data_home)
+        .env("DOWNLOADFORGE_IPC_INFO", data_home.join("no-ipc.json"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("Failed to spawn downloadforge-bridge");
-
-    let mut stdin = child.stdin.take().expect("Failed to open stdin");
-    let mut stdout = child.stdout.take().expect("Failed to open stdout");
-
-    // Send Rules request
-    let rules_msg = b"{\"action\":\"rules\"}";
-    let len_prefix = (rules_msg.len() as u32).to_le_bytes();
-
-    stdin.write_all(&len_prefix).await.unwrap();
-    stdin.write_all(rules_msg).await.unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdin
+        .write_all(&(msg.len() as u32).to_le_bytes())
+        .await
+        .unwrap();
+    stdin.write_all(msg).await.unwrap();
     stdin.flush().await.unwrap();
+    let mut len = [0u8; 4];
+    stdout.read_exact(&mut len).await.unwrap();
+    let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+    stdout.read_exact(&mut body).await.unwrap();
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
+    serde_json::from_slice(&body).unwrap()
+}
 
-    let mut resp_len_buf = [0u8; 4];
-    stdout.read_exact(&mut resp_len_buf).await.unwrap();
-    let resp_len = u32::from_le_bytes(resp_len_buf);
+/// P6-1: the interception rules the user saves in Options (engine settings in downloads.db)
+/// are what the bridge hands the extension.
+#[tokio::test]
+async fn test_bridge_rules_action() {
+    let home = std::env::temp_dir().join(format!("df-bridge-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
 
-    let mut resp_body = vec![0u8; resp_len as usize];
-    stdout.read_exact(&mut resp_body).await.unwrap();
-
-    let json: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+    // No database yet: built-in defaults.
+    let json = bridge_request(&home, b"{\"action\":\"rules\",\"protocolVersion\":1}").await;
     assert_eq!(json["ok"], true);
-    assert!(json.get("rules").is_some());
-    let rules = &json["rules"];
-    assert_eq!(rules["browser_integration"], true);
-    assert!(rules["monitored_extensions"]
+    assert_eq!(json["protocolVersion"], 1);
+    assert_eq!(json["rules"]["browser_integration"], true);
+    assert!(json["rules"]["monitored_extensions"]
         .as_str()
         .unwrap()
         .contains("ZIP"));
 
-    drop(stdin);
-    let status = child.wait().await.unwrap();
-    assert!(status.success());
+    // The desktop saved custom rules.
+    let parts = home.join("DownloadForge").join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    {
+        let storage = download_storage::Storage::open(parts.join("downloads.db")).unwrap();
+        storage
+            .set_setting("general.browser_integration", "false")
+            .unwrap();
+        storage
+            .set_setting("file_types.monitored_extensions", "ISO MKV")
+            .unwrap();
+        storage
+            .set_setting("file_types.min_size_bytes", "4096")
+            .unwrap();
+        storage
+            .set_setting("file_types.excluded_sites", "*.intranet.example")
+            .unwrap();
+    }
+    let json = bridge_request(&home, b"{\"action\":\"rules\",\"protocolVersion\":1}").await;
+    let rules = &json["rules"];
+    assert_eq!(rules["browser_integration"], false);
+    assert_eq!(rules["monitored_extensions"], "ISO MKV");
+    assert_eq!(rules["min_size_bytes"], 4096);
+    assert_eq!(rules["excluded_sites"], "*.intranet.example");
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[tokio::test]

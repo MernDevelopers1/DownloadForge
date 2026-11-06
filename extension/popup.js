@@ -22,3 +22,34 @@ api.runtime.sendMessage({action: 'status'}).then(r => {
   }
   status.className = 'error';
 });
+
+// P6-3: cookies are an optional permission; only a click here (a user gesture) can grant it.
+// Granted cookies are sent for direct links in memory only, never stored.
+const cookieToggle = document.getElementById('cookies');
+Promise.resolve(api.permissions.contains({permissions: ['cookies']}))
+  .then(has => { cookieToggle.checked = !!has; }).catch(() => {});
+cookieToggle.addEventListener('change', async () => {
+  const want = cookieToggle.checked;
+  try {
+    if (want) cookieToggle.checked = !!(await api.permissions.request({permissions: ['cookies']}));
+    else { await api.permissions.remove({permissions: ['cookies']}); cookieToggle.checked = false; }
+  } catch { cookieToggle.checked = !want; }
+});
+
+// P6-5: undo "Hide DownloadForge panel on this site" for the current tab's site.
+const unhide = document.getElementById('unhide');
+unhide.hidden = true;
+let currentHost = '';
+Promise.resolve(api.tabs.query({active: true, currentWindow: true})).then(async ([tab]) => {
+  currentHost = new URL(tab?.url || 'about:blank').hostname;
+  const {hidden_sites: sites} = await api.storage.local.get('hidden_sites');
+  if (currentHost && Array.isArray(sites) && sites.includes(currentHost)) {
+    unhide.textContent = `Show the video panel on ${currentHost} again (reload the page)`;
+    unhide.hidden = false;
+  }
+}).catch(() => {});
+unhide.addEventListener('click', async () => {
+  const {hidden_sites: sites} = await api.storage.local.get('hidden_sites');
+  await api.storage.local.set({hidden_sites: (Array.isArray(sites) ? sites : []).filter(h => h !== currentHost)});
+  unhide.hidden = true;
+});

@@ -1,13 +1,12 @@
 (() => {
   const api = globalThis.browser || chrome;
   let siteDisabled = false;
+  // Promise form: Firefox's browser.* API ignores callbacks.
   try {
-    api.storage.local.get('hidden_sites', (data) => {
+    Promise.resolve(api.storage.local.get('hidden_sites')).then(data => {
       const sites = data?.hidden_sites || [];
-      if (Array.isArray(sites) && sites.includes(location.hostname)) {
-        siteDisabled = true;
-      }
-    });
+      if (Array.isArray(sites) && sites.includes(location.hostname)) siteDisabled = true;
+    }).catch(() => {});
   } catch {}
   const seen = new WeakSet();
   const records = new Set();
@@ -304,11 +303,10 @@
               event.preventDefault();event.stopPropagation();
               siteDisabled=true;
               try {
-                api.storage.local.get('hidden_sites', data=>{
-                  const current = data?.hidden_sites || [];
-                  const updated = Array.from(new Set([...current, location.hostname]));
-                  api.storage.local.set({hidden_sites: updated});
-                });
+                Promise.resolve(api.storage.local.get('hidden_sites')).then(data=>{
+                  const current = Array.isArray(data?.hidden_sites) ? data.hidden_sites : [];
+                  return api.storage.local.set({hidden_sites: Array.from(new Set([...current, location.hostname]))});
+                }).catch(()=>{});
               } catch {}
               for(const rec of records){rec.host.style.display='none';}
             };
@@ -378,7 +376,8 @@
   }
   api.runtime.onMessage.addListener(onMessage);
   document.addEventListener('click', event => {
-    if (event.altKey) {
+    // isTrusted: a page script cannot fake an Alt-click to keep its downloads away from DownloadForge.
+    if (event.altKey && event.isTrusted) {
       send({action: 'bypassNext'}).catch(() => {});
     }
   }, {capture: true, signal: listeners.signal});
