@@ -41,6 +41,7 @@ public:
     QString destinationDir() const;
     QString category() const;
     uint32_t connections() const;
+    QString selectedQueue() const;
     bool startImmediately() const;
     // The user's answer to the duplicate question (None when it was not asked).
     ExistsChoice existsChoice() const { return m_existsChoice; }
@@ -77,6 +78,7 @@ private:
     QComboBox *m_comboCategory{nullptr};
     QCheckBox *m_chkRememberCategory{nullptr};
     QComboBox *m_comboConnections{nullptr};
+    QComboBox *m_comboQueue{nullptr};
 
     // Probe display
     QLabel *m_lblFileSize{nullptr};

@@ -38,6 +38,10 @@ SubmitResult submitDownload(df_engine_handle_t engine, DownloadsTableView* table
         df_download_set_file_exists_policy(engine, jobIdBuf, req.fileExistsOverride.toUtf8().constData());
     }
 
+    if (!req.queueName.isEmpty()) {
+        df_queue_add_job(engine, req.queueName.toUtf8().constData(), jobIdBuf);
+    }
+
     TableDownloadEntry entry;
     entry.jobId = result.jobId;
     const QString shown = req.filename.trimmed().isEmpty() ? req.provisionalName : req.filename.trimmed();

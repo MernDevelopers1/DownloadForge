@@ -200,6 +200,14 @@ int main() {
     CHECK(df_power_execute(engine, DF_POWER_SLEEP) == DF_OK);
     CHECK(df_power_get_last_test_action(engine) == DF_POWER_SLEEP);
 
+    // Verify Job Override Getters (ABI v7)
+    uint64_t speed_out = 0;
+    CHECK(df_download_get_speed_limit(engine, "no-such-job", &speed_out) == DF_ERR_NOT_FOUND);
+    char policy_buf[32] = {0};
+    CHECK(df_download_get_file_exists_policy(engine, "no-such-job", policy_buf, sizeof(policy_buf)) == DF_ERR_NOT_FOUND);
+    char q_name_buf[64] = {0};
+    CHECK(df_download_get_queue_name(engine, "no-such-job", q_name_buf, sizeof(q_name_buf)) == DF_ERR_NOT_FOUND);
+
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;

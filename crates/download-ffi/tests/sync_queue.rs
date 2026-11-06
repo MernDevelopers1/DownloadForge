@@ -88,7 +88,9 @@ fn test_synchronization_queue_redownloads_on_validator_change() {
 
     // Set file exists policy to Overwrite so synchronized downloads replace the old file
     let policy_c = CString::new("overwrite").unwrap();
-    let rc = unsafe { df_download_set_file_exists_policy(engine, job_id_buf.as_ptr(), policy_c.as_ptr()) };
+    let rc = unsafe {
+        df_download_set_file_exists_policy(engine, job_id_buf.as_ptr(), policy_c.as_ptr())
+    };
     assert_eq!(rc, DF_OK);
 
     // 3. Assign job to Synchronization queue
@@ -137,7 +139,11 @@ fn test_synchronization_queue_redownloads_on_validator_change() {
     while complete_count.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(complete_count.load(Ordering::SeqCst), 2, "Expected redownload to complete");
+    assert_eq!(
+        complete_count.load(Ordering::SeqCst),
+        2,
+        "Expected redownload to complete"
+    );
 
     // 7. Verify updated file has sha_v2
     let downloaded_bytes_v2 = std::fs::read(&file_path).expect("read v2 file");

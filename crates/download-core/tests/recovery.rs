@@ -135,6 +135,9 @@ async fn test_recovery_reconciles_short_and_long_part_files() {
             created_at: "2026-11-05T10:00:00Z".to_string(),
             updated_at: "2026-11-05T10:00:00Z".to_string(),
             completed_at: None,
+            speed_limit: 0,
+            file_exists_policy: None,
+            queue_name: None,
         })
         .unwrap();
 
@@ -212,6 +215,9 @@ async fn test_recovery_missing_parts_directory_restarts_from_zero() {
             created_at: "2026-11-05T10:00:00Z".to_string(),
             updated_at: "2026-11-05T10:00:00Z".to_string(),
             completed_at: None,
+            speed_limit: 0,
+            file_exists_policy: None,
+            queue_name: None,
         })
         .unwrap();
 

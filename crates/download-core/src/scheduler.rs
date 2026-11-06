@@ -327,6 +327,16 @@ impl QueueScheduler {
         map.get(queue_name).map(|q| q.completed_jobs.clone())
     }
 
+    /// Returns all active and queued jobs for a queue in order.
+    pub fn get_all_jobs(&self, queue_name: &str) -> Option<Vec<String>> {
+        let map = self.queues.lock().ok()?;
+        let q = map.get(queue_name)?;
+        let mut all = Vec::new();
+        all.extend(q.active_jobs.iter().cloned());
+        all.extend(q.job_queue.iter().cloned());
+        Some(all)
+    }
+
     /// Re-enqueues a completed job when remote validator/content changes.
     /// Returns `(was_reenqueued, next_jobs_to_start)`.
     pub fn reenqueue_changed_job(&self, queue_name: &str, job_id: &str) -> (bool, Vec<String>) {

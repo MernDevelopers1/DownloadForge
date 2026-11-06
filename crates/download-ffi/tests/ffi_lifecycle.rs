@@ -748,6 +748,9 @@ fn recovered_browser_job_keeps_public_only_policy() {
             created_at: "2026-11-05T00:00:00Z".into(),
             updated_at: "2026-11-05T00:00:00Z".into(),
             completed_at: None,
+            speed_limit: 0,
+            file_exists_policy: None,
+            queue_name: None,
         })
         .unwrap();
     }
@@ -1374,4 +1377,135 @@ fn redownload_keeps_the_public_only_policy() {
     assert_eq!(rc, DF_OK);
     f.call(df_download_start, &copy);
     f.wait_for(&copy, DF_STATUS_COMPLETE, Duration::from_secs(20));
+}
+
+/// Phase 5 (P5-6): Queues, queue membership, and per-job overrides (speed limit, file-exists policy)
+/// survive an engine restart through SQLite persistence.
+#[test]
+fn test_queues_and_overrides_survive_restart() {
+    let root = Fixture::root("queues-restart");
+    let _ = std::fs::remove_dir_all(&root);
+    let srv = server(fixture(64 * 1024), Faults::default());
+
+    let job_id: String;
+    {
+        let f = Fixture::at(&root);
+        job_id = f.add(&srv.url, 2);
+        f.wait_for(&job_id, DF_STATUS_QUEUED, Duration::from_secs(5));
+
+        // Set speed limit override
+        let c_job = CString::new(job_id.as_str()).unwrap();
+        assert_eq!(
+            unsafe { df_set_job_speed_limit(f.handle, c_job.as_ptr(), 256) },
+            DF_OK
+        );
+
+        // Set file-exists policy override
+        let c_pol = CString::new("overwrite").unwrap();
+        assert_eq!(
+            unsafe { df_download_set_file_exists_policy(f.handle, c_job.as_ptr(), c_pol.as_ptr()) },
+            DF_OK
+        );
+
+        // Create custom queue
+        let c_q = CString::new("Nightly Batch").unwrap();
+        assert_eq!(unsafe { df_queue_create(f.handle, c_q.as_ptr(), 3) }, DF_OK);
+
+        // Configure schedule
+        assert_eq!(
+            unsafe {
+                df_queue_configure_full(
+                    f.handle,
+                    c_q.as_ptr(),
+                    2,    // Daily
+                    3600, // start 01:00
+                    7200, // stop 02:00
+                    127,  // all days
+                    3,    // max 3 simultaneous
+                    2,    // 2 retries
+                    3,    // Sleep
+                )
+            },
+            DF_OK
+        );
+
+        // Add job to custom queue
+        assert_eq!(
+            unsafe { df_queue_add_job(f.handle, c_q.as_ptr(), c_job.as_ptr()) },
+            DF_OK
+        );
+
+        unsafe { df_engine_destroy(f.handle) };
+        std::mem::forget(f); // keep the data directory for the restart
+    }
+
+    // Restart engine on the same folder
+    {
+        let f = Fixture::at(&root);
+        let c_job = CString::new(job_id.as_str()).unwrap();
+
+        // 1. Verify speed limit persisted
+        let mut speed_out = 0u64;
+        assert_eq!(
+            unsafe { df_download_get_speed_limit(f.handle, c_job.as_ptr(), &mut speed_out) },
+            DF_OK
+        );
+        assert_eq!(speed_out, 256);
+
+        // 2. Verify file exists policy persisted
+        let mut pol_buf = [0 as c_char; 32];
+        assert_eq!(
+            unsafe {
+                df_download_get_file_exists_policy(
+                    f.handle,
+                    c_job.as_ptr(),
+                    pol_buf.as_mut_ptr(),
+                    32,
+                )
+            },
+            DF_OK
+        );
+        let pol_str = unsafe { CStr::from_ptr(pol_buf.as_ptr()).to_str().unwrap() };
+        assert_eq!(pol_str, "overwrite");
+
+        // 3. Verify queue name persisted for job
+        let mut q_name_buf = [0 as c_char; 64];
+        assert_eq!(
+            unsafe {
+                df_download_get_queue_name(f.handle, c_job.as_ptr(), q_name_buf.as_mut_ptr(), 64)
+            },
+            DF_OK
+        );
+        let q_name_str = unsafe { CStr::from_ptr(q_name_buf.as_ptr()).to_str().unwrap() };
+        assert_eq!(q_name_str, "Nightly Batch");
+
+        // 4. Verify queue configuration persisted
+        let mut out_queues: *mut DfQueueInfo = std::ptr::null_mut();
+        let mut out_count = 0u32;
+        assert_eq!(
+            unsafe { df_queue_list(f.handle, &mut out_queues, &mut out_count) },
+            DF_OK
+        );
+        assert!(out_count >= 3); // Main download queue, Synchronization queue, Nightly Batch
+        let slice = unsafe { std::slice::from_raw_parts(out_queues, out_count as usize) };
+        let nightly = slice
+            .iter()
+            .find(|q| {
+                let name = unsafe { CStr::from_ptr(q.name).to_str().unwrap() };
+                name == "Nightly Batch"
+            })
+            .expect("Nightly Batch queue must be restored");
+
+        assert_eq!(nightly.schedule_type, 2);
+        assert_eq!(nightly.start_time_secs, 3600);
+        assert_eq!(nightly.stop_time_secs, 7200);
+        assert_eq!(nightly.max_simultaneous, 3);
+        assert_eq!(nightly.retry_count, 2);
+        assert_eq!(nightly.power_action, 3);
+        assert_eq!(nightly.queued_count, 1);
+
+        unsafe { df_queue_list_free(out_queues, out_count) };
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
 }

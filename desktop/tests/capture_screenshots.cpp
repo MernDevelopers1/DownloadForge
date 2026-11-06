@@ -24,6 +24,8 @@
 #include "DownloadStatusDialog.h"
 #include "MainWindow.h"
 #include "OptionsDialog.h"
+#include "SchedulerDialog.h"
+#include "PowerActionCountdownDialog.h"
 #include "TestHttpServer.h"
 
 namespace {
@@ -160,6 +162,22 @@ int main(int argc, char* argv[])
         }
     });
     QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
+
+    // 6. Scheduler dialog showing live queue state and options (Phase 5).
+    auto* scheduler = new SchedulerDialog(win.engineHandle(), &win);
+    scheduler->show();
+    pump(300);
+    ok &= save(scheduler, outDir, "p5_scheduler_dialog.png");
+    scheduler->close();
+    delete scheduler;
+
+    // 7. Cancellable power action countdown dialog (Phase 5).
+    auto* countdown = new PowerActionCountdownDialog(DF_POWER_SHUTDOWN, 30, &win);
+    countdown->show();
+    pump(200);
+    ok &= save(countdown, outDir, "p5_power_countdown.png");
+    countdown->close();
+    delete countdown;
 
     slow.setDelay(0); // let the transfers finish so the engine shuts down quickly
     std::cout << (ok ? "All screenshots captured." : "Some screenshots are missing.") << std::endl;

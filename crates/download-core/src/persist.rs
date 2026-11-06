@@ -91,6 +91,9 @@ pub struct JobSnapshot {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    pub speed_limit: u64,
+    pub file_exists_policy: Option<String>,
+    pub queue_name: Option<String>,
 }
 
 impl JobSnapshot {
@@ -98,6 +101,11 @@ impl JobSnapshot {
         let (safe_headers_json, public_only) =
             extract_safe_headers_and_public_only(job.auth.as_ref());
         let now = iso8601_now();
+        let file_exists_policy = job.file_exists_policy.map(|p| match p {
+            download_files::FileExistsPolicy::Rename => "rename".to_string(),
+            download_files::FileExistsPolicy::Overwrite => "overwrite".to_string(),
+            download_files::FileExistsPolicy::Ask => "ask".to_string(),
+        });
         Self {
             id: job.id.clone(),
             kind: DownloadKind::Plain,
@@ -123,6 +131,9 @@ impl JobSnapshot {
             } else {
                 None
             },
+            speed_limit: job.speed_limit,
+            file_exists_policy,
+            queue_name: None,
         }
     }
 
@@ -151,6 +162,9 @@ impl JobSnapshot {
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
             completed_at: self.completed_at.clone(),
+            speed_limit: self.speed_limit,
+            file_exists_policy: self.file_exists_policy.clone(),
+            queue_name: self.queue_name.clone(),
         }
     }
 }

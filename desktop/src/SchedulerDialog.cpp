@@ -18,6 +18,7 @@ SchedulerDialog::SchedulerDialog(df_engine_handle_t engineHandle, QWidget *paren
     setWindowTitle("Scheduler - DownloadForge");
     resize(580, 440);
     setupUi();
+    reloadQueues();
 }
 
 void SchedulerDialog::setupUi()
@@ -29,10 +30,15 @@ void SchedulerDialog::setupUi()
     auto *queueRow = new QHBoxLayout();
     queueRow->addWidget(new QLabel("Select Queue:"));
     m_comboQueues = new QComboBox(this);
-    m_comboQueues->addItems({"Main download queue", "Synchronization queue", "Night Queue"});
+    m_comboQueues->setObjectName("comboQueues");
     connect(m_comboQueues, &QComboBox::currentTextChanged, this, &SchedulerDialog::onQueueSelectionChanged);
     queueRow->addWidget(m_comboQueues, 1);
     mainLayout->addLayout(queueRow);
+
+    m_lblQueueStatus = new QLabel(this);
+    m_lblQueueStatus->setObjectName("lblQueueStatus");
+    m_lblQueueStatus->setStyleSheet("color: #8B949E; font-size: 11px;");
+    mainLayout->addWidget(m_lblQueueStatus);
 
     // Tab Widget (like a React Tabs component `<Tabs><Tab title="Schedule">...</Tab></Tabs>`)
     m_tabWidget = new QTabWidget(this);
@@ -145,30 +151,90 @@ void SchedulerDialog::setupUi()
     mainLayout->addLayout(btnRow);
 }
 
+void SchedulerDialog::reloadQueues()
+{
+    const QString current = m_comboQueues->currentText();
+    m_comboQueues->blockSignals(true);
+    m_comboQueues->clear();
+    m_comboQueues->addItem("Main download queue");
+    m_comboQueues->addItem("Synchronization queue");
+
+    if (m_engineHandle) {
+        df_queue_info_t* qlist = nullptr;
+        uint32_t count = 0;
+        if (df_queue_list(m_engineHandle, &qlist, &count) == DF_OK && qlist) {
+            for (uint32_t i = 0; i < count; ++i) {
+                QString name = QString::fromUtf8(qlist[i].name);
+                if (m_comboQueues->findText(name) < 0) {
+                    m_comboQueues->addItem(name);
+                }
+            }
+            df_queue_list_free(qlist, count);
+        }
+    }
+    int idx = m_comboQueues->findText(current);
+    if (idx >= 0) m_comboQueues->setCurrentIndex(idx);
+    else m_comboQueues->setCurrentIndex(0);
+    m_comboQueues->blockSignals(false);
+    onQueueSelectionChanged(m_comboQueues->currentText());
+}
+
 void SchedulerDialog::onQueueSelectionChanged(const QString& queueName)
 {
-    // In React terms: like updating form inputs based on the selected queue object from state
-    Q_UNUSED(queueName);
+    if (queueName.isEmpty() || !m_engineHandle) return;
+    df_queue_info_t* qlist = nullptr;
+    uint32_t count = 0;
+    if (df_queue_list(m_engineHandle, &qlist, &count) == DF_OK && qlist) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (QString::fromUtf8(qlist[i].name) == queueName) {
+                const auto& info = qlist[i];
+                m_spinSimultaneous->setValue(info.max_simultaneous > 0 ? info.max_simultaneous : 1);
+                if (info.start_time_secs > 0) {
+                    m_chkStartAt->setChecked(true);
+                    uint32_t s = info.start_time_secs % 86400;
+                    m_timeStartAt->setTime(QTime(s / 3600, (s % 3600) / 60));
+                } else {
+                    m_chkStartAt->setChecked(false);
+                }
+                if (info.stop_time_secs > 0) {
+                    m_chkStopAt->setChecked(true);
+                    uint32_t s = info.stop_time_secs % 86400;
+                    m_timeStopAt->setTime(QTime(s / 3600, (s % 3600) / 60));
+                } else {
+                    m_chkStopAt->setChecked(false);
+                }
+                m_chkShutdown->setChecked(info.power_action == DF_POWER_SHUTDOWN);
+                m_chkSleep->setChecked(info.power_action == DF_POWER_SLEEP);
+                m_chkExitApp->setChecked(info.power_action == DF_POWER_EXIT_APP);
+
+                QString statusText = tr("Status: %1 • Queued: %2 • Active: %3 • Completed: %4")
+                    .arg(info.is_running ? tr("Running") : tr("Idle"))
+                    .arg(info.queued_count)
+                    .arg(info.active_count)
+                    .arg(info.completed_count);
+                if (m_lblQueueStatus) m_lblQueueStatus->setText(statusText);
+                break;
+            }
+        }
+        df_queue_list_free(qlist, count);
+    }
 }
 
 void SchedulerDialog::onApplyClicked()
 {
-    // In MERN terms: like an `onSubmit` handler for a form
     QString queue = m_comboQueues->currentText();
     uint32_t concurrency = static_cast<uint32_t>(m_spinSimultaneous->value());
 
-    // 1. Create/update queue concurrency in Rust engine
     if (m_engineHandle) {
         df_queue_create(m_engineHandle, queue.toUtf8().constData(), concurrency);
 
-        // 2. Calculate time triggers
         uint64_t startSec = 0;
         if (m_chkStartAt->isChecked()) {
             QTime t = m_timeStartAt->time();
             startSec = t.hour() * 3600 + t.minute() * 60;
         }
 
-        uint64_t stopSec = 0;
+        uint32_t stopSec = 0;
         if (m_chkStopAt->isChecked()) {
             QTime t = m_timeStopAt->time();
             stopSec = t.hour() * 3600 + t.minute() * 60;
@@ -179,9 +245,22 @@ void SchedulerDialog::onApplyClicked()
         else if (m_chkSleep->isChecked()) action = DF_POWER_SLEEP;
         else if (m_chkExitApp->isChecked()) action = DF_POWER_EXIT_APP;
 
-        df_queue_configure_schedule(m_engineHandle, queue.toUtf8().constData(), startSec, stopSec, action);
+        int schedType = 0; // Manual
+        if (startSec > 0 || stopSec > 0) schedType = 2; // Daily
 
-        QMessageBox::information(this, "Scheduler", QString("Schedule for '%1' applied successfully!").arg(queue));
+        df_queue_configure_full(
+            m_engineHandle,
+            queue.toUtf8().constData(),
+            schedType,
+            startSec,
+            stopSec,
+            127,
+            concurrency,
+            0,
+            action
+        );
+
+        onQueueSelectionChanged(queue);
     }
 }
 

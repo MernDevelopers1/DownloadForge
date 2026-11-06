@@ -634,7 +634,11 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
                         if let Some((cb, user_data)) = *cb_guard {
                             let q_c = CString::new(queue_name).unwrap();
                             unsafe {
-                                cb(q_c.as_ptr(), action.to_u32() as c_int, user_data as *mut c_void);
+                                cb(
+                                    q_c.as_ptr(),
+                                    action.to_u32() as c_int,
+                                    user_data as *mut c_void,
+                                );
                             }
                         }
                     }
@@ -1052,6 +1056,17 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             if rec.parent_id.is_some() {
                 continue;
             }
+            let job_speed_limit = if rec.speed_limit > 0 {
+                Some(rec.speed_limit)
+            } else {
+                None
+            };
+            let job_file_exists_policy = rec.file_exists_policy.as_deref().and_then(|s| match s {
+                "rename" => Some(download_files::FileExistsPolicy::Rename),
+                "overwrite" => Some(download_files::FileExistsPolicy::Overwrite),
+                "ask" => Some(download_files::FileExistsPolicy::Ask),
+                _ => None,
+            });
             match rec.kind {
                 DownloadKind::Adaptive => {
                     let v_id = format!("{}-v", id);
@@ -1089,8 +1104,8 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                                 kind,
                                 phase,
                                 start_when_ready: false,
-                                speed_limit: None,
-                                file_exists_policy: None,
+                                speed_limit: job_speed_limit,
+                                file_exists_policy: job_file_exists_policy,
                             },
                         );
                     }
@@ -1102,8 +1117,8 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                             kind: JobKind::Sabr(None),
                             phase: Phase::Failed,
                             start_when_ready: false,
-                            speed_limit: None,
-                            file_exists_policy: None,
+                            speed_limit: job_speed_limit,
+                            file_exists_policy: job_file_exists_policy,
                         },
                     );
                 }
@@ -1125,8 +1140,8 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                             kind: JobKind::Plain(spec),
                             phase,
                             start_when_ready: false,
-                            speed_limit: None,
-                            file_exists_policy: None,
+                            speed_limit: job_speed_limit,
+                            file_exists_policy: job_file_exists_policy,
                         },
                     );
                 }
@@ -1138,10 +1153,43 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             Err(_) => return std::ptr::null_mut(),
         };
 
+        let scheduler = QueueScheduler::new();
+        if let Ok(st) = storage.lock() {
+            if let Ok(saved_queues) = st.load_queues() {
+                for q in saved_queues {
+                    scheduler.create_or_update_queue(&q.name, q.max_simultaneous as usize);
+                    let schedule_type = match q.schedule_type {
+                        1 => download_core::scheduler::ScheduleType::Once,
+                        2 => download_core::scheduler::ScheduleType::Daily,
+                        3 => download_core::scheduler::ScheduleType::Weekly,
+                        _ => download_core::scheduler::ScheduleType::Manual,
+                    };
+                    let power_action = PowerAction::from_u32(q.power_action as u32);
+                    let config = download_core::scheduler::QueueScheduleConfig {
+                        schedule_type,
+                        start_time_secs: q.start_time_secs,
+                        stop_time_secs: q.stop_time_secs,
+                        days_mask: q.days_mask as u8,
+                        max_simultaneous: (q.max_simultaneous as usize).max(1),
+                        retry_count_on_failure: q.retry_count,
+                        power_action,
+                        is_sync: q.is_sync,
+                        sync_interval_secs: q.sync_interval_secs,
+                    };
+                    scheduler.configure_full_schedule(&q.name, config);
+                    if let Ok(items) = st.load_queue_items(&q.name) {
+                        for job_id in items {
+                            scheduler.add_to_queue(&q.name, &job_id);
+                        }
+                    }
+                }
+            }
+        }
+
         let shared = Arc::new(Shared {
             engine,
             http_client,
-            scheduler: QueueScheduler::new(),
+            scheduler,
             storage,
             storage_error: Mutex::new(storage_error),
             active_jobs: Mutex::new(HashMap::new()),
@@ -1198,6 +1246,9 @@ pub unsafe extern "C" fn df_engine_destroy(handle: DfEngineHandle) {
             for job in jobs.values() {
                 job.cancel_token.cancel();
             }
+        }
+        if let Some(store) = ctx.engine.store() {
+            ctx.runtime.block_on(async { store.flush().await });
         }
         let EngineContext { runtime, shared } = *ctx;
         runtime.shutdown_timeout(std::time::Duration::from_secs(2));
@@ -1706,6 +1757,9 @@ pub unsafe extern "C" fn df_download_add_adaptive_with_headers(
         created_at: iso8601_now(),
         updated_at: iso8601_now(),
         completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
     };
     if let Ok(storage) = ctx.storage.lock() {
         let _ = storage.upsert_download(&parent_rec);
@@ -1814,6 +1868,9 @@ pub unsafe extern "C" fn df_download_add_sabr(
         created_at: iso8601_now(),
         updated_at: iso8601_now(),
         completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
     };
     if let Ok(storage) = ctx.storage.lock() {
         let _ = storage.upsert_download(&sabr_rec);
@@ -2304,6 +2361,9 @@ pub unsafe extern "C" fn df_set_job_speed_limit(
         .runtime
         .block_on(ctx.engine.set_job_speed_limit(id_str, kbps));
     if known || found {
+        if let Ok(st) = ctx.storage.lock() {
+            let _ = st.set_job_overrides(id_str, Some(kbps), None, None);
+        }
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
@@ -2349,10 +2409,162 @@ pub unsafe extern "C" fn df_download_set_file_exists_policy(
         .runtime
         .block_on(ctx.engine.set_job_file_exists_policy(id_str, policy));
     if known || found {
+        if let Ok(st) = ctx.storage.lock() {
+            let pol_str = match policy {
+                Some(download_files::FileExistsPolicy::Rename) => "rename",
+                Some(download_files::FileExistsPolicy::Overwrite) => "overwrite",
+                Some(download_files::FileExistsPolicy::Ask) => "ask",
+                None => "",
+            };
+            let _ = st.set_job_overrides(id_str, None, Some(pol_str), None);
+        }
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
     }
+}
+
+/// Retrieves the speed limit for a job in KB/s (0 = unlimited).
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_get_speed_limit(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    out_kbps: *mut u64,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || out_kbps.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let id_str = match req_str(job_id) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    if let Ok(jobs) = ctx.jobs.lock() {
+        if let Some(entry) = jobs.get(id_str) {
+            *out_kbps = entry.speed_limit.unwrap_or(0);
+            return DF_OK;
+        }
+    }
+    if let Ok(st) = ctx.storage.lock() {
+        if let Ok(Some(rec)) = st.get_download(id_str) {
+            *out_kbps = rec.speed_limit;
+            return DF_OK;
+        }
+    }
+    DF_ERR_NOT_FOUND
+}
+
+/// Retrieves the file-exists policy override for a job ("rename", "overwrite", "ask", or "" if unset).
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_get_file_exists_policy(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    out_buf: *mut c_char,
+    out_size: u32,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || out_buf.is_null() || out_size == 0 {
+        return DF_ERR_NULL_PTR;
+    }
+    let id_str = match req_str(job_id) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let mut policy_str = String::new();
+    let mut found = false;
+
+    if let Ok(jobs) = ctx.jobs.lock() {
+        if let Some(entry) = jobs.get(id_str) {
+            found = true;
+            if let Some(p) = entry.file_exists_policy {
+                policy_str = match p {
+                    download_files::FileExistsPolicy::Rename => "rename".to_string(),
+                    download_files::FileExistsPolicy::Overwrite => "overwrite".to_string(),
+                    download_files::FileExistsPolicy::Ask => "ask".to_string(),
+                };
+            }
+        }
+    }
+    if !found {
+        if let Ok(st) = ctx.storage.lock() {
+            if let Ok(Some(rec)) = st.get_download(id_str) {
+                found = true;
+                if let Some(p) = rec.file_exists_policy {
+                    policy_str = p;
+                }
+            }
+        }
+    }
+    if !found {
+        return DF_ERR_NOT_FOUND;
+    }
+    let c_str = match CString::new(policy_str) {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let bytes = c_str.as_bytes_with_nul();
+    if bytes.len() > out_size as usize {
+        return DF_ERR_ENGINE;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
+    DF_OK
+}
+
+/// Retrieves the queue name assigned to a job (or "" if not in a queue).
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_get_queue_name(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    out_buf: *mut c_char,
+    out_size: u32,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || out_buf.is_null() || out_size == 0 {
+        return DF_ERR_NULL_PTR;
+    }
+    let id_str = match req_str(job_id) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let in_jobs = ctx
+        .jobs
+        .lock()
+        .map(|j| j.contains_key(id_str))
+        .unwrap_or(false);
+    let mut in_storage = false;
+    let mut q_name = ctx.scheduler.find_queue_for_job(id_str).unwrap_or_default();
+    if let Ok(st) = ctx.storage.lock() {
+        if let Ok(Some(rec)) = st.get_download(id_str) {
+            in_storage = true;
+            if q_name.is_empty() {
+                if let Some(qn) = rec.queue_name {
+                    q_name = qn;
+                }
+            }
+        }
+    }
+    if !in_jobs && !in_storage && q_name.is_empty() {
+        return DF_ERR_NOT_FOUND;
+    }
+    let c_str = match CString::new(q_name) {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let bytes = c_str.as_bytes_with_nul();
+    if bytes.len() > out_size as usize {
+        return DF_ERR_ENGINE;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
+    DF_OK
 }
 
 /// Updates the URL and authentication headers for an existing download job (e.g. after expiry).
@@ -2730,6 +2942,22 @@ pub unsafe extern "C" fn df_queue_create(
     let ctx = &*(handle as *const EngineContext);
     ctx.scheduler
         .create_or_update_queue(name_str, max_simultaneous as usize);
+    if let Ok(st) = ctx.storage.lock() {
+        let rec = download_storage::QueueRecord {
+            name: name_str.to_string(),
+            schedule_type: 0,
+            start_time_secs: None,
+            stop_time_secs: None,
+            days_mask: 127,
+            max_simultaneous: max_simultaneous.max(1),
+            retry_count: 0,
+            power_action: 0,
+            is_sync: name_str == "Synchronization queue",
+            sync_interval_secs: 300,
+            is_running: false,
+        };
+        let _ = st.save_queue(&rec);
+    }
     DF_OK
 }
 
@@ -2757,6 +2985,12 @@ pub unsafe extern "C" fn df_queue_add_job(
     };
     let ctx = &*(handle as *const EngineContext);
     if ctx.scheduler.add_to_queue(queue_name_str, job_id_str) {
+        if let Ok(st) = ctx.storage.lock() {
+            if let Some(items) = ctx.scheduler.get_all_jobs(queue_name_str) {
+                let _ = st.save_queue_items(queue_name_str, &items);
+            }
+            let _ = st.set_job_overrides(job_id_str, None, None, Some(queue_name_str));
+        }
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
@@ -2849,6 +3083,12 @@ pub unsafe extern "C" fn df_queue_remove_job(
     };
     let ctx = &*(handle as *const EngineContext);
     if ctx.scheduler.remove_from_queue(q_str, job_str) {
+        if let Ok(st) = ctx.storage.lock() {
+            if let Some(items) = ctx.scheduler.get_all_jobs(q_str) {
+                let _ = st.save_queue_items(q_str, &items);
+            }
+            let _ = st.set_job_overrides(job_str, None, None, Some(""));
+        }
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
@@ -2882,6 +3122,11 @@ pub unsafe extern "C" fn df_queue_reorder_job(
         .scheduler
         .reorder_queue_item(q_str, job_str, new_position as usize)
     {
+        if let Ok(st) = ctx.storage.lock() {
+            if let Some(items) = ctx.scheduler.get_all_jobs(q_str) {
+                let _ = st.save_queue_items(q_str, &items);
+            }
+        }
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
@@ -2982,6 +3227,30 @@ pub unsafe extern "C" fn df_queue_configure_full(
     };
     let ctx = &*(handle as *const EngineContext);
     if ctx.scheduler.configure_full_schedule(q_str, config) {
+        if let Ok(st) = ctx.storage.lock() {
+            let rec = download_storage::QueueRecord {
+                name: q_str.to_string(),
+                schedule_type,
+                start_time_secs: if start_time_secs > 0 {
+                    Some(start_time_secs)
+                } else {
+                    None
+                },
+                stop_time_secs: if stop_time_secs > 0 {
+                    Some(stop_time_secs)
+                } else {
+                    None
+                },
+                days_mask,
+                max_simultaneous: max_simultaneous.max(1),
+                retry_count,
+                power_action,
+                is_sync: q_str == "Synchronization queue",
+                sync_interval_secs: 300,
+                is_running: false,
+            };
+            let _ = st.save_queue(&rec);
+        }
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
@@ -3148,10 +3417,7 @@ pub unsafe extern "C" fn df_queue_sync_check(
 /// # Safety
 /// `handle` must be a valid live engine handle.
 #[no_mangle]
-pub unsafe extern "C" fn df_power_execute(
-    handle: DfEngineHandle,
-    power_action: c_int,
-) -> c_int {
+pub unsafe extern "C" fn df_power_execute(handle: DfEngineHandle, power_action: c_int) -> c_int {
     if handle.is_null() {
         return DF_ERR_NULL_PTR;
     }
@@ -3175,10 +3441,7 @@ pub unsafe extern "C" fn df_power_execute(
 /// # Safety
 /// `handle` must be a valid live engine handle.
 #[no_mangle]
-pub unsafe extern "C" fn df_power_set_test_mode(
-    handle: DfEngineHandle,
-    enabled: c_int,
-) -> c_int {
+pub unsafe extern "C" fn df_power_set_test_mode(handle: DfEngineHandle, enabled: c_int) -> c_int {
     if handle.is_null() {
         return DF_ERR_NULL_PTR;
     }
@@ -3193,9 +3456,7 @@ pub unsafe extern "C" fn df_power_set_test_mode(
 /// # Safety
 /// `handle` must be a valid live engine handle.
 #[no_mangle]
-pub unsafe extern "C" fn df_power_get_last_test_action(
-    handle: DfEngineHandle,
-) -> c_int {
+pub unsafe extern "C" fn df_power_get_last_test_action(handle: DfEngineHandle) -> c_int {
     if handle.is_null() {
         return 0;
     }

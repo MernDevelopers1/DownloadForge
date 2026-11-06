@@ -126,6 +126,31 @@ void AddDownloadDialog::setupUi()
     m_comboConnections->setCurrentText(defaultConns);
     formLayout->addWidget(m_comboConnections, 4, 1, 1, 2);
 
+    // Queue selection (Phase 5)
+    auto *lblQueue = new QLabel(tr("&Queue:"));
+    formLayout->addWidget(lblQueue, 5, 0);
+    m_comboQueue = new QComboBox();
+    m_comboQueue->setObjectName("comboQueue");
+    m_comboQueue->setAccessibleName(tr("Queue to assign download to"));
+    lblQueue->setBuddy(m_comboQueue);
+    m_comboQueue->addItem(tr("(None)"), QString());
+    m_comboQueue->addItem(tr("Main download queue"), QStringLiteral("Main download queue"));
+    m_comboQueue->addItem(tr("Synchronization queue"), QStringLiteral("Synchronization queue"));
+    if (m_engineHandle) {
+        df_queue_info_t* qlist = nullptr;
+        uint32_t qcount = 0;
+        if (df_queue_list(m_engineHandle, &qlist, &qcount) == DF_OK && qlist) {
+            for (uint32_t i = 0; i < qcount; ++i) {
+                QString qname = QString::fromUtf8(qlist[i].name);
+                if (m_comboQueue->findData(qname) < 0) {
+                    m_comboQueue->addItem(qname, qname);
+                }
+            }
+            df_queue_list_free(qlist, qcount);
+        }
+    }
+    formLayout->addWidget(m_comboQueue, 5, 1, 1, 2);
+
     mainLayout->addLayout(formLayout);
 
     // Probe Results GroupBox
@@ -157,9 +182,9 @@ void AddDownloadDialog::setupUi()
     connect(m_btnDownloadNow, &QPushButton::clicked, this, &AddDownloadDialog::onStartNowClicked);
     btnLayout->addWidget(m_btnDownloadNow);
 
-    // Adds the job without starting it. Choosing a queue arrives with queue scheduling (Phase 5).
+    // Adds the job to the chosen queue without starting it immediately.
     m_btnDownloadLater = new QPushButton(tr("Download &Later"));
-    m_btnDownloadLater->setToolTip(tr("Add to the list without starting (queues arrive in Phase 5)"));
+    m_btnDownloadLater->setToolTip(tr("Add to queue without starting"));
     connect(m_btnDownloadLater, &QPushButton::clicked, this, &AddDownloadDialog::onDownloadLaterClicked);
     btnLayout->addWidget(m_btnDownloadLater);
 
@@ -416,4 +441,13 @@ uint32_t AddDownloadDialog::connections() const
 bool AddDownloadDialog::startImmediately() const
 {
     return m_startNow;
+}
+
+QString AddDownloadDialog::selectedQueue() const
+{
+    QString q = m_comboQueue ? m_comboQueue->currentData().toString() : QString();
+    if (q.isEmpty() && !m_startNow) {
+        return QStringLiteral("Main download queue");
+    }
+    return q;
 }

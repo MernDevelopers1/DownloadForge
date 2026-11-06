@@ -62,6 +62,10 @@ private:
     QPushButton *m_btnStartNow{nullptr};
     QPushButton *m_btnStop{nullptr};
     QPushButton *m_btnClose{nullptr};
+    QLabel *m_lblQueueStatus{nullptr};
+
+public:
+    void reloadQueues();
 };
 
 #endif // SCHEDULERDIALOG_H

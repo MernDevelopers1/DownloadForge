@@ -49,6 +49,9 @@ async fn test_flush_makes_prior_writes_durable() {
         created_at: "2026-11-05T10:00:00Z".to_string(),
         updated_at: "2026-11-05T10:00:00Z".to_string(),
         completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
     };
 
     store.upsert(snapshot);

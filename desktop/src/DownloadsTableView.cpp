@@ -243,10 +243,8 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
     QAction* redownloadAction = menu.addAction(tr("Redownload"));
     QAction* refreshAddressAction = menu.addAction(tr("Refresh address..."));
 
-    // Queues are scheduled and persisted in Phase 5; until then the entry is shown but disabled.
     QMenu* queueMenu = menu.addMenu(tr("Move to queue"));
-    queueMenu->setEnabled(false);
-    queueMenu->setToolTip(tr("Queues arrive in Phase 5"));
+    queueMenu->setEnabled(true);
     QAction* qMainAction = queueMenu->addAction(tr("Main download queue"));
     QAction* qSyncAction = queueMenu->addAction(tr("Synchronization queue"));
 

@@ -484,10 +484,15 @@ impl DownloadEngine {
                 ranges: record.ranges,
                 chunker,
                 auth,
-                speed_limit: 0,
-                limiter: Arc::new(crate::limiter::RateLimiter::new(0)),
+                speed_limit: record.speed_limit,
+                limiter: Arc::new(crate::limiter::RateLimiter::new(record.speed_limit)),
                 expected_checksum: None,
-                file_exists_policy: None,
+                file_exists_policy: record.file_exists_policy.as_deref().and_then(|s| match s {
+                    "rename" => Some(FileExistsPolicy::Rename),
+                    "overwrite" => Some(FileExistsPolicy::Overwrite),
+                    "ask" => Some(FileExistsPolicy::Ask),
+                    _ => None,
+                }),
             };
 
             // If status changed or SABR expired, update store

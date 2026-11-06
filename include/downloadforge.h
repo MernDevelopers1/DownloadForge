@@ -419,6 +419,24 @@ DF_API int32_t df_set_job_speed_limit(df_engine_handle_t handle, const char* job
 DF_API int32_t df_download_set_file_exists_policy(df_engine_handle_t handle, const char* job_id, const char* policy);
 
 /**
+ * @brief Retrieves the speed limit for a job in KB/s (0 = unlimited).
+ * @return DF_OK on success, DF_ERR_NOT_FOUND if unknown job.
+ */
+DF_API int32_t df_download_get_speed_limit(df_engine_handle_t handle, const char* job_id, uint64_t* out_kbps);
+
+/**
+ * @brief Retrieves the file-exists policy for a job ("rename", "overwrite", "ask", or "" if none).
+ * @return DF_OK on success, DF_ERR_NOT_FOUND if unknown job.
+ */
+DF_API int32_t df_download_get_file_exists_policy(df_engine_handle_t handle, const char* job_id, char* out_buf, uint32_t out_size);
+
+/**
+ * @brief Retrieves the queue name assigned to a job (or "" if not in a queue).
+ * @return DF_OK on success, DF_ERR_NOT_FOUND if unknown job.
+ */
+DF_API int32_t df_download_get_queue_name(df_engine_handle_t handle, const char* job_id, char* out_buf, uint32_t out_size);
+
+/**
  * @brief Adds a fresh copy of an existing plain job (ABI v6): same URL, folder, requested name,
  * connections and request context, including the browser-origin restriction to public
  * destinations. The new job is probed in the background; call df_download_start to run it.

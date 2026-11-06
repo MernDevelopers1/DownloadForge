@@ -22,6 +22,8 @@ fn test_scheduler_one_week_simulation_with_test_clock() {
             max_simultaneous: 1,
             retry_count_on_failure: 2,
             power_action: PowerAction::None,
+            is_sync: false,
+            sync_interval_secs: 0,
         },
     );
     scheduler.add_to_queue("DailyQueue", "daily-1");
@@ -39,6 +41,8 @@ fn test_scheduler_one_week_simulation_with_test_clock() {
             max_simultaneous: 2,
             retry_count_on_failure: 0,
             power_action: PowerAction::None,
+            is_sync: false,
+            sync_interval_secs: 0,
         },
     );
     scheduler.add_to_queue("WorkQueue", "work-1");
@@ -56,6 +60,8 @@ fn test_scheduler_one_week_simulation_with_test_clock() {
             max_simultaneous: 1,
             retry_count_on_failure: 1,
             power_action: PowerAction::Shutdown,
+            is_sync: false,
+            sync_interval_secs: 0,
         },
     );
     scheduler.add_to_queue("OnceQueue", "once-1");
@@ -100,6 +106,8 @@ fn test_scheduler_failure_retries_and_concurrency() {
             max_simultaneous: 1,
             retry_count_on_failure: 2, // Allow 2 retries
             power_action: PowerAction::None,
+            is_sync: false,
+            sync_interval_secs: 0,
         },
     );
 
