@@ -71,9 +71,10 @@ int main() {
     CHECK(rc == DF_OK);
     std::cout << "[Test C-ABI] Queue 'Night Queue' created with concurrency 2." << std::endl;
 
+    // An unknown job is refused: it could never start and would hold a queue slot forever.
     rc = df_queue_add_job(engine, "Night Queue", "test-job-uuid-1234");
-    CHECK(rc == DF_OK);
-    std::cout << "[Test C-ABI] Job added to 'Night Queue'." << std::endl;
+    CHECK(rc == DF_ERR_NOT_FOUND);
+    std::cout << "[Test C-ABI] Unknown job refused by 'Night Queue'." << std::endl;
 
     rc = df_queue_configure_schedule(engine, "Night Queue", 3600, 7200, DF_POWER_SHUTDOWN);
     CHECK(rc == DF_OK);
@@ -101,11 +102,9 @@ int main() {
     CHECK(found_night);
     df_queue_list_free(q_list, q_count);
 
-    rc = df_queue_reorder_job(engine, "Night Queue", "test-job-uuid-1234", 0);
-    CHECK(rc == DF_OK);
-
-    rc = df_queue_remove_job(engine, "Night Queue", "test-job-uuid-1234");
-    CHECK(rc == DF_OK);
+    // The job is not in the queue (it was refused above).
+    CHECK(df_queue_reorder_job(engine, "Night Queue", "test-job-uuid-1234", 0) == DF_ERR_NOT_FOUND);
+    CHECK(df_queue_remove_job(engine, "Night Queue", "test-job-uuid-1234") == DF_ERR_NOT_FOUND);
 
     rc = df_set_queue_finished_callback(engine, nullptr, nullptr);
     CHECK(rc == DF_OK);
@@ -197,6 +196,10 @@ int main() {
 
     // Verify Power Action exports (ABI v7)
     CHECK(df_power_set_test_mode(engine, 1) == DF_OK);
+    CHECK(df_scheduler_set_utc_offset(engine, 5 * 3600) == DF_OK);
+    CHECK(df_scheduler_set_utc_offset(engine, 20 * 3600) == DF_ERR_ENGINE);
+    CHECK(df_queue_sync_check(engine, "no-such-queue") == DF_ERR_NOT_FOUND);
+    CHECK(df_queue_configure_full(engine, "Night Queue", DF_SCHEDULE_DAILY, 0, DF_TIME_NONE32, 127, 2, 0, DF_POWER_NONE) == DF_OK);
     CHECK(df_power_execute(engine, DF_POWER_SLEEP) == DF_OK);
     CHECK(df_power_get_last_test_action(engine) == DF_POWER_SLEEP);
 

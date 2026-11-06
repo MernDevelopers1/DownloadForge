@@ -132,9 +132,10 @@ void MainWindow::setupUi()
     connect(m_downloadsTable, &DownloadsTableView::deleteRequested, this, &MainWindow::onDeleteSelected);
     connect(m_downloadsTable, &DownloadsTableView::redownloadRequested, this, &MainWindow::onRedownload);
     connect(m_downloadsTable, &DownloadsTableView::moveToQueueRequested, this, [this](const QString& jobId, const QString& queueName) {
-        if (m_engineHandle) {
-            df_queue_add_job(m_engineHandle, queueName.toUtf8().constData(), jobId.toUtf8().constData());
-        }
+        if (!m_engineHandle) return;
+        const int rc = df_queue_add_job(m_engineHandle, queueName.toUtf8().constData(), jobId.toUtf8().constData());
+        statusBar()->showMessage(rc == DF_OK ? tr("Moved to \"%1\"").arg(queueName)
+                                             : tr("Could not move to \"%1\" (code %2)").arg(queueName).arg(rc), 5000);
     });
     connect(m_downloadsTable, &DownloadsTableView::filtersReset, this, [this]() {
         if (m_searchEdit) m_searchEdit->clear();
@@ -315,6 +316,16 @@ void MainWindow::setupEngine()
         SoundManager::instance().setEngineHandle(m_engineHandle);
         df_set_progress_callback(m_engineHandle, MainWindow::ffiProgressCallback, this);
         df_set_queue_finished_callback(m_engineHandle, MainWindow::ffiQueueFinishedCallback, this);
+        // Schedules are local times: keep the engine's UTC offset current (DST changes too).
+        auto syncOffset = [this]() {
+            if (m_engineHandle) {
+                df_scheduler_set_utc_offset(m_engineHandle, QDateTime::currentDateTime().offsetFromUtc());
+            }
+        };
+        syncOffset();
+        auto *offsetTimer = new QTimer(this);
+        connect(offsetTimer, &QTimer::timeout, this, syncOffset);
+        offsetTimer->start(60 * 1000);
         m_statusEngineState->setText("Engine: Connected (Tokio Runtime)");
 
         // Migrate legacy QSettings (paths/downloads) once on start
@@ -406,12 +417,30 @@ void MainWindow::handleQueueFinished(const QString& queueName, int32_t powerActi
                                 QSystemTrayIcon::Information, 5000);
     }
     if (powerAction != DF_POWER_NONE) {
-        auto *countdown = new PowerActionCountdownDialog(powerAction, 30, this);
-        connect(countdown, &PowerActionCountdownDialog::countdownExpired, this, [this](int32_t act) {
-            if (m_engineHandle) df_power_execute(m_engineHandle, act);
-        });
-        countdown->setAttribute(Qt::WA_DeleteOnClose);
-        countdown->show();
+        startPowerCountdown(powerAction);
+    }
+}
+
+void MainWindow::startPowerCountdown(int32_t powerAction)
+{
+    auto *countdown = new PowerActionCountdownDialog(powerAction, 30, this);
+    connect(countdown, &PowerActionCountdownDialog::countdownExpired, this, &MainWindow::executePowerAction);
+    countdown->setAttribute(Qt::WA_DeleteOnClose);
+    countdown->show();
+}
+
+void MainWindow::executePowerAction(int32_t act)
+{
+    if (act == DF_POWER_EXIT_APP) {
+        // "Exit DownloadForge when done" is the app's own action, not the system's.
+        quitApplication();
+        return;
+    }
+    if (!m_engineHandle) return;
+    if (df_power_execute(m_engineHandle, act) != DF_OK) {
+        const QString msg = tr("The system refused the power action (or it is not supported here).");
+        statusBar()->showMessage(msg, 10000);
+        if (m_trayIcon) m_trayIcon->showMessage(tr("Power action failed"), msg, QSystemTrayIcon::Warning, 7000);
     }
 }
 
@@ -546,12 +575,7 @@ void MainWindow::onProgressEvent(
                 }
             }
             if (dlgIt->second->turnOffComputerOnComplete()) {
-                auto *countdown = new PowerActionCountdownDialog(DF_POWER_SHUTDOWN, 30, this);
-                connect(countdown, &PowerActionCountdownDialog::countdownExpired, this, [this](int32_t act) {
-                    if (m_engineHandle) df_power_execute(m_engineHandle, act);
-                });
-                countdown->setAttribute(Qt::WA_DeleteOnClose);
-                countdown->show();
+                startPowerCountdown(DF_POWER_SHUTDOWN);
             }
         }
         if (EngineSettings::getBool(m_engineHandle, "downloads.show_complete_dialog", true)) {

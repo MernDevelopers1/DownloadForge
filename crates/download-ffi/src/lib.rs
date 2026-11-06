@@ -480,6 +480,11 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             }
             JobKind::Sabr(_) => Ok(()),
         };
+        // The engine writes its record through the async store; make sure it exists before the
+        // user's overrides and queue membership (set while probing) are attached to it.
+        if let Some(store) = shared.engine.store() {
+            store.flush().await;
+        }
         let start = {
             let mut jobs = shared.jobs.lock().expect("jobs lock");
             let Some(entry) = jobs.get_mut(&job_id) else {
@@ -507,6 +512,9 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
                 r.updated_at = iso8601_now();
                 let _ = storage.upsert_download(&r);
             }
+        }
+        if res.is_ok() {
+            persist_job_overrides(&shared, &job_id);
         }
         match res {
             Ok(()) if start => spawn_run(shared, &rt2, job_id),
@@ -616,32 +624,21 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
         if cancelled && active.resume_requested.load(Ordering::SeqCst) {
             spawn_run(shared, &rt2, job_id);
         } else if !cancelled {
-            if let Some(queue_name) = shared.scheduler.find_queue_for_active_job(&job_id) {
-                let (next_jobs, power_action) = match &outcome {
+            // The job may have run inside its queue or been started by hand while it waited;
+            // either way the queue learns the result (and never runs a finished job again).
+            if let Some(queue_name) = shared.scheduler.find_queue_for_job(&job_id) {
+                let (next_jobs, drained) = match &outcome {
                     Outcome::Done => shared.scheduler.on_job_completed(&queue_name, &job_id),
                     Outcome::Failed(_, _) => {
                         let (next, _retry, act) =
                             shared.scheduler.on_job_failed(&queue_name, &job_id);
                         (next, act)
                     }
-                    _ => (Vec::new(), None),
+                    Outcome::Cancelled => (Vec::new(), None),
                 };
-                for next_id in next_jobs {
-                    start_job_internal(&shared, &rt2, next_id);
-                }
-                if let Some(action) = power_action {
-                    if let Ok(cb_guard) = shared.queue_finished_callback.lock() {
-                        if let Some((cb, user_data)) = *cb_guard {
-                            let q_c = CString::new(queue_name).unwrap();
-                            unsafe {
-                                cb(
-                                    q_c.as_ptr(),
-                                    action.to_u32() as c_int,
-                                    user_data as *mut c_void,
-                                );
-                            }
-                        }
-                    }
+                start_queued(&shared, &rt2, &queue_name, next_jobs);
+                if let Some(action) = drained {
+                    notify_queue_finished(&shared, &queue_name, action);
                 }
             }
         }
@@ -1177,10 +1174,56 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                         sync_interval_secs: q.sync_interval_secs,
                     };
                     scheduler.configure_full_schedule(&q.name, config);
-                    if let Ok(items) = st.load_queue_items(&q.name) {
-                        for job_id in items {
+                }
+            }
+            // The built-in queues need rows too: queue_items references queues(name).
+            let saved: Vec<String> = st
+                .load_queues()
+                .map(|v| v.into_iter().map(|q| q.name).collect())
+                .unwrap_or_default();
+            for builtin in ["Main download queue", "Synchronization queue"] {
+                if !saved.iter().any(|n| n == builtin) {
+                    let _ = st.save_queue(&download_storage::QueueRecord {
+                        name: builtin.to_string(),
+                        schedule_type: 0,
+                        start_time_secs: None,
+                        stop_time_secs: None,
+                        days_mask: 127,
+                        max_simultaneous: 1,
+                        retry_count: 0,
+                        power_action: 0,
+                        is_sync: builtin == "Synchronization queue",
+                        sync_interval_secs: 300,
+                        is_running: false,
+                    });
+                }
+            }
+            // Membership: waiting jobs in their saved order; finished ones as completed (what a
+            // synchronization queue checks). A finished job is never queued to run again.
+            let records = st.load_all().unwrap_or_default();
+            let status_of = |id: &str| {
+                records
+                    .iter()
+                    .find(|(r, _)| r.id == id)
+                    .map(|(r, _)| r.status.clone())
+            };
+            for q in scheduler.list_queues() {
+                for job_id in st.load_queue_items(&q.name).unwrap_or_default() {
+                    match status_of(&job_id).as_deref() {
+                        Some("complete") => {
+                            scheduler.add_completed(&q.name, &job_id);
+                        }
+                        Some(_) => {
                             scheduler.add_to_queue(&q.name, &job_id);
                         }
+                        None => {}
+                    }
+                }
+            }
+            for (r, _) in &records {
+                if let Some(qn) = r.queue_name.as_deref() {
+                    if r.status == "complete" {
+                        scheduler.add_completed(qn, &r.id);
                     }
                 }
             }
@@ -1211,9 +1254,18 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                 interval.tick().await;
                 let events = tick_shared.scheduler.tick();
                 for ev in events {
-                    for job_id in ev.started_jobs {
-                        start_job_internal(&tick_shared, &tick_rt, job_id);
-                    }
+                    // Stop time reached: pause what was running (it waits at the queue's front).
+                    pause_jobs(&tick_shared, &ev.stopped_jobs);
+                    start_queued(&tick_shared, &tick_rt, &ev.queue_name, ev.started_jobs);
+                }
+                // P5-5: periodic synchronization checks, off the tick so a slow server never
+                // delays scheduling.
+                for queue in tick_shared.scheduler.sync_queues_due() {
+                    tokio::spawn(sync_check_queue(
+                        Arc::clone(&tick_shared),
+                        tick_rt.clone(),
+                        queue,
+                    ));
                 }
             }
         });
@@ -1930,6 +1982,188 @@ fn start_job_internal(shared: &Arc<Shared>, rt: &tokio::runtime::Handle, id: Str
     DF_OK
 }
 
+/// Writes the in-memory per-job overrides and queue membership to the job's record.
+fn persist_job_overrides(shared: &Shared, job_id: &str) {
+    let (limit, policy) = shared
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(job_id).map(|e| (e.speed_limit, e.file_exists_policy)))
+        .unwrap_or_default();
+    let queue = shared.scheduler.find_queue_for_job(job_id);
+    if let Ok(st) = shared.storage.lock() {
+        let _ = st.set_job_overrides(job_id, limit, policy.map(policy_str), queue.as_deref());
+    }
+    if let Some(q) = queue {
+        persist_queue_items(shared, &q);
+    }
+}
+
+fn policy_str(p: download_files::FileExistsPolicy) -> &'static str {
+    match p {
+        download_files::FileExistsPolicy::Rename => "rename",
+        download_files::FileExistsPolicy::Overwrite => "overwrite",
+        download_files::FileExistsPolicy::Ask => "ask",
+    }
+}
+
+/// Saves a queue's configuration exactly as the scheduler holds it.
+fn persist_queue_config(shared: &Shared, name: &str) {
+    let Some(q) = shared.scheduler.get_queue(name) else {
+        return;
+    };
+    let c = &q.config;
+    let rec = download_storage::QueueRecord {
+        name: q.name.clone(),
+        schedule_type: match c.schedule_type {
+            download_core::scheduler::ScheduleType::Manual => 0,
+            download_core::scheduler::ScheduleType::Once => 1,
+            download_core::scheduler::ScheduleType::Daily => 2,
+            download_core::scheduler::ScheduleType::Weekly => 3,
+        },
+        start_time_secs: c.start_time_secs,
+        stop_time_secs: c.stop_time_secs,
+        days_mask: u32::from(c.days_mask),
+        max_simultaneous: c.max_simultaneous as u32,
+        retry_count: c.retry_count_on_failure,
+        power_action: c.power_action.to_u32() as i32,
+        is_sync: q.is_sync_queue(),
+        sync_interval_secs: c.sync_interval_secs,
+        is_running: false,
+    };
+    if let Ok(st) = shared.storage.lock() {
+        let _ = st.save_queue(&rec);
+    }
+}
+
+fn notify_queue_finished(shared: &Shared, queue_name: &str, action: PowerAction) {
+    if let Ok(cb_guard) = shared.queue_finished_callback.lock() {
+        if let Some((cb, user_data)) = *cb_guard {
+            if let Ok(q_c) = CString::new(queue_name) {
+                // SAFETY: callback contract documented in downloadforge.h.
+                unsafe {
+                    cb(
+                        q_c.as_ptr(),
+                        action.to_u32() as c_int,
+                        user_data as *mut c_void,
+                    )
+                };
+            }
+        }
+    }
+}
+
+/// Saves a queue's waiting and running jobs, in order (finished jobs are known from their status
+/// and `queue_name`).
+fn persist_queue_items(shared: &Shared, queue_name: &str) {
+    if let (Some(items), Ok(st)) = (
+        shared.scheduler.get_all_jobs(queue_name),
+        shared.storage.lock(),
+    ) {
+        let _ = st.save_queue_items(queue_name, &items);
+    }
+}
+
+fn record_status(shared: &Shared, job_id: &str) -> Option<String> {
+    shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|st| st.get_download(job_id).ok().flatten())
+        .map(|r| r.status)
+}
+
+/// Starts jobs the scheduler pulled for `queue_name`. A job that is already complete counts as
+/// done, and one that cannot start counts as failed, so it never keeps a concurrency slot.
+fn start_queued(
+    shared: &Arc<Shared>,
+    rt: &tokio::runtime::Handle,
+    queue_name: &str,
+    jobs: Vec<String>,
+) {
+    let mut pending: std::collections::VecDeque<String> = jobs.into();
+    while let Some(id) = pending.pop_front() {
+        let finished = if record_status(shared, &id).as_deref() == Some("complete") {
+            Some(shared.scheduler.on_job_completed(queue_name, &id))
+        } else {
+            match start_job_internal(shared, rt, id.clone()) {
+                DF_OK | DF_ERR_ALREADY_RUNNING => None,
+                _ => {
+                    let (next, _retry, act) = shared.scheduler.on_job_failed(queue_name, &id);
+                    Some((next, act))
+                }
+            }
+        };
+        if let Some((next, drained)) = finished {
+            pending.extend(next);
+            if let Some(action) = drained {
+                notify_queue_finished(shared, queue_name, action);
+            }
+        }
+    }
+    persist_queue_items(shared, queue_name);
+}
+
+/// Pauses the jobs a queue stopped (manual stop or the end of its time window).
+fn pause_jobs(shared: &Shared, jobs: &[String]) {
+    for id in jobs {
+        signal_stop(shared, id, DF_STATUS_PAUSED);
+    }
+}
+
+/// Probes every finished job of a synchronization queue (with the job's own request context, so
+/// browser jobs stay public-only, A5.15) and downloads again the ones that changed.
+async fn sync_check_queue(
+    shared: Arc<Shared>,
+    rt: tokio::runtime::Handle,
+    queue_name: String,
+) -> u32 {
+    let completed = shared
+        .scheduler
+        .get_completed_jobs(&queue_name)
+        .unwrap_or_default();
+    let mut changed = 0u32;
+    for job_id in completed {
+        let Some(job) = shared.engine.get_job(&job_id).await else {
+            continue;
+        };
+        let Ok(probe) = shared
+            .http_client
+            .probe_with_auth(&job.url, job.auth.as_ref())
+            .await
+        else {
+            continue;
+        };
+        let validator_changed = job.validator != probe.validator;
+        let size_changed =
+            matches!((job.total_bytes, probe.total_bytes), (Some(a), Some(b)) if a != b);
+        if !(validator_changed || size_changed) {
+            continue;
+        }
+        if !matches!(
+            shared.engine.restart_job_for_sync(&job_id, &probe).await,
+            Ok(true)
+        ) {
+            continue;
+        }
+        changed += 1;
+        if let Ok(mut jobs) = shared.jobs.lock() {
+            if let Some(entry) = jobs.get_mut(&job_id) {
+                entry.phase = Phase::Ready;
+                entry.file_exists_policy = Some(download_files::FileExistsPolicy::Overwrite);
+            }
+        }
+        let (readded, mut next) = shared.scheduler.reenqueue_changed_job(&queue_name, &job_id);
+        if readded {
+            if next.is_empty() {
+                next = shared.scheduler.start_queue(&queue_name);
+            }
+            start_queued(&shared, &rt, &queue_name, next);
+        }
+    }
+    changed
+}
+
 /// Starts or resumes a download job asynchronously.
 ///
 /// Returns `DF_ERR_ALREADY_RUNNING` if the job is actively downloading. If the job is still being
@@ -1951,7 +2185,7 @@ pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *cons
     start_job_internal(&ctx.shared, ctx.runtime.handle(), id)
 }
 
-fn signal_stop(ctx: &EngineContext, id: &str, mode: c_int) -> bool {
+fn signal_stop(ctx: &Shared, id: &str, mode: c_int) -> bool {
     let mut found = false;
     if let Some(a) = ctx.active_jobs.lock().expect("active lock").get(id) {
         a.stop_mode.store(mode as u8, Ordering::SeqCst);
@@ -1969,7 +2203,7 @@ fn signal_stop(ctx: &EngineContext, id: &str, mode: c_int) -> bool {
         }
     };
     if !found && was_waiting {
-        emit_status(&ctx.shared, id, &Snapshot::default(), mode, None);
+        emit_status(ctx, id, &Snapshot::default(), mode, None);
         return true;
     }
     found
@@ -2064,6 +2298,13 @@ pub unsafe extern "C" fn df_download_remove(
         return DF_ERR_INVALID_UTF8;
     };
     let ctx = &*(handle as *const EngineContext);
+    // A deleted job leaves its queue, so it never holds a slot or blocks the queue from draining.
+    if let Some((queue, next, drained)) = ctx.scheduler.forget_job(id) {
+        start_queued(&ctx.shared, ctx.runtime.handle(), &queue, next);
+        if let Some(action) = drained {
+            notify_queue_finished(ctx, &queue, action);
+        }
+    }
     let running = ctx
         .active_jobs
         .lock()
@@ -2942,22 +3183,7 @@ pub unsafe extern "C" fn df_queue_create(
     let ctx = &*(handle as *const EngineContext);
     ctx.scheduler
         .create_or_update_queue(name_str, max_simultaneous as usize);
-    if let Ok(st) = ctx.storage.lock() {
-        let rec = download_storage::QueueRecord {
-            name: name_str.to_string(),
-            schedule_type: 0,
-            start_time_secs: None,
-            stop_time_secs: None,
-            days_mask: 127,
-            max_simultaneous: max_simultaneous.max(1),
-            retry_count: 0,
-            power_action: 0,
-            is_sync: name_str == "Synchronization queue",
-            sync_interval_secs: 300,
-            is_running: false,
-        };
-        let _ = st.save_queue(&rec);
-    }
+    persist_queue_config(ctx, name_str);
     DF_OK
 }
 
@@ -2984,16 +3210,32 @@ pub unsafe extern "C" fn df_queue_add_job(
         Err(_) => return DF_ERR_INVALID_UTF8,
     };
     let ctx = &*(handle as *const EngineContext);
-    if ctx.scheduler.add_to_queue(queue_name_str, job_id_str) {
-        if let Ok(st) = ctx.storage.lock() {
-            if let Some(items) = ctx.scheduler.get_all_jobs(queue_name_str) {
-                let _ = st.save_queue_items(queue_name_str, &items);
+    if !ctx
+        .jobs
+        .lock()
+        .map(|j| j.contains_key(job_id_str))
+        .unwrap_or(false)
+    {
+        return DF_ERR_NOT_FOUND;
+    }
+    // "Move to queue": the job leaves any other queue. A finished job is listed as completed
+    // (a synchronization queue checks those); it is never queued to download again.
+    let complete = record_status(ctx, job_id_str).as_deref() == Some("complete");
+    match ctx
+        .scheduler
+        .assign_job(queue_name_str, job_id_str, complete)
+    {
+        Some((left, next)) => {
+            for old in left {
+                persist_queue_items(ctx, &old);
             }
-            let _ = st.set_job_overrides(job_id_str, None, None, Some(queue_name_str));
+            if let Ok(st) = ctx.storage.lock() {
+                let _ = st.set_job_overrides(job_id_str, None, None, Some(queue_name_str));
+            }
+            start_queued(&ctx.shared, ctx.runtime.handle(), queue_name_str, next);
+            DF_OK
         }
-        DF_OK
-    } else {
-        DF_ERR_NOT_FOUND
+        None => DF_ERR_NOT_FOUND,
     }
 }
 
@@ -3016,9 +3258,12 @@ pub unsafe extern "C" fn df_queue_start(
     };
     let ctx = &*(handle as *const EngineContext);
     let jobs_to_start = ctx.scheduler.start_queue(queue_name_str);
-    for job in jobs_to_start {
-        start_job_internal(&ctx.shared, ctx.runtime.handle(), job);
-    }
+    start_queued(
+        &ctx.shared,
+        ctx.runtime.handle(),
+        queue_name_str,
+        jobs_to_start,
+    );
     DF_OK
 }
 
@@ -3037,7 +3282,10 @@ pub unsafe extern "C" fn df_queue_stop(handle: DfEngineHandle, queue_name: *cons
         Err(_) => return DF_ERR_INVALID_UTF8,
     };
     let ctx = &*(handle as *const EngineContext);
-    ctx.scheduler.stop_queue(queue_name_str);
+    // Running jobs are paused and wait at the front of the queue for the next start.
+    let running = ctx.scheduler.stop_queue(queue_name_str);
+    pause_jobs(ctx, &running);
+    persist_queue_items(ctx, queue_name_str);
     DF_OK
 }
 
@@ -3206,18 +3454,19 @@ pub unsafe extern "C" fn df_queue_configure_full(
         _ => download_core::scheduler::ScheduleType::Manual,
     };
     let action = PowerAction::from_u32(power_action as u32);
+    // DF_TIME_NONE (all bits set) means "not set"; 0 is midnight.
+    let start_opt = (start_time_secs != u64::MAX).then_some(start_time_secs);
+    let stop_opt = (stop_time_secs != u32::MAX).then_some(stop_time_secs);
+    if start_opt
+        .is_some_and(|s| stype != download_core::scheduler::ScheduleType::Once && s >= 86400)
+        || stop_opt.is_some_and(|s| s >= 86400)
+    {
+        return DF_ERR_ENGINE;
+    }
     let config = download_core::scheduler::QueueScheduleConfig {
         schedule_type: stype,
-        start_time_secs: if start_time_secs > 0 {
-            Some(start_time_secs)
-        } else {
-            None
-        },
-        stop_time_secs: if stop_time_secs > 0 {
-            Some(stop_time_secs)
-        } else {
-            None
-        },
+        start_time_secs: start_opt,
+        stop_time_secs: stop_opt,
         days_mask: days_mask as u8,
         max_simultaneous: (max_simultaneous as usize).max(1),
         retry_count_on_failure: retry_count,
@@ -3227,30 +3476,7 @@ pub unsafe extern "C" fn df_queue_configure_full(
     };
     let ctx = &*(handle as *const EngineContext);
     if ctx.scheduler.configure_full_schedule(q_str, config) {
-        if let Ok(st) = ctx.storage.lock() {
-            let rec = download_storage::QueueRecord {
-                name: q_str.to_string(),
-                schedule_type,
-                start_time_secs: if start_time_secs > 0 {
-                    Some(start_time_secs)
-                } else {
-                    None
-                },
-                stop_time_secs: if stop_time_secs > 0 {
-                    Some(stop_time_secs)
-                } else {
-                    None
-                },
-                days_mask,
-                max_simultaneous: max_simultaneous.max(1),
-                retry_count,
-                power_action,
-                is_sync: q_str == "Synchronization queue",
-                sync_interval_secs: 300,
-                is_running: false,
-            };
-            let _ = st.save_queue(&rec);
-        }
+        persist_queue_config(ctx, q_str);
         DF_OK
     } else {
         DF_ERR_NOT_FOUND
@@ -3292,8 +3518,8 @@ pub unsafe extern "C" fn df_queue_list(
         list.push(DfQueueInfo {
             name: name_c,
             schedule_type: stype,
-            start_time_secs: q.config.start_time_secs.unwrap_or(0),
-            stop_time_secs: q.config.stop_time_secs.unwrap_or(0),
+            start_time_secs: q.config.start_time_secs.unwrap_or(u64::MAX),
+            stop_time_secs: q.config.stop_time_secs.unwrap_or(u32::MAX),
             days_mask: q.config.days_mask as u32,
             max_simultaneous: q.config.max_simultaneous as u32,
             retry_count: q.config.retry_count_on_failure,
@@ -3330,85 +3556,53 @@ pub unsafe extern "C" fn df_queue_list_free(queues: *mut DfQueueInfo, count: u32
     let _ = Box::from_raw(slice as *mut [DfQueueInfo]);
 }
 
-/// Checks all completed downloads in a synchronization queue for remote changes (ETag / Last-Modified / Size).
-/// If any resource has changed, resets and re-enqueues it for download.
+/// Starts a synchronization check of a queue's finished downloads in the background and returns
+/// at once (A5.4). Each changed file (validator or size) is downloaded again over the same file;
+/// progress events report it. The engine also runs this every `sync_interval_secs`.
 ///
 /// # Safety
-/// `handle` and `queue_name` must be valid. `out_changed_count` can be NULL or writable pointer.
+/// `handle` and `queue_name` must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn df_queue_sync_check(
     handle: DfEngineHandle,
     queue_name: *const c_char,
-    out_changed_count: *mut u32,
 ) -> c_int {
     if handle.is_null() || queue_name.is_null() {
         return DF_ERR_NULL_PTR;
     }
     let q_str = match CStr::from_ptr(queue_name).to_str() {
-        Ok(s) => s,
+        Ok(s) => s.to_string(),
         Err(_) => return DF_ERR_INVALID_UTF8,
     };
     let ctx = &*(handle as *const EngineContext);
-
-    let completed_jobs = match ctx.scheduler.get_completed_jobs(q_str) {
-        Some(jobs) => jobs,
-        None => return DF_ERR_NOT_FOUND,
-    };
-
-    let mut changed_count = 0u32;
-    let mut changed_jobs = Vec::new();
-
-    for job_id in completed_jobs {
-        let (url, cur_validator, cur_total) =
-            match ctx.runtime.block_on(ctx.engine.get_job(&job_id)) {
-                Some(j) => (j.url, j.validator, j.total_bytes),
-                None => continue,
-            };
-
-        if let Ok(probe) = ctx.runtime.block_on(ctx.http_client.probe(&url)) {
-            let validator_changed = match (&cur_validator, &probe.validator) {
-                (Some(old_v), Some(new_v)) => old_v != new_v,
-                (Some(_), None) => true,
-                (None, Some(_)) => true,
-                (None, None) => false,
-            };
-            let size_changed = match (cur_total, probe.total_bytes) {
-                (Some(old_s), Some(new_s)) => old_s != new_s,
-                _ => false,
-            };
-
-            if validator_changed || size_changed {
-                changed_count += 1;
-                changed_jobs.push((job_id, probe));
-            }
-        }
+    if ctx.scheduler.get_queue(&q_str).is_none() {
+        return DF_ERR_NOT_FOUND;
     }
+    let rt = ctx.runtime.handle().clone();
+    ctx.runtime
+        .spawn(sync_check_queue(Arc::clone(&ctx.shared), rt, q_str));
+    DF_OK
+}
 
-    for (job_id, probe) in changed_jobs {
-        {
-            let mut jobs_guard = ctx.jobs.lock().unwrap();
-            if let Some(entry) = jobs_guard.get_mut(&job_id) {
-                entry.phase = Phase::Ready;
-            }
-        }
-        let _ = ctx
-            .runtime
-            .block_on(ctx.engine.restart_job_for_sync(&job_id, &probe));
-
-        let (readded, mut next_jobs) = ctx.scheduler.reenqueue_changed_job(q_str, &job_id);
-        if readded {
-            if next_jobs.is_empty() {
-                next_jobs = ctx.scheduler.start_queue(q_str);
-            }
-            for next_id in next_jobs {
-                start_job_internal(&ctx.shared, ctx.runtime.handle(), next_id);
-            }
-        }
+/// Tells the scheduler the local time zone's current offset from UTC in seconds (DST included).
+/// Schedule times are local wall-clock times; the desktop calls this at start-up and every
+/// minute so a DST change is picked up.
+///
+/// # Safety
+/// `handle` must be a live engine handle.
+#[no_mangle]
+pub unsafe extern "C" fn df_scheduler_set_utc_offset(
+    handle: DfEngineHandle,
+    offset_secs: i32,
+) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
     }
-
-    if !out_changed_count.is_null() {
-        *out_changed_count = changed_count;
+    if !(-14 * 3600..=14 * 3600).contains(&offset_secs) {
+        return DF_ERR_ENGINE;
     }
+    let ctx = &*(handle as *const EngineContext);
+    ctx.scheduler.set_utc_offset_secs(offset_secs);
     DF_OK
 }
 
@@ -3746,9 +3940,9 @@ mod tests {
             let rc = df_queue_create(handle, q_name.as_ptr(), 2);
             assert_eq!(rc, DF_OK);
 
-            // Add job to queue
+            // An unknown job is refused (it would hold a queue slot forever).
             let rc = df_queue_add_job(handle, q_name.as_ptr(), job_id.as_ptr());
-            assert_eq!(rc, DF_OK);
+            assert_eq!(rc, DF_ERR_NOT_FOUND);
 
             // Configure schedule with shutdown
             let rc = df_queue_configure_schedule(

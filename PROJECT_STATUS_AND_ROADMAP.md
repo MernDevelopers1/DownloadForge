@@ -3,7 +3,7 @@
 > **Document Version:** 1.0.0  
 > **Workspace:** `/run/media/.../IDM CLONE IN NATIVE/downloadforge/`  
 > **Target Audience:** Core Developer (with MERN Stack context & analogies)  
-> **Status Summary (verified 2026-11-06, branch `phase-5-queues`):** Phase 5 Queues, Scheduler and Automation complete; all 6 tasks P5-1..P5-6 verified; see §0. Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
+> **Status Summary (verified 2026-11-06, after the Phase 5 review):** Phase 5 Queues, Scheduler and Automation merged with 15 review fixes; P5-4 is 🟡 (Windows power actions in Phase 9). Next: Phase 6 (browser integration). Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
 
 ---
 
@@ -15,25 +15,27 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **165 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (98.60 s) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **174 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (98.62 s) |
 | 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.17 s** on this machine |
 | Browser extension (single shared source) | `cd extension && npm test` | **42 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 36 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event loop never stalling > 16 ms, power countdown cancellation and expiry tests |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 37 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event loop never stalling > 16 ms, the power countdown, and a Scheduler dialog round trip (local midnight, weekdays, retries) |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean, both run with the exact commands shown |
 
-Before Phase 5 the counts were 156 Rust tests (the Phase 4 review added 8); before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_5_REPORT.md](docs/reviews/PHASE_5_REPORT.md). DF_ABI_VERSION is 7.
+Before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests (the Phase 4 review added 8); before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_5_REPORT.md](docs/reviews/PHASE_5_REPORT.md). DF_ABI_VERSION is 7.
 
 ### Phase 5 task status (Queues, scheduler and automation)
 
+Reviewed and fixed on 2026-11-06 (15 findings, [PHASE_5_REPORT.md §9](docs/reviews/PHASE_5_REPORT.md)).
+
 | Package | Status | Notes |
 |---|---|---|
-| P5-1 Clock trait | ✅ | `Clock` trait with `SystemClock` and `TestClock`; deterministic simulation tests without `sleep` |
-| P5-2 Cadence rules & tick loop | ✅ | 1s scheduler tick loop in Tokio background runtime, start/stop windows, daily/weekdays/once cadence, concurrency limits |
-| P5-3 Queue advancement & events | ✅ | `on_job_completed` / `on_job_failed` wired to `advance_queue()`, queue-finished callbacks, proved by real FFI downloads |
-| P5-4 Power actions & safety countdown | ✅ | `PowerExecutor` trait (`SystemPowerExecutor` with `zbus` logind D-Bus, `MockPowerExecutor`), 30s cancellable `PowerActionCountdownDialog` |
-| P5-5 Synchronization queue | ✅ | Remote validator / ETag / size change detection for `"Synchronization queue"`, automatic re-downloading proved against `download-testkit` |
-| P5-6 Storage migration v2 & UI parity | ✅ | SQLite migration v2 (`queues`, `queue_items`, per-job speed limit and file exists policy columns), Scheduler dialog live engine state, "Move to queue", "Download Later" queue picker |
+| P5-1 Clock trait | ✅ | `SystemClock` / `TestClock`; no `sleep` in scheduler tests |
+| P5-2 Scheduler tick | ✅ | Local time (desktop keeps the UTC offset current); daily/weekday/overnight/once windows proved minute by minute over a week; stop time pauses running jobs; manual Start/Stop beat the window; midnight is a valid time |
+| P5-3 Queue advancement | ✅ | Every real finish advances the queue (also deleted, unstartable or hand-started jobs); "queue finished" fires once per run, with or without a power action |
+| P5-4 Power actions | 🟡 | Countdown dialog; Linux logind via `zbus` (approved by the user); Exit quits the app; failures reported. Tests use the mock only (by design). Windows not supported until Phase 9. |
+| P5-5 Synchronization queue | ✅ | Periodic background checks with the job's own request context (`public_only` kept); an update overwrites the same file; interval fixed at 300 s |
+| P5-6 Persistence & UI | ✅ | Queues, membership (built-in queues included), per-job overrides survive restart; finished jobs never re-run; overrides insert-only in upserts (A5.11); Move to queue really moves; Scheduler dialog with weekdays, retries, Hibernate |
 
 ### Phase 4 task status (Desktop UI Parity)
 

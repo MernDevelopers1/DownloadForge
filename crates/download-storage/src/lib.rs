@@ -150,6 +150,8 @@ impl Storage {
     /// `category` and `created_at` are written on insert only: they belong to the user (set via
     /// `set_category`) and to the first insert, and the engine's snapshots must not reset them.
     pub fn upsert_download(&self, record: &DownloadRecord) -> Result<(), StorageError> {
+        // speed_limit, file_exists_policy and queue_name are user-owned (A5.11): written on insert
+        // only, then changed through set_job_overrides(); engine snapshots never overwrite them.
         self.conn.execute(
             "INSERT INTO downloads (
                 id, kind, parent_id, url, filename, directory, category,
@@ -180,10 +182,7 @@ impl Storage {
                 error_message = excluded.error_message,
                 final_path = excluded.final_path,
                 updated_at = excluded.updated_at,
-                completed_at = excluded.completed_at,
-                speed_limit = excluded.speed_limit,
-                file_exists_policy = excluded.file_exists_policy,
-                queue_name = excluded.queue_name;",
+                completed_at = excluded.completed_at;",
             params![
                 record.id,
                 record.kind.as_str(),

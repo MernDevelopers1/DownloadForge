@@ -560,8 +560,14 @@ typedef enum df_schedule_type {
     DF_SCHEDULE_WEEKLY = 3
 } df_schedule_type_t;
 
+/** "Not set" for start/stop times (0 is midnight). Start: UINT64_MAX; stop: UINT32_MAX. */
+#define DF_TIME_NONE   UINT64_MAX
+#define DF_TIME_NONE32 UINT32_MAX
+
 /**
- * @brief Queue snapshot information.
+ * @brief Queue snapshot information. Times are LOCAL wall-clock seconds after midnight
+ * (0..86399), or a local epoch second for DF_SCHEDULE_ONCE; DF_TIME_NONE / DF_TIME_NONE32 when
+ * unset. The local offset comes from df_scheduler_set_utc_offset.
  */
 typedef struct df_queue_info {
     char* name;
@@ -585,7 +591,9 @@ typedef void (*df_queue_finished_callback_t)(
 );
 
 /**
- * @brief Registers a callback invoked when a queue drains all jobs.
+ * @brief Registers a callback invoked once each time a running queue drains (all its jobs
+ * finished or failed for good). power_action is the queue's configured action, possibly
+ * DF_POWER_NONE. Called on an engine thread; the desktop runs any action after a countdown.
  */
 DF_API int32_t df_set_queue_finished_callback(
     df_engine_handle_t handle,
@@ -603,7 +611,10 @@ DF_API int32_t df_queue_create(
 );
 
 /**
- * @brief Assigns a download job to a specific named queue.
+ * @brief Moves a download job into a named queue (it leaves any other queue). A finished job is
+ * listed as completed (a synchronization queue checks those) and is never downloaded again by
+ * the queue; a running job keeps running and counts against the new queue.
+ * @return DF_OK; DF_ERR_NOT_FOUND for an unknown queue or job.
  */
 DF_API int32_t df_queue_add_job(
     df_engine_handle_t handle,
@@ -639,7 +650,9 @@ DF_API int32_t df_queue_start(
 );
 
 /**
- * @brief Pauses a named download queue.
+ * @brief Stops a named queue: nothing new starts, and its running downloads are paused and wait
+ * at the front of the queue. Inside a scheduled time window the window does not restart the
+ * queue until the window has ended.
  */
 DF_API int32_t df_queue_stop(
     df_engine_handle_t handle,
@@ -658,7 +671,11 @@ DF_API int32_t df_queue_configure_schedule(
 );
 
 /**
- * @brief Configures full schedule parameters for a queue.
+ * @brief Configures full schedule parameters for a queue. Times are local (see df_queue_info_t);
+ * pass DF_TIME_NONE / DF_TIME_NONE32 for "not set". Daily/weekly times must be below 86400.
+ * days_mask: bit 0 = Sunday ... bit 6 = Saturday (weekly). A window that runs past midnight
+ * belongs to the day it opens on.
+ * @return DF_OK; DF_ERR_NOT_FOUND for an unknown queue; DF_ERR_ENGINE for an invalid time.
  */
 DF_API int32_t df_queue_configure_full(
     df_engine_handle_t handle,
@@ -690,21 +707,30 @@ DF_API void df_queue_list_free(
 );
 
 /**
- * @brief Checks completed downloads in a synchronization queue for remote changes (ETag/Size)
- * and re-enqueues changed files for download.
- * @param handle Engine handle.
- * @param queue_name Name of the queue (e.g. "Synchronization queue").
- * @param out_changed_count Output pointer to store number of changed files detected (or NULL).
- * @return DF_OK on success.
+ * @brief Starts a background check of a synchronization queue's finished downloads and returns
+ * immediately. Each file whose validator (ETag/Last-Modified) or size changed is downloaded again
+ * over the same file; progress events report it. The engine also runs this check every
+ * sync interval (300 s by default) on its own. Probes use the job's own request context, so a
+ * browser job stays restricted to public destinations.
+ * @return DF_OK; DF_ERR_NOT_FOUND for an unknown queue.
  */
 DF_API int32_t df_queue_sync_check(
     df_engine_handle_t handle,
-    const char* queue_name,
-    uint32_t* out_changed_count
+    const char* queue_name
 );
 
 /**
- * @brief Executes a system power action (Shutdown, Sleep, Hibernate, Exit).
+ * @brief Sets the local time zone's current offset from UTC in seconds (DST included), e.g.
+ * +18000 for UTC+5. Schedules are local times; call at start-up and periodically.
+ * @return DF_OK; DF_ERR_ENGINE outside -14 h .. +14 h.
+ */
+DF_API int32_t df_scheduler_set_utc_offset(df_engine_handle_t handle, int32_t offset_secs);
+
+/**
+ * @brief Executes a system power action now: Shutdown, Sleep or Hibernate (Linux: logind over
+ * D-Bus; Windows: not supported until Phase 9). DF_POWER_EXIT_APP is handled by the app itself
+ * and is a no-op here. Blocking; the desktop calls it after the cancellable countdown.
+ * @return DF_OK; DF_ERR_ENGINE when the system refused or the action is not supported.
  */
 DF_API int32_t df_power_execute(
     df_engine_handle_t handle,

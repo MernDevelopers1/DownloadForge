@@ -640,6 +640,8 @@ impl DownloadEngine {
             j.ranges = probe.ranges && probe.total_bytes.is_some();
             let conns = j.chunker.max_connections;
             j.chunker = Self::chunker_for(probe, conns);
+            // Synchronizing updates the same file; the rename policy would leave "name (1).ext".
+            j.file_exists_policy = Some(FileExistsPolicy::Overwrite);
             if let Some(store) = &self.store {
                 store.upsert(crate::persist::JobSnapshot::from_job(j));
                 store.replace_segments(j.id.clone(), j.chunker.segments.clone());

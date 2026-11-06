@@ -86,12 +86,8 @@ fn test_synchronization_queue_redownloads_on_validator_change() {
     assert_eq!(rc, DF_OK);
     let _job_id_str = unsafe { CStr::from_ptr(job_id_buf.as_ptr()).to_str().unwrap() };
 
-    // Set file exists policy to Overwrite so synchronized downloads replace the old file
-    let policy_c = CString::new("overwrite").unwrap();
-    let rc = unsafe {
-        df_download_set_file_exists_policy(engine, job_id_buf.as_ptr(), policy_c.as_ptr())
-    };
-    assert_eq!(rc, DF_OK);
+    // No per-job override: a synchronization update must replace the same file even under the
+    // default rename policy (Phase 5 needed an explicit "overwrite" here).
 
     // 3. Assign job to Synchronization queue
     let rc = unsafe { df_queue_add_job(engine, q_name.as_ptr(), job_id_buf.as_ptr()) };
@@ -129,10 +125,14 @@ fn test_synchronization_queue_redownloads_on_validator_change() {
 
     // 5. Switch server to v2 and trigger sync check
     srv._srv.stats.gets.fetch_add(1, Ordering::SeqCst);
-    let mut changed_count = 0u32;
-    let rc = unsafe { df_queue_sync_check(engine, q_name.as_ptr(), &mut changed_count) };
+    // The check runs in the background and must return at once (A5.4).
+    let t0 = Instant::now();
+    let rc = unsafe { df_queue_sync_check(engine, q_name.as_ptr()) };
     assert_eq!(rc, DF_OK);
-    assert_eq!(changed_count, 1, "Expected 1 file changed on remote server");
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "sync check blocked the caller"
+    );
 
     // 6. Wait for second download (v2) to complete automatically
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -148,6 +148,10 @@ fn test_synchronization_queue_redownloads_on_validator_change() {
     // 7. Verify updated file has sha_v2
     let downloaded_bytes_v2 = std::fs::read(&file_path).expect("read v2 file");
     assert_eq!(sha256_hex(&downloaded_bytes_v2), sha_v2);
+    assert!(
+        !dest_dir.join("synced_file (1).bin").exists(),
+        "the update went to a renamed copy"
+    );
 
     unsafe {
         df_engine_destroy(engine);

@@ -11,6 +11,7 @@ use crate::clock::{Clock, SystemClock};
 pub use crate::power::PowerAction;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The mode / cadence of queue scheduling.
@@ -68,6 +69,9 @@ pub struct SchedulerTickEvent {
     pub queue_name: String,
     pub started_jobs: Vec<String>,
     pub stopped: bool,
+    /// Jobs that were running when the stop time was reached. They are back at the front of the
+    /// queue; the caller must pause them.
+    pub stopped_jobs: Vec<String>,
     pub power_action: Option<PowerAction>,
 }
 
@@ -84,6 +88,16 @@ pub struct NamedQueue {
     pub is_running: bool,
     pub executed_once: bool,
     pub last_start_day: Option<u64>,
+    /// Started by hand ("Start now"): the time window does not stop it until it drains.
+    #[serde(default)]
+    pub manual_run: bool,
+    /// Stopped by hand inside its time window: the window does not restart it until the window
+    /// has ended.
+    #[serde(default)]
+    pub hold_until_window_end: bool,
+    /// Local epoch second of the last synchronization check (sync queues only).
+    #[serde(default)]
+    pub last_sync_check: Option<u64>,
 }
 
 impl NamedQueue {
@@ -106,7 +120,51 @@ impl NamedQueue {
             is_running: false,
             executed_once: false,
             last_start_day: None,
+            manual_run: false,
+            hold_until_window_end: false,
+            last_sync_check: None,
         }
+    }
+
+    fn contains(&self, job_id: &str) -> bool {
+        self.active_jobs.iter().any(|j| j == job_id)
+            || self.job_queue.iter().any(|j| j == job_id)
+            || self.completed_jobs.iter().any(|j| j == job_id)
+            || self.failed_jobs.iter().any(|j| j == job_id)
+    }
+
+    /// Removes the job from every list. Returns true when it was active.
+    fn forget(&mut self, job_id: &str) -> bool {
+        let was_active = self.active_jobs.iter().any(|j| j == job_id);
+        self.active_jobs.retain(|j| j != job_id);
+        self.job_queue.retain(|j| j != job_id);
+        self.completed_jobs.retain(|j| j != job_id);
+        self.failed_jobs.retain(|j| j != job_id);
+        self.retry_attempts.remove(job_id);
+        was_active
+    }
+
+    /// Queue drained while running: stop, and report it (`Some`, with the configured action,
+    /// possibly `PowerAction::None`). Fires once per run because `is_running` is cleared.
+    fn finish_if_drained(&mut self) -> Option<PowerAction> {
+        if self.is_running && self.active_jobs.is_empty() && self.job_queue.is_empty() {
+            self.is_running = false;
+            self.manual_run = false;
+            return Some(self.config.power_action);
+        }
+        None
+    }
+
+    /// Stops the queue and puts its running jobs back at the front, in order. Returns them so the
+    /// caller can pause them.
+    fn halt(&mut self) -> Vec<String> {
+        self.is_running = false;
+        self.manual_run = false;
+        let running = std::mem::take(&mut self.active_jobs);
+        for id in running.iter().rev() {
+            self.job_queue.push_front(id.clone());
+        }
+        running
     }
 
     pub fn is_sync_queue(&self) -> bool {
@@ -181,34 +239,23 @@ impl NamedQueue {
         to_start
     }
 
-    /// Notifies the queue that a job has finished downloading.
-    /// If all queued and active jobs are done, returns the configured `PowerAction`.
+    /// Notifies the queue that a job has finished downloading (also when it ran outside the
+    /// queue, e.g. started by hand while waiting). Returns `Some(action)` when the queue drained;
+    /// the action may be `PowerAction::None`.
     pub fn on_job_completed(&mut self, job_id: &str) -> Option<PowerAction> {
-        // Remove from active list
-        if let Some(pos) = self.active_jobs.iter().position(|j| j == job_id) {
-            self.active_jobs.remove(pos);
-            self.completed_jobs.push(job_id.to_string());
-        }
-        self.retry_attempts.remove(job_id);
-
-        // If queue is now completely drained (no active and no remaining jobs)
-        if self.is_running && self.active_jobs.is_empty() && self.job_queue.is_empty() {
-            self.is_running = false;
-            if self.config.power_action != PowerAction::None {
-                return Some(self.config.power_action);
-            }
-        }
-
-        None
+        let was_listed = self.forget(job_id);
+        let _ = was_listed;
+        self.completed_jobs.push(job_id.to_string());
+        self.finish_if_drained()
     }
 
     /// Notifies the queue that a job failed.
     /// Returns `(next_jobs_to_start, will_retry_this_job, optional_power_action)`.
     pub fn on_job_failed(&mut self, job_id: &str) -> (Vec<String>, bool, Option<PowerAction>) {
-        if let Some(pos) = self.active_jobs.iter().position(|j| j == job_id) {
-            self.active_jobs.remove(pos);
-        }
-
+        let attempts_so_far = self.retry_attempts.get(job_id).copied().unwrap_or(0);
+        self.forget(job_id);
+        self.retry_attempts
+            .insert(job_id.to_string(), attempts_so_far);
         let attempts = self.retry_attempts.entry(job_id.to_string()).or_insert(0);
         *attempts += 1;
 
@@ -218,21 +265,10 @@ impl NamedQueue {
             let next = self.pull_next_jobs();
             (next, true, None)
         } else {
+            self.retry_attempts.remove(job_id);
             self.failed_jobs.push(job_id.to_string());
             let next = self.pull_next_jobs();
-
-            let action =
-                if self.is_running && self.active_jobs.is_empty() && self.job_queue.is_empty() {
-                    self.is_running = false;
-                    if self.config.power_action != PowerAction::None {
-                        Some(self.config.power_action)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
+            let action = self.finish_if_drained();
             (next, false, action)
         }
     }
@@ -243,6 +279,9 @@ impl NamedQueue {
 pub struct QueueScheduler {
     queues: Arc<Mutex<HashMap<String, NamedQueue>>>,
     clock: Arc<dyn Clock>,
+    /// Offset of the user's local time from UTC in seconds (DST included). Schedule times are
+    /// local wall-clock times; the desktop keeps this current.
+    utc_offset_secs: Arc<AtomicI32>,
 }
 
 impl Default for QueueScheduler {
@@ -276,7 +315,108 @@ impl QueueScheduler {
         Self {
             queues: Arc::new(Mutex::new(map)),
             clock,
+            utc_offset_secs: Arc::new(AtomicI32::new(0)),
         }
+    }
+
+    /// Sets the local time zone offset from UTC in seconds (e.g. +18000 for UTC+5).
+    pub fn set_utc_offset_secs(&self, offset: i32) {
+        self.utc_offset_secs.store(offset, Ordering::SeqCst);
+    }
+
+    pub fn utc_offset_secs(&self) -> i32 {
+        self.utc_offset_secs.load(Ordering::SeqCst)
+    }
+
+    /// Current local time as seconds since the Unix epoch.
+    fn local_now_secs(&self) -> u64 {
+        let utc = self.clock.now_secs() as i64;
+        (utc + self.utc_offset_secs() as i64).max(0) as u64
+    }
+
+    /// Puts a job into `queue_name`, removing it from every other queue first ("Move to queue").
+    /// A finished job is listed as completed (what a synchronization queue checks); any other job
+    /// waits in line. A job that is running stays running and now counts against the new queue.
+    /// Returns the names of the queues it was removed from, or `None` for an unknown queue.
+    pub fn assign_job(
+        &self,
+        queue_name: &str,
+        job_id: &str,
+        complete: bool,
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        let mut map = self.queues.lock().unwrap();
+        if !map.contains_key(queue_name) {
+            return None;
+        }
+        let mut left = Vec::new();
+        let mut was_active = false;
+        for (name, q) in map.iter_mut() {
+            if q.contains(job_id) {
+                was_active |= q.forget(job_id);
+                if name != queue_name {
+                    left.push(name.clone());
+                }
+            }
+        }
+        let q = map.get_mut(queue_name).expect("checked above");
+        if was_active {
+            q.active_jobs.push(job_id.to_string());
+        } else if complete {
+            q.completed_jobs.push(job_id.to_string());
+        } else {
+            q.enqueue(job_id);
+        }
+        let next = q.pull_next_jobs();
+        Some((left, next))
+    }
+
+    /// Records a finished job that was listed as completed when the queues were restored.
+    pub fn add_completed(&self, queue_name: &str, job_id: &str) -> bool {
+        let mut map = self.queues.lock().unwrap();
+        match map.get_mut(queue_name) {
+            Some(q) if !q.contains(job_id) => {
+                q.completed_jobs.push(job_id.to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Removes a job from every queue (the download was deleted). Returns
+    /// `(queue_name, next_jobs_to_start, drained_action)` for the queue that held it.
+    pub fn forget_job(&self, job_id: &str) -> Option<(String, Vec<String>, Option<PowerAction>)> {
+        let mut map = self.queues.lock().unwrap();
+        for (name, q) in map.iter_mut() {
+            if q.contains(job_id) {
+                q.forget(job_id);
+                let next = q.pull_next_jobs();
+                let action = q.finish_if_drained();
+                return Some((name.clone(), next, action));
+            }
+        }
+        None
+    }
+
+    /// Sync queues whose check interval has elapsed (local clock); marks them as checked.
+    pub fn sync_queues_due(&self) -> Vec<String> {
+        let now = self.local_now_secs();
+        let mut map = self.queues.lock().unwrap();
+        let mut due = Vec::new();
+        for (name, q) in map.iter_mut() {
+            if !q.is_sync_queue() || q.completed_jobs.is_empty() {
+                continue;
+            }
+            let interval = u64::from(q.config.sync_interval_secs.max(60));
+            match q.last_sync_check {
+                Some(last) if now < last + interval => {}
+                Some(_) => {
+                    q.last_sync_check = Some(now);
+                    due.push(name.clone());
+                }
+                None => q.last_sync_check = Some(now), // first check one interval from now
+            }
+        }
+        due
     }
 
     pub fn clock(&self) -> &Arc<dyn Clock> {
@@ -436,17 +576,24 @@ impl QueueScheduler {
         let mut map = self.queues.lock().unwrap();
         if let Some(q) = map.get_mut(queue_name) {
             q.is_running = true;
+            q.manual_run = true;
+            q.hold_until_window_end = false;
             q.pull_next_jobs()
         } else {
             Vec::new()
         }
     }
 
-    /// Pauses a queue from starting any new downloads.
-    pub fn stop_queue(&self, queue_name: &str) {
+    /// Stops a queue: nothing new starts, and its running jobs go back to the front of the line.
+    /// Returns those jobs; the caller pauses them. Inside a time window the window does not
+    /// restart the queue until the window has ended.
+    pub fn stop_queue(&self, queue_name: &str) -> Vec<String> {
         let mut map = self.queues.lock().unwrap();
         if let Some(q) = map.get_mut(queue_name) {
-            q.is_running = false;
+            q.hold_until_window_end = q.config.schedule_type != ScheduleType::Manual;
+            q.halt()
+        } else {
+            Vec::new()
         }
     }
 
@@ -485,16 +632,18 @@ impl QueueScheduler {
     /// Evaluates scheduled triggers for all queues based on injected Clock time.
     /// Returns tick events containing jobs to start, queue stop notifications, and power actions.
     pub fn tick(&self) -> Vec<SchedulerTickEvent> {
-        let now_secs = self.clock.now_secs();
-        let sec_of_day = self.clock.seconds_since_midnight();
-        let day_of_week = self.clock.day_of_week(); // 0 = Sun .. 6 = Sat
+        // Schedules are local wall-clock times.
+        let now_secs = self.local_now_secs();
+        let sec_of_day = (now_secs % 86400) as u32;
         let day_num = now_secs / 86400;
+        let day_of_week = ((day_num + 4) % 7) as u8; // 1970-01-01 was a Thursday; 0 = Sun
 
         let mut events = Vec::new();
         let mut map = self.queues.lock().unwrap();
 
         for (qname, q) in map.iter_mut() {
             let mut stopped = false;
+            let mut stopped_jobs = Vec::new();
 
             match q.config.schedule_type {
                 ScheduleType::Manual => {
@@ -511,26 +660,33 @@ impl QueueScheduler {
                     }
                 }
                 ScheduleType::Daily => {
-                    Self::evaluate_time_window(q, sec_of_day, day_num, &mut stopped);
+                    Self::evaluate_time_window(q, sec_of_day, day_num, (true, true), &mut stopped);
                 }
                 ScheduleType::Weekly => {
-                    let is_active_today = (q.config.days_mask & (1 << day_of_week)) != 0;
-                    if is_active_today {
-                        Self::evaluate_time_window(q, sec_of_day, day_num, &mut stopped);
-                    } else if q.is_running {
-                        q.is_running = false;
-                        stopped = true;
-                    }
+                    // A window that runs past midnight belongs to the day it opened on.
+                    let today = (q.config.days_mask & (1 << day_of_week)) != 0;
+                    let yesterday = (q.config.days_mask & (1 << ((day_of_week + 6) % 7))) != 0;
+                    Self::evaluate_time_window(
+                        q,
+                        sec_of_day,
+                        day_num,
+                        (today, yesterday),
+                        &mut stopped,
+                    );
                 }
+            }
+            if stopped {
+                stopped_jobs = q.halt();
             }
 
             if q.is_running {
                 let to_start = q.pull_next_jobs();
-                if !to_start.is_empty() || stopped {
+                if !to_start.is_empty() {
                     events.push(SchedulerTickEvent {
                         queue_name: qname.clone(),
                         started_jobs: to_start,
-                        stopped,
+                        stopped: false,
+                        stopped_jobs: Vec::new(),
                         power_action: None,
                     });
                 }
@@ -539,6 +695,7 @@ impl QueueScheduler {
                     queue_name: qname.clone(),
                     started_jobs: Vec::new(),
                     stopped: true,
+                    stopped_jobs,
                     power_action: None,
                 });
             }
@@ -547,33 +704,57 @@ impl QueueScheduler {
         events
     }
 
-    fn evaluate_time_window(q: &mut NamedQueue, sec_of_day: u32, day_num: u64, stopped: &mut bool) {
-        if let Some(start_s) = q.config.start_time_secs {
-            let start_sec = (start_s % 86400) as u32;
-
-            if let Some(stop_sec) = q.config.stop_time_secs {
-                if stop_sec > start_sec {
-                    // Regular daytime window, e.g. 02:00 to 04:00
-                    if sec_of_day >= stop_sec && q.is_running {
-                        q.is_running = false;
-                        *stopped = true;
-                    } else if sec_of_day >= start_sec && sec_of_day < stop_sec && !q.is_running {
-                        q.is_running = true;
-                    }
-                } else {
-                    // Overnight window, e.g. 23:00 to 06:00
-                    if sec_of_day >= stop_sec && sec_of_day < start_sec && q.is_running {
-                        q.is_running = false;
-                        *stopped = true;
-                    } else if (sec_of_day >= start_sec || sec_of_day < stop_sec) && !q.is_running {
-                        q.is_running = true;
-                    }
-                }
-            } else if sec_of_day >= start_sec && q.last_start_day != Some(day_num) {
-                // Starts once per day when start_sec is reached
-                q.is_running = true;
+    /// Starts the queue when its window opens and stops it when the window closes.
+    /// `days.0` / `days.1`: whether today / yesterday are in the weekday mask (the part of an
+    /// overnight window after midnight belongs to yesterday). A manual run ignores the window until it drains; a manual
+    /// stop inside the window holds until the window has ended.
+    fn evaluate_time_window(
+        q: &mut NamedQueue,
+        sec_of_day: u32,
+        day_num: u64,
+        days: (bool, bool),
+        stopped: &mut bool,
+    ) {
+        let Some(start_s) = q.config.start_time_secs else {
+            return;
+        };
+        let start_sec = (start_s % 86400) as u32;
+        let in_window = match q.config.stop_time_secs {
+            Some(stop_sec) if stop_sec > start_sec => {
+                sec_of_day >= start_sec && sec_of_day < stop_sec
+            }
+            Some(stop_sec) if stop_sec < start_sec => {
+                sec_of_day >= start_sec || sec_of_day < stop_sec
+            }
+            Some(_) => false,
+            // No stop time: start once per day when the start time is reached.
+            None => sec_of_day >= start_sec && q.last_start_day != Some(day_num),
+        };
+        if !in_window {
+            q.hold_until_window_end = false;
+            let has_stop = q.config.stop_time_secs.is_some();
+            if has_stop && q.is_running && !q.manual_run {
+                *stopped = true;
+            }
+            return;
+        }
+        // Past midnight in an overnight window, the window opened yesterday.
+        let window_day_allowed = if sec_of_day >= start_sec {
+            days.0
+        } else {
+            days.1
+        };
+        if !window_day_allowed {
+            if q.is_running && !q.manual_run && q.config.stop_time_secs.is_some() {
+                *stopped = true;
+            }
+            return;
+        }
+        if !q.is_running && !q.hold_until_window_end {
+            if q.config.stop_time_secs.is_none() {
                 q.last_start_day = Some(day_num);
             }
+            q.is_running = true;
         }
     }
 }

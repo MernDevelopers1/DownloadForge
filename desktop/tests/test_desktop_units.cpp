@@ -23,6 +23,8 @@
 #include "OptionsDialog.h"
 #include "DownloadCompleteDialog.h"
 #include "PowerActionCountdownDialog.h"
+#include "SchedulerDialog.h"
+#include <QTimeEdit>
 #include "MainWindow.h"
 #include <downloadforge.h>
 #include <QApplication>
@@ -720,6 +722,50 @@ private slots:
             if (qobject_cast<DownloadCompleteDialog*>(w) && w->isVisible()) ++visible;
         }
         QCOMPARE(visible, 0);
+    }
+
+    // P5 review: the Scheduler dialog sends local times with midnight as a real time (0 meant
+    // "not set"), the chosen weekdays and retries, and shows them again when reopened.
+    void schedulerDialogRoundTripsMidnightWeekdaysAndRetries()
+    {
+        TempEngine e;
+        {
+            SchedulerDialog dlg(e.h);
+            dlg.findChild<QComboBox*>("comboQueues")->setCurrentText("Main download queue");
+            dlg.findChild<QCheckBox*>("chkStartAt")->setChecked(true);
+            dlg.findChild<QTimeEdit*>("timeStartAt")->setTime(QTime(0, 0));
+            dlg.findChild<QCheckBox*>("chkStopAt")->setChecked(true);
+            dlg.findChild<QTimeEdit*>("timeStopAt")->setTime(QTime(2, 30));
+            dlg.findChild<QCheckBox*>("chkDay0")->setChecked(false); // Sunday
+            dlg.findChild<QCheckBox*>("chkDay6")->setChecked(false); // Saturday
+            dlg.findChild<QSpinBox*>("spinRetries")->setValue(3);
+            dlg.findChild<QCheckBox*>("chkHibernate")->setChecked(true);
+            QVERIFY(QMetaObject::invokeMethod(&dlg, "onApplyClicked"));
+        }
+        df_queue_info_t* list = nullptr;
+        uint32_t n = 0;
+        QCOMPARE(df_queue_list(e.h, &list, &n), DF_OK);
+        bool found = false;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (QString::fromUtf8(list[i].name) != "Main download queue") continue;
+            found = true;
+            QCOMPARE(list[i].schedule_type, int32_t(DF_SCHEDULE_WEEKLY));
+            QCOMPARE(list[i].start_time_secs, uint64_t(0));
+            QCOMPARE(list[i].stop_time_secs, uint32_t(9000));
+            QCOMPARE(list[i].days_mask, uint32_t(0b0111110));
+            QCOMPARE(list[i].retry_count, uint32_t(3));
+            QCOMPARE(list[i].power_action, int32_t(DF_POWER_HIBERNATE));
+        }
+        df_queue_list_free(list, n);
+        QVERIFY(found);
+
+        SchedulerDialog again(e.h);
+        again.findChild<QComboBox*>("comboQueues")->setCurrentText("Main download queue");
+        QVERIFY(again.findChild<QCheckBox*>("chkStartAt")->isChecked());
+        QCOMPARE(again.findChild<QTimeEdit*>("timeStartAt")->time(), QTime(0, 0));
+        QVERIFY(!again.findChild<QCheckBox*>("chkDay0")->isChecked());
+        QVERIFY(again.findChild<QCheckBox*>("chkDay1")->isChecked());
+        QCOMPARE(again.findChild<QSpinBox*>("spinRetries")->value(), 3);
     }
 
     // P4-9: no two actions share a shortcut (an ambiguous one fires neither), and the main

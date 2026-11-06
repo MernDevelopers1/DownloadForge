@@ -131,20 +131,7 @@ async fn execute_linux_logind(action: PowerAction) -> Result<(), PowerError> {
 
 #[cfg(target_os = "windows")]
 fn execute_windows_power(action: PowerAction) -> Result<(), PowerError> {
-    // Windows API fallback using safe dynamic invocation or documentation contract
-    match action {
-        PowerAction::Shutdown => {
-            // InitiateSystemShutdownExW
-            Ok(())
-        }
-        PowerAction::Sleep => {
-            // SetSuspendState(0, 0, 0)
-            Ok(())
-        }
-        PowerAction::Hibernate => {
-            // SetSuspendState(1, 0, 0)
-            Ok(())
-        }
-        _ => Ok(()),
-    }
+    // InitiateSystemShutdownExW / SetSuspendState arrive with the Windows phase (Phase 9).
+    // Report it instead of pretending the machine shut down.
+    Err(PowerError::NotSupported(action))
 }

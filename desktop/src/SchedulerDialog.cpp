@@ -65,6 +65,23 @@ void SchedulerDialog::setupUi()
     m_timeStopAt->setDisplayFormat("HH:mm");
     timeGrid->addWidget(m_chkStopAt, 1, 0);
     timeGrid->addWidget(m_timeStopAt, 1, 1);
+    m_chkStartAt->setObjectName("chkStartAt");
+    m_timeStartAt->setObjectName("timeStartAt");
+    m_chkStopAt->setObjectName("chkStopAt");
+    m_timeStopAt->setObjectName("timeStopAt");
+
+    // Times are local; the engine is told the UTC offset (MainWindow). A stop time earlier than
+    // the start time runs past midnight and belongs to the day it starts on.
+    auto *daysRow = new QHBoxLayout();
+    const char* dayNames[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    for (int d = 0; d < 7; ++d) {
+        m_chkDays[d] = new QCheckBox(tr(dayNames[d]), this);
+        m_chkDays[d]->setObjectName(QString("chkDay%1").arg(d));
+        m_chkDays[d]->setChecked(true);
+        daysRow->addWidget(m_chkDays[d]);
+    }
+    timeGrid->addWidget(new QLabel(tr("On days:"), this), 2, 0);
+    timeGrid->addLayout(daysRow, 2, 1);
 
     scheduleLayout->addWidget(timeGroup);
 
@@ -76,6 +93,12 @@ void SchedulerDialog::setupUi()
     m_spinSimultaneous->setRange(1, 32);
     m_spinSimultaneous->setValue(1);
     concurrencyLayout->addWidget(m_spinSimultaneous);
+    m_spinSimultaneous->setObjectName("spinSimultaneous");
+    concurrencyLayout->addWidget(new QLabel(tr("Retries for failed files:")));
+    m_spinRetries = new QSpinBox(this);
+    m_spinRetries->setObjectName("spinRetries");
+    m_spinRetries->setRange(0, 10);
+    concurrencyLayout->addWidget(m_spinRetries);
     concurrencyLayout->addStretch();
     scheduleLayout->addWidget(concurrencyGroup);
 
@@ -94,6 +117,11 @@ void SchedulerDialog::setupUi()
     m_chkShutdown = new QCheckBox("Turn off computer when done", this);
     m_chkSleep = new QCheckBox("Put computer to sleep when done", this);
     m_chkExitApp = new QCheckBox("Exit DownloadForge when done", this);
+    m_chkHibernate = new QCheckBox("Hibernate computer when done", this);
+    m_chkShutdown->setObjectName("chkShutdown");
+    m_chkSleep->setObjectName("chkSleep");
+    m_chkExitApp->setObjectName("chkExitApp");
+    m_chkHibernate->setObjectName("chkHibernate");
 
     // Ensure only one power action is selected at a time (like radio buttons)
     connect(m_chkShutdown, &QCheckBox::toggled, this, [this](bool checked) {
@@ -112,12 +140,26 @@ void SchedulerDialog::setupUi()
         if (checked) {
             m_chkShutdown->setChecked(false);
             m_chkSleep->setChecked(false);
+            m_chkHibernate->setChecked(false);
         }
     });
+    connect(m_chkHibernate, &QCheckBox::toggled, this, [this](bool checked) {
+        if (checked) {
+            m_chkShutdown->setChecked(false);
+            m_chkSleep->setChecked(false);
+            m_chkExitApp->setChecked(false);
+        }
+    });
+    for (QCheckBox* other : {m_chkShutdown, m_chkSleep}) {
+        connect(other, &QCheckBox::toggled, this, [this](bool checked) {
+            if (checked) m_chkHibernate->setChecked(false);
+        });
+    }
 
     actionsVBox->addWidget(m_chkShutdown);
     actionsVBox->addWidget(m_chkSleep);
     actionsVBox->addWidget(m_chkExitApp);
+    actionsVBox->addWidget(m_chkHibernate);
     powerLayout->addWidget(actionsGroup);
     powerLayout->addStretch();
 
@@ -189,14 +231,18 @@ void SchedulerDialog::onQueueSelectionChanged(const QString& queueName)
             if (QString::fromUtf8(qlist[i].name) == queueName) {
                 const auto& info = qlist[i];
                 m_spinSimultaneous->setValue(info.max_simultaneous > 0 ? info.max_simultaneous : 1);
-                if (info.start_time_secs > 0) {
+                m_spinRetries->setValue(static_cast<int>(info.retry_count));
+                for (int d = 0; d < 7; ++d) {
+                    m_chkDays[d]->setChecked(info.schedule_type != DF_SCHEDULE_WEEKLY || (info.days_mask & (1u << d)));
+                }
+                if (info.start_time_secs != DF_TIME_NONE) {
                     m_chkStartAt->setChecked(true);
                     uint32_t s = info.start_time_secs % 86400;
                     m_timeStartAt->setTime(QTime(s / 3600, (s % 3600) / 60));
                 } else {
                     m_chkStartAt->setChecked(false);
                 }
-                if (info.stop_time_secs > 0) {
+                if (info.stop_time_secs != DF_TIME_NONE32) {
                     m_chkStopAt->setChecked(true);
                     uint32_t s = info.stop_time_secs % 86400;
                     m_timeStopAt->setTime(QTime(s / 3600, (s % 3600) / 60));
@@ -206,6 +252,7 @@ void SchedulerDialog::onQueueSelectionChanged(const QString& queueName)
                 m_chkShutdown->setChecked(info.power_action == DF_POWER_SHUTDOWN);
                 m_chkSleep->setChecked(info.power_action == DF_POWER_SLEEP);
                 m_chkExitApp->setChecked(info.power_action == DF_POWER_EXIT_APP);
+                m_chkHibernate->setChecked(info.power_action == DF_POWER_HIBERNATE);
 
                 QString statusText = tr("Status: %1 • Queued: %2 • Active: %3 • Completed: %4")
                     .arg(info.is_running ? tr("Running") : tr("Idle"))
@@ -228,25 +275,34 @@ void SchedulerDialog::onApplyClicked()
     if (m_engineHandle) {
         df_queue_create(m_engineHandle, queue.toUtf8().constData(), concurrency);
 
-        uint64_t startSec = 0;
+        // 00:00 is a valid time; "not set" is DF_TIME_NONE.
+        uint64_t startSec = DF_TIME_NONE;
         if (m_chkStartAt->isChecked()) {
             QTime t = m_timeStartAt->time();
             startSec = t.hour() * 3600 + t.minute() * 60;
         }
 
-        uint32_t stopSec = 0;
+        uint32_t stopSec = DF_TIME_NONE32;
         if (m_chkStopAt->isChecked()) {
             QTime t = m_timeStopAt->time();
             stopSec = t.hour() * 3600 + t.minute() * 60;
+        }
+        uint32_t mask = 0;
+        for (int d = 0; d < 7; ++d) {
+            if (m_chkDays[d]->isChecked()) mask |= (1u << d);
         }
 
         int32_t action = DF_POWER_NONE;
         if (m_chkShutdown->isChecked()) action = DF_POWER_SHUTDOWN;
         else if (m_chkSleep->isChecked()) action = DF_POWER_SLEEP;
         else if (m_chkExitApp->isChecked()) action = DF_POWER_EXIT_APP;
+        else if (m_chkHibernate->isChecked()) action = DF_POWER_HIBERNATE;
 
-        int schedType = 0; // Manual
-        if (startSec > 0 || stopSec > 0) schedType = 2; // Daily
+        // A stop time alone cannot open a window: without a start time the queue is manual.
+        int schedType = DF_SCHEDULE_MANUAL;
+        if (startSec != DF_TIME_NONE) {
+            schedType = mask == 0x7F ? DF_SCHEDULE_DAILY : DF_SCHEDULE_WEEKLY;
+        }
 
         df_queue_configure_full(
             m_engineHandle,
@@ -254,9 +310,9 @@ void SchedulerDialog::onApplyClicked()
             schedType,
             startSec,
             stopSec,
-            127,
+            mask == 0 ? 0x7F : mask,
             concurrency,
-            0,
+            static_cast<uint32_t>(m_spinRetries->value()),
             action
         );
 

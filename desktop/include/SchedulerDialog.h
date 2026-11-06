@@ -51,11 +51,15 @@ private:
     QCheckBox *m_chkStopAt{nullptr};
     QTimeEdit *m_timeStopAt{nullptr};
     QSpinBox *m_spinSimultaneous{nullptr};
+    QSpinBox *m_spinRetries{nullptr};
+    // Days the window may open on (bit 0 = Sunday); all seven = daily.
+    QCheckBox *m_chkDays[7]{};
 
     // Post-completion Power Action Controls
     QCheckBox *m_chkShutdown{nullptr};
     QCheckBox *m_chkSleep{nullptr};
     QCheckBox *m_chkExitApp{nullptr};
+    QCheckBox *m_chkHibernate{nullptr};
 
     // Action Buttons
     QPushButton *m_btnApply{nullptr};
