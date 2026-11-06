@@ -105,7 +105,6 @@ void OptionsDialog::createGeneralTab()
     m_chkShowFileInfoDialog->setObjectName("chkShowFileInfoDialog");
     m_chkMonitorClipboard->setObjectName("chkMonitorClipboard");
     m_chkShowFileInfoDialog->setToolTip(tr("Browser downloads open the Download File Info dialog instead of starting at once"));
-    laterPhase(m_chkBrowserIntegration, tr("Turning browser capture off is handled by the extension (Phase 6)"));
     laterPhase(m_chkMonitorClipboard, tr("Clipboard monitoring arrives in Phase 8 (P8-3)"));
 
     gLayout->addWidget(m_chkBrowserIntegration);
@@ -149,13 +148,6 @@ void OptionsDialog::createFileTypesTab()
     m_editMonitoredExtensions->setObjectName("editMonitoredExtensions");
     m_spinMinFileSize->setObjectName("spinMinFileSize");
     m_editExcludedSites->setObjectName("editExcludedSites");
-    auto* lblLater = new QLabel(tr("The browser extension applies these rules from Phase 6; they are stored now."), groupExt);
-    lblLater->setWordWrap(true);
-    lblLater->setStyleSheet("color: #8B949E;");
-    extLayout->addWidget(lblLater);
-    laterPhase(m_editMonitoredExtensions, lblLater->text());
-    laterPhase(m_spinMinFileSize, lblLater->text());
-    laterPhase(m_editExcludedSites, lblLater->text());
 
     layout->addWidget(groupExt);
     layout->addStretch(1);

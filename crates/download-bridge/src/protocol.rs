@@ -7,6 +7,7 @@ use std::collections::HashMap;
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum NativeRequest {
     Ping,
+    Rules,
     Download {
         url: String,
         #[serde(default)]
@@ -32,6 +33,14 @@ pub enum NativeRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RulesPayload {
+    pub browser_integration: bool,
+    pub monitored_extensions: String,
+    pub min_size_bytes: u64,
+    pub excluded_sites: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NativeResponse {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,6 +53,8 @@ pub struct NativeResponse {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<RulesPayload>,
 }
 
 impl NativeResponse {
@@ -55,6 +66,19 @@ impl NativeResponse {
             error: None,
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             engine: Some("DownloadForge Native".to_string()),
+            rules: None,
+        }
+    }
+
+    pub fn success_rules(rules: RulesPayload) -> Self {
+        Self {
+            ok: true,
+            id: None,
+            filename: None,
+            error: None,
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            engine: Some("DownloadForge Native".to_string()),
+            rules: Some(rules),
         }
     }
 
@@ -66,6 +90,7 @@ impl NativeResponse {
             error: None,
             version: None,
             engine: None,
+            rules: None,
         }
     }
 
@@ -77,6 +102,7 @@ impl NativeResponse {
             error: Some(msg.into()),
             version: None,
             engine: None,
+            rules: None,
         }
     }
 }

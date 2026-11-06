@@ -505,8 +505,9 @@ private slots:
         QCOMPARE(again.findChild<QComboBox*>("comboDuplicatePolicy")->currentData().toString(), QString("ask"));
         // Controls whose consumer is a later phase are visibly disabled, not silently dead.
         QVERIFY(!again.findChild<QCheckBox*>("chkMonitorClipboard")->isEnabled());
-        QVERIFY(!again.findChild<QCheckBox*>("chkBrowserIntegration")->isEnabled());
-        QVERIFY(!again.findChild<QLineEdit*>("editMonitoredExtensions")->isEnabled());
+        // Phase 6 enabled controls:
+        QVERIFY(again.findChild<QCheckBox*>("chkBrowserIntegration")->isEnabled());
+        QVERIFY(again.findChild<QLineEdit*>("editMonitoredExtensions")->isEnabled());
         QVERIFY(!again.findChild<QLineEdit*>("editTempDir")->isEnabled());
         QCOMPARE(again.findChild<QComboBox*>("comboTheme")->count(), 1);
         // No SCHEMA option leaked into QSettings (A5.17), not even through AppPaths.

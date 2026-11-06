@@ -47,3 +47,51 @@ async fn test_bridge_ping_and_clean_exit() {
     let status = child.wait().await.unwrap();
     assert!(status.success());
 }
+
+#[tokio::test]
+async fn test_bridge_rules_action() {
+    let bridge_bin = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/debug/downloadforge-bridge"
+    );
+
+    let mut child = Command::new(bridge_bin)
+        .arg("chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn downloadforge-bridge");
+
+    let mut stdin = child.stdin.take().expect("Failed to open stdin");
+    let mut stdout = child.stdout.take().expect("Failed to open stdout");
+
+    // Send Rules request
+    let rules_msg = b"{\"action\":\"rules\"}";
+    let len_prefix = (rules_msg.len() as u32).to_le_bytes();
+
+    stdin.write_all(&len_prefix).await.unwrap();
+    stdin.write_all(rules_msg).await.unwrap();
+    stdin.flush().await.unwrap();
+
+    let mut resp_len_buf = [0u8; 4];
+    stdout.read_exact(&mut resp_len_buf).await.unwrap();
+    let resp_len = u32::from_le_bytes(resp_len_buf);
+
+    let mut resp_body = vec![0u8; resp_len as usize];
+    stdout.read_exact(&mut resp_body).await.unwrap();
+
+    let json: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+    assert_eq!(json["ok"], true);
+    assert!(json.get("rules").is_some());
+    let rules = &json["rules"];
+    assert_eq!(rules["browser_integration"], true);
+    assert!(rules["monitored_extensions"]
+        .as_str()
+        .unwrap()
+        .contains("ZIP"));
+
+    drop(stdin);
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+}

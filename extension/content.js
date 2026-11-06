@@ -399,5 +399,10 @@
     return true;
   }
   api.runtime.onMessage.addListener(onMessage);
+  document.addEventListener('click', event => {
+    if (event.altKey) {
+      send({action: 'bypassNext'}).catch(() => {});
+    }
+  }, {capture: true, signal: listeners.signal});
   scan();
 })();
