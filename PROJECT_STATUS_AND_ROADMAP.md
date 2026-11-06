@@ -3,7 +3,7 @@
 > **Document Version:** 1.0.0  
 > **Workspace:** `/run/media/.../IDM CLONE IN NATIVE/downloadforge/`  
 > **Target Audience:** Core Developer (with MERN Stack context & analogies)  
-> **Status Summary (verified 2026-11-06, after the Phase 5 review):** Phase 5 Queues, Scheduler and Automation merged with 15 review fixes; P5-4 is 🟡 (Windows power actions in Phase 9). Next: Phase 6 (browser integration). Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
+> **Status Summary (verified 2026-11-06, after Phase 6 completion):** Phase 6 Browser Integration Parity complete on branch `phase-6-browser`. All P6 tasks (P6-1 … P6-8) ✅ complete. Next: Phase 7 ("Download anything" protocols). Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
 
 ---
 
@@ -15,14 +15,30 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **174 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (98.62 s) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **179 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (143.01 s) |
 | 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.17 s** on this machine |
-| Browser extension (single shared source) | `cd extension && npm test` | **42 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 37 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event loop never stalling > 16 ms, the power countdown, and a Scheduler dialog round trip (local midnight, weekdays, retries) |
-| Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | clean, both run with the exact commands shown |
+| Browser extension (single shared source) | `cd extension && npm test` | **50 passed, 0 failed** |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 38 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event loop never stalling > 16 ms, LinkPickerDialog filtering, power countdown, and Scheduler dialog round trip |
+| Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` | clean, both run with the exact commands shown |
 
-Before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests (the Phase 4 review added 8); before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_5_REPORT.md](docs/reviews/PHASE_5_REPORT.md). DF_ABI_VERSION is 7.
+Before Phase 6 the counts were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_6_REPORT.md](docs/reviews/PHASE_6_REPORT.md). DF_ABI_VERSION is 8.
+
+### Phase 6 task status (Browser integration parity)
+
+Implemented on 2026-11-06 ([PHASE_6_REPORT.md](docs/reviews/PHASE_6_REPORT.md)).
+
+| Package | Status | Notes |
+|---|---|---|
+| P6-1 Interception rules & bypass | ✅ | Interception rules synced from desktop settings (`file_types.*`, `general.browser_integration`); monitored ext, minimum size, excluded sites, Alt-click bypass hands download back to browser. OptionsDialog File Types tab enabled. |
+| P6-2 Optional confirmation | ✅ | AddDownloadDialog presented before start when `show_file_info_dialog` is active and `start_immediately` is disabled. |
+| P6-3 In-memory cookies | ✅ | Optional `cookies` permission; `cookies.getAll` for direct links lacking request context; strictly in-memory over IPC, zero disk persistence. |
+| P6-4 Link picker dialog | ✅ | LinkPickerDialog with extension filter, substring/regex filtering, select/deselect/invert, selection counter; batch bridge protocol. |
+| P6-5 Floating grabber panel | ✅ | Resolutions up to 4K, audio-only MP3/M4A streams, hide on this site toggle (`storage.local.hidden_sites`), fullscreen detection. |
+| P6-6 Bridge JSON Schema & versioning | ✅ | Protocol version 1; dual-sided JSON Schema validation; clear version mismatch UI state. |
+| P6-7 Store packaging & single source IDs | ✅ | Single source `extension/allowed-ids.json` synced with bridge manifests and scripts; automated `npm run package` creating unsigned zip packages under `extension/dist/`. |
+| P6-8 Pluggable Instagram adapter | ✅ | Modular `extension/siteAdapters/instagram.js` behind feature flag; verified against redacted recorded fixture with zero credentials. |
+| P6-FFI ABI v8 & Adaptive refresh | ✅ | DF_ABI_VERSION bumped to 8; `df_download_refresh_adaptive` implemented preserving downloaded bytes and `public_only` security flags. |
 
 ### Phase 5 task status (Queues, scheduler and automation)
 
