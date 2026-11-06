@@ -15,6 +15,7 @@ download-http = { path = "../download-http" }
 download-files = { path = "../download-files" }
 download-storage = { path = "../download-storage" }
 download-sabr = { path = "../download-sabr" }
+download-hls = { path = "../download-hls" }
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true
@@ -25,3 +26,4 @@ libc = "0.2"
 
 [dev-dependencies]
 download-testkit = { path = "../download-testkit" }
+sha2 = "0.10"

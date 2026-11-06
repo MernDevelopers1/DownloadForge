@@ -272,6 +272,14 @@ impl HttpClient {
         self.probe_with_auth(url, None).await
     }
 
+    pub fn raw_client(&self, public_only: bool) -> &Client {
+        if public_only {
+            &self.public_client
+        } else {
+            &self.client
+        }
+    }
+
     /// Probes remote URL with optional authentication credentials.
     /// Uses HEAD first, and falls back to GET Range 0-0, then GET Range 0-, then plain GET.
     pub async fn probe_with_auth(

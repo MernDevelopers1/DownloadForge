@@ -45,6 +45,7 @@ pub enum ErrorCode {
     PermissionDenied,
     PolicyBlocked,
     SabrFailed,
+    HlsFailed,
     InvalidState,
     FileAlreadyExists,
     RefreshMismatch,
@@ -53,7 +54,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every variant, for exhaustive tests and catalogue tables.
-    pub const ALL: [ErrorCode; 30] = [
+    pub const ALL: [ErrorCode; 31] = [
         ErrorCode::UrlInvalid,
         ErrorCode::PathInvalid,
         ErrorCode::Network,
@@ -80,6 +81,7 @@ impl ErrorCode {
         ErrorCode::PermissionDenied,
         ErrorCode::PolicyBlocked,
         ErrorCode::SabrFailed,
+        ErrorCode::HlsFailed,
         ErrorCode::InvalidState,
         ErrorCode::FileAlreadyExists,
         ErrorCode::RefreshMismatch,
@@ -115,6 +117,7 @@ impl ErrorCode {
             ErrorCode::PermissionDenied => "PERMISSION_DENIED",
             ErrorCode::PolicyBlocked => "POLICY_BLOCKED",
             ErrorCode::SabrFailed => "SABR_FAILED",
+            ErrorCode::HlsFailed => "HLS_FAILED",
             ErrorCode::InvalidState => "INVALID_STATE",
             ErrorCode::FileAlreadyExists => "FILE_ALREADY_EXISTS",
             ErrorCode::RefreshMismatch => "REFRESH_MISMATCH",
@@ -166,6 +169,7 @@ impl ErrorCode {
             "PERMISSION_DENIED" | "IO_PERMISSION" => ErrorCode::PermissionDenied,
             "POLICY_BLOCKED" => ErrorCode::PolicyBlocked,
             "SABR_FAILED" | "SABR_ERROR" => ErrorCode::SabrFailed,
+            "HLS_FAILED" | "HLS_ERROR" => ErrorCode::HlsFailed,
             "INVALID_STATE" => ErrorCode::InvalidState,
             "FILE_ALREADY_EXISTS" => ErrorCode::FileAlreadyExists,
             "REFRESH_MISMATCH" => ErrorCode::RefreshMismatch,
@@ -216,6 +220,7 @@ impl ErrorCode {
                 "The streaming session expired. Open the video in the browser again to restart."
             }
             ErrorCode::SabrFailed => "The YouTube stream download failed.",
+            ErrorCode::HlsFailed => "The HLS stream download failed.",
             ErrorCode::ProbeFailed => "Could not reach the server to check the file.",
             ErrorCode::PolicyBlocked => {
                 "Blocked for safety: a browser link pointed to this computer or a private network."

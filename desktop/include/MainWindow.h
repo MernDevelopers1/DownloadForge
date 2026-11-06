@@ -107,33 +107,10 @@ private:
         const QString& explicitJobId = QString()
     );
 
-    void startStreamJob(
-        const QString& jobId,
-        const QString& url,
-        const QString& filename,
-        const QJsonObject& headers = QJsonObject()
-    );
-
     void updateStatusBarCounts();
     void handleIpcMessage(const QByteArray& line);
     void removeJob(const QString& jobId);
     DownloadStatusDialog* statusDialogFor(const QString& jobId, const QString& filename);
-
-    struct StreamJob {
-        QString jobId;
-        QString filename;
-        QString outputPath;
-        QString configPath;
-        QString videoPath;
-        QString audioPath;
-        QProcess *process{nullptr};
-        quint64 totalBytes{0};
-        quint64 downloadedBytes{0};
-        qint64 durationUs{0};
-        qint64 positionUs{0};
-        bool stoppedByUser{false};
-    };
-    std::map<QString, StreamJob> m_streamJobs;
 
     static void ffiProgressCallback(const df_progress_data_t* data, void* userData);
     static void ffiQueueFinishedCallback(const char* queueName, int32_t powerAction, void* userData);

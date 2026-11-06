@@ -25,6 +25,7 @@ pub enum DownloadKind {
     Plain,
     Adaptive,
     Sabr,
+    Hls,
 }
 
 impl DownloadKind {
@@ -33,6 +34,7 @@ impl DownloadKind {
             DownloadKind::Plain => "plain",
             DownloadKind::Adaptive => "adaptive",
             DownloadKind::Sabr => "sabr",
+            DownloadKind::Hls => "hls",
         }
     }
 
@@ -41,6 +43,7 @@ impl DownloadKind {
             "plain" => Some(DownloadKind::Plain),
             "adaptive" => Some(DownloadKind::Adaptive),
             "sabr" => Some(DownloadKind::Sabr),
+            "hls" => Some(DownloadKind::Hls),
             _ => None,
         }
     }
@@ -769,7 +772,7 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS downloads (
                 id TEXT PRIMARY KEY,
-                kind TEXT CHECK(kind IN ('plain','adaptive','sabr')),
+                kind TEXT CHECK(kind IN ('plain','adaptive','sabr','hls','dash','ftp')),
                 parent_id TEXT NULL,
                 url TEXT NOT NULL,
                 filename TEXT NOT NULL,
@@ -847,40 +850,90 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
 
             CREATE INDEX IF NOT EXISTS idx_queue_items_pos ON queue_items(queue_name, position);
 
-            PRAGMA user_version = 2;",
+            PRAGMA user_version = 3;",
         )?;
-    } else if user_version < 2 {
-        conn.execute_batch(
-            "ALTER TABLE downloads ADD COLUMN speed_limit INT NOT NULL DEFAULT 0;
-             ALTER TABLE downloads ADD COLUMN file_exists_policy TEXT NULL;
-             ALTER TABLE downloads ADD COLUMN queue_name TEXT NULL;
+    } else {
+        if user_version < 2 {
+            conn.execute_batch(
+                "ALTER TABLE downloads ADD COLUMN speed_limit INT NOT NULL DEFAULT 0;
+                 ALTER TABLE downloads ADD COLUMN file_exists_policy TEXT NULL;
+                 ALTER TABLE downloads ADD COLUMN queue_name TEXT NULL;
 
-             CREATE TABLE IF NOT EXISTS queues (
-                 name TEXT PRIMARY KEY,
-                 schedule_type INT NOT NULL DEFAULT 0,
-                 start_time_secs INT,
-                 stop_time_secs INT,
-                 days_mask INT NOT NULL DEFAULT 127,
-                 max_simultaneous INT NOT NULL DEFAULT 1,
-                 retry_count INT NOT NULL DEFAULT 0,
-                 power_action INT NOT NULL DEFAULT 0,
-                 is_sync INT NOT NULL DEFAULT 0,
-                 sync_interval_secs INT NOT NULL DEFAULT 300,
-                 is_running INT NOT NULL DEFAULT 0,
-                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-             );
+                 CREATE TABLE IF NOT EXISTS queues (
+                     name TEXT PRIMARY KEY,
+                     schedule_type INT NOT NULL DEFAULT 0,
+                     start_time_secs INT,
+                     stop_time_secs INT,
+                     days_mask INT NOT NULL DEFAULT 127,
+                     max_simultaneous INT NOT NULL DEFAULT 1,
+                     retry_count INT NOT NULL DEFAULT 0,
+                     power_action INT NOT NULL DEFAULT 0,
+                     is_sync INT NOT NULL DEFAULT 0,
+                     sync_interval_secs INT NOT NULL DEFAULT 300,
+                     is_running INT NOT NULL DEFAULT 0,
+                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                 );
 
-             CREATE TABLE IF NOT EXISTS queue_items (
-                 queue_name TEXT NOT NULL REFERENCES queues(name) ON DELETE CASCADE,
-                 job_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
-                 position INT NOT NULL,
-                 PRIMARY KEY(queue_name, job_id)
-             );
+                 CREATE TABLE IF NOT EXISTS queue_items (
+                     queue_name TEXT NOT NULL REFERENCES queues(name) ON DELETE CASCADE,
+                     job_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                     position INT NOT NULL,
+                     PRIMARY KEY(queue_name, job_id)
+                 );
 
-             CREATE INDEX IF NOT EXISTS idx_queue_items_pos ON queue_items(queue_name, position);
+                 CREATE INDEX IF NOT EXISTS idx_queue_items_pos ON queue_items(queue_name, position);",
+            )?;
+        }
+        if user_version < 3 {
+            // Recreate table downloads with expanded kind check: 'plain','adaptive','sabr','hls','dash','ftp'
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 CREATE TABLE downloads_new (
+                     id TEXT PRIMARY KEY,
+                     kind TEXT CHECK(kind IN ('plain','adaptive','sabr','hls','dash','ftp')),
+                     parent_id TEXT NULL,
+                     url TEXT NOT NULL,
+                     filename TEXT NOT NULL,
+                     directory TEXT NOT NULL,
+                     category TEXT NOT NULL,
+                     connections INT NOT NULL,
+                     total_bytes INT NULL,
+                     status TEXT NOT NULL,
+                     validator TEXT NULL,
+                     ranges INT NOT NULL DEFAULT 1,
+                     safe_headers_json TEXT NOT NULL DEFAULT '{}',
+                     public_only INT NOT NULL DEFAULT 0,
+                     error_code TEXT NULL,
+                     error_message TEXT NULL,
+                     final_path TEXT NULL,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     completed_at TEXT NULL,
+                     speed_limit INT NOT NULL DEFAULT 0,
+                     file_exists_policy TEXT NULL,
+                     queue_name TEXT NULL
+                 );
 
-             PRAGMA user_version = 2;",
-        )?;
+                 INSERT INTO downloads_new (
+                     id, kind, parent_id, url, filename, directory, category,
+                     connections, total_bytes, status, validator, ranges,
+                     safe_headers_json, public_only, error_code, error_message,
+                     final_path, created_at, updated_at, completed_at,
+                     speed_limit, file_exists_policy, queue_name
+                 ) SELECT
+                     id, kind, parent_id, url, filename, directory, category,
+                     connections, total_bytes, status, validator, ranges,
+                     safe_headers_json, public_only, error_code, error_message,
+                     final_path, created_at, updated_at, completed_at,
+                     speed_limit, file_exists_policy, queue_name
+                 FROM downloads;
+
+                 DROP TABLE downloads;
+                 ALTER TABLE downloads_new RENAME TO downloads;
+                 PRAGMA foreign_keys = ON;
+                 PRAGMA user_version = 3;",
+            )?;
+        }
     }
 
     Ok(())

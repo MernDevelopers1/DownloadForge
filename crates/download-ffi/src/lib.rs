@@ -39,7 +39,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 8;
+pub const DF_ABI_VERSION: u32 = 9;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -188,6 +188,7 @@ enum JobKind {
         output_name: String,
     },
     Sabr(Option<Arc<download_sabr::SabrDownloader>>),
+    Hls(Option<Arc<download_hls::HlsDownloader>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -479,6 +480,7 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
                 v.and(a)
             }
             JobKind::Sabr(_) => Ok(()),
+            JobKind::Hls(_) => Ok(()),
         };
         // The engine writes its record through the async store; make sure it exists before the
         // user's overrides and queue membership (set while probing) are attached to it.
@@ -601,6 +603,14 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
                 Outcome::Failed(
                     "SESSION_EXPIRED".into(),
                     "SABR streaming sessions cannot be resumed after restart".into(),
+                ),
+                Snapshot::default(),
+            ),
+            JobKind::Hls(Some(d)) => run_hls(&shared, &job_id, d, token.clone()).await,
+            JobKind::Hls(None) => (
+                Outcome::Failed(
+                    "SESSION_EXPIRED".into(),
+                    "HLS streams cannot be resumed without playlist context".into(),
                 ),
                 Snapshot::default(),
             ),
@@ -922,6 +932,77 @@ async fn run_sabr(
     (outcome, last)
 }
 
+async fn run_hls(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    d: Arc<download_hls::HlsDownloader>,
+    token: CancellationToken,
+) -> (Outcome, Snapshot) {
+    if let Ok(storage) = shared.storage.lock() {
+        if let Ok(Some(mut r)) = storage.get_download(job_id) {
+            r.status = "downloading".to_string();
+            r.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&r);
+        }
+    }
+    let parts_dir = std::env::temp_dir().join("downloadforge").join("parts");
+    let (tx, rx) = mpsc::channel(256);
+    let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
+    let res = d.execute(job_id, &parts_dir, token, tx).await;
+    let last = fwd.await.unwrap_or_default();
+    let outcome = match res {
+        Ok(final_path) => {
+            let final_size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "complete".to_string();
+                    r.final_path = Some(final_path.to_string_lossy().to_string());
+                    r.total_bytes = Some(final_size);
+                    r.completed_at = Some(iso8601_now());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Done
+        }
+        Err(download_hls::HlsError::Cancelled) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "paused".to_string();
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Cancelled
+        }
+        Err(download_hls::HlsError::PolicyBlocked(ref detail)) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "error".to_string();
+                    r.error_code = Some("POLICY_BLOCKED".to_string());
+                    r.error_message = Some(detail.clone());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Failed("POLICY_BLOCKED".into(), detail.clone())
+        }
+        Err(e) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "error".to_string();
+                    r.error_code = Some("HLS_ERROR".to_string());
+                    r.error_message = Some(e.to_string());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Failed("HLS_ERROR".into(), e.to_string())
+        }
+    };
+    (outcome, last)
+}
+
 // --- Exported C-ABI Functions ---
 
 /// Returns the DownloadForge core library version.
@@ -1113,6 +1194,32 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                         JobEntry {
                             kind: JobKind::Sabr(None),
                             phase: Phase::Failed,
+                            start_when_ready: false,
+                            speed_limit: job_speed_limit,
+                            file_exists_policy: job_file_exists_policy,
+                        },
+                    );
+                }
+                DownloadKind::Hls => {
+                    let headers: HashMap<String, String> =
+                        serde_json::from_str(&rec.safe_headers_json).unwrap_or_default();
+                    let downloader = Arc::new(download_hls::HlsDownloader::new(
+                        rec.url.clone(),
+                        PathBuf::from(&rec.directory),
+                        rec.filename.clone(),
+                        headers,
+                        rec.public_only,
+                        rec.connections as usize,
+                    ));
+                    let phase = match rec.status.as_str() {
+                        "error" => Phase::Failed,
+                        _ => Phase::Ready,
+                    };
+                    initial_jobs.insert(
+                        id.clone(),
+                        JobEntry {
+                            kind: JobKind::Hls(Some(downloader)),
+                            phase,
                             start_when_ready: false,
                             speed_limit: job_speed_limit,
                             file_exists_policy: job_file_exists_policy,
@@ -1855,6 +1962,100 @@ pub unsafe extern "C" fn df_download_add_adaptive(
     )
 }
 
+/// Adds a native HLS streaming download job to the engine.
+///
+/// # Safety
+/// Same as `df_download_add_with_headers`.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_hls(
+    handle: DfEngineHandle,
+    playlist_url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    headers_json: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || playlist_url.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (url_str, fname, dest) = match (
+        req_str(playlist_url),
+        opt_str(filename),
+        req_str(destination_dir),
+    ) {
+        (Ok(u), Ok(f), Ok(d)) => (u, f.unwrap_or("").to_string(), d),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+
+    let headers_opt = opt_str(headers_json).ok().flatten();
+    let is_browser = headers_opt.is_some();
+    let (headers, safe_headers_json) = if let Some(raw) = headers_opt {
+        match serde_json::from_str::<HashMap<String, String>>(raw) {
+            Ok(h) => {
+                let filtered: HashMap<String, String> = h
+                    .into_iter()
+                    .filter(|(k, _)| !is_blocked_forward_header(k))
+                    .collect();
+                let json = serde_json::to_string(&filtered).unwrap_or_default();
+                (filtered, json)
+            }
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        }
+    } else {
+        (HashMap::new(), String::new())
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+    let job_id = Uuid::new_v4().to_string();
+    let clean_fname = media_filename(&fname, url_str);
+
+    let hls_rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Hls,
+        parent_id: None,
+        url: url_str.to_string(),
+        filename: clean_fname.clone(),
+        directory: dest.to_string(),
+        category: "Video".to_string(),
+        connections: connections.clamp(1, 16),
+        total_bytes: None,
+        status: "queued".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json,
+        public_only: is_browser,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    };
+    if let Ok(storage) = ctx.storage.lock() {
+        if let Err(e) = storage.upsert_download(&hls_rec) {
+            eprintln!("[download-ffi] Failed to upsert HLS record: {:?}", e);
+        }
+    }
+
+    let downloader = Arc::new(download_hls::HlsDownloader::new(
+        url_str.to_string(),
+        PathBuf::from(dest),
+        clean_fname,
+        headers,
+        is_browser,
+        connections as usize,
+    ));
+
+    register(ctx, &job_id, JobKind::Hls(Some(downloader)), Phase::Ready);
+    write_job_id(&job_id, out_job_id, out_job_id_size);
+    DF_OK
+}
+
 /// Adds a native YouTube SABR streaming download job to the engine.
 ///
 /// # Safety
@@ -2334,6 +2535,7 @@ pub unsafe extern "C" fn df_download_remove(
             ..
         } => vec![video_job_id, audio_job_id],
         JobKind::Sabr(_) => vec![],
+        JobKind::Hls(_) => vec![],
     };
     let shared = Arc::clone(&ctx.shared);
     let id = id.to_string();
@@ -2433,6 +2635,14 @@ pub unsafe extern "C" fn df_download_list(
                     },
                 )
             }
+        } else if rec.kind == DownloadKind::Hls || rec.kind == DownloadKind::Sabr {
+            let tot = rec.total_bytes.unwrap_or(0);
+            let dl = if rec.status == "complete" && tot > 0 {
+                tot
+            } else {
+                segs.iter().map(|s| s.downloaded).sum()
+            };
+            (tot, dl)
         } else {
             let tot = rec.total_bytes.unwrap_or(0);
             let dl = segs.iter().map(|s| s.downloaded).sum();

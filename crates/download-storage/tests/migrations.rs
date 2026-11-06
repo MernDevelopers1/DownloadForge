@@ -21,7 +21,7 @@ fn test_migration_empty_and_idempotent() {
             .connection()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     // Open second time (idempotent, must not fail)
@@ -31,7 +31,7 @@ fn test_migration_empty_and_idempotent() {
             .connection()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     let _ = fs::remove_dir_all(&test_dir);
@@ -93,7 +93,7 @@ fn test_migration_from_legacy_table() {
             .connection()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     let _ = fs::remove_dir_all(&test_dir);

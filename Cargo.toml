@@ -9,6 +9,7 @@ members = [
     "crates/download-bridge",
     "crates/download-ffi",
     "crates/download-sabr",
+    "crates/download-hls",
     "crates/download-testkit",
 ]
 
@@ -34,3 +35,9 @@ url = "2.5"
 base64 = "0.22"
 prost = "0.13"
 libc = "0.2"
+m3u8-rs = "6.0"
+aes = "0.8"
+cbc = "0.1"
+quick-xml = { version = "0.37", features = ["serialize"] }
+suppaftp = { version = "6.0", default-features = false, features = ["async", "async-rustls"] }
+keyring = { version = "3.6", default-features = false, features = ["linux-native"] }
