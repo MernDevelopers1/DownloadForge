@@ -36,3 +36,24 @@ test('Firefox background loads the same globals the service worker imports', () 
   for (const f of imported) assert.ok(firefox.background.scripts.includes(f), `firefox background missing ${f}`);
   assert.equal(firefox.background.scripts.at(-1), 'background.js');
 });
+
+test('allowed-ids.json is single source of truth and synced with bridge configs', () => {
+  const allowed = load('allowed-ids.json');
+  assert.ok(Array.isArray(allowed.chromium) && allowed.chromium.length > 0);
+  assert.ok(Array.isArray(allowed.firefox) && allowed.firefox.length > 0);
+
+  // Firefox manifest gecko ID must be listed in allowed-ids.json
+  assert.ok(allowed.firefox.includes(firefox.browser_specific_settings.gecko.id));
+
+  // Bridge templates / manifests must reference the allowed IDs
+  const bridgeFirefoxJson = JSON.parse(fs.readFileSync(path.join(__dirname, '../bridge/com.downloadforge.nativehost.firefox.json'), 'utf8'));
+  for (const id of allowed.firefox) {
+    assert.ok(bridgeFirefoxJson.allowed_extensions.includes(id), `com.downloadforge.nativehost.firefox.json missing ${id}`);
+  }
+
+  const registerLinuxSh = fs.readFileSync(path.join(__dirname, '../bridge/register-linux-hosts.sh'), 'utf8');
+  assert.ok(registerLinuxSh.includes('allowed-ids.json'));
+
+  const registerWinPs1 = fs.readFileSync(path.join(__dirname, '../bridge/register-windows-host.ps1'), 'utf8');
+  assert.ok(registerWinPs1.includes('allowed-ids.json'));
+});

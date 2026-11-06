@@ -21,6 +21,9 @@ $hostName = 'com.downloadforge.nativehost'
 $installDirectory = Join-Path $env:USERPROFILE '.downloadforge\NativeMessaging'
 New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
 
+$allowedIdsPath = Join-Path $PSScriptRoot '..\extension\allowed-ids.json'
+$allowedIds = if (Test-Path $allowedIdsPath) { (Get-Content $allowedIdsPath -Raw | ConvertFrom-Json) } else { $null }
+
 $manifestPath = Join-Path $installDirectory "$Browser.json"
 $manifest = [ordered]@{
   name = $hostName
@@ -30,18 +33,22 @@ $manifest = [ordered]@{
 }
 
 if ($Browser -eq 'Firefox') {
-  $id = if ($ExtensionId) { $ExtensionId } else { 'downloadforge@native.local' }
-  $manifest.allowed_extensions = @($id, 'awesome-downloader@morluto.local')
+  $ffList = if ($allowedIds -and $allowedIds.firefox) { @($allowedIds.firefox) } else { @('downloadforge@native.local', 'awesome-downloader@morluto.local') }
+  if ($ExtensionId) { $ffList = @($ExtensionId) + $ffList }
+  $manifest.allowed_extensions = ($ffList | Select-Object -Unique)
   $key = "HKCU:\Software\Mozilla\NativeMessagingHosts\$hostName"
-} elseif ($Browser -eq 'Edge') {
-  $manifest.allowed_origins = @("chrome-extension://$ExtensionId/")
-  $key = "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$hostName"
-} elseif ($Browser -eq 'Brave') {
-  $manifest.allowed_origins = @("chrome-extension://$ExtensionId/")
-  $key = "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$hostName"
 } else {
-  $manifest.allowed_origins = @("chrome-extension://$ExtensionId/")
-  $key = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$hostName"
+  $crList = if ($allowedIds -and $allowedIds.chromium) { @($allowedIds.chromium) } else { @('knldjmfmopnpolahpmmgbagdohdnhkik', 'enfndmailbgoackchcchkpnemhakhoci') }
+  if ($ExtensionId) { $crList = @($ExtensionId) + $crList }
+  $origins = ($crList | Select-Object -Unique) | ForEach-Object { "chrome-extension://$_/" }
+  $manifest.allowed_origins = $origins
+  if ($Browser -eq 'Edge') {
+    $key = "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$hostName"
+  } elseif ($Browser -eq 'Brave') {
+    $key = "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$hostName"
+  } else {
+    $key = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$hostName"
+  }
 }
 
 $newContent = $manifest | ConvertTo-Json -Depth 5
