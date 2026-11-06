@@ -205,23 +205,61 @@ async function discoverHls(tabId,url) {
     if(hlsSeen.get(tabId)===seen)await remember(tabId,variants.map(item=>({...item,title})));
   } catch {} finally {clearTimeout(timer);hlsActive--;}
 }
+const PROTOCOL_VERSION = 1;
+
+function validateBridgeMessage(payload) {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Bridge message must be an object');
+  }
+  if (!payload.action || typeof payload.action !== 'string') {
+    throw new Error('Bridge message requires a valid action');
+  }
+  if (payload.action === 'download') {
+    if (!payload.url || typeof payload.url !== 'string') {
+      throw new Error('Download message requires a string url');
+    }
+  } else if (payload.action === 'batch_links') {
+    if (!Array.isArray(payload.links)) {
+      throw new Error('BatchLinks message requires a links array');
+    }
+  }
+}
+
 function nativeSend(payload) {
   return new Promise((resolve, reject) => {
+    try {
+      validateBridgeMessage(payload);
+    } catch (err) {
+      return reject(err);
+    }
+    const message = { protocolVersion: PROTOCOL_VERSION, ...payload };
     const trySend = (targetHost) => {
+      const handleResponse = (result) => {
+        if (!result || typeof result !== 'object') {
+          return reject(new Error('Invalid response from native host.'));
+        }
+        if (result.protocolVersion !== undefined && result.protocolVersion !== PROTOCOL_VERSION) {
+          const err = new Error(`Bridge protocol version mismatch: extension is v${PROTOCOL_VERSION}, native host is v${result.protocolVersion}. Please update.`);
+          return reject(err);
+        }
+        if (!result.ok) {
+          return reject(new Error(result.error || 'DownloadForge rejected request.'));
+        }
+        resolve(result);
+      };
+
       if (!globalThis.browser) {
-        chrome.runtime.sendNativeMessage(targetHost, payload, result => {
+        chrome.runtime.sendNativeMessage(targetHost, message, result => {
           if (chrome.runtime.lastError) {
             if (targetHost === HOST) return trySend(COMPAT_HOST);
             reject(new Error(chrome.runtime.lastError.message));
-          } else if (!result?.ok) {
-            reject(new Error(result?.error || 'DownloadForge rejected download.'));
           } else {
-            resolve(result);
+            handleResponse(result);
           }
         });
       } else {
-        browser.runtime.sendNativeMessage(targetHost, payload)
-          .then(result => result?.ok ? resolve(result) : reject(new Error(result?.error || 'DownloadForge rejected download.')))
+        browser.runtime.sendNativeMessage(targetHost, message)
+          .then(handleResponse)
           .catch(err => {
             if (targetHost === HOST) return trySend(COMPAT_HOST);
             reject(err);

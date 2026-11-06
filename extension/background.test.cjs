@@ -8,7 +8,7 @@ function harness({initialData={},webRequest={}}={}) {
   const event=name=>({addListener(fn,filter,spec){events[name]=fn;specs[name]=spec;}});
   const data=structuredClone(initialData),downloads=new Map();
   const storage={async get(key){return structuredClone({[key]:data[key]});},async set(value){Object.assign(data,structuredClone(value));},async remove(key){delete data[key];}};
-  const browser={runtime:{id:'extension-id',onMessage:event('message'),onInstalled:event('installed'),async sendNativeMessage(host,payload){if(payload.action==='rules')return {ok:true,rules:{browser_integration:true,monitored_extensions:'BIN MP4 ZIP',min_size_bytes:0,excluded_sites:''}};nativeRequests.push(structuredClone(payload));return {ok:true};}},storage:{session:storage,local:storage},webRequest:{...webRequest,onHeadersReceived:event('response'),onBeforeRequest:event('beforeRequest'),onBeforeSendHeaders:event('requestHeaders')},tabs:{onRemoved:event('removed'),onUpdated:event('updated')},contextMenus:{onClicked:event('context'),async removeAll(){},create(){}},downloads:{onCreated:event('download')},action:{}};
+  const browser={runtime:{id:'extension-id',onMessage:event('message'),onInstalled:event('installed'),async sendNativeMessage(host,payload){if(payload.action==='rules')return {ok:true,protocolVersion:1,rules:{browser_integration:true,monitored_extensions:'BIN MP4 ZIP',min_size_bytes:0,excluded_sites:''}};nativeRequests.push(structuredClone(payload));return {ok:true,protocolVersion:1};}},storage:{session:storage,local:storage},webRequest:{...webRequest,onHeadersReceived:event('response'),onBeforeRequest:event('beforeRequest'),onBeforeSendHeaders:event('requestHeaders')},tabs:{onRemoved:event('removed'),onUpdated:event('updated')},contextMenus:{onClicked:event('context'),async removeAll(){},create(){}},downloads:{onCreated:event('download')},action:{}};
   Object.assign(browser.downloads,{
     async pause(id){downloadCalls.push(['pause',id]);downloads.get(id).state='paused';},
     async resume(id){downloadCalls.push(['resume',id]);downloads.get(id).state='in_progress';},
@@ -162,6 +162,25 @@ test('optional cookies permission queries cookies.getAll for direct links withou
   assert.equal(h.nativeRequests[0].requestHeaders.cookie, 'auth_token=secret123; sid=xyz');
   // Confirm cookie is NOT written to extension storage or disk
   assert.equal(JSON.stringify(h.data).includes('secret123'), false);
+});
+
+test('bridge rejects protocol version mismatch with clear error',async()=>{
+  const h=harness();
+  // Override mock sendNativeMessage to return a mismatched version
+  h.browser.runtime.sendNativeMessage = async (host, payload) => ({
+    ok: true,
+    protocolVersion: 999,
+  });
+  const res = await h.request({action:'download',item:{url:'https://example.com/file.zip'}},{id:'extension-id',tab:{id:5}});
+  assert.equal(res.ok, false);
+  assert.match(res.error, /Bridge protocol version mismatch/i);
+});
+
+test('bridge rejects schema-violating payload with clear error',async()=>{
+  const h=harness();
+  const res = await h.request({action:'download',item:{url:''}},{id:'extension-id',tab:{id:6}});
+  assert.equal(res.ok, false);
+  assert.match(res.error, /Only direct HTTP and HTTPS links are supported/i);
 });
 
 test('individual HLS media fragments are not listed as complete videos',async()=>{

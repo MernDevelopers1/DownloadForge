@@ -159,9 +159,18 @@ fn load_interception_rules() -> RulesPayload {
 }
 
 async fn handle(request: NativeRequest) -> NativeResponse {
+    if let Some(v) = request.protocol_version() {
+        if v != protocol::BRIDGE_PROTOCOL_VERSION {
+            return NativeResponse::error(format!(
+                "Bridge protocol version mismatch: extension sent {}, native host expects {}",
+                v,
+                protocol::BRIDGE_PROTOCOL_VERSION
+            ));
+        }
+    }
     match request {
-        NativeRequest::Ping => NativeResponse::success_ping(),
-        NativeRequest::Rules => NativeResponse::success_rules(load_interception_rules()),
+        NativeRequest::Ping { .. } => NativeResponse::success_ping(),
+        NativeRequest::Rules { .. } => NativeResponse::success_rules(load_interception_rules()),
         NativeRequest::Formats { .. } => NativeResponse::success_ping(),
         NativeRequest::Download {
             url,
@@ -220,7 +229,7 @@ async fn handle(request: NativeRequest) -> NativeResponse {
             );
             NativeResponse::success_download(job_id, clean_name)
         }
-        NativeRequest::BatchLinks { links } => {
+        NativeRequest::BatchLinks { links, .. } => {
             let valid_links: Vec<protocol::BatchLinkItem> = links
                 .into_iter()
                 .filter(|l| validate_url(&l.url).is_ok())

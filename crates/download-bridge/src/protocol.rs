@@ -1,14 +1,24 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
+
 // One request is parsed per browser message and handled immediately; boxing buys nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum NativeRequest {
-    Ping,
-    Rules,
+    Ping {
+        #[serde(rename = "protocolVersion", default)]
+        protocol_version: Option<u32>,
+    },
+    Rules {
+        #[serde(rename = "protocolVersion", default)]
+        protocol_version: Option<u32>,
+    },
     Download {
+        #[serde(rename = "protocolVersion", default)]
+        protocol_version: Option<u32>,
         url: String,
         #[serde(default)]
         filename: Option<String>,
@@ -28,12 +38,34 @@ pub enum NativeRequest {
         sabr: Option<serde_json::Value>,
     },
     Formats {
+        #[serde(rename = "protocolVersion", default)]
+        protocol_version: Option<u32>,
         url: String,
     },
     #[serde(rename = "batch_links")]
     BatchLinks {
+        #[serde(rename = "protocolVersion", default)]
+        protocol_version: Option<u32>,
         links: Vec<BatchLinkItem>,
     },
+}
+
+impl NativeRequest {
+    pub fn protocol_version(&self) -> Option<u32> {
+        match self {
+            Self::Ping { protocol_version }
+            | Self::Rules { protocol_version }
+            | Self::Download {
+                protocol_version, ..
+            }
+            | Self::Formats {
+                protocol_version, ..
+            }
+            | Self::BatchLinks {
+                protocol_version, ..
+            } => *protocol_version,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +88,8 @@ pub struct RulesPayload {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NativeResponse {
     pub ok: bool,
+    #[serde(rename = "protocolVersion")]
+    pub protocol_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,6 +108,7 @@ impl NativeResponse {
     pub fn success_ping() -> Self {
         Self {
             ok: true,
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
             id: None,
             filename: None,
             error: None,
@@ -86,6 +121,7 @@ impl NativeResponse {
     pub fn success_rules(rules: RulesPayload) -> Self {
         Self {
             ok: true,
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
             id: None,
             filename: None,
             error: None,
@@ -98,6 +134,7 @@ impl NativeResponse {
     pub fn success_download(id: String, filename: String) -> Self {
         Self {
             ok: true,
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
             id: Some(id),
             filename: Some(filename),
             error: None,
@@ -110,6 +147,7 @@ impl NativeResponse {
     pub fn error(msg: impl Into<String>) -> Self {
         Self {
             ok: false,
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
             id: None,
             filename: None,
             error: Some(msg.into()),
