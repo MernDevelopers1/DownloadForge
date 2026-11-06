@@ -16,7 +16,7 @@ function harness({initialData={},webRequest={}}={}) {
   });
   browser.tabs.sendMessage=async()=>({ok:true});
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'background.js'),'utf8'),{browser,URL,URLSearchParams,Uint8Array,btoa:value=>Buffer.from(value,'binary').toString('base64'),youtubeMedia:require('./youtube-media.js')});
-  return {events,specs,data,nativeRequests,downloadCalls,createDownload(item){const value={state:'in_progress',tabId:-1,filename:'',referrer:'',...item};downloads.set(value.id,value);return structuredClone(value);},download:id=>downloads.get(id),request(message,sender){return new Promise(resolve=>{const accepted=events.message(message,sender,resolve);if(accepted!==true)resolve(undefined);});}};
+  return {browser,events,specs,data,nativeRequests,downloadCalls,createDownload(item){const value={state:'in_progress',tabId:-1,filename:'',referrer:'',...item};downloads.set(value.id,value);return structuredClone(value);},download:id=>downloads.get(id),request(message,sender){return new Promise(resolve=>{const accepted=events.message(message,sender,resolve);if(accepted!==true)resolve(undefined);});}};
 }
 test('video selection forwards explicit one-click download intent',async()=>{
   const h=harness(),sender={id:'extension-id',tab:{id:3}};
@@ -145,6 +145,23 @@ test('Chromium is asked for extraHeaders so the captured cookie reaches the desk
   await h.request({action:'download',item:{url}},{id:'extension-id',tab:{id:3}});
   assert.equal(h.nativeRequests[0].requestHeaders.cookie,'session=test-only');
   assert.deepEqual([...harness().specs.requestHeaders],['requestHeaders']);
+});
+
+test('optional cookies permission queries cookies.getAll for direct links without captured context',async()=>{
+  const h=harness(),url='https://example.com/direct-file.zip';
+  // Simulate api.cookies.getAll granted
+  h.browser.cookies = {
+    async getAll({url: reqUrl}) {
+      if (reqUrl === url) {
+        return [{name: 'auth_token', value: 'secret123'}, {name: 'sid', value: 'xyz'}];
+      }
+      return [];
+    }
+  };
+  await h.request({action:'download',item:{url}},{id:'extension-id',tab:{id:4}});
+  assert.equal(h.nativeRequests[0].requestHeaders.cookie, 'auth_token=secret123; sid=xyz');
+  // Confirm cookie is NOT written to extension storage or disk
+  assert.equal(JSON.stringify(h.data).includes('secret123'), false);
 });
 
 test('individual HLS media fragments are not listed as complete videos',async()=>{

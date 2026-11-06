@@ -262,6 +262,18 @@ async function enqueue(item, tabId) {
       }
     }
   }
+  if ((!requestHeaders || !requestHeaders.cookie) && api.cookies?.getAll) {
+    try {
+      const cookies = await api.cookies.getAll({ url });
+      if (Array.isArray(cookies) && cookies.length > 0) {
+        const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+        if (cookieHeader) {
+          if (!requestHeaders) requestHeaders = {};
+          requestHeaders.cookie = cookieHeader;
+        }
+      }
+    } catch {}
+  }
   let tabUrl = '';
   if (tabId >= 0 && typeof api.tabs?.get === 'function') {
     try {

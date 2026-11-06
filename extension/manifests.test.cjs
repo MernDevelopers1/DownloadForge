@@ -9,7 +9,7 @@ const chrome = load('manifest.json');
 const firefox = load('manifest.firefox.json');
 
 test('identity and version match across browsers', () => {
-  for (const key of ['name', 'version', 'description', 'permissions', 'host_permissions', 'manifest_version']) {
+  for (const key of ['name', 'version', 'description', 'permissions', 'optional_permissions', 'host_permissions', 'manifest_version']) {
     assert.deepEqual(firefox[key], chrome[key], key);
   }
   assert.equal(firefox.browser_specific_settings.gecko.id, 'downloadforge@native.local');
