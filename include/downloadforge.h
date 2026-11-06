@@ -51,10 +51,9 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v6 (Phase 4): live resolved filename and final_path in df_progress_data_t; per-job file-exists policy
- * (df_download_set_file_exists_policy); df_download_redownload.
+ * v7 (Phase 5): queue scheduling, automation, queue info query, and queue finished callback.
  */
-#define DF_ABI_VERSION         6
+#define DF_ABI_VERSION         7
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -528,11 +527,52 @@ DF_API int32_t df_download_set_expected_checksum(
  * @brief Power actions executable on queue completion.
  */
 typedef enum df_power_action {
-    DF_POWER_NONE     = 0,
-    DF_POWER_SHUTDOWN = 1,
-    DF_POWER_SLEEP    = 2,
-    DF_POWER_EXIT_APP = 3
+    DF_POWER_NONE      = 0,
+    DF_POWER_SHUTDOWN  = 1,
+    DF_POWER_SLEEP     = 2,
+    DF_POWER_EXIT_APP  = 3,
+    DF_POWER_HIBERNATE = 4
 } df_power_action_t;
+
+typedef enum df_schedule_type {
+    DF_SCHEDULE_MANUAL = 0,
+    DF_SCHEDULE_ONCE   = 1,
+    DF_SCHEDULE_DAILY  = 2,
+    DF_SCHEDULE_WEEKLY = 3
+} df_schedule_type_t;
+
+/**
+ * @brief Queue snapshot information.
+ */
+typedef struct df_queue_info {
+    char* name;
+    int32_t schedule_type;
+    uint64_t start_time_secs;
+    uint32_t stop_time_secs;
+    uint32_t days_mask;
+    uint32_t max_simultaneous;
+    uint32_t retry_count;
+    int32_t power_action;
+    int32_t is_running;
+    uint32_t queued_count;
+    uint32_t active_count;
+    uint32_t completed_count;
+} df_queue_info_t;
+
+typedef void (*df_queue_finished_callback_t)(
+    const char* queue_name,
+    int32_t power_action,
+    void* user_data
+);
+
+/**
+ * @brief Registers a callback invoked when a queue drains all jobs.
+ */
+DF_API int32_t df_set_queue_finished_callback(
+    df_engine_handle_t handle,
+    df_queue_finished_callback_t cb,
+    void* user_data
+);
 
 /**
  * @brief Creates or updates a named queue with a concurrency limit.
@@ -550,6 +590,25 @@ DF_API int32_t df_queue_add_job(
     df_engine_handle_t handle,
     const char* queue_name,
     const char* job_id
+);
+
+/**
+ * @brief Removes a download job from a queue.
+ */
+DF_API int32_t df_queue_remove_job(
+    df_engine_handle_t handle,
+    const char* queue_name,
+    const char* job_id
+);
+
+/**
+ * @brief Reorders a pending download job within a queue.
+ */
+DF_API int32_t df_queue_reorder_job(
+    df_engine_handle_t handle,
+    const char* queue_name,
+    const char* job_id,
+    uint32_t new_position
 );
 
 /**
@@ -577,6 +636,38 @@ DF_API int32_t df_queue_configure_schedule(
     uint64_t start_at_sec,
     uint64_t stop_at_sec,
     int32_t power_action
+);
+
+/**
+ * @brief Configures full schedule parameters for a queue.
+ */
+DF_API int32_t df_queue_configure_full(
+    df_engine_handle_t handle,
+    const char* queue_name,
+    int32_t schedule_type,
+    uint64_t start_time_secs,
+    uint32_t stop_time_secs,
+    uint32_t days_mask,
+    uint32_t max_simultaneous,
+    uint32_t retry_count,
+    int32_t power_action
+);
+
+/**
+ * @brief Lists all queues and their configurations from the engine.
+ */
+DF_API int32_t df_queue_list(
+    df_engine_handle_t handle,
+    df_queue_info_t** out_queues,
+    uint32_t* out_count
+);
+
+/**
+ * @brief Frees memory allocated by df_queue_list.
+ */
+DF_API void df_queue_list_free(
+    df_queue_info_t* queues,
+    uint32_t count
 );
 
 /* --- Media Muxing & Extraction API --- */

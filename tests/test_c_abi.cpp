@@ -79,6 +79,38 @@ int main() {
     CHECK(rc == DF_OK);
     std::cout << "[Test C-ABI] Schedule and post-power action configured." << std::endl;
 
+    // Verify ABI v7 full queue configuration and inspection
+    rc = df_queue_configure_full(engine, "Night Queue", DF_SCHEDULE_DAILY, 3600, 7200, 127, 2, 3, DF_POWER_SHUTDOWN);
+    CHECK(rc == DF_OK);
+
+    df_queue_info_t* q_list = nullptr;
+    uint32_t q_count = 0;
+    rc = df_queue_list(engine, &q_list, &q_count);
+    CHECK(rc == DF_OK);
+    CHECK(q_count >= 1);
+    CHECK(q_list != nullptr);
+    bool found_night = false;
+    for (uint32_t i = 0; i < q_count; ++i) {
+        if (std::strcmp(q_list[i].name, "Night Queue") == 0) {
+            found_night = true;
+            CHECK(q_list[i].max_simultaneous == 2);
+            CHECK(q_list[i].retry_count == 3);
+            CHECK(q_list[i].schedule_type == DF_SCHEDULE_DAILY);
+        }
+    }
+    CHECK(found_night);
+    df_queue_list_free(q_list, q_count);
+
+    rc = df_queue_reorder_job(engine, "Night Queue", "test-job-uuid-1234", 0);
+    CHECK(rc == DF_OK);
+
+    rc = df_queue_remove_job(engine, "Night Queue", "test-job-uuid-1234");
+    CHECK(rc == DF_OK);
+
+    rc = df_set_queue_finished_callback(engine, nullptr, nullptr);
+    CHECK(rc == DF_OK);
+    std::cout << "[Test C-ABI] ABI v7 Queue inspection and reordering verified." << std::endl;
+
     // 5. Verify Site Manager Credential Vault
     rc = df_site_credential_save(engine, "files.secured-server.org", "engineer", "pass456", "{\"Cookie\":\"id=99\"}");
     CHECK(rc == DF_OK);

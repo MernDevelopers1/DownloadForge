@@ -22,6 +22,8 @@ pub use host_limiter::{server_host_key, HostLimiter};
 pub use limiter::RateLimiter;
 pub use muxer::{extract_audio_to_mp3, find_ffmpeg, mux_video_and_audio, MuxerError};
 pub use retry::RetryPolicy;
-pub use scheduler::{NamedQueue, PowerAction, QueueScheduler};
+pub use scheduler::{
+    NamedQueue, PowerAction, QueueScheduleConfig, QueueScheduler, ScheduleType, SchedulerTickEvent,
+};
 pub use segment::Segment;
 pub use state::{transition, DownloadStatus, StateTransitionError};
