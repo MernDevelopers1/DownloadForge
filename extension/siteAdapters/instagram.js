@@ -66,5 +66,19 @@
   };
 
   root.instagramAdapter = adapter;
+  // P7-8: register with the adapter registry, with a self-test on a tiny inline sample.
+  if (root.siteAdapters) {
+    root.siteAdapters.register({
+      name: 'instagram',
+      hosts: ['instagram.com'],
+      enabled: adapter.enabled,
+      run: findInstagramMediaNodes,
+      selfTest: () => {
+        const sample = {items: [{code: 'S1', video_versions: [{width: 2, height: 2, url: 'https://cdn.example/s.mp4'}]}]};
+        const r = findInstagramMediaNodes(sample, 'S1');
+        return r.length === 1 && r[0].url === 'https://cdn.example/s.mp4';
+      },
+    });
+  }
   if (typeof module !== 'undefined') module.exports = adapter;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

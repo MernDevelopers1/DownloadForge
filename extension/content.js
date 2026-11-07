@@ -1,5 +1,6 @@
 (() => {
   const api = globalThis.browser || chrome;
+  try { globalThis.siteAdapters?.selfTest(); } catch {}
   let siteDisabled = false;
   // Promise form: Firefox's browser.* API ignores callbacks.
   try {
@@ -39,6 +40,10 @@
     catch(error){if(/extension context invalidated/i.test(error?.message||''))shutdown();throw error;}
   }
   function findInstagramMediaNodes(root, shortcode) {
+    // P7-8: through the adapter registry (health-checked); null means "use generic sniffing".
+    if (globalThis.siteAdapters) {
+      return globalThis.siteAdapters.run('instagram', root, shortcode) || [];
+    }
     if (globalThis.instagramAdapter?.enabled && typeof globalThis.instagramAdapter.findInstagramMediaNodes === 'function') {
       return globalThis.instagramAdapter.findInstagramMediaNodes(root, shortcode);
     }

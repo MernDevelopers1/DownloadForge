@@ -72,3 +72,17 @@ test('allowed-ids.json is single source of truth and synced with bridge configs'
   assert.equal(sorted(quoted(psFirefox[1])), sorted(allowed.firefox), 'register-windows-host.ps1 Firefox fallback drifted');
   for (const id of allowed.chromium) assert.match(id, /^[a-p]{32}$/, `not a Chromium extension ID: ${id}`);
 });
+
+// P7-8: the adapter registry loads before the adapters that register with it and before
+// content.js, in both browsers.
+test('site adapter registry loads before adapters and content.js', () => {
+  for (const m of [chrome, firefox]) {
+    const scripts = m.content_scripts.find(c => c.js.includes('content.js')).js;
+    const reg = scripts.indexOf('siteAdapters/registry.js');
+    assert.ok(reg >= 0, 'registry missing');
+    for (const f of scripts.filter(f => f.startsWith('siteAdapters/') && f !== 'siteAdapters/registry.js')) {
+      assert.ok(scripts.indexOf(f) > reg, `${f} loads before the registry`);
+    }
+    assert.ok(scripts.indexOf('content.js') > reg);
+  }
+});
