@@ -896,6 +896,24 @@ DF_API int32_t df_site_credential_delete(
 DF_API void df_site_credential_free(df_site_credential_t* cred);
 
 /**
+ * @brief Adds a BitTorrent download (P7-10): a magnet:? link or a local .torrent file.
+ * Runs only in builds made with the `torrent` feature (see df_torrent_supported); otherwise the
+ * job ends with TORRENT_UNSUPPORTED. Never listens for incoming connections; stops sharing once
+ * complete. Magnet links are refused from the browser path.
+ * @return DF_OK, DF_ERR_NOT_FOUND (missing .torrent file) or DF_ERR_ENGINE.
+ */
+DF_API int32_t df_download_add_torrent(
+    df_engine_handle_t handle,
+    const char* source,
+    const char* destination_dir,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/** @brief 1 when this build downloads torrents (`torrent` feature), else 0. */
+DF_API int32_t df_torrent_supported(void);
+
+/**
  * @brief Converts the job's file when it completes (P7-7).
  * format: "mp3" / "m4a" (kbps 32..320, 0 = 192; `title` becomes the title tag), "mkv" / "mp4"
  * (remux, streams copied) or "srt" (WebVTT subtitles); NULL or "" removes a pending conversion.

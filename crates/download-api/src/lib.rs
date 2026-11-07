@@ -51,6 +51,8 @@ pub enum ErrorCode {
     YtdlpMissing,
     ResolveFailed,
     ConvertFailed,
+    TorrentFailed,
+    TorrentUnsupported,
     InvalidState,
     FileAlreadyExists,
     RefreshMismatch,
@@ -59,7 +61,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every variant, for exhaustive tests and catalogue tables.
-    pub const ALL: [ErrorCode; 36] = [
+    pub const ALL: [ErrorCode; 38] = [
         ErrorCode::UrlInvalid,
         ErrorCode::PathInvalid,
         ErrorCode::Network,
@@ -92,6 +94,8 @@ impl ErrorCode {
         ErrorCode::YtdlpMissing,
         ErrorCode::ResolveFailed,
         ErrorCode::ConvertFailed,
+        ErrorCode::TorrentFailed,
+        ErrorCode::TorrentUnsupported,
         ErrorCode::InvalidState,
         ErrorCode::FileAlreadyExists,
         ErrorCode::RefreshMismatch,
@@ -133,6 +137,8 @@ impl ErrorCode {
             ErrorCode::YtdlpMissing => "YTDLP_MISSING",
             ErrorCode::ResolveFailed => "RESOLVE_FAILED",
             ErrorCode::ConvertFailed => "CONVERT_FAILED",
+            ErrorCode::TorrentFailed => "TORRENT_FAILED",
+            ErrorCode::TorrentUnsupported => "TORRENT_UNSUPPORTED",
             ErrorCode::InvalidState => "INVALID_STATE",
             ErrorCode::FileAlreadyExists => "FILE_ALREADY_EXISTS",
             ErrorCode::RefreshMismatch => "REFRESH_MISMATCH",
@@ -190,6 +196,8 @@ impl ErrorCode {
             "YTDLP_MISSING" => ErrorCode::YtdlpMissing,
             "RESOLVE_FAILED" => ErrorCode::ResolveFailed,
             "CONVERT_FAILED" => ErrorCode::ConvertFailed,
+            "TORRENT_FAILED" => ErrorCode::TorrentFailed,
+            "TORRENT_UNSUPPORTED" => ErrorCode::TorrentUnsupported,
             "INVALID_STATE" => ErrorCode::InvalidState,
             "FILE_ALREADY_EXISTS" => ErrorCode::FileAlreadyExists,
             "REFRESH_MISMATCH" => ErrorCode::RefreshMismatch,
@@ -248,6 +256,8 @@ impl ErrorCode {
             }
             ErrorCode::ResolveFailed => "yt-dlp could not find a downloadable video on this page.",
             ErrorCode::ConvertFailed => "Downloaded, but the conversion failed; the downloaded file was kept.",
+            ErrorCode::TorrentFailed => "The torrent could not be downloaded.",
+            ErrorCode::TorrentUnsupported => "This build of DownloadForge has no torrent support.",
             ErrorCode::ProbeFailed => "Could not reach the server to check the file.",
             ErrorCode::PolicyBlocked => {
                 "Blocked for safety: a browser link pointed to this computer or a private network."

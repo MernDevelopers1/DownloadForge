@@ -53,6 +53,9 @@ md4 = "0.11"
 hmac = "0.13"
 sha2 = "0.11"
 digest = "0.11"
+# P7-10 (user decision: behind a feature flag, off by default). rust-tls only: no HTTP API,
+# no web UI, no UPnP.
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 # P7-5 (user-approved "keyring 4.2 + Secret Service"): keyring 4.2 is a thin wrapper over these
 # two crates; using them directly avoids bundling the Windows/macOS stores (Phase 9).
 keyring-core = "1"

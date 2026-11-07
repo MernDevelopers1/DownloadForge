@@ -8,6 +8,10 @@ license.workspace = true
 name = "download_ffi"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+# P7-10: BitTorrent / magnet downloads (librqbit). Off by default.
+torrent = ["dep:librqbit"]
+
 [dependencies]
 download-api = { path = "../download-api" }
 download-core = { path = "../download-core" }
@@ -19,6 +23,7 @@ download-hls = { path = "../download-hls" }
 download-dash = { path = "../download-dash" }
 download-ftp = { path = "../download-ftp" }
 download-ytdlp = { path = "../download-ytdlp" }
+librqbit = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true

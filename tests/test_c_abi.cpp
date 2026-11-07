@@ -234,6 +234,12 @@ int main() {
     char rid[64] = {0};
     CHECK(df_download_add_resolved(engine, "ftp://example.com/x", nullptr, "/tmp", 4, nullptr, rid, sizeof(rid)) == DF_ERR_ENGINE);
 
+    // ABI v9 (P7-10): torrent entry points exist in every build; a missing .torrent is reported.
+    CHECK(df_torrent_supported() == 0 || df_torrent_supported() == 1);
+    char tid[64] = {0};
+    CHECK(df_download_add_torrent(engine, "/no/such/file.torrent", "/tmp", tid, sizeof(tid)) == DF_ERR_NOT_FOUND);
+    CHECK(df_download_add_torrent(engine, "https://example.com/a.torrent", "/tmp", tid, sizeof(tid)) == DF_ERR_ENGINE);
+
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;

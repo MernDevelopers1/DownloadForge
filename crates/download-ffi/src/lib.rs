@@ -195,6 +195,12 @@ enum JobKind {
     Ftp(download_ftp::FtpJob, bool),
     /// A page to resolve with yt-dlp (P7-6); becomes `Plain` or `Adaptive` once resolved.
     Resolve(ResolveSpec),
+    /// BitTorrent (P7-10, `torrent` feature): a magnet link or a local .torrent file.
+    #[cfg_attr(not(feature = "torrent"), allow(dead_code))]
+    Torrent {
+        source: String,
+        dir: PathBuf,
+    },
 }
 
 /// What a resolver job needs until yt-dlp has turned its page into media URLs.
@@ -238,6 +244,9 @@ struct Shared {
     parts_dir: PathBuf,
     /// Site Manager and proxy passwords (P7-5): the OS keyring, never SQLite.
     secrets: Arc<dyn download_storage::secrets::SecretStore>,
+    /// The BitTorrent session (P7-10), created on first use.
+    #[cfg(feature = "torrent")]
+    torrent: tokio::sync::OnceCell<Arc<librqbit::Session>>,
     /// Conversions to run when a job completes (P7-7); its Complete event waits for them.
     conversions: Mutex<HashMap<String, (download_core::convert::ConvertTarget, Option<String>)>>,
     /// Lock order: `active_jobs` before `jobs`.
@@ -540,6 +549,7 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
                 JobKind::Dash(_) => Ok(()),
                 JobKind::Ftp(..) => Ok(()),
                 JobKind::Resolve(_) => Ok(()),
+                JobKind::Torrent { .. } => Ok(()),
             }
         };
         // The engine writes its record through the async store; make sure it exists before the
@@ -599,6 +609,203 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             }
         }
     });
+}
+
+/// `magnet:?...`, or a local `.torrent` file (not an http URL: that is a normal download).
+fn is_torrent_source(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("magnet:?")
+        || (!t.contains("://") && t.to_ascii_lowercase().ends_with(".torrent"))
+}
+
+fn add_torrent(ctx: &EngineContext, source: &str, dir: &str) -> Result<String, c_int> {
+    if !is_torrent_source(source) {
+        return Err(DF_ERR_ENGINE);
+    }
+    if !source.starts_with("magnet:") && !Path::new(source).is_file() {
+        return Err(DF_ERR_NOT_FOUND);
+    }
+    let job_id = Uuid::new_v4().to_string();
+    let rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Plain,
+        parent_id: None,
+        url: source.to_string(),
+        filename: String::new(),
+        directory: dir.to_string(),
+        category: String::new(),
+        connections: 1,
+        total_bytes: None,
+        status: "queued".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json: String::new(),
+        public_only: false,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    };
+    if let Ok(st) = ctx.storage.lock() {
+        st.upsert_download(&rec).map_err(|_| DF_ERR_ENGINE)?;
+    }
+    register(
+        ctx,
+        &job_id,
+        JobKind::Torrent {
+            source: source.to_string(),
+            dir: PathBuf::from(dir),
+        },
+        Phase::Ready,
+    );
+    Ok(job_id)
+}
+
+/// The shared torrent session: no listening port (outgoing connections only), no UPnP, no
+/// local service discovery, no DHT state on disk; DHT itself follows `torrent.dht`.
+#[cfg(feature = "torrent")]
+async fn torrent_session(shared: &Arc<Shared>) -> Result<Arc<librqbit::Session>, String> {
+    let dht = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_typed_settings().ok())
+        .is_none_or(|t| t.torrent_dht);
+    let parts = shared.parts_dir.join("torrents");
+    shared
+        .torrent
+        .get_or_try_init(|| async move {
+            let opts = librqbit::SessionOptions {
+                dht: dht.then(|| librqbit::DhtSessionConfig {
+                    persistence: None,
+                    ..Default::default()
+                }),
+                listen: None,
+                persistence: None,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            };
+            librqbit::Session::new_with_opts(parts, opts)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .cloned()
+}
+
+#[cfg(feature = "torrent")]
+async fn run_torrent(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    source: &str,
+    dir: &Path,
+    token: CancellationToken,
+) -> (Outcome, Snapshot) {
+    let failed = |m: String| {
+        (
+            Outcome::Failed("TORRENT_FAILED".into(), m),
+            Snapshot::default(),
+        )
+    };
+    let session = match torrent_session(shared).await {
+        Ok(s) => s,
+        Err(e) => return failed(e),
+    };
+    let add = if source.starts_with("magnet:") {
+        librqbit::AddTorrent::Url(source.to_string().into())
+    } else {
+        match std::fs::read(source) {
+            Ok(b) => librqbit::AddTorrent::TorrentFileBytes(b.into()),
+            Err(e) => return failed(format!("cannot read {source}: {e}")),
+        }
+    };
+    let opts = librqbit::AddTorrentOptions {
+        output_folder: Some(dir.to_string_lossy().into_owned()),
+        // Existing files are checked piece by piece and kept (resume after a restart).
+        overwrite: true,
+        ..Default::default()
+    };
+    set_record_status(shared, job_id, "downloading", None);
+    let handle = tokio::select! {
+        _ = token.cancelled() => return (Outcome::Cancelled, Snapshot::default()),
+        r = session.add_torrent(add, Some(opts)) => match r {
+            Ok(librqbit::AddTorrentResponse::Added(_, h))
+            | Ok(librqbit::AddTorrentResponse::AlreadyManaged(_, h)) => h,
+            Ok(_) => return failed("the torrent has no files to download".into()),
+            Err(e) => return failed(e.to_string()),
+        },
+    };
+    if handle.is_paused() {
+        if let Err(e) = session.unpause(&handle).await {
+            return failed(e.to_string());
+        }
+    }
+    let snap = |h: &Arc<librqbit::ManagedTorrent>| {
+        let st = h.stats();
+        Snapshot {
+            total: st.total_bytes,
+            downloaded: st.progress_bytes,
+            percent: if st.total_bytes > 0 {
+                (st.progress_bytes as f64 * 100.0 / st.total_bytes as f64).min(99.9)
+            } else {
+                0.0
+            },
+            segments: Vec::new(),
+            filename: h.name(),
+            final_path: None,
+        }
+    };
+    let done = handle.wait_until_completed();
+    tokio::pin!(done);
+    loop {
+        tokio::select! {
+            _ = token.cancelled() => {
+                let _ = session.pause(&handle).await;
+                return (Outcome::Cancelled, snap(&handle));
+            }
+            r = &mut done => {
+                if let Err(e) = r {
+                    return failed(e.to_string());
+                }
+                break;
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                emit_status(shared, job_id, &snap(&handle), DF_STATUS_DOWNLOADING, None);
+            }
+        }
+    }
+    let name = handle.name().unwrap_or_default();
+    // Where librqbit really wrote it: a torrent added twice keeps its first folder.
+    let path = handle.output_folder().join(&name);
+    let total = handle.stats().total_bytes;
+    if let Ok(st) = shared.storage.lock() {
+        if let Ok(Some(mut r)) = st.get_download(job_id) {
+            r.status = "complete".to_string();
+            r.filename = name.clone();
+            r.final_path = Some(path.to_string_lossy().into_owned());
+            r.total_bytes = Some(total);
+            r.completed_at = Some(iso8601_now());
+            r.updated_at = iso8601_now();
+            let _ = st.upsert_download(&r);
+        }
+    }
+    // Stop sharing once complete: DownloadForge downloads, it does not seed.
+    let _ = session.pause(&handle).await;
+    let last = Snapshot {
+        total,
+        downloaded: total,
+        percent: 100.0,
+        segments: Vec::new(),
+        filename: Some(name),
+        final_path: Some(path.to_string_lossy().into_owned()),
+    };
+    emit_status(shared, job_id, &last, DF_STATUS_COMPLETE, None);
+    (Outcome::Done, last)
 }
 
 fn load_conversions(
@@ -983,6 +1190,18 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
                 Outcome::Failed(
                     "RESOLVE_FAILED".into(),
                     "the page was not resolved yet; start the download again".into(),
+                ),
+                Snapshot::default(),
+            ),
+            #[cfg(feature = "torrent")]
+            JobKind::Torrent { source, dir } => {
+                run_torrent(&shared, &job_id, &source, &dir, token.clone()).await
+            }
+            #[cfg(not(feature = "torrent"))]
+            JobKind::Torrent { .. } => (
+                Outcome::Failed(
+                    "TORRENT_UNSUPPORTED".into(),
+                    "this build of DownloadForge has no torrent support".into(),
                 ),
                 Snapshot::default(),
             ),
@@ -1923,6 +2142,25 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                         },
                     );
                 }
+                DownloadKind::Plain if is_torrent_source(&rec.url) => {
+                    let phase = match rec.status.as_str() {
+                        "error" => Phase::Failed,
+                        _ => Phase::Ready,
+                    };
+                    initial_jobs.insert(
+                        id.clone(),
+                        JobEntry {
+                            kind: JobKind::Torrent {
+                                source: rec.url.clone(),
+                                dir: PathBuf::from(&rec.directory),
+                            },
+                            phase,
+                            start_when_ready: false,
+                            speed_limit: job_speed_limit,
+                            file_exists_policy: job_file_exists_policy,
+                        },
+                    );
+                }
                 DownloadKind::Plain
                     if storage
                         .lock()
@@ -2076,6 +2314,8 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             parts_dir: parts_path.clone(),
             secrets: Arc::clone(&secrets),
             conversions: Mutex::new(conversions),
+            #[cfg(feature = "torrent")]
+            torrent: tokio::sync::OnceCell::new(),
             active_jobs: Mutex::new(HashMap::new()),
             jobs: Mutex::new(initial_jobs),
             callback: Mutex::new(None),
@@ -2468,6 +2708,20 @@ pub unsafe extern "C" fn df_download_add_with_headers(
             _ => return DF_ERR_INVALID_UTF8,
         };
     let ctx = &*(handle as *const EngineContext);
+
+    // P7-10: magnet links are torrents, added by the user only (never from a web page).
+    if url_str.trim_start().starts_with("magnet:") {
+        if !headers_json.is_null() {
+            return DF_ERR_ENGINE;
+        }
+        return match add_torrent(ctx, url_str.trim(), dest_dir_str) {
+            Ok(id) => {
+                write_job_id(&id, out_job_id, out_job_id_size);
+                DF_OK
+            }
+            Err(rc) => rc,
+        };
+    }
 
     // P7-3: FTP/FTPS URLs go to the FTP downloader; a browser origin (headers given) keeps
     // public_only as for HTTP (A5.15).
@@ -3431,6 +3685,7 @@ pub unsafe extern "C" fn df_download_remove(
         JobKind::Dash(_) => vec![],
         JobKind::Ftp(..) => vec![],
         JobKind::Resolve(_) => vec![],
+        JobKind::Torrent { .. } => vec![],
     };
     let shared = Arc::clone(&ctx.shared);
     let id = id.to_string();
@@ -5243,6 +5498,43 @@ pub unsafe extern "C" fn df_download_set_conversion(
         }
     }
     DF_OK
+}
+
+/// Adds a BitTorrent download (P7-10): `source` is a `magnet:?` link or a local `.torrent`
+/// file. Only in builds with the `torrent` feature does it run; otherwise the job ends with
+/// TORRENT_UNSUPPORTED. The session never listens for incoming connections.
+///
+/// # Safety
+/// Strings must be NUL-terminated; `out_job_id` must hold `out_job_id_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_torrent(
+    handle: DfEngineHandle,
+    source: *const c_char,
+    destination_dir: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || source.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (src, dir) = match (req_str(source), req_str(destination_dir)) {
+        (Ok(s), Ok(d)) => (s.trim(), d),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    match add_torrent(ctx, src, dir) {
+        Ok(id) => {
+            write_job_id(&id, out_job_id, out_job_id_size);
+            DF_OK
+        }
+        Err(rc) => rc,
+    }
+}
+
+/// 1 when this build downloads torrents (`torrent` feature), else 0.
+#[no_mangle]
+pub extern "C" fn df_torrent_supported() -> c_int {
+    c_int::from(cfg!(feature = "torrent"))
 }
 
 /// Writes the path of the yt-dlp that resolver jobs would use (setting `ytdlp.path`, else
