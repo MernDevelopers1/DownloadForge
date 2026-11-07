@@ -33,6 +33,23 @@
       isDrc:!!f.isDrc,isVb:!!f.isVb,colorInfo
     };
   }
+  // P7-7: caption tracks (WebVTT via YouTube's timedtext API). Only https timedtext URLs on
+  // www.youtube.com are kept; at most 20 tracks.
+  function cleanCaptions(list) {
+    if(!Array.isArray(list))return [];
+    const out=[];
+    for(const c of list.slice(0,40)){
+      let u;
+      try{u=new URL(String(c?.baseUrl||c?.url||''));}catch{continue;}
+      if(u.protocol!=='https:'||u.hostname!=='www.youtube.com'||u.pathname!=='/api/timedtext')continue;
+      const lang=/^[A-Za-z0-9-]{1,20}$/.test(String(c.languageCode||c.lang||''))?String(c.languageCode||c.lang):'und';
+      const label=typeof c.name==='string'?c.name:(c.name?.simpleText||(Array.isArray(c.name?.runs)?c.name.runs.map(r=>r?.text||'').join(''):''))||lang;
+      u.searchParams.set('fmt','vtt');
+      out.push({url:u.toString(),lang,name:text(label,80)});
+      if(out.length>=20)break;
+    }
+    return out;
+  }
   function sanitizePlayer(value) {
     if(!value||!/^[\w-]{11}$/.test(value.videoId||'')||!Array.isArray(value.formats)||value.formats.length>MAX_FORMATS)return null;
     const formats=value.formats.map(cleanFormat).filter(f=>f&&f.itag&&f.mimeType);
@@ -40,7 +57,7 @@
     const config=/^[A-Za-z0-9_+\/=.-]{1,131072}$/.test(String(value.ustreamerConfig||''))?String(value.ustreamerConfig):'';
     const clientName=integer(value.clientName)||1;
     const clientVersion=/^[\w.-]{1,80}$/.test(String(value.clientVersion||''))?String(value.clientVersion):'';
-    return {videoId:value.videoId,title:text(value.title||'Video',180),sabr:!!value.sabr||!!url,sabrUrl:url,ustreamerConfig:config,clientName,clientVersion,formats};
+    return {videoId:value.videoId,title:text(value.title||'Video',180),sabr:!!value.sabr||!!url,sabrUrl:url,ustreamerConfig:config,clientName,clientVersion,formats,captions:cleanCaptions(value.captions)};
   }
   function playerData(value) {
     if(value?.videoId&&Array.isArray(value.formats))return sanitizePlayer(value);
@@ -52,10 +69,11 @@
       sabrUrl:value.streamingData?.serverAbrStreamingUrl,
       ustreamerConfig:value.playerConfig?.mediaCommonConfig?.mediaUstreamerRequestConfig?.videoPlaybackUstreamerConfig,
       clientName:ytcfg?.get?.('INNERTUBE_CONTEXT_CLIENT_NAME')||ytcfg?.data_?.INNERTUBE_CONTEXT_CLIENT_NAME||1,
-      clientVersion:ytcfg?.get?.('INNERTUBE_CONTEXT_CLIENT_VERSION')||ytcfg?.data_?.INNERTUBE_CONTEXT_CLIENT_VERSION||'',formats
+      clientVersion:ytcfg?.get?.('INNERTUBE_CONTEXT_CLIENT_VERSION')||ytcfg?.data_?.INNERTUBE_CONTEXT_CLIENT_VERSION||'',formats,
+      captions:value.captions?.playerCaptionsTracklistRenderer?.captionTracks
     });
   }
-  function choices(data, observed = []) {
+  function mediaChoices(data, observed = []) {
     if (!data) return [];
     const formats = data.formats.map(f => {
       const source=f.sourceUrl && new URL(f.sourceUrl);
@@ -88,6 +106,13 @@
       result.push({url:data.sabrUrl,provider:'youtube',format:'M4A',outputFormat:'m4a',quality:'Audio',audioState:'Audio only',title:data.title,filename:title+'.m4a',bitrate:sabrAudio.bitrate,sabrSelection:{audioItag:sabrAudio.itag}});
     }
     return result;
+  }
+  // Subtitles come after the video/audio choices, whatever path produced those.
+  function choices(data, observed = []) {
+    if (!data) return [];
+    const title=data.title.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').slice(0,170);
+    const subs=(data.captions||[]).map(c=>({url:c.url,provider:'youtube',format:'SRT',outputFormat:'srt',quality:c.name,audioState:'Subtitles',title:data.title,filename:`${title}.${c.lang}.vtt`}));
+    return [...mediaChoices(data, observed), ...subs];
   }
   root.youtubeMedia={mediaUrl,sabrUrl,playerData,sanitizePlayer,choices};
   if(typeof module!=='undefined')module.exports=root.youtubeMedia;

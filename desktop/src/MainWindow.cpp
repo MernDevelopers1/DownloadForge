@@ -913,6 +913,8 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
             QJsonObject sabr = obj["sabr"].toObject();
             QJsonObject headers = obj["headers"].toObject();
             QString jobId = obj["job_id"].toString();
+            // P7-7: MP3/M4A/subtitle choices from the video panel are converted on completion.
+            m_pendingOutputFormat = obj["output_format"].toString();
             if (jobId.isEmpty()) {
                 jobId = QUuid::createUuid().toString(QUuid::WithoutBraces);
             }
@@ -1015,6 +1017,8 @@ void MainWindow::handleIncomingDownload(
         req.category = cat.isEmpty() ? categoryForFilename(req.provisionalName) : cat;
         req.connections = conns;
         req.headersJson = headersBytes;
+        req.outputFormat = conversionFor(m_pendingOutputFormat);
+        req.outputTitle = QFileInfo(req.provisionalName).completeBaseName();
         const SubmitResult r = submitDownload(m_engineHandle, m_downloadsTable, req);
         rc = r.rc;
         if (rc == DF_OK) {
@@ -1106,6 +1110,11 @@ void MainWindow::handleIncomingDownload(
                 entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
                 entry.description = url;
                 m_downloadsTable->upsertDownload(entry);
+                const QByteArray fmt = conversionFor(m_pendingOutputFormat).toUtf8();
+                if (!fmt.isEmpty()) {
+                    const QByteArray title = QFileInfo(cleanName).completeBaseName().toUtf8();
+                    df_download_set_conversion(m_engineHandle, jobIdBuf, fmt.constData(), 0, title.constData());
+                }
                 df_download_start(m_engineHandle, jobIdBuf);
             }
             bringToFront();
@@ -1306,4 +1315,9 @@ void MainWindow::showLinkPicker(const QJsonArray& linksArray)
     dlg->activateWindow();
 }
 
-
+QString MainWindow::conversionFor(const QString& outputFormat)
+{
+    // P7-7: audio and subtitle choices are converted; a video choice keeps its container.
+    const QString f = outputFormat.trimmed().toLower();
+    return (f == "mp3" || f == "m4a" || f == "srt") ? f : QString();
+}

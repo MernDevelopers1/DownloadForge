@@ -50,6 +50,7 @@ pub enum ErrorCode {
     FtpFailed,
     YtdlpMissing,
     ResolveFailed,
+    ConvertFailed,
     InvalidState,
     FileAlreadyExists,
     RefreshMismatch,
@@ -58,7 +59,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every variant, for exhaustive tests and catalogue tables.
-    pub const ALL: [ErrorCode; 35] = [
+    pub const ALL: [ErrorCode; 36] = [
         ErrorCode::UrlInvalid,
         ErrorCode::PathInvalid,
         ErrorCode::Network,
@@ -90,6 +91,7 @@ impl ErrorCode {
         ErrorCode::FtpFailed,
         ErrorCode::YtdlpMissing,
         ErrorCode::ResolveFailed,
+        ErrorCode::ConvertFailed,
         ErrorCode::InvalidState,
         ErrorCode::FileAlreadyExists,
         ErrorCode::RefreshMismatch,
@@ -130,6 +132,7 @@ impl ErrorCode {
             ErrorCode::FtpFailed => "FTP_FAILED",
             ErrorCode::YtdlpMissing => "YTDLP_MISSING",
             ErrorCode::ResolveFailed => "RESOLVE_FAILED",
+            ErrorCode::ConvertFailed => "CONVERT_FAILED",
             ErrorCode::InvalidState => "INVALID_STATE",
             ErrorCode::FileAlreadyExists => "FILE_ALREADY_EXISTS",
             ErrorCode::RefreshMismatch => "REFRESH_MISMATCH",
@@ -186,6 +189,7 @@ impl ErrorCode {
             "FTP_FAILED" | "FTP_ERROR" => ErrorCode::FtpFailed,
             "YTDLP_MISSING" => ErrorCode::YtdlpMissing,
             "RESOLVE_FAILED" => ErrorCode::ResolveFailed,
+            "CONVERT_FAILED" => ErrorCode::ConvertFailed,
             "INVALID_STATE" => ErrorCode::InvalidState,
             "FILE_ALREADY_EXISTS" => ErrorCode::FileAlreadyExists,
             "REFRESH_MISMATCH" => ErrorCode::RefreshMismatch,
@@ -243,6 +247,7 @@ impl ErrorCode {
                 "Extended site support needs yt-dlp. Install it (e.g. `sudo apt install yt-dlp`) or set its path in Options."
             }
             ErrorCode::ResolveFailed => "yt-dlp could not find a downloadable video on this page.",
+            ErrorCode::ConvertFailed => "Downloaded, but the conversion failed; the downloaded file was kept.",
             ErrorCode::ProbeFailed => "Could not reach the server to check the file.",
             ErrorCode::PolicyBlocked => {
                 "Blocked for safety: a browser link pointed to this computer or a private network."

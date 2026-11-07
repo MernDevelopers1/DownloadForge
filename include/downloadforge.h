@@ -896,6 +896,22 @@ DF_API int32_t df_site_credential_delete(
 DF_API void df_site_credential_free(df_site_credential_t* cred);
 
 /**
+ * @brief Converts the job's file when it completes (P7-7).
+ * format: "mp3" / "m4a" (kbps 32..320, 0 = 192; `title` becomes the title tag), "mkv" / "mp4"
+ * (remux, streams copied) or "srt" (WebVTT subtitles); NULL or "" removes a pending conversion.
+ * The job's COMPLETE event reports the converted file; on failure the job ends in ERROR with
+ * CONVERT_FAILED and the downloaded file is kept. Survives a restart.
+ * @return DF_OK, DF_ERR_NOT_FOUND, or DF_ERR_ENGINE for an unknown format.
+ */
+DF_API int32_t df_download_set_conversion(
+    df_engine_handle_t handle,
+    const char* job_id,
+    const char* format,
+    uint32_t kbps,
+    const char* title
+);
+
+/**
  * @brief Path of the yt-dlp used for "extended site support" (setting ytdlp.path, else PATH).
  * Only looks for the file (fast, never runs it). P7-6.
  * @return DF_OK with the path in `out`, or DF_ERR_NOT_FOUND.

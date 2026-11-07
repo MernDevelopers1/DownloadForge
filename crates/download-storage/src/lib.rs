@@ -120,6 +120,9 @@ pub struct AttemptRecord {
 }
 
 /// Site Login / Credential entry stored in SQLite.
+/// (job id, format, kbps, title) of a conversion waiting for its download (P7-7).
+pub type PendingConversion = (String, String, u32, Option<String>);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SiteCredential {
     pub pattern: String,
@@ -601,6 +604,38 @@ impl Storage {
         Ok(None)
     }
 
+    /// Sets (or with `format = None` clears) the conversion applied on completion (P7-7).
+    pub fn set_conversion(
+        &self,
+        job_id: &str,
+        format: Option<(&str, u32, Option<&str>)>,
+    ) -> Result<(), StorageError> {
+        match format {
+            Some((f, kbps, title)) => self.conn.execute(
+                "INSERT INTO post_conversions (job_id, format, kbps, title) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(job_id) DO UPDATE SET format = excluded.format, kbps = excluded.kbps,
+                 title = excluded.title;",
+                rusqlite::params![job_id, f, kbps as i64, title],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM post_conversions WHERE job_id = ?1;",
+                rusqlite::params![job_id],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Every pending conversion.
+    pub fn conversions(&self) -> Result<Vec<PendingConversion>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT job_id, format, kbps, title FROM post_conversions;")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u32, r.get(3)?))
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
     /// Remembers the page a resolver job was created from (P7-6).
     pub fn set_resolved_source(&self, job_id: &str, page_url: &str) -> Result<(), StorageError> {
         self.conn.execute(
@@ -987,6 +1022,15 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         }
     }
 
+    // P7-7: conversion to apply when a download completes (MP3/M4A, remux, SRT).
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS post_conversions (
+             job_id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,
+             format TEXT NOT NULL,
+             kbps INT NOT NULL DEFAULT 0,
+             title TEXT NULL
+         );",
+    )?;
     // P7-6: the page a resolver (yt-dlp) job came from, so an expired media URL can be resolved
     // again (P7-9). Deleted with its download.
     conn.execute_batch(

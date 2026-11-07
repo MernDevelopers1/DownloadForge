@@ -27,6 +27,9 @@ struct DownloadRequest {
     bool start{true};
     // P7-6: `url` is a web page; yt-dlp resolves it to media URLs the engine downloads.
     bool resolveWithYtdlp{false};
+    // P7-7: convert on completion ("mp3", "m4a", "srt", "mkv"; empty = keep as downloaded).
+    QString outputFormat;
+    QString outputTitle;
 };
 
 struct SubmitResult {

@@ -996,6 +996,37 @@ private slots:
         QTRY_VERIFY2_WITH_TIMEOUT(refused(), "a browser link reached a loopback host", 5000);
     }
 
+    // P7-7: a request with an output format (from the video panel's MP3/M4A/subtitle choices)
+    // is converted when it completes: here WebVTT subtitles arrive as SRT.
+    void submitDownloadConvertsToTheChosenFormat()
+    {
+#if defined(Q_OS_UNIX)
+        TempEngine e;
+        ThrottledServer srv(std::string("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi <i>you</i>\n"), 0);
+        DownloadsTableView view;
+        std::atomic<int> done{0};
+        static std::atomic<int>* s_done = nullptr;
+        s_done = &done;
+        df_set_progress_callback(e.h, [](const df_progress_data_t* d, void*) {
+            if (d->status == DF_STATUS_COMPLETE && d->final_path && QString::fromUtf8(d->final_path).endsWith(".srt")) s_done->store(1);
+        }, nullptr);
+        DownloadRequest req;
+        req.url = srv.url("subs.vtt");
+        req.filename = "Clip.en.vtt";
+        req.directory = e.dir.filePath("out");
+        req.connections = 1;
+        req.outputFormat = "srt";
+        QCOMPARE(submitDownload(e.h, &view, req).rc, DF_OK);
+        QTRY_VERIFY_WITH_TIMEOUT(done.load() == 1, 15000);
+        df_set_progress_callback(e.h, nullptr, nullptr);
+        QFile srt(e.dir.filePath("out/Clip.en.srt"));
+        QVERIFY(srt.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(srt.readAll()), QString("1\n00:00:01,000 --> 00:00:02,000\nHi you\n\n"));
+#else
+        QSKIP("POSIX test server");
+#endif
+    }
+
     // P7-6: "Use extended site support (yt-dlp)" is offered only when yt-dlp is found, and a
     // checked request becomes a resolver job through the normal add path.
     void addDialogOffersYtdlpOnlyWhenInstalled()

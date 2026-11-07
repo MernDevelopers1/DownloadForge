@@ -140,6 +140,9 @@ private:
     void showFileInfoForBrowser(const QString& url, const QString& filename, const QString& category,
                                 const QByteArray& headersJson);
     void showLinkPicker(const QJsonArray& linksArray);
+    // P7-7: format chosen in the browser for the download being handled ("" = none).
+    QString m_pendingOutputFormat;
+    static QString conversionFor(const QString& outputFormat);
     void addFromDialog(class AddDownloadDialog& dlg, const QByteArray& headersJson);
     void onRedownload(const QString& jobId);
     // Last non-zero global limit, so the status-bar toggle can switch it back on.

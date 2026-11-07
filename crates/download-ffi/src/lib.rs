@@ -238,6 +238,8 @@ struct Shared {
     parts_dir: PathBuf,
     /// Site Manager and proxy passwords (P7-5): the OS keyring, never SQLite.
     secrets: Arc<dyn download_storage::secrets::SecretStore>,
+    /// Conversions to run when a job completes (P7-7); its Complete event waits for them.
+    conversions: Mutex<HashMap<String, (download_core::convert::ConvertTarget, Option<String>)>>,
     /// Lock order: `active_jobs` before `jobs`.
     active_jobs: Mutex<HashMap<String, Arc<ActiveJob>>>,
     jobs: Mutex<HashMap<String, JobEntry>>,
@@ -298,6 +300,15 @@ struct Report<'a> {
 
 /// The one place that builds a `DfProgressData` and invokes the C callback.
 fn emit(shared: &Shared, job_id: &str, r: &Report) {
+    // A job with a pending conversion is complete only once its file is converted (P7-7).
+    if r.status == DF_STATUS_COMPLETE
+        && shared
+            .conversions
+            .lock()
+            .is_ok_and(|m| m.contains_key(job_id))
+    {
+        return;
+    }
     let Some((cb, user_data)) = shared.callback.lock().ok().and_then(|g| *g) else {
         return;
     };
@@ -590,6 +601,113 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
     });
 }
 
+fn load_conversions(
+    storage: &Arc<Mutex<Storage>>,
+) -> HashMap<String, (download_core::convert::ConvertTarget, Option<String>)> {
+    let Ok(st) = storage.lock() else {
+        return HashMap::new();
+    };
+    st.conversions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(id, ..)| {
+            st.get_download(id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status != "complete")
+        })
+        .filter_map(|(id, f, kbps, title)| {
+            download_core::convert::ConvertTarget::parse(&f, kbps).map(|t| (id, (t, title)))
+        })
+        .collect()
+}
+
+/// Converts a completed job's file when a conversion was requested (P7-7), then reports the
+/// completion with the converted file. On failure the downloaded file is kept and the job is
+/// reported as CONVERT_FAILED.
+async fn finish_conversion(shared: &Arc<Shared>, job_id: &str) {
+    let pending = shared
+        .conversions
+        .lock()
+        .ok()
+        .and_then(|m| m.get(job_id).cloned());
+    let Some((target, title)) = pending else {
+        return;
+    };
+    let path = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_download(job_id).ok().flatten())
+        .and_then(|r| r.final_path);
+    emit_status(
+        shared,
+        job_id,
+        &Snapshot::default(),
+        DF_STATUS_ASSEMBLING,
+        None,
+    );
+    let result = match path {
+        Some(p) => {
+            let input = PathBuf::from(p);
+            let t = target.clone();
+            tokio::task::spawn_blocking(move || {
+                download_core::convert::convert(&input, &t, title.as_deref())
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+        }
+        None => Err("the download finished without a file to convert".into()),
+    };
+    if let Ok(mut m) = shared.conversions.lock() {
+        m.remove(job_id);
+    }
+    if let Ok(st) = shared.storage.lock() {
+        let _ = st.set_conversion(job_id, None);
+    }
+    match result {
+        Ok(out) => {
+            let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            let name = out.file_name().map(|n| n.to_string_lossy().into_owned());
+            if let Ok(st) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = st.get_download(job_id) {
+                    r.final_path = Some(out.to_string_lossy().into_owned());
+                    if let Some(n) = &name {
+                        r.filename = n.clone();
+                    }
+                    r.total_bytes = Some(size);
+                    r.updated_at = iso8601_now();
+                    let _ = st.upsert_download(&r);
+                }
+            }
+            let done = Snapshot {
+                total: size,
+                downloaded: size,
+                percent: 100.0,
+                segments: Vec::new(),
+                filename: name,
+                final_path: Some(out.to_string_lossy().into_owned()),
+            };
+            emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
+        }
+        Err(msg) => {
+            let msg = format!(
+                "Downloaded, but the conversion to {} failed: {msg}",
+                target.extension()
+            );
+            set_record_status(shared, job_id, "error", Some(("CONVERT_FAILED", &msg)));
+            emit_status(
+                shared,
+                job_id,
+                &Snapshot::default(),
+                DF_STATUS_ERROR,
+                Some(("CONVERT_FAILED", &msg)),
+            );
+        }
+    }
+}
+
 fn fail_prepare(shared: &Arc<Shared>, job_id: &str, code: &str, msg: &str) {
     if let Some(e) = shared.jobs.lock().expect("jobs lock").get_mut(job_id) {
         e.phase = Phase::Failed;
@@ -877,6 +995,9 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
             ),
         };
         let cancelled = token.is_cancelled() || matches!(outcome, Outcome::Cancelled);
+        if matches!(outcome, Outcome::Done) && !cancelled {
+            finish_conversion(&shared, &job_id).await;
+        }
         match &outcome {
             _ if cancelled => {
                 let mode = active.stop_mode.load(Ordering::SeqCst) as c_int;
@@ -1945,6 +2066,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             }
         }
 
+        let conversions = load_conversions(&storage);
         let shared = Arc::new(Shared {
             engine,
             http_client,
@@ -1953,6 +2075,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             storage_error: Mutex::new(storage_error),
             parts_dir: parts_path.clone(),
             secrets: Arc::clone(&secrets),
+            conversions: Mutex::new(conversions),
             active_jobs: Mutex::new(HashMap::new()),
             jobs: Mutex::new(initial_jobs),
             callback: Mutex::new(None),
@@ -2951,8 +3074,18 @@ fn persist_job_overrides(shared: &Shared, job_id: &str) {
         .and_then(|m| m.get(job_id).map(|e| (e.speed_limit, e.file_exists_policy)))
         .unwrap_or_default();
     let queue = shared.scheduler.find_queue_for_job(job_id);
+    let conversion = shared
+        .conversions
+        .lock()
+        .ok()
+        .and_then(|m| m.get(job_id).cloned());
     if let Ok(st) = shared.storage.lock() {
         let _ = st.set_job_overrides(job_id, limit, policy.map(policy_str), queue.as_deref());
+        // A conversion set while the job was still probing is saved now that its record exists.
+        if let Some((target, title)) = conversion {
+            let (f, k) = target.as_setting();
+            let _ = st.set_conversion(job_id, Some((&f, k, title.as_deref())));
+        }
     }
     if let Some(q) = queue {
         persist_queue_items(shared, &q);
@@ -5057,6 +5190,59 @@ pub unsafe extern "C" fn df_site_credential_delete(
         Ok(false) => DF_ERR_NOT_FOUND,
         Err(_) => DF_ERR_ENGINE,
     }
+}
+
+/// Converts the job's file when it completes (P7-7): `format` is "mp3" or "m4a" (`kbps`
+/// 32..=320, 0 = 192), "mkv"/"mp4" (remux, streams copied) or "srt" (WebVTT subtitles); NULL
+/// or "" removes a pending conversion. `title` (may be NULL) is written as the title tag. The
+/// job's Complete event reports the converted file. Survives a restart.
+///
+/// # Safety
+/// `handle` must be a live engine handle; strings NULL or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_set_conversion(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    format: *const c_char,
+    kbps: u32,
+    title: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (id, fmt, title) = match (req_str(job_id), opt_str(format), opt_str(title)) {
+        (Ok(i), Ok(f), Ok(t)) => (i, f.unwrap_or("").trim(), t),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    if !ctx.jobs.lock().map(|j| j.contains_key(id)).unwrap_or(false) {
+        return DF_ERR_NOT_FOUND;
+    }
+    if fmt.is_empty() {
+        if let Ok(mut m) = ctx.conversions.lock() {
+            m.remove(id);
+        }
+        return match ctx.storage.lock().map(|s| s.set_conversion(id, None)) {
+            Ok(Ok(())) => DF_OK,
+            _ => DF_ERR_ENGINE,
+        };
+    }
+    let Some(target) = download_core::convert::ConvertTarget::parse(fmt, kbps) else {
+        return DF_ERR_ENGINE;
+    };
+    let (f, k) = target.as_setting();
+    if let Ok(mut m) = ctx.conversions.lock() {
+        m.insert(id.to_string(), (target, title.map(str::to_string)));
+    }
+    // Saved now if the job's record exists; a job still probing saves it when the probe ends
+    // (`persist_job_overrides`), so it survives a restart either way.
+    if let Ok(st) = ctx.storage.lock() {
+        let exists = st.get_download(id).ok().flatten().is_some();
+        if exists && st.set_conversion(id, Some((&f, k, title))).is_err() {
+            return DF_ERR_ENGINE;
+        }
+    }
+    DF_OK
 }
 
 /// Writes the path of the yt-dlp that resolver jobs would use (setting `ytdlp.path`, else
