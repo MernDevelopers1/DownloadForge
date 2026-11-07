@@ -1,0 +1,5 @@
+# Every process started by `cargo test` / `cargo run` uses an in-memory secret store, so tests
+# never read or write the user's real keyring (P7-5). The desktop app itself is not started by
+# cargo and uses the OS keyring.
+[env]
+DOWNLOADFORGE_SECRET_STORE = "memory"

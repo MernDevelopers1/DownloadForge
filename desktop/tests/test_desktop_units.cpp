@@ -107,6 +107,8 @@ private slots:
         QVERIFY(m_runtime.isValid());
         QFile::setPermissions(m_runtime.path(), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         qputenv("XDG_RUNTIME_DIR", m_runtime.path().toUtf8());
+        // Never touch the user's real keyring (Site Manager / proxy passwords, P7-5).
+        qputenv("DOWNLOADFORGE_SECRET_STORE", "memory");
         QVERIFY(AppPaths::ipcSocket().startsWith(m_runtime.path()));
         QCoreApplication::setOrganizationName("DownloadForgeTest");
         QCoreApplication::setApplicationName("DownloadForgeTest");
@@ -1023,9 +1025,26 @@ private slots:
         QCOMPARE(e.get("proxy.port"), QString("1080"));
         QCOMPARE(e.get("proxy.username"), QString("alice"));
         QCOMPARE(e.get("proxy.bypass"), QString("*.corp, files.lan"));
+        QCOMPARE(df_proxy_has_password(e.h), 0); // nothing typed: nothing stored
         OptionsDialog again(e.h);
         QCOMPARE(again.findChild<QComboBox*>("comboProxyType")->currentData().toString(), QString("socks5"));
         QCOMPARE(again.findChild<QSpinBox*>("spinProxyPort")->value(), 1080);
+        // P7-5: the password goes to the keyring (memory store in tests), never to settings.
+        again.findChild<QLineEdit*>("editProxyPassword")->setText("Qt-Pr0xy-Pw");
+        QVERIFY(again.saveSettings());
+        QCOMPARE(df_proxy_has_password(e.h), 1);
+        for (const char* k : {"proxy.host", "proxy.username", "proxy.bypass"}) {
+            QVERIFY(!e.get(k).contains("Qt-Pr0xy-Pw"));
+        }
+        {
+            OptionsDialog third(e.h);
+            auto* pw = third.findChild<QLineEdit*>("editProxyPassword");
+            QVERIFY(pw->text().isEmpty()); // never shown back
+            QVERIFY(pw->placeholderText().contains("keyring"));
+            third.findChild<QPushButton*>("btnForgetProxyPassword")->click();
+            QVERIFY(third.saveSettings());
+        }
+        QCOMPARE(df_proxy_has_password(e.h), 0);
         auto* mode = again.findChild<QComboBox*>("comboProxyMode");
         mode->setCurrentIndex(mode->findData("direct"));
         QVERIFY(!again.findChild<QLineEdit*>("editProxyHost")->isEnabled());

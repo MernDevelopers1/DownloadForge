@@ -350,6 +350,26 @@ void OptionsDialog::createProxyTab()
     m_editProxyUser->setPlaceholderText(tr("optional"));
     m_editProxyUser->setAccessibleName(tr("Proxy user name"));
     form->addRow(tr("User name:"), m_editProxyUser);
+    // P7-5: the password goes to the system keyring and is never shown again.
+    auto* pwRow = new QWidget(m_proxyManualBox);
+    auto* pwLayout = new QHBoxLayout(pwRow);
+    pwLayout->setContentsMargins(0, 0, 0, 0);
+    m_editProxyPassword = new QLineEdit(pwRow);
+    m_editProxyPassword->setObjectName("editProxyPassword");
+    m_editProxyPassword->setEchoMode(QLineEdit::Password);
+    m_editProxyPassword->setAccessibleName(tr("Proxy password"));
+    m_btnForgetProxyPassword = new QPushButton(tr("Forget"), pwRow);
+    m_btnForgetProxyPassword->setObjectName("btnForgetProxyPassword");
+    m_btnForgetProxyPassword->setToolTip(tr("Remove the saved proxy password from the system keyring"));
+    pwLayout->addWidget(m_editProxyPassword, 1);
+    pwLayout->addWidget(m_btnForgetProxyPassword);
+    form->addRow(tr("Password:"), pwRow);
+    connect(m_btnForgetProxyPassword, &QPushButton::clicked, this, [this]() {
+        m_forgetProxyPassword = true;
+        m_editProxyPassword->clear();
+        m_editProxyPassword->setPlaceholderText(tr("Removed when you click OK"));
+        m_btnForgetProxyPassword->setEnabled(false);
+    });
     m_editProxyBypass = new QLineEdit(m_proxyManualBox);
     m_editProxyBypass->setObjectName("editProxyBypass");
     m_editProxyBypass->setPlaceholderText(tr("localhost, *.intranet.example, 10.0.0.0/8"));
@@ -378,7 +398,7 @@ void OptionsDialog::updateProxyFields()
     const bool manual = m_comboProxyMode->currentData().toString() == "manual";
     for (QWidget* w : {static_cast<QWidget*>(m_comboProxyType), static_cast<QWidget*>(m_editProxyHost),
                        static_cast<QWidget*>(m_spinProxyPort), static_cast<QWidget*>(m_editProxyUser),
-                       static_cast<QWidget*>(m_editProxyBypass)}) {
+                       static_cast<QWidget*>(m_editProxyBypass), static_cast<QWidget*>(m_editProxyPassword)}) {
         w->setEnabled(manual);
     }
 }
@@ -508,6 +528,9 @@ void OptionsDialog::loadSettings()
     m_spinProxyPort->setValue(readSetting("proxy.port", "8080").toInt());
     m_editProxyUser->setText(readSetting("proxy.username"));
     m_editProxyBypass->setText(readSetting("proxy.bypass"));
+    const bool hasPw = m_engineHandle && df_proxy_has_password(m_engineHandle) == 1;
+    m_editProxyPassword->setPlaceholderText(hasPw ? tr("Saved in the system keyring (type to replace)") : tr("optional"));
+    m_btnForgetProxyPassword->setEnabled(hasPw);
     updateProxyFields();
 
     // File Types
@@ -577,6 +600,15 @@ bool OptionsDialog::saveSettings()
     if (!writeSetting("proxy.port", QString::number(m_spinProxyPort->value()))) return false;
     if (!writeSetting("proxy.username", m_editProxyUser->text().trimmed())) return false;
     if (!writeSetting("proxy.bypass", m_editProxyBypass->text().trimmed())) return false;
+    if (m_engineHandle && (!m_editProxyPassword->text().isEmpty() || m_forgetProxyPassword)) {
+        const QByteArray pw = m_editProxyPassword->text().toUtf8();
+        if (df_proxy_set_password(m_engineHandle, pw.isEmpty() ? nullptr : pw.constData()) != DF_OK) {
+            QMessageBox::warning(this, tr("Proxy password"),
+                tr("The proxy password could not be saved: no system keyring is available. "
+                   "DownloadForge never stores passwords in its own files."));
+            return false;
+        }
+    }
 
     // File Types
     if (!writeSetting("file_types.monitored_extensions", m_editMonitoredExtensions->text().trimmed())) return false;

@@ -73,6 +73,7 @@ void throughAddDialog(MainWindow& win, const std::function<void(AddDownloadDialo
 
 int main(int argc, char* argv[])
 {
+    qputenv("DOWNLOADFORGE_SECRET_STORE", "memory"); // sandbox: never the real keyring
 #if !defined(Q_OS_UNIX)
     std::cerr << "capture_screenshots needs the POSIX test server" << std::endl;
     return 1;

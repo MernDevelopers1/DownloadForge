@@ -97,6 +97,9 @@ private:
     QSpinBox* m_spinProxyPort{nullptr};
     QLineEdit* m_editProxyUser{nullptr};
     QLineEdit* m_editProxyBypass{nullptr};
+    QLineEdit* m_editProxyPassword{nullptr};
+    QPushButton* m_btnForgetProxyPassword{nullptr};
+    bool m_forgetProxyPassword{false};
     QWidget* m_proxyManualBox{nullptr};
     void updateProxyFields();
 

@@ -32,6 +32,11 @@ static void test_progress_callback(const df_progress_data_t* data, void* user_da
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("DOWNLOADFORGE_SECRET_STORE", "memory"); // never the user's real keyring
+#else
+    setenv("DOWNLOADFORGE_SECRET_STORE", "memory", 1); // never the user's real keyring
+#endif
     std::cout << "[Test C-ABI] Testing DownloadForge native interface..." << std::endl;
 
     // 1. Verify Version export
@@ -214,6 +219,13 @@ int main() {
 
     // Verify Adaptive Refresh export (ABI v8)
     CHECK(df_download_refresh_adaptive(engine, "no-such-job", "http://example.com/v.mp4", "http://example.com/a.mp4", nullptr) == DF_ERR_NOT_FOUND);
+
+    // ABI v9 (P7-5): proxy password in the keyring (memory store in tests), never read back.
+    CHECK(df_proxy_has_password(engine) == 0);
+    CHECK(df_proxy_set_password(engine, "abi-secret") == DF_OK);
+    CHECK(df_proxy_has_password(engine) == 1);
+    CHECK(df_proxy_set_password(engine, nullptr) == DF_OK);
+    CHECK(df_proxy_has_password(engine) == 0);
 
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);

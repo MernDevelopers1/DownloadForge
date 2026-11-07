@@ -895,6 +895,19 @@ DF_API int32_t df_site_credential_delete(
  */
 DF_API void df_site_credential_free(df_site_credential_t* cred);
 
+/**
+ * @brief Stores the proxy password in the OS keyring (P7-5); NULL or "" removes it.
+ * The password is never written to the database and is applied to the proxy at once.
+ * @return DF_OK, or DF_ERR_ENGINE when no system keyring is available.
+ */
+DF_API int32_t df_proxy_set_password(df_engine_handle_t handle, const char* password);
+
+/**
+ * @brief Whether a proxy password is stored (1) or not (0); negative on error.
+ * The password itself is never returned.
+ */
+DF_API int32_t df_proxy_has_password(df_engine_handle_t handle);
+
 #ifdef __cplusplus
 }
 #endif

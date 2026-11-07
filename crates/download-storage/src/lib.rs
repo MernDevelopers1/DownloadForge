@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
 
+pub mod secrets;
 pub mod settings;
 pub use settings::{SettingError, TypedSettings};
 
@@ -138,7 +139,8 @@ impl Storage {
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;",
         )?;
 
         run_migrations(&conn)?;
@@ -597,6 +599,18 @@ impl Storage {
         }
 
         Ok(None)
+    }
+
+    /// Empties the stored password of a credential once it is in the OS keyring (P7-5).
+    pub fn clear_site_password(&self, pattern: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE site_credentials SET password = '' WHERE pattern = ?1;",
+            rusqlite::params![pattern],
+        )?;
+        // Leave no copy of the old value in the WAL or in free pages (`secure_delete` is on).
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()))?;
+        Ok(())
     }
 
     /// Deletes a credential entry by domain pattern.

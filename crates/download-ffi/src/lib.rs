@@ -222,6 +222,8 @@ struct Shared {
     /// The engine's data directory for partial files (HLS/DASH/FTP state lives here, not in /tmp,
     /// so it survives a reboot).
     parts_dir: PathBuf,
+    /// Site Manager and proxy passwords (P7-5): the OS keyring, never SQLite.
+    secrets: Arc<dyn download_storage::secrets::SecretStore>,
     /// Lock order: `active_jobs` before `jobs`.
     active_jobs: Mutex<HashMap<String, Arc<ActiveJob>>>,
     jobs: Mutex<HashMap<String, JobEntry>>,
@@ -963,6 +965,7 @@ async fn run_ftp(
     if let Ok(target) = download_ftp::Target::parse(&job.url, None) {
         if let Ok(storage) = shared.storage.lock() {
             if let Ok(Some(c)) = storage.find_credential_for_host(&target.host) {
+                let c = with_secret_password(shared.secrets.as_ref(), c);
                 job.site_login = Some((c.username, c.password));
             }
         }
@@ -1354,9 +1357,15 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
         if let Some(s) = store {
             engine = engine.with_store(s);
         }
+        // P7-5: passwords live in the OS keyring. Move any left in the database there first;
+        // a password is only removed from SQLite once the keyring has it.
+        let secrets = download_storage::secrets::default_store();
+        if let Ok(st) = storage.lock() {
+            migrate_site_passwords(&st, secrets.as_ref());
+        }
         // Persisted settings take effect from the first job, not only after the next change.
         match storage.lock().map(|st| st.get_typed_settings()) {
-            Ok(Ok(settings)) => apply_settings(&engine, &settings),
+            Ok(Ok(settings)) => apply_settings(&engine, &settings, secrets.as_ref()),
             Err(_) => eprintln!("[DownloadForge Storage] settings lock poisoned"),
             Ok(Err(e)) => eprintln!("[DownloadForge Storage] loading settings failed: {e}"),
         }
@@ -1656,6 +1665,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             storage,
             storage_error: Mutex::new(storage_error),
             parts_dir: parts_path.clone(),
+            secrets: Arc::clone(&secrets),
             active_jobs: Mutex::new(HashMap::new()),
             jobs: Mutex::new(initial_jobs),
             callback: Mutex::new(None),
@@ -3882,7 +3892,7 @@ pub unsafe extern "C" fn df_setting_set(
             Err(_) => return DF_ERR_ENGINE,
         }
     };
-    apply_settings(&ctx.engine, &settings);
+    apply_settings(&ctx.engine, &settings, ctx.secrets.as_ref());
 
     // Notify with the canonical key and the value as stored.
     if let (Ok(ck), Ok(cv)) = (CString::new(canon), CString::new(stored)) {
@@ -3897,7 +3907,11 @@ pub unsafe extern "C" fn df_setting_set(
 }
 
 /// Pushes the engine-relevant settings into the engine (at start-up and after every change).
-fn apply_settings(engine: &DownloadEngine, t: &download_storage::TypedSettings) {
+fn apply_settings(
+    engine: &DownloadEngine,
+    t: &download_storage::TypedSettings,
+    secrets: &dyn download_storage::secrets::SecretStore,
+) {
     engine.set_global_speed_limit(t.global_speed_limit_kbps);
     if t.max_connections_per_server > 0 {
         engine.set_max_connections_per_host(t.max_connections_per_server as usize);
@@ -3919,20 +3933,68 @@ fn apply_settings(engine: &DownloadEngine, t: &download_storage::TypedSettings) 
         antivirus_args: t.antivirus_args.clone(),
     });
     // P7-4: every HTTP path (engine segments, probes, HLS, DASH) shares these clients.
-    let proxy = proxy_from_settings(t);
+    let password = if t.proxy_mode == "manual" && !t.proxy_username.trim().is_empty() {
+        secrets
+            .get(download_storage::secrets::PROXY_KEY)
+            .unwrap_or_else(|e| {
+                eprintln!("[DownloadForge FFI] proxy password unavailable: {e}");
+                None
+            })
+    } else {
+        None
+    };
+    let proxy = proxy_from_settings(t, password);
     if let Err(e) = engine.http_client().set_proxy(proxy) {
         eprintln!("[DownloadForge FFI] proxy settings not applied: {e}");
     }
 }
 
-fn proxy_from_settings(t: &download_storage::TypedSettings) -> download_http::ProxyConfig {
+fn migrate_site_passwords(storage: &Storage, secrets: &dyn download_storage::secrets::SecretStore) {
+    let Ok(creds) = storage.list_site_credentials() else {
+        return;
+    };
+    for c in creds.into_iter().filter(|c| !c.password.is_empty()) {
+        match secrets.set(
+            &download_storage::secrets::site_key(&c.pattern),
+            &c.password,
+        ) {
+            Ok(()) => {
+                let _ = storage.clear_site_password(&c.pattern);
+            }
+            Err(e) => {
+                // No keyring (e.g. a headless session): keep the password where it is rather
+                // than lose it; it moves on the next start with a keyring.
+                eprintln!("[DownloadForge FFI] Site Manager passwords stay in the database: {e}");
+                return;
+            }
+        }
+    }
+}
+
+/// Fills a credential's password from the keyring (or keeps a not-yet-migrated one).
+fn with_secret_password(
+    secrets: &dyn download_storage::secrets::SecretStore,
+    mut c: SiteCredential,
+) -> SiteCredential {
+    if c.password.is_empty() {
+        if let Ok(Some(p)) = secrets.get(&download_storage::secrets::site_key(&c.pattern)) {
+            c.password = p;
+        }
+    }
+    c
+}
+
+fn proxy_from_settings(
+    t: &download_storage::TypedSettings,
+    password: Option<String>,
+) -> download_http::ProxyConfig {
     download_http::ProxyConfig::from_settings(
         &t.proxy_mode,
         &t.proxy_type,
         &t.proxy_host,
         u64::from(t.proxy_port),
         &t.proxy_username,
-        None,
+        password,
         &t.proxy_bypass,
     )
 }
@@ -4590,10 +4652,22 @@ pub unsafe extern "C" fn df_site_credential_save(
         None
     };
 
+    // P7-5: the password goes to the OS keyring; the database row keeps everything else.
+    // Without a keyring the save is refused rather than written in plain text.
+    let key = download_storage::secrets::site_key(pat_str);
+    let stored = if pass_str.is_empty() {
+        ctx.secrets.delete(&key)
+    } else {
+        ctx.secrets.set(&key, pass_str)
+    };
+    if let Err(e) = stored {
+        eprintln!("[DownloadForge FFI] Site Manager password not saved: {e}");
+        return DF_ERR_ENGINE;
+    }
     let cred = SiteCredential {
         pattern: pat_str.to_string(),
         username: user_str.to_string(),
-        password: pass_str.to_string(),
+        password: String::new(),
         custom_headers_json: headers_json_opt,
     };
 
@@ -4625,9 +4699,14 @@ pub unsafe extern "C" fn df_site_credential_get(
         Err(_) => return DF_ERR_INVALID_UTF8,
     };
 
-    let storage = ctx.storage.lock().unwrap();
-    match storage.find_credential_for_host(host_str) {
+    let found = ctx
+        .storage
+        .lock()
+        .unwrap()
+        .find_credential_for_host(host_str);
+    match found {
         Ok(Some(cred)) => {
+            let cred = with_secret_password(ctx.secrets.as_ref(), cred);
             let pat = CString::new(cred.pattern).unwrap_or_default().into_raw();
             let user = CString::new(cred.username).unwrap_or_default().into_raw();
             let pass = CString::new(cred.password).unwrap_or_default().into_raw();
@@ -4667,10 +4746,70 @@ pub unsafe extern "C" fn df_site_credential_delete(
         Err(_) => return DF_ERR_INVALID_UTF8,
     };
 
+    let _ = ctx
+        .secrets
+        .delete(&download_storage::secrets::site_key(pat_str));
     let storage = ctx.storage.lock().unwrap();
     match storage.delete_site_credential(pat_str) {
         Ok(true) => DF_OK,
         Ok(false) => DF_ERR_NOT_FOUND,
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Stores the proxy password in the OS keyring (P7-5); NULL or "" removes it. The proxy is
+/// rebuilt at once. Returns DF_ERR_ENGINE when no keyring is available (nothing is written to
+/// the database).
+///
+/// # Safety
+/// `handle` must be a live engine handle; `password` NULL or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn df_proxy_set_password(
+    handle: DfEngineHandle,
+    password: *const c_char,
+) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let pw = match opt_str(password) {
+        Ok(p) => p.unwrap_or(""),
+        Err(e) => return e,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let key = download_storage::secrets::PROXY_KEY;
+    let r = if pw.is_empty() {
+        ctx.secrets.delete(key)
+    } else {
+        ctx.secrets.set(key, pw)
+    };
+    if r.is_err() {
+        return DF_ERR_ENGINE;
+    }
+    let settings = ctx
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_typed_settings().ok());
+    if let Some(t) = settings {
+        apply_settings(&ctx.engine, &t, ctx.secrets.as_ref());
+    }
+    DF_OK
+}
+
+/// 1 when a proxy password is stored, 0 when not, negative on error. The password itself is
+/// never handed back to the UI.
+///
+/// # Safety
+/// `handle` must be a live engine handle.
+#[no_mangle]
+pub unsafe extern "C" fn df_proxy_has_password(handle: DfEngineHandle) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    match ctx.secrets.get(download_storage::secrets::PROXY_KEY) {
+        Ok(Some(p)) if !p.is_empty() => 1,
+        Ok(_) => 0,
         Err(_) => DF_ERR_ENGINE,
     }
 }
