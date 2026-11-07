@@ -227,6 +227,13 @@ int main() {
     CHECK(df_proxy_set_password(engine, nullptr) == DF_OK);
     CHECK(df_proxy_has_password(engine) == 0);
 
+    // ABI v9 (P7-6): resolver entry points exist; non-http pages are refused at once.
+    char ytdlp[512] = {0};
+    const int32_t found = df_ytdlp_find(engine, ytdlp, sizeof(ytdlp));
+    CHECK(found == DF_OK || found == DF_ERR_NOT_FOUND);
+    char rid[64] = {0};
+    CHECK(df_download_add_resolved(engine, "ftp://example.com/x", nullptr, "/tmp", 4, nullptr, rid, sizeof(rid)) == DF_ERR_ENGINE);
+
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;

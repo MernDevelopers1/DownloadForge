@@ -89,6 +89,7 @@ private:
     QSpinBox* m_spinGlobalSpeedLimit{nullptr};
     QSpinBox* m_spinTimeoutSeconds{nullptr};
     QSpinBox* m_spinMaxRetries{nullptr};
+    QLineEdit* m_editYtdlpPath{nullptr}; // P7-6
 
     // Proxy (P7-4): engine settings proxy.*; the password goes to the keyring (P7-5).
     QComboBox* m_comboProxyMode{nullptr};

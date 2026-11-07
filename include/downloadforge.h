@@ -896,6 +896,31 @@ DF_API int32_t df_site_credential_delete(
 DF_API void df_site_credential_free(df_site_credential_t* cred);
 
 /**
+ * @brief Path of the yt-dlp used for "extended site support" (setting ytdlp.path, else PATH).
+ * Only looks for the file (fast, never runs it). P7-6.
+ * @return DF_OK with the path in `out`, or DF_ERR_NOT_FOUND.
+ */
+DF_API int32_t df_ytdlp_find(df_engine_handle_t handle, char* out, uint32_t out_size);
+
+/**
+ * @brief Adds a download from a web page resolved with yt-dlp (P7-6, ADR-0004).
+ * Returns at once; the job resolves in the background (PROBING, then QUEUED, or ERROR with
+ * YTDLP_MISSING / RESOLVE_FAILED) and becomes a normal or video+audio download that the engine
+ * downloads itself. A retry after the media URLs expired resolves the page again and keeps the
+ * bytes already downloaded (P7-9). headers_json non-NULL marks a browser origin (public_only).
+ */
+DF_API int32_t df_download_add_resolved(
+    df_engine_handle_t handle,
+    const char* page_url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    const char* headers_json,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
  * @brief Stores the proxy password in the OS keyring (P7-5); NULL or "" removes it.
  * The password is never written to the database and is applied to the proxy at once.
  * @return DF_OK, or DF_ERR_ENGINE when no system keyring is available.

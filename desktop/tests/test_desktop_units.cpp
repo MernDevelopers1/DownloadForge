@@ -996,6 +996,53 @@ private slots:
         QTRY_VERIFY2_WITH_TIMEOUT(refused(), "a browser link reached a loopback host", 5000);
     }
 
+    // P7-6: "Use extended site support (yt-dlp)" is offered only when yt-dlp is found, and a
+    // checked request becomes a resolver job through the normal add path.
+    void addDialogOffersYtdlpOnlyWhenInstalled()
+    {
+        TempEngine e;
+        const QString fake = e.dir.filePath("yt-dlp");
+        {
+            QFile f(fake);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("#!/bin/sh\nexit 1\n");
+            f.setPermissions(f.permissions() | QFileDevice::ExeOwner);
+        }
+        QCOMPARE(df_setting_set(e.h, "ytdlp.path", e.dir.filePath("missing").toUtf8().constData()), DF_OK);
+        {
+            AddDownloadDialog dlg(e.h);
+            auto* chk = dlg.findChild<QCheckBox*>("chkExtendedSites");
+            QVERIFY(chk);
+            QVERIFY(!chk->isEnabled());
+            QVERIFY(chk->toolTip().contains("yt-dlp"));
+        }
+        {
+            // The Options field writes the same engine setting the dialog reads.
+            OptionsDialog opts(e.h);
+            opts.findChild<QLineEdit*>("editYtdlpPath")->setText(fake);
+            QVERIFY(opts.saveSettings());
+        }
+        QCOMPARE(e.get("ytdlp.path"), fake);
+        AddDownloadDialog dlg(e.h);
+        auto* chk = dlg.findChild<QCheckBox*>("chkExtendedSites");
+        QVERIFY(chk->isEnabled());
+        dlg.findChild<QLineEdit*>("editUrl")->setText("https://video.example/watch?v=1");
+        chk->setChecked(true);
+        QVERIFY(dlg.useExtendedSites());
+        QTRY_VERIFY_WITH_TIMEOUT(dlg.findChild<QLabel*>("lblProbeStatus")->text().contains("yt-dlp"), 3000);
+
+        DownloadsTableView view;
+        DownloadRequest req;
+        req.url = "https://video.example/watch?v=1";
+        req.directory = e.dir.filePath("out");
+        req.resolveWithYtdlp = true;
+        req.start = false;
+        const SubmitResult r = submitDownload(e.h, &view, req);
+        QCOMPARE(r.rc, DF_OK);
+        QVERIFY(!r.jobId.isEmpty());
+        QCOMPARE(view.sourceModel()->rowCount(), 1);
+    }
+
     // P7-4: the Proxy tab writes the engine's proxy.* settings (A5.17) and reads them back; the
     // manual fields are only editable in manual mode.
     void optionsProxyTabRoundTrip()

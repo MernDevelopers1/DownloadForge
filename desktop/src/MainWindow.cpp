@@ -616,6 +616,7 @@ void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headers
     req.fileExistsOverride = dlg.fileExistsOverride();
     req.queueName = dlg.selectedQueue();
     req.start = dlg.startImmediately();
+    req.resolveWithYtdlp = dlg.useExtendedSites();
 
     const SubmitResult r = submitDownload(m_engineHandle, m_downloadsTable, req);
     if (r.rc != DF_OK) {

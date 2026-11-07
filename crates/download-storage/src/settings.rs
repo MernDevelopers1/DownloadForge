@@ -170,6 +170,8 @@ const SCHEMA: &[(&str, &[&str], SettingKind)] = &[
     ),
     ("proxy.username", &["proxy_username"], SettingKind::Text),
     ("proxy.bypass", &["proxy_bypass"], SettingKind::Text),
+    // P7-6: yt-dlp to use; empty means `yt-dlp` on PATH.
+    ("ytdlp.path", &["ytdlp_path"], SettingKind::Text),
 ];
 
 /// Why a setting write was refused.
@@ -236,6 +238,7 @@ pub struct TypedSettings {
     pub proxy_port: u32,
     pub proxy_username: String,
     pub proxy_bypass: String,
+    pub ytdlp_path: String,
 }
 
 impl Default for TypedSettings {
@@ -283,6 +286,7 @@ impl Default for TypedSettings {
             proxy_port: 8080,
             proxy_username: String::new(),
             proxy_bypass: String::new(),
+            ytdlp_path: String::new(),
         }
     }
 }
@@ -387,6 +391,7 @@ impl TypedSettings {
             "proxy.port" => def.proxy_port.to_string(),
             "proxy.username" => def.proxy_username,
             "proxy.bypass" => def.proxy_bypass,
+            "ytdlp.path" => def.ytdlp_path,
             _ => return None,
         };
         Some(v)
@@ -489,6 +494,7 @@ impl TypedSettings {
             proxy_port: proxy_port.min(65535) as u32,
             proxy_username: text("proxy.username", def.proxy_username)?,
             proxy_bypass: text("proxy.bypass", def.proxy_bypass)?,
+            ytdlp_path: text("ytdlp.path", def.ytdlp_path)?,
         })
     }
 
@@ -596,6 +602,7 @@ impl TypedSettings {
             ("proxy.port", self.proxy_port.to_string()),
             ("proxy.username", self.proxy_username.clone()),
             ("proxy.bypass", self.proxy_bypass.clone()),
+            ("ytdlp.path", self.ytdlp_path.clone()),
         ]
     }
 }

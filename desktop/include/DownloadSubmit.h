@@ -25,6 +25,8 @@ struct DownloadRequest {
     QString fileExistsOverride;
     QString queueName;
     bool start{true};
+    // P7-6: `url` is a web page; yt-dlp resolves it to media URLs the engine downloads.
+    bool resolveWithYtdlp{false};
 };
 
 struct SubmitResult {

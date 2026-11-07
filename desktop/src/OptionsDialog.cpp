@@ -307,6 +307,13 @@ void OptionsDialog::createConnectionTab()
     m_spinMaxRetries->setToolTip(tr("Retries per connection without progress before the download fails"));
     formLayout->addRow(tr("Max retries on error:"), m_spinMaxRetries);
 
+    // P7-6: yt-dlp for "extended site support" (optional; never bundled or downloaded).
+    m_editYtdlpPath = new QLineEdit(groupConn);
+    m_editYtdlpPath->setObjectName("editYtdlpPath");
+    m_editYtdlpPath->setPlaceholderText(tr("empty: yt-dlp on PATH"));
+    m_editYtdlpPath->setAccessibleName(tr("yt-dlp program"));
+    formLayout->addRow(tr("yt-dlp program:"), m_editYtdlpPath);
+
     layout->addWidget(groupConn);
     layout->addStretch(1);
 
@@ -568,6 +575,7 @@ void OptionsDialog::loadSettings()
     m_spinGlobalSpeedLimit->setValue(readSetting("connection.global_speed_limit_kbps", "0").toInt());
     m_spinTimeoutSeconds->setValue(readSetting("connection.timeout_seconds", "30").toInt());
     m_spinMaxRetries->setValue(readSetting("connection.max_retries", "5").toInt());
+    m_editYtdlpPath->setText(readSetting("ytdlp.path"));
 
     // Sounds
     m_chkSoundsEnabled->setChecked(readSetting("sounds.enabled", "true") == "true");
@@ -642,6 +650,7 @@ bool OptionsDialog::saveSettings()
     if (!writeSetting("connection.global_speed_limit_kbps", QString::number(m_spinGlobalSpeedLimit->value()))) return false;
     if (!writeSetting("connection.timeout_seconds", QString::number(m_spinTimeoutSeconds->value()))) return false;
     if (!writeSetting("connection.max_retries", QString::number(m_spinMaxRetries->value()))) return false;
+    if (!writeSetting("ytdlp.path", m_editYtdlpPath->text().trimmed())) return false;
 
     // Sounds
     if (!writeSetting("sounds.enabled", m_chkSoundsEnabled->isChecked() ? "true" : "false")) return false;

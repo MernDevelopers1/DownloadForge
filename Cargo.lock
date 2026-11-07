@@ -545,6 +545,7 @@ dependencies = [
  "download-sabr",
  "download-storage",
  "download-testkit",
+ "download-ytdlp",
  "libc",
  "serde",
  "serde_json",
@@ -681,6 +682,17 @@ dependencies = [
  "sha2 0.11.1",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "download-ytdlp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]

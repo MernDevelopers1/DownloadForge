@@ -12,6 +12,7 @@ members = [
     "crates/download-hls",
     "crates/download-dash",
     "crates/download-ftp",
+    "crates/download-ytdlp",
     "crates/download-testkit",
 ]
 

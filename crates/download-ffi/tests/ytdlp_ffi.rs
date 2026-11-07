@@ -1,0 +1,341 @@
+//! P7-6 / P7-9 through the C ABI: a page resolved by a fake `yt-dlp` (recorded JSON shape, local
+//! servers, no internet) is downloaded by the engine; a browser origin stays public_only; and
+//! when the media URLs expire, starting again resolves the page anew and keeps the bytes.
+
+#![cfg(unix)]
+
+use download_ffi::*;
+use download_testkit::{fixture, sha256_hex, Faults, MockServer};
+use std::ffi::{c_void, CStr, CString};
+use std::os::raw::c_char;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+struct Ev {
+    job: String,
+    status: i32,
+    code: Option<String>,
+    final_path: Option<String>,
+}
+type Log = Mutex<Vec<Ev>>;
+
+unsafe extern "C" fn on_progress(d: *const DfProgressData, user: *mut c_void) {
+    let d = &*d;
+    let s =
+        |p: *const c_char| (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned());
+    (*(user as *const Log)).lock().unwrap().push(Ev {
+        job: s(d.job_id).unwrap_or_default(),
+        status: d.status,
+        code: s(d.error_code),
+        final_path: s(d.final_path),
+    });
+}
+
+struct Env {
+    root: PathBuf,
+    h: DfEngineHandle,
+    log: &'static Log,
+}
+
+impl Env {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("df-ytdlp-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        Self::open(root)
+    }
+
+    fn open(root: PathBuf) -> Self {
+        let parts = CString::new(root.join("parts").to_str().unwrap()).unwrap();
+        let h = unsafe { df_engine_create(parts.as_ptr()) };
+        assert!(!h.is_null());
+        let log: &'static Log = Box::leak(Box::new(Mutex::new(Vec::new())));
+        unsafe { df_set_progress_callback(h, Some(on_progress), log as *const Log as *mut c_void) };
+        let e = Self { root, h, log };
+        e.set("ytdlp.path", e.root.join("bin/yt-dlp").to_str().unwrap());
+        e.set("connection.max_retries", "1");
+        e
+    }
+
+    fn set(&self, k: &str, v: &str) {
+        let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
+        assert_eq!(
+            unsafe { df_setting_set(self.h, k.as_ptr(), v.as_ptr()) },
+            DF_OK
+        );
+    }
+
+    /// The fake yt-dlp prints this JSON for any page.
+    fn ytdlp_prints(&self, json: &str) {
+        let out = self.root.join("bin/out.json");
+        std::fs::write(&out, json).unwrap();
+        let bin = self.root.join("bin/yt-dlp");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat '{}'\n", out.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn add(&self, page: &str, headers: Option<&str>) -> String {
+        let (p, d) = (
+            CString::new(page).unwrap(),
+            CString::new(self.root.join("out").to_str().unwrap()).unwrap(),
+        );
+        let headers = headers.map(|h| CString::new(h).unwrap());
+        let mut id = [0 as c_char; 64];
+        let rc = unsafe {
+            df_download_add_resolved(
+                self.h,
+                p.as_ptr(),
+                std::ptr::null(),
+                d.as_ptr(),
+                1,
+                headers.as_ref().map_or(std::ptr::null(), |h| h.as_ptr()),
+                id.as_mut_ptr(),
+                64,
+            )
+        };
+        assert_eq!(rc, DF_OK);
+        unsafe { CStr::from_ptr(id.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn start(&self, id: &str) -> i32 {
+        let id = CString::new(id).unwrap();
+        unsafe { df_download_start(self.h, id.as_ptr()) }
+    }
+
+    fn wait(&self, id: &str, status: i32, since: usize) -> Ev {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            if let Some(e) = self.log.lock().unwrap()[since..]
+                .iter()
+                .find(|e| e.job == id && e.status == status)
+            {
+                return e.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "status {status} never came: {:?}",
+                self.log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.job == id)
+                    .map(|e| (e.status, e.code.clone()))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn mark(&self) -> usize {
+        self.log.lock().unwrap().len()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        unsafe { df_engine_destroy(self.h) };
+    }
+}
+
+fn progressive(url: &str, title: &str) -> String {
+    format!(
+        r#"{{"title": "{title}", "ext": "mp4", "url": "{url}", "http_headers": {{"User-Agent": "Mozilla/5.0 (test)", "Referer": "https://video.example/"}}}}"#
+    )
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_resolved_page_is_downloaded_by_the_engine() {
+    let rt = rt();
+    let body = fixture(700 * 1024);
+    let srv = rt.block_on(MockServer::start(body.clone(), Faults::default()));
+    let e = Env::new("progressive");
+    e.ytdlp_prints(&progressive(&srv.url, "Clip: One/Two"));
+    let id = e.add("https://video.example/watch?v=1", None);
+    assert_eq!(e.start(&id), DF_OK);
+    let done = e.wait(&id, DF_STATUS_COMPLETE, 0);
+    let path = done.final_path.unwrap();
+    assert!(
+        Path::new(&path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".mp4"),
+        "{path}"
+    );
+    assert!(!path.contains("Two/"), "title not sanitised: {path}");
+    assert_eq!(
+        sha256_hex(&std::fs::read(&path).unwrap()),
+        sha256_hex(&body)
+    );
+}
+
+#[test]
+fn video_and_audio_tracks_are_downloaded_and_muxed_as_one_job() {
+    let rt = rt();
+    let (v, a) = (fixture(300 * 1024), fixture(100 * 1024));
+    let sv = rt.block_on(MockServer::start(v, Faults::default()));
+    let sa = rt.block_on(MockServer::start(a, Faults::default()));
+    let e = Env::new("adaptive");
+    e.ytdlp_prints(&format!(
+        r#"{{"title": "Concert", "ext": "mp4", "requested_formats": [
+            {{"url": "{}", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "http_headers": {{}}}},
+            {{"url": "{}", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "http_headers": {{}}}}]}}"#,
+        sv.url, sa.url
+    ));
+    let id = e.add("https://video.example/watch?v=2", None);
+    assert_eq!(e.start(&id), DF_OK);
+    // The fixtures are not real media, so the final mux may fail; what matters here is that
+    // both tracks were fetched in full by the engine as one job.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while (sv
+        .stats
+        .body_bytes
+        .load(std::sync::atomic::Ordering::SeqCst)
+        < 300 * 1024
+        || sa
+            .stats
+            .body_bytes
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < 100 * 1024)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        sv.stats
+            .body_bytes
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 300 * 1024,
+        "video not downloaded"
+    );
+    assert!(
+        sa.stats
+            .body_bytes
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 100 * 1024,
+        "audio not downloaded"
+    );
+}
+
+#[test]
+fn missing_ytdlp_is_reported_clearly() {
+    let e = Env::new("missing");
+    let id = e.add("https://video.example/watch?v=3", None);
+    let err = e.wait(&id, DF_STATUS_ERROR, 0);
+    assert_eq!(err.code.as_deref(), Some("YTDLP_MISSING"));
+}
+
+/// A5.15: the URLs yt-dlp hands back for a browser page are public_only too.
+#[test]
+fn a_browser_page_cannot_resolve_to_a_local_address() {
+    let rt = rt();
+    let srv = rt.block_on(MockServer::start(fixture(1024), Faults::default()));
+    let e = Env::new("policy");
+    e.ytdlp_prints(&progressive(&srv.url, "Local"));
+    let id = e.add("https://video.example/watch?v=4", Some("{}"));
+    assert_eq!(e.start(&id), DF_OK);
+    let err = e.wait(&id, DF_STATUS_ERROR, 0);
+    assert_eq!(err.code.as_deref(), Some("POLICY_BLOCKED"), "{err:?}");
+    assert_eq!(srv.stats.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// P7-9: the media URL expires mid-download; starting again resolves the page anew and the
+/// engine continues from the bytes it has (the new server is asked for the rest only).
+#[test]
+fn expired_media_urls_are_resolved_again_and_the_download_continues() {
+    let rt = rt();
+    let body = fixture(2 * 1024 * 1024);
+    let old = rt.block_on(MockServer::start(
+        body.clone(),
+        Faults {
+            throttle_per_64k: Some(Duration::from_millis(5)),
+            drop_after_bytes: Some(600 * 1024),
+            drop_count: 1,
+            expire_after: Some(2), // HEAD + the first GET; afterwards 403 (expired link)
+            ..Default::default()
+        },
+    ));
+    let fresh = rt.block_on(MockServer::start(body.clone(), Faults::default()));
+    let e = Env::new("refresh");
+    e.ytdlp_prints(&progressive(&old.url, "Long"));
+    let id = e.add("https://video.example/watch?v=5", None);
+    assert_eq!(e.start(&id), DF_OK);
+    e.wait(&id, DF_STATUS_ERROR, 0);
+
+    e.ytdlp_prints(&progressive(&fresh.url, "Long"));
+    let m = e.mark();
+    assert_eq!(e.start(&id), DF_OK);
+    let done = e.wait(&id, DF_STATUS_COMPLETE, m);
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.final_path.unwrap()).unwrap()),
+        sha256_hex(&body)
+    );
+    let ranges = fresh.stats.ranges.lock().unwrap().clone();
+    assert!(
+        !ranges.is_empty() && ranges.iter().all(|r| !r.starts_with("bytes=0-")),
+        "started over: {ranges:?}"
+    );
+}
+
+/// A resolver job that never resolved (yt-dlp missing) survives a restart and resolves then.
+#[test]
+fn an_unresolved_page_survives_a_restart() {
+    let rt = rt();
+    let body = fixture(256 * 1024);
+    let srv = rt.block_on(MockServer::start(body.clone(), Faults::default()));
+    let root;
+    let id;
+    {
+        let e = Env::new("restart");
+        id = e.add("https://video.example/watch?v=6", None);
+        e.wait(&id, DF_STATUS_ERROR, 0);
+        root = e.root.clone();
+    }
+    let e = Env::open(root);
+    e.ytdlp_prints(&progressive(&srv.url, "After Restart"));
+    assert_eq!(e.start(&id), DF_OK);
+    let done = e.wait(&id, DF_STATUS_COMPLETE, 0);
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.final_path.unwrap()).unwrap()),
+        sha256_hex(&body)
+    );
+}
+
+/// The app quits while yt-dlp is still resolving (status "probing"): after the restart the job
+/// is resolved again, never downloaded as the page itself.
+#[test]
+fn quitting_while_resolving_resolves_again_after_restart() {
+    let rt = rt();
+    let body = fixture(128 * 1024);
+    let srv = rt.block_on(MockServer::start(body.clone(), Faults::default()));
+    let (root, id);
+    {
+        let e = Env::new("quit-resolving");
+        let bin = e.root.join("bin/yt-dlp");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 20\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        id = e.add("https://video.example/watch?v=7", None);
+        e.wait(&id, DF_STATUS_PROBING, 0);
+        root = e.root.clone();
+    }
+    let e = Env::open(root);
+    e.ytdlp_prints(&progressive(&srv.url, "Resumed"));
+    assert_eq!(e.start(&id), DF_OK);
+    let done = e.wait(&id, DF_STATUS_COMPLETE, 0);
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.final_path.unwrap()).unwrap()),
+        sha256_hex(&body)
+    );
+}

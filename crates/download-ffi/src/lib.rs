@@ -193,6 +193,20 @@ enum JobKind {
     /// FTP/FTPS (P7-3). The job and its `public_only` policy; the downloader is built per run
     /// with the current Site Manager login and file-exists policy.
     Ftp(download_ftp::FtpJob, bool),
+    /// A page to resolve with yt-dlp (P7-6); becomes `Plain` or `Adaptive` once resolved.
+    Resolve(ResolveSpec),
+}
+
+/// What a resolver job needs until yt-dlp has turned its page into media URLs.
+#[derive(Clone)]
+struct ResolveSpec {
+    dir: PathBuf,
+    /// Requested file name; empty means the title yt-dlp reports.
+    filename: String,
+    connections: usize,
+    public_only: bool,
+    /// Browser headers (Referer, User-Agent...), already filtered.
+    headers: HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -473,25 +487,49 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             DF_STATUS_PROBING,
             None,
         );
-        let res = match &kind {
-            JobKind::Plain(s) => spec_job(&shared.engine, &job_id, s).await,
-            JobKind::Adaptive {
-                video,
-                audio,
-                video_job_id,
-                audio_job_id,
-                ..
-            } => {
-                let (v, a) = tokio::join!(
-                    spec_job_with_parent(&shared.engine, video_job_id, Some(job_id.clone()), video),
-                    spec_job_with_parent(&shared.engine, audio_job_id, Some(job_id.clone()), audio)
-                );
-                v.and(a)
+        // P7-6 / P7-9: resolver jobs ask yt-dlp for media URLs first (again on a retry, so
+        // expired URLs are replaced while the downloaded bytes are kept).
+        let (kind, already_prepared) = match resolve_step(&shared, &job_id, kind).await {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                fail_prepare(&shared, &job_id, &code, &msg);
+                return;
             }
-            JobKind::Sabr(_) => Ok(()),
-            JobKind::Hls(_) => Ok(()),
-            JobKind::Dash(_) => Ok(()),
-            JobKind::Ftp(..) => Ok(()),
+        };
+        let res = if already_prepared {
+            Ok(())
+        } else {
+            match &kind {
+                JobKind::Plain(s) => spec_job(&shared.engine, &job_id, s).await,
+                JobKind::Adaptive {
+                    video,
+                    audio,
+                    video_job_id,
+                    audio_job_id,
+                    ..
+                } => {
+                    let (v, a) = tokio::join!(
+                        spec_job_with_parent(
+                            &shared.engine,
+                            video_job_id,
+                            Some(job_id.clone()),
+                            video
+                        ),
+                        spec_job_with_parent(
+                            &shared.engine,
+                            audio_job_id,
+                            Some(job_id.clone()),
+                            audio
+                        )
+                    );
+                    v.and(a)
+                }
+                JobKind::Sabr(_) => Ok(()),
+                JobKind::Hls(_) => Ok(()),
+                JobKind::Dash(_) => Ok(()),
+                JobKind::Ftp(..) => Ok(()),
+                JobKind::Resolve(_) => Ok(()),
+            }
         };
         // The engine writes its record through the async store; make sure it exists before the
         // user's overrides and queue membership (set while probing) are attached to it.
@@ -550,6 +588,200 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             }
         }
     });
+}
+
+fn fail_prepare(shared: &Arc<Shared>, job_id: &str, code: &str, msg: &str) {
+    if let Some(e) = shared.jobs.lock().expect("jobs lock").get_mut(job_id) {
+        e.phase = Phase::Failed;
+        e.start_when_ready = false;
+    }
+    set_record_status(shared, job_id, "error", Some((code, msg)));
+    eprintln!("[DownloadForge FFI] job {job_id}: {code}: {msg}");
+    emit_status(
+        shared,
+        job_id,
+        &Snapshot::default(),
+        DF_STATUS_ERROR,
+        Some((code, msg)),
+    );
+}
+
+/// Resolves a page with yt-dlp when the job came from one (P7-6). A first resolution turns a
+/// `Resolve` job into a `Plain` or `Adaptive` one. On a retry of an already resolved job (its
+/// media URLs expired), the fresh URLs refresh the tracks in place, keeping their bytes (P7-9).
+/// Returns the job's kind and whether its tracks are already prepared.
+async fn resolve_step(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    kind: JobKind,
+) -> Result<(JobKind, bool), (String, String)> {
+    let page = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.resolved_source(job_id).ok().flatten());
+    let Some(page) = page else {
+        return Ok((kind, false));
+    };
+    let (spec, retry) = match &kind {
+        JobKind::Resolve(s) => (s.clone(), false),
+        JobKind::Plain(p) => (
+            resolve_spec_of(&p.dir, &p.filename, p.connections, p.auth.as_ref()),
+            true,
+        ),
+        JobKind::Adaptive {
+            video,
+            output_dir,
+            output_name,
+            ..
+        } => (
+            resolve_spec_of(
+                output_dir,
+                output_name,
+                video.connections,
+                video.auth.as_ref(),
+            ),
+            true,
+        ),
+        _ => return Ok((kind, false)),
+    };
+    let configured = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_setting_or_default("ytdlp.path").ok())
+        .unwrap_or_default();
+    let configured = (!configured.trim().is_empty()).then(|| PathBuf::from(configured.trim()));
+    let bin = download_ytdlp::find(configured.as_deref()).ok_or_else(|| {
+        (
+            "YTDLP_MISSING".to_string(),
+            download_ytdlp::YtdlpError::NotInstalled.to_string(),
+        )
+    })?;
+    let r = download_ytdlp::resolve(&bin, &page, None, std::time::Duration::from_secs(120))
+        .await
+        .map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
+
+    // yt-dlp's headers plus the browser's; the job's public_only policy covers the media URLs
+    // too (checked on every request, A5.15).
+    let auth_for = |t: &download_ytdlp::Track| {
+        let mut headers = spec.headers.clone();
+        for (k, v) in &t.headers {
+            if !is_blocked_forward_header(k) {
+                headers.insert(k.clone(), v.clone());
+            }
+        }
+        Some(RequestAuth {
+            custom_headers: headers,
+            public_only: spec.public_only,
+            ..Default::default()
+        })
+    };
+    let name = if spec.filename.trim().is_empty() {
+        download_files::sanitize_filename(&format!("{}.{}", r.title, r.ext))
+    } else {
+        spec.filename.clone()
+    };
+    let new_kind = match &r.audio {
+        None => JobKind::Plain(PlainSpec {
+            url: r.video.url.clone(),
+            filename: name.clone(),
+            dir: spec.dir.clone(),
+            connections: spec.connections,
+            auth: auth_for(&r.video),
+        }),
+        Some(a) => {
+            let track = |t: &download_ytdlp::Track, suffix: &str| PlainSpec {
+                url: t.url.clone(),
+                filename: format!("{name}.{suffix}.part"),
+                dir: spec.dir.clone(),
+                connections: spec.connections,
+                auth: auth_for(t),
+            };
+            JobKind::Adaptive {
+                video: track(&r.video, "video"),
+                audio: track(a, "audio"),
+                video_job_id: format!("{job_id}-v"),
+                audio_job_id: format!("{job_id}-a"),
+                output_dir: spec.dir.clone(),
+                output_name: name.clone(),
+            }
+        }
+    };
+
+    if retry {
+        // Same shape as before: refresh each track in place (keeps bytes, detects a changed
+        // file through its validator); prepare tracks the engine never got to.
+        let tracks: Vec<(String, PlainSpec, Option<String>)> = match (&kind, &new_kind) {
+            (JobKind::Plain(_), JobKind::Plain(p)) => vec![(job_id.to_string(), p.clone(), None)],
+            (
+                JobKind::Adaptive { .. },
+                JobKind::Adaptive {
+                    video,
+                    audio,
+                    video_job_id,
+                    audio_job_id,
+                    ..
+                },
+            ) => vec![
+                (video_job_id.clone(), video.clone(), Some(job_id.to_string())),
+                (audio_job_id.clone(), audio.clone(), Some(job_id.to_string())),
+            ],
+            _ => {
+                return Err((
+                    "RESOLVE_FAILED".into(),
+                    "the page now offers a different kind of stream; delete the download and add it again".into(),
+                ))
+            }
+        };
+        for (eid, t, parent) in tracks {
+            if shared.engine.get_job(&eid).await.is_some() {
+                shared
+                    .engine
+                    .refresh_job_url(&eid, &t.url, t.auth.clone())
+                    .await
+                    .map_err(|e| (e.code(), e.to_string()))?;
+            } else {
+                spec_job_with_parent(&shared.engine, &eid, parent, &t)
+                    .await
+                    .map_err(|e| (e.code(), e.to_string()))?;
+            }
+        }
+    }
+    if let Some(e) = shared.jobs.lock().expect("jobs lock").get_mut(job_id) {
+        e.kind = new_kind.clone();
+    }
+    if let Ok(storage) = shared.storage.lock() {
+        if let Ok(Some(mut rec)) = storage.get_download(job_id) {
+            match &new_kind {
+                JobKind::Adaptive { video, audio, .. } => {
+                    rec.kind = download_storage::DownloadKind::Adaptive;
+                    rec.url = format!("{} | {}", video.url, audio.url);
+                }
+                JobKind::Plain(p) => rec.url = p.url.clone(),
+                _ => {}
+            }
+            rec.filename = name;
+            rec.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&rec);
+        }
+    }
+    Ok((new_kind, retry))
+}
+
+fn resolve_spec_of(
+    dir: &Path,
+    name: &str,
+    connections: usize,
+    auth: Option<&RequestAuth>,
+) -> ResolveSpec {
+    ResolveSpec {
+        dir: dir.to_path_buf(),
+        filename: name.to_string(),
+        connections,
+        public_only: auth.is_some_and(|a| a.public_only),
+        headers: auth.map(|a| a.custom_headers.clone()).unwrap_or_default(),
+    }
 }
 
 /// Registers the job as active and runs it. Caller must hold no locks.
@@ -629,6 +861,13 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
             JobKind::Ftp(job, public_only) => {
                 run_ftp(&shared, &job_id, job, public_only, token.clone()).await
             }
+            JobKind::Resolve(_) => (
+                Outcome::Failed(
+                    "RESOLVE_FAILED".into(),
+                    "the page was not resolved yet; start the download again".into(),
+                ),
+                Snapshot::default(),
+            ),
             JobKind::Dash(None) => (
                 Outcome::Failed(
                     "SESSION_EXPIRED".into(),
@@ -1544,6 +1783,31 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                         JobEntry {
                             kind: JobKind::Dash(Some(downloader)),
                             phase,
+                            start_when_ready: false,
+                            speed_limit: job_speed_limit,
+                            file_exists_policy: job_file_exists_policy,
+                        },
+                    );
+                }
+                DownloadKind::Plain
+                    if storage
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.resolved_source(id).ok().flatten())
+                        .is_some_and(|page| page == rec.url) =>
+                {
+                    // A resolver job that never got its media URLs: resolve again on start.
+                    let auth = auth_of(id);
+                    initial_jobs.insert(
+                        id.clone(),
+                        JobEntry {
+                            kind: JobKind::Resolve(resolve_spec_of(
+                                Path::new(&rec.directory),
+                                &rec.filename,
+                                rec.connections.max(1) as usize,
+                                auth.as_ref(),
+                            )),
+                            phase: Phase::Failed,
                             start_when_ready: false,
                             speed_limit: job_speed_limit,
                             file_exists_policy: job_file_exists_policy,
@@ -2618,6 +2882,15 @@ fn start_job_internal(shared: &Arc<Shared>, rt: &tokio::runtime::Handle, id: Str
             return DF_ERR_ENGINE;
         }
     }
+    // P7-9: a page-resolved job whose last run failed (typically: its media URLs expired) is
+    // resolved again before it runs, so Start picks up fresh URLs and keeps the bytes.
+    let resolve_again = shared.storage.lock().ok().is_some_and(|s| {
+        s.resolved_source(&id).ok().flatten().is_some()
+            && s.get_download(&id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status == "error")
+    });
     enum Action {
         Run,
         Probe,
@@ -2636,6 +2909,11 @@ fn start_job_internal(shared: &Arc<Shared>, rt: &tokio::runtime::Handle, id: Str
             }
             // The last probe failed: probe again, then start.
             Phase::Failed => {
+                entry.phase = Phase::Preparing;
+                entry.start_when_ready = true;
+                Action::Probe
+            }
+            Phase::Ready if resolve_again => {
                 entry.phase = Phase::Preparing;
                 entry.start_when_ready = true;
                 Action::Probe
@@ -3006,6 +3284,7 @@ pub unsafe extern "C" fn df_download_remove(
         JobKind::Hls(_) => vec![],
         JobKind::Dash(_) => vec![],
         JobKind::Ftp(..) => vec![],
+        JobKind::Resolve(_) => vec![],
     };
     let shared = Arc::clone(&ctx.shared);
     let id = id.to_string();
@@ -4765,6 +5044,130 @@ pub unsafe extern "C" fn df_site_credential_delete(
         Ok(false) => DF_ERR_NOT_FOUND,
         Err(_) => DF_ERR_ENGINE,
     }
+}
+
+/// Writes the path of the yt-dlp that resolver jobs would use (setting `ytdlp.path`, else
+/// `yt-dlp` on PATH) into `out` (P7-6). Only looks for the file; does not run it.
+/// Returns DF_OK, or DF_ERR_NOT_FOUND when there is none.
+///
+/// # Safety
+/// `handle` must be a live engine handle; `out` must hold `out_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn df_ytdlp_find(
+    handle: DfEngineHandle,
+    out: *mut c_char,
+    out_size: u32,
+) -> c_int {
+    if handle.is_null() || out.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let configured = ctx
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_setting_or_default("ytdlp.path").ok())
+        .unwrap_or_default();
+    let configured = (!configured.trim().is_empty()).then(|| PathBuf::from(configured.trim()));
+    match download_ytdlp::find(configured.as_deref()) {
+        Some(p) => {
+            write_job_id(&p.to_string_lossy(), out, out_size);
+            DF_OK
+        }
+        None => DF_ERR_NOT_FOUND,
+    }
+}
+
+/// Adds a download from a web page resolved with yt-dlp ("extended site support", P7-6,
+/// ADR-0004). Returns at once; the job resolves in the background (status PROBING, then QUEUED
+/// or ERROR with YTDLP_MISSING / RESOLVE_FAILED) and becomes a normal or video+audio download.
+/// `headers_json` non-NULL marks a browser origin (public_only, A5.15).
+///
+/// # Safety
+/// String arguments must be NULL or NUL-terminated; `out_job_id` must hold `out_job_id_size`.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_resolved(
+    handle: DfEngineHandle,
+    page_url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    headers_json: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || page_url.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (page, name, dir) = match (
+        req_str(page_url),
+        opt_str(filename),
+        req_str(destination_dir),
+    ) {
+        (Ok(u), Ok(f), Ok(d)) => (u.trim(), f.unwrap_or("").trim(), d),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    if !(page.starts_with("http://") || page.starts_with("https://")) {
+        return DF_ERR_ENGINE;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let auth = parse_auth_from_headers_json(page, headers_json);
+    let public_only = !headers_json.is_null();
+    let spec = ResolveSpec {
+        dir: PathBuf::from(dir),
+        filename: if name.is_empty() {
+            String::new()
+        } else {
+            download_files::sanitize_filename(name)
+        },
+        connections: connections.clamp(1, 32) as usize,
+        public_only,
+        headers: auth.map(|a| a.custom_headers).unwrap_or_default(),
+    };
+    let job_id = Uuid::new_v4().to_string();
+    let rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Plain,
+        parent_id: None,
+        url: page.to_string(),
+        filename: spec.filename.clone(),
+        directory: dir.to_string(),
+        category: "Video".to_string(),
+        connections: spec.connections as u32,
+        total_bytes: None,
+        status: "probing".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json: String::new(),
+        public_only,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    };
+    {
+        let Ok(storage) = ctx.storage.lock() else {
+            return DF_ERR_ENGINE;
+        };
+        if storage.upsert_download(&rec).is_err()
+            || storage.set_resolved_source(&job_id, page).is_err()
+        {
+            return DF_ERR_ENGINE;
+        }
+    }
+    register(ctx, &job_id, JobKind::Resolve(spec), Phase::Preparing);
+    spawn_prepare(
+        Arc::clone(&ctx.shared),
+        ctx.runtime.handle(),
+        job_id.clone(),
+    );
+    write_job_id(&job_id, out_job_id, out_job_id_size);
+    DF_OK
 }
 
 /// Stores the proxy password in the OS keyring (P7-5); NULL or "" removes it. The proxy is

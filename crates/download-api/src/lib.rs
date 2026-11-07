@@ -48,6 +48,8 @@ pub enum ErrorCode {
     HlsFailed,
     DashFailed,
     FtpFailed,
+    YtdlpMissing,
+    ResolveFailed,
     InvalidState,
     FileAlreadyExists,
     RefreshMismatch,
@@ -56,7 +58,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every variant, for exhaustive tests and catalogue tables.
-    pub const ALL: [ErrorCode; 33] = [
+    pub const ALL: [ErrorCode; 35] = [
         ErrorCode::UrlInvalid,
         ErrorCode::PathInvalid,
         ErrorCode::Network,
@@ -86,6 +88,8 @@ impl ErrorCode {
         ErrorCode::HlsFailed,
         ErrorCode::DashFailed,
         ErrorCode::FtpFailed,
+        ErrorCode::YtdlpMissing,
+        ErrorCode::ResolveFailed,
         ErrorCode::InvalidState,
         ErrorCode::FileAlreadyExists,
         ErrorCode::RefreshMismatch,
@@ -124,6 +128,8 @@ impl ErrorCode {
             ErrorCode::HlsFailed => "HLS_FAILED",
             ErrorCode::DashFailed => "DASH_FAILED",
             ErrorCode::FtpFailed => "FTP_FAILED",
+            ErrorCode::YtdlpMissing => "YTDLP_MISSING",
+            ErrorCode::ResolveFailed => "RESOLVE_FAILED",
             ErrorCode::InvalidState => "INVALID_STATE",
             ErrorCode::FileAlreadyExists => "FILE_ALREADY_EXISTS",
             ErrorCode::RefreshMismatch => "REFRESH_MISMATCH",
@@ -178,6 +184,8 @@ impl ErrorCode {
             "HLS_FAILED" | "HLS_ERROR" => ErrorCode::HlsFailed,
             "DASH_FAILED" | "DASH_ERROR" => ErrorCode::DashFailed,
             "FTP_FAILED" | "FTP_ERROR" => ErrorCode::FtpFailed,
+            "YTDLP_MISSING" => ErrorCode::YtdlpMissing,
+            "RESOLVE_FAILED" => ErrorCode::ResolveFailed,
             "INVALID_STATE" => ErrorCode::InvalidState,
             "FILE_ALREADY_EXISTS" => ErrorCode::FileAlreadyExists,
             "REFRESH_MISMATCH" => ErrorCode::RefreshMismatch,
@@ -231,6 +239,10 @@ impl ErrorCode {
             ErrorCode::HlsFailed => "The HLS stream download failed.",
             ErrorCode::DashFailed => "The DASH stream download failed.",
             ErrorCode::FtpFailed => "The FTP server reported an error.",
+            ErrorCode::YtdlpMissing => {
+                "Extended site support needs yt-dlp. Install it (e.g. `sudo apt install yt-dlp`) or set its path in Options."
+            }
+            ErrorCode::ResolveFailed => "yt-dlp could not find a downloadable video on this page.",
             ErrorCode::ProbeFailed => "Could not reach the server to check the file.",
             ErrorCode::PolicyBlocked => {
                 "Blocked for safety: a browser link pointed to this computer or a private network."

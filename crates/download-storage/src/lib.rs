@@ -601,6 +601,27 @@ impl Storage {
         Ok(None)
     }
 
+    /// Remembers the page a resolver job was created from (P7-6).
+    pub fn set_resolved_source(&self, job_id: &str, page_url: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO resolved_sources (job_id, page_url) VALUES (?1, ?2)
+             ON CONFLICT(job_id) DO UPDATE SET page_url = excluded.page_url;",
+            rusqlite::params![job_id, page_url],
+        )?;
+        Ok(())
+    }
+
+    pub fn resolved_source(&self, job_id: &str) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT page_url FROM resolved_sources WHERE job_id = ?1;",
+                rusqlite::params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Empties the stored password of a credential once it is in the OS keyring (P7-5).
     pub fn clear_site_password(&self, pattern: &str) -> Result<(), StorageError> {
         self.conn.execute(
@@ -966,6 +987,14 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         }
     }
 
+    // P7-6: the page a resolver (yt-dlp) job came from, so an expired media URL can be resolved
+    // again (P7-9). Deleted with its download.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS resolved_sources (
+             job_id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,
+             page_url TEXT NOT NULL
+         );",
+    )?;
     Ok(())
 }
 

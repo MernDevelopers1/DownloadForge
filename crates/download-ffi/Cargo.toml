@@ -18,6 +18,7 @@ download-sabr = { path = "../download-sabr" }
 download-hls = { path = "../download-hls" }
 download-dash = { path = "../download-dash" }
 download-ftp = { path = "../download-ftp" }
+download-ytdlp = { path = "../download-ytdlp" }
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true
