@@ -6,6 +6,7 @@ use tokio::sync::oneshot;
 pub struct MockDashServer {
     pub base_url: String,
     pub addr: SocketAddr,
+    pub segment_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -17,6 +18,29 @@ impl MockDashServer {
         audio_init: Option<Vec<u8>>,
         audio_segments: Vec<Vec<u8>>,
     ) -> Self {
+        Self::start_with_delay(
+            mpd_xml,
+            video_init,
+            video_segments,
+            audio_init,
+            audio_segments,
+            std::time::Duration::ZERO,
+        )
+        .await
+    }
+
+    /// Same, with `segment_delay` before every media segment (restart tests); counts segment
+    /// requests in `segment_requests`.
+    pub async fn start_with_delay(
+        mpd_xml: String,
+        video_init: Vec<u8>,
+        video_segments: Vec<Vec<u8>>,
+        audio_init: Option<Vec<u8>>,
+        audio_segments: Vec<Vec<u8>>,
+        segment_delay: std::time::Duration,
+    ) -> Self {
+        let segment_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seg_counter = std::sync::Arc::clone(&segment_requests);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -36,6 +60,7 @@ impl MockDashServer {
                         let v_segs = video_segments.clone();
                         let a_init = audio_init.clone();
                         let a_segs = audio_segments.clone();
+                        let counter = std::sync::Arc::clone(&seg_counter);
 
                         tokio::spawn(async move {
                             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -74,6 +99,8 @@ impl MockDashServer {
                                 let num_str = path.trim_start_matches("/video_seg_").trim_end_matches(".m4s");
                                 if let Ok(idx) = num_str.parse::<usize>() {
                                     if idx < v_segs.len() {
+                                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        tokio::time::sleep(segment_delay).await;
                                         let body = &v_segs[idx];
                                         let resp = format!(
                                             "HTTP/1.1 200 OK\r\nContent-Type: video/iso.segment\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -100,6 +127,8 @@ impl MockDashServer {
                                 let num_str = path.trim_start_matches("/audio_seg_").trim_end_matches(".m4s");
                                 if let Ok(idx) = num_str.parse::<usize>() {
                                     if idx < a_segs.len() {
+                                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        tokio::time::sleep(segment_delay).await;
                                         let body = &a_segs[idx];
                                         let resp = format!(
                                             "HTTP/1.1 200 OK\r\nContent-Type: audio/iso.segment\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -126,6 +155,7 @@ impl MockDashServer {
         Self {
             base_url: format!("http://127.0.0.1:{}", addr.port()),
             addr,
+            segment_requests,
             shutdown_tx: Some(shutdown_tx),
         }
     }

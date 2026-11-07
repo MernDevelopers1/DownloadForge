@@ -1470,6 +1470,19 @@ async fn run_dash(
                     let _ = storage.upsert_download(&r);
                 }
             }
+            // The UI learns about completion from this event (DASH never sent one: a finished
+            // job stayed "downloading" in the window).
+            let done = Snapshot {
+                total: final_size,
+                downloaded: final_size,
+                percent: 100.0,
+                segments: Vec::new(),
+                filename: final_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()),
+                final_path: Some(final_path.to_string_lossy().into_owned()),
+            };
+            emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
             Outcome::Done
         }
         Err(download_dash::DashError::Cancelled) => {

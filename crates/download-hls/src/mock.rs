@@ -16,6 +16,24 @@ impl MockHlsServer {
         use_byte_ranges: bool,
         init_map: Option<Vec<u8>>,
     ) -> Self {
+        Self::start_with_delay(
+            segments,
+            key,
+            use_byte_ranges,
+            init_map,
+            std::time::Duration::ZERO,
+        )
+        .await
+    }
+
+    /// Same, with `segment_delay` before every media segment (restart/pause tests).
+    pub async fn start_with_delay(
+        segments: Vec<Vec<u8>>,
+        key: Option<[u8; 16]>,
+        use_byte_ranges: bool,
+        init_map: Option<Vec<u8>>,
+        segment_delay: std::time::Duration,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let base_url = format!("http://127.0.0.1:{}", port);
@@ -162,6 +180,9 @@ impl MockHlsServer {
                                 if let Ok(idx) = index_str.parse::<usize>() {
                                     if idx < segs.len() {
                                         let seg_data = &segs[idx];
+                                        if !segment_delay.is_zero() {
+                                            tokio::time::sleep(segment_delay).await;
+                                        }
                                         let resp = format!(
                                             "HTTP/1.1 200 OK\r\nContent-Type: video/MP2T\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                             seg_data.len()

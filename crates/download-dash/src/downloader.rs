@@ -182,9 +182,9 @@ impl DashDownloader {
             let _ = tokio::fs::remove_file(&video_dest).await;
             let _ = tokio::fs::remove_file(&audio_dest).await;
         } else if best_video.is_some() {
-            let _ = tokio::fs::rename(&video_dest, &final_dest).await;
+            move_file(&video_dest, &final_dest).await?;
         } else if best_audio.is_some() {
-            let _ = tokio::fs::rename(&audio_dest, &final_dest).await;
+            move_file(&audio_dest, &final_dest).await?;
         }
 
         Ok(final_dest)
@@ -265,8 +265,16 @@ impl DashDownloader {
         let mut tasks = Vec::new();
 
         for (idx, seg) in rep.segments.iter().enumerate() {
+            // Segment files appear only complete (`.part` + rename): trust them after a quit.
+            let seg_file = parts_dir.join(format!("{}.{}.seg_{}.tmp", job_id, track_tag, idx));
             let is_done = {
-                let guard = completed_count.lock().await;
+                let mut guard = completed_count.lock().await;
+                if !guard.contains(&idx) && seg_file.exists() {
+                    guard.insert(idx);
+                    if let Ok(m) = std::fs::metadata(&seg_file) {
+                        total_downloaded.fetch_add(m.len(), Ordering::Relaxed);
+                    }
+                }
                 guard.contains(&idx)
             };
             if is_done {
@@ -283,6 +291,7 @@ impl DashDownloader {
             let job_id_str = job_id.to_string();
             let track_str = track_tag.to_string();
             let pub_only = self.public_only;
+            let seg_bytes_counter = total_downloaded.clone();
 
             let handle = tokio::spawn(async move {
                 let _permit = sem.acquire().await.map_err(|_| DashError::Cancelled)?;
@@ -318,7 +327,11 @@ impl DashDownloader {
 
                 let seg_path =
                     parts_dir_buf.join(format!("{}.{}.seg_{}.tmp", job_id_str, track_str, idx));
-                tokio::fs::write(&seg_path, &bytes).await?;
+                let partial = seg_path.with_extension("tmp.part");
+                tokio::fs::write(&partial, &bytes).await?;
+                tokio::fs::rename(&partial, &seg_path).await?;
+                // Progress counts bytes as segments arrive (it stayed at 0 until stitching).
+                seg_bytes_counter.fetch_add(bytes.len() as u64, Ordering::Relaxed);
 
                 Ok::<usize, DashError>(idx)
             });
@@ -362,7 +375,6 @@ impl DashDownloader {
             if seg_path.exists() {
                 let seg_bytes = tokio::fs::read(&seg_path).await?;
                 out_file.write_all(&seg_bytes).await?;
-                total_downloaded.fetch_add(seg_bytes.len() as u64, Ordering::Relaxed);
                 let _ = tokio::fs::remove_file(&seg_path).await;
             }
         }
@@ -381,4 +393,15 @@ impl DashDownloader {
 
         Ok(())
     }
+}
+
+/// Rename, or copy + remove across file systems. A failure is an error, never a silent
+/// "complete" pointing at a file that is not there.
+async fn move_file(from: &Path, to: &Path) -> Result<(), DashError> {
+    if tokio::fs::rename(from, to).await.is_ok() {
+        return Ok(());
+    }
+    tokio::fs::copy(from, to).await?;
+    tokio::fs::remove_file(from).await?;
+    Ok(())
 }

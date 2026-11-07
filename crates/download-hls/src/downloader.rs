@@ -348,8 +348,14 @@ impl HlsDownloader {
         let start_time = Instant::now();
 
         for seg in info.segments.clone() {
+            // A segment file exists only once it is complete (written to `.part`, then renamed),
+            // so one finished just before a quit is not fetched again after the restart.
+            let seg_file = parts_dir.join(format!("{}.seg_{}.tmp", job_id, seg.index));
             let is_done = {
-                let guard = completed_count.lock().await;
+                let mut guard = completed_count.lock().await;
+                if !guard.contains(&seg.index) && seg_file.exists() {
+                    guard.insert(seg.index);
+                }
                 guard.contains(&seg.index)
             };
             if is_done {
@@ -369,6 +375,7 @@ impl HlsDownloader {
             let parts_dir_buf = parts_dir.to_path_buf();
             let job_id_str = job_id.to_string();
             let pub_only = self.public_only;
+            let seg_bytes_counter = Arc::clone(&downloaded_bytes);
 
             let handle = tokio::spawn(async move {
                 let _permit = sem.acquire().await.map_err(|_| HlsError::Cancelled)?;
@@ -410,7 +417,11 @@ impl HlsDownloader {
                 }
 
                 let seg_path = parts_dir_buf.join(format!("{}.seg_{}.tmp", job_id_str, seg.index));
-                tokio::fs::write(&seg_path, &data).await?;
+                let partial = seg_path.with_extension("tmp.part");
+                tokio::fs::write(&partial, &data).await?;
+                tokio::fs::rename(&partial, &seg_path).await?;
+                // Progress counts bytes as segments arrive (it stayed at 0 until the end).
+                seg_bytes_counter.fetch_add(data.len() as u64, Ordering::Relaxed);
 
                 Ok::<usize, HlsError>(seg.index)
             });

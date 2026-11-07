@@ -94,6 +94,10 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
     let mut current_template: Option<SegmentTemplateInfo> = None;
 
     let mut buf = Vec::new();
+    // Presentation length (MPD@mediaPresentationDuration, or Period@duration), needed to know how
+    // many segments a duration-based SegmentTemplate has.
+    let presentation_secs = std::cell::Cell::new(None::<f64>);
+    let template_error = std::cell::RefCell::new(None::<String>);
 
     let finish_representation = |mut rep: RepBuilder,
                                  adapt_template: &Option<SegmentTemplateInfo>,
@@ -102,7 +106,9 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
         let tmpl = rep.template.clone().or_else(|| adapt_template.clone());
         if rep.segments.is_empty() {
             if let Some(ref t) = tmpl {
-                expand_template(&base, &mut rep, t);
+                if let Err(e) = expand_template(&base, &mut rep, t, presentation_secs.get()) {
+                    template_error.borrow_mut().get_or_insert(e);
+                }
             } else if let Some(ref single_url) = rep.base_url {
                 let resolved = resolve_url(&base, single_url);
                 rep.segments.push(SegmentRef {
@@ -140,6 +146,16 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
                 let attrs = parse_attrs(e)?;
 
                 match name.as_str() {
+                    "MPD" => {
+                        if let Some(d) = attrs.get("mediaPresentationDuration") {
+                            presentation_secs.set(iso8601_secs(d));
+                        }
+                    }
+                    "Period" => {
+                        if let Some(d) = attrs.get("duration").and_then(|d| iso8601_secs(d)) {
+                            presentation_secs.set(Some(d));
+                        }
+                    }
                     "AdaptationSet" => {
                         let mime = attrs.get("mimeType").cloned();
                         let content_type = attrs.get("contentType").cloned();
@@ -420,15 +436,63 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
         buf.clear();
     }
 
+    if let Some(e) = template_error.into_inner() {
+        return Err(e);
+    }
     Ok(DashManifest {
         min_buffer_time: None,
-        media_presentation_duration: None,
+        media_presentation_duration: presentation_secs.get().map(|s| format!("PT{s}S")),
         video_representations,
         audio_representations,
     })
 }
 
-fn expand_template(base: &Url, rep: &mut RepBuilder, tmpl: &SegmentTemplateInfo) {
+/// Seconds in an ISO 8601 duration as used by DASH (`PnDTnHnMnS`; years/months are refused).
+fn iso8601_secs(s: &str) -> Option<f64> {
+    let rest = s.trim().strip_prefix('P')?;
+    let (days, time) = match rest.split_once('T') {
+        Some((d, t)) => (d, t),
+        None => (rest, ""),
+    };
+    let mut total = 0.0;
+    let mut num = String::new();
+    for c in days.chars() {
+        match c {
+            'D' => total += num.parse::<f64>().ok()? * 86400.0,
+            'W' => total += num.parse::<f64>().ok()? * 604800.0,
+            c if c.is_ascii_digit() || c == '.' => {
+                num.push(c);
+                continue;
+            }
+            _ => return None,
+        }
+        num.clear();
+    }
+    if !num.is_empty() {
+        return None;
+    }
+    for c in time.chars() {
+        match c {
+            'H' => total += num.parse::<f64>().ok()? * 3600.0,
+            'M' => total += num.parse::<f64>().ok()? * 60.0,
+            'S' => total += num.parse::<f64>().ok()?,
+            c if c.is_ascii_digit() || c == '.' => {
+                num.push(c);
+                continue;
+            }
+            _ => return None,
+        }
+        num.clear();
+    }
+    num.is_empty().then_some(total)
+}
+
+fn expand_template(
+    base: &Url,
+    rep: &mut RepBuilder,
+    tmpl: &SegmentTemplateInfo,
+    presentation_secs: Option<f64>,
+) -> Result<(), String> {
     if rep.init_segment.is_none() {
         if let Some(ref init_pattern) = tmpl.initialization {
             let replaced = replace_identifiers(init_pattern, &rep.id, rep.bandwidth, 0, 0);
@@ -467,8 +531,18 @@ fn expand_template(base: &Url, rep: &mut RepBuilder, tmpl: &SegmentTemplateInfo)
                     seg_num += 1;
                 }
             }
-        } else if let Some(_dur) = tmpl.duration {
-            for num in tmpl.start_number..(tmpl.start_number + 10) {
+        } else if let Some(dur) = tmpl.duration.filter(|d| *d > 0) {
+            // Every segment of the presentation; never a guess (a short count used to truncate
+            // the video silently and still report it complete).
+            let secs = presentation_secs.ok_or_else(|| {
+                "the MPD gives no presentation length (live streams are not supported)".to_string()
+            })?;
+            let timescale = tmpl.timescale.max(1) as f64;
+            let count = (secs * timescale / dur as f64).ceil() as u64;
+            if count == 0 || count > 1_000_000 {
+                return Err(format!("implausible segment count {count}"));
+            }
+            for num in tmpl.start_number..(tmpl.start_number + count) {
                 let replaced = replace_identifiers(media_pattern, &rep.id, rep.bandwidth, num, 0);
                 rep.segments.push(SegmentRef {
                     url: resolve_url(base, &replaced),
@@ -478,6 +552,7 @@ fn expand_template(base: &Url, rep: &mut RepBuilder, tmpl: &SegmentTemplateInfo)
             }
         }
     }
+    Ok(())
 }
 
 fn replace_identifiers(
@@ -493,8 +568,10 @@ fn replace_identifiers(
     result = result.replace("$Number$", &number.to_string());
     result = result.replace("$Time$", &time.to_string());
     if let Some(start) = result.find("$Number%") {
-        if let Some(end) = result[start..].find('$') {
-            let full_spec = &result[start..start + end + 1];
+        // The closing `$` comes after the opening one (searching from `start` found the opener).
+        if let Some(end) = result[start + 1..].find('$').map(|e| e + 1) {
+            let full_spec = result[start..start + end + 1].to_string();
+            let full_spec = full_spec.as_str();
             let fmt_part = &full_spec[8..full_spec.len() - 1];
             if let Some(width_str) = fmt_part.strip_suffix('d') {
                 if let Ok(width) = width_str.parse::<usize>() {
@@ -540,4 +617,79 @@ fn parse_attrs(e: &quick_xml::events::BytesStart) -> Result<HashMap<String, Stri
         map.insert(key, val);
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    fn mpd(duration_attr: &str, template: &str) -> String {
+        format!(
+            r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" {duration_attr}><Period>
+<AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1" width="1" height="1">{template}</Representation></AdaptationSet>
+</Period></MPD>"#
+        )
+    }
+
+    /// A duration-based SegmentTemplate covers the whole presentation, not 10 segments.
+    #[test]
+    fn duration_templates_cover_the_whole_presentation() {
+        let m = parse_mpd(
+            &mpd(r#"mediaPresentationDuration="PT1M1.5S""#, r#"<SegmentTemplate media="s$Number$.m4s" startNumber="1" duration="2000" timescale="1000"/>"#),
+            "http://h/x.mpd",
+        )
+        .unwrap();
+        let segs = &m.video_representations[0].segments;
+        assert_eq!(segs.len(), 31); // ceil(61.5 / 2)
+        assert!(segs[0].url.ends_with("/s1.m4s") && segs[30].url.ends_with("/s31.m4s"));
+        let m = parse_mpd(
+            &mpd(
+                r#"mediaPresentationDuration="PT2H""#,
+                r#"<SegmentTemplate media="s$Number$.m4s" duration="4"/>"#,
+            ),
+            "http://h/x.mpd",
+        )
+        .unwrap();
+        assert_eq!(m.video_representations[0].segments.len(), 1800);
+    }
+
+    /// Without a known length (live/unbounded), refusing beats guessing and truncating.
+    #[test]
+    fn unknown_length_is_refused() {
+        assert!(parse_mpd(
+            &mpd(
+                "",
+                r#"<SegmentTemplate media="s$Number$.m4s" duration="2"/>"#
+            ),
+            "http://h/x.mpd"
+        )
+        .is_err());
+    }
+
+    /// `$Number%05d$` used to panic (slice 8..0).
+    #[test]
+    fn padded_numbers_are_formatted() {
+        assert_eq!(
+            replace_identifiers("seg-$Number%05d$.m4s", "v", 1, 42, 0),
+            "seg-00042.m4s"
+        );
+        assert_eq!(
+            replace_identifiers(
+                "$RepresentationID$/$Number%03d$-$Time$.m4s",
+                "v1",
+                1,
+                7,
+                900
+            ),
+            "v1/007-900.m4s"
+        );
+    }
+
+    #[test]
+    fn iso8601_durations_parse() {
+        assert_eq!(iso8601_secs("PT1H2M3.5S"), Some(3723.5));
+        assert_eq!(iso8601_secs("P1DT1S"), Some(86401.0));
+        assert_eq!(iso8601_secs("PT0S"), Some(0.0));
+        assert_eq!(iso8601_secs("1H"), None);
+    }
 }
