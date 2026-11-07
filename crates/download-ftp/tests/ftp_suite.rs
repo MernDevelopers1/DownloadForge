@@ -388,3 +388,61 @@ async fn missing_file_reports_remote_not_found() {
         .unwrap_err();
     assert_eq!(err.code(), "REMOTE_NOT_FOUND", "{err:?}");
 }
+
+/// P7-4: with a SOCKS5 proxy configured, control and data connections both go through it, to
+/// the checked address; a bypassed host connects directly.
+#[tokio::test]
+async fn ftp_goes_through_socks5_and_honours_the_bypass_list() {
+    use download_ftp::Socks5;
+    use download_testkit::proxy::MockProxy;
+    let content = fixture(256 * 1024);
+    let srv = MockFtpServer::start(server_opts("/via.bin", content.clone())).await;
+    let proxy = MockProxy::socks5(Some(("pu", "pp"))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = local_opts();
+    opts.socks = Some(Socks5 {
+        host: "127.0.0.1".into(),
+        port: proxy.port,
+        username: Some("pu".into()),
+        password: Some("pp".into()),
+        bypass: String::new(),
+    });
+    let url = format!("ftp://127.0.0.1:{}/via.bin", srv.port);
+    let out = run(
+        &FtpDownloader::new(job(url.clone(), dir.path(), 1), opts.clone()),
+        dir.path(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sha(&std::fs::read(out).unwrap()), sha(&content));
+    let targets = proxy.stats.targets.lock().unwrap().clone();
+    assert!(
+        targets
+            .iter()
+            .any(|t| t == &format!("127.0.0.1:{}", srv.port)),
+        "control not proxied: {targets:?}"
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.starts_with("127.0.0.1:") && t != &format!("127.0.0.1:{}", srv.port)),
+        "data not proxied: {targets:?}"
+    );
+
+    let before = proxy.stats.connections.load(Ordering::SeqCst);
+    opts.socks.as_mut().unwrap().bypass = "127.0.0.1".into();
+    let dir2 = tempfile::tempdir().unwrap();
+    run(
+        &FtpDownloader::new(job(url, dir2.path(), 1), opts),
+        dir2.path(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        proxy.stats.connections.load(Ordering::SeqCst),
+        before,
+        "bypassed host went through the proxy"
+    );
+}

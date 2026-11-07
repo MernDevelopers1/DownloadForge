@@ -130,6 +130,8 @@ pub struct ClientOptions {
     pub public_only: bool,
     pub tls: Arc<ClientConfig>,
     pub timeout: Duration,
+    /// Configured SOCKS5 proxy (P7-4); hosts on its bypass list connect directly.
+    pub socks: Option<crate::socks::Socks5>,
 }
 
 impl ClientOptions {
@@ -160,6 +162,7 @@ impl ClientOptions {
             public_only,
             tls: Arc::new(tls),
             timeout: Duration::from_secs(30),
+            socks: None,
         }
     }
 }
@@ -237,6 +240,8 @@ pub struct Session {
     opts: ClientOptions,
     server_name: ServerName<'static>,
     protect_data: bool,
+    /// The SOCKS5 proxy this session tunnels through (data connections use it too).
+    via: Option<crate::socks::Socks5>,
 }
 
 /// Resolves `host` and applies the public-only rule to every address.
@@ -267,12 +272,20 @@ impl Session {
     /// Connects, negotiates TLS as the URL asks, logs in and switches to binary mode.
     pub async fn open(target: &Target, opts: &ClientOptions) -> Result<Self, FtpError> {
         let addrs = resolve(&target.host, target.port, opts.public_only).await?;
+        let via = opts.socks.clone().filter(|p| !p.bypasses(&target.host));
         let mut last_err = None;
         let mut tcp = None;
         for a in &addrs {
-            match tokio::time::timeout(opts.timeout, TcpStream::connect(a)).await {
+            let attempt = async {
+                match &via {
+                    // Tunnel to the checked address, never to a name the proxy would resolve.
+                    Some(p) => p.connect(*a).await,
+                    None => TcpStream::connect(a).await,
+                }
+            };
+            match tokio::time::timeout(opts.timeout, attempt).await {
                 Ok(Ok(s)) => {
-                    tcp = Some(s);
+                    tcp = Some((s, a.ip()));
                     break;
                 }
                 Ok(Err(e)) => last_err = Some(e),
@@ -281,8 +294,7 @@ impl Session {
                 }
             }
         }
-        let tcp = tcp.ok_or_else(|| FtpError::Io(last_err.unwrap()))?;
-        let peer = tcp.peer_addr()?.ip();
+        let (tcp, peer) = tcp.ok_or_else(|| FtpError::Io(last_err.unwrap()))?;
         let server_name = ServerName::try_from(target.host.clone())
             .map_err(|_| FtpError::Protocol(format!("invalid host name {}", target.host)))?;
 
@@ -302,6 +314,7 @@ impl Session {
             opts: opts.clone(),
             server_name,
             protect_data: target.security == Security::Implicit,
+            via,
         };
         let greeting = s.read_reply().await?;
         s.expect(greeting, &[2])?;
@@ -440,7 +453,14 @@ impl Session {
             }
             parse_pasv_port(&r.text)?
         };
-        tokio::time::timeout(self.opts.timeout, TcpStream::connect((self.peer, port)))
+        let addr = std::net::SocketAddr::new(self.peer, port);
+        let connect = async {
+            match &self.via {
+                Some(p) => p.connect(addr).await,
+                None => TcpStream::connect(addr).await,
+            }
+        };
+        tokio::time::timeout(self.opts.timeout, connect)
             .await
             .map_err(|_| {
                 FtpError::Io(io::Error::new(

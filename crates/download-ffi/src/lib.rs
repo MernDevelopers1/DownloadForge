@@ -976,8 +976,20 @@ async fn run_ftp(
     set_record_status(shared, job_id, "downloading", None);
     let (tx, rx) = mpsc::channel(256);
     let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
-    let downloader =
-        download_ftp::FtpDownloader::new(job, download_ftp::ClientOptions::new(public_only));
+    let mut opts = download_ftp::ClientOptions::new(public_only);
+    // P7-4: FTP follows a configured SOCKS5 proxy (an HTTP proxy cannot carry FTP).
+    opts.socks = shared
+        .http_client
+        .proxy()
+        .socks5()
+        .map(|m| download_ftp::Socks5 {
+            host: m.host.clone(),
+            port: m.port,
+            username: m.username.clone(),
+            password: m.password.clone(),
+            bypass: m.bypass.clone(),
+        });
+    let downloader = download_ftp::FtpDownloader::new(job, opts);
     let res = downloader
         .execute(job_id, &shared.parts_dir, token, tx)
         .await;
@@ -1555,10 +1567,8 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             }
         }
 
-        let http_client = match HttpClient::new() {
-            Ok(hc) => hc,
-            Err(_) => return std::ptr::null_mut(),
-        };
+        // One set of HTTP clients for the engine and the FFI, so a proxy change reaches both.
+        let http_client = engine.http_client();
 
         let scheduler = QueueScheduler::new();
         if let Ok(st) = storage.lock() {
@@ -3908,6 +3918,23 @@ fn apply_settings(engine: &DownloadEngine, t: &download_storage::TypedSettings) 
         antivirus_command: t.antivirus_command.clone(),
         antivirus_args: t.antivirus_args.clone(),
     });
+    // P7-4: every HTTP path (engine segments, probes, HLS, DASH) shares these clients.
+    let proxy = proxy_from_settings(t);
+    if let Err(e) = engine.http_client().set_proxy(proxy) {
+        eprintln!("[DownloadForge FFI] proxy settings not applied: {e}");
+    }
+}
+
+fn proxy_from_settings(t: &download_storage::TypedSettings) -> download_http::ProxyConfig {
+    download_http::ProxyConfig::from_settings(
+        &t.proxy_mode,
+        &t.proxy_type,
+        &t.proxy_host,
+        u64::from(t.proxy_port),
+        &t.proxy_username,
+        None,
+        &t.proxy_bypass,
+    )
 }
 
 /// Sets the expected cryptographic checksum for a download job.

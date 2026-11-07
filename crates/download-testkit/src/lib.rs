@@ -4,6 +4,7 @@
 //! survive without corrupting data (see DOCS/DownloadForge_Master_Implementation_Plan.md, P0-T1).
 
 pub mod ftp;
+pub mod proxy;
 
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

@@ -318,28 +318,69 @@ void OptionsDialog::createProxyTab()
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
 
-    auto* groupProxy = new QGroupBox(tr("Proxy / Socks Configuration"), tab);
+    auto* groupProxy = new QGroupBox(tr("Proxy / SOCKS"), tab);
     auto* pLayout = new QVBoxLayout(groupProxy);
 
-    auto* lblNotice = new QLabel(
-        tr("Proxy support (HTTP, HTTPS, SOCKS5) is scheduled for Phase 7.\n"
-           "You can select your desired proxy configuration mode below:"), groupProxy);
-    lblNotice->setWordWrap(true);
-    lblNotice->setStyleSheet("color: #8B949E; margin-bottom: 10px;");
-    pLayout->addWidget(lblNotice);
-
     m_comboProxyMode = new QComboBox(groupProxy);
-    m_comboProxyMode->addItem(tr("No Proxy (Direct Connection)"), "direct");
-    m_comboProxyMode->addItem(tr("Use System Proxy Settings"), "system");
-    m_comboProxyMode->addItem(tr("Manual Proxy Configuration (Phase 7)"), "manual");
-    laterPhase(m_comboProxyMode, tr("Proxy support arrives in Phase 7 (P7-4)"));
+    m_comboProxyMode->setObjectName("comboProxyMode");
+    m_comboProxyMode->addItem(tr("No proxy (direct connection)"), "direct");
+    m_comboProxyMode->addItem(tr("Use the system proxy (http_proxy / https_proxy / all_proxy)"), "system");
+    m_comboProxyMode->addItem(tr("Manual proxy configuration"), "manual");
     pLayout->addWidget(m_comboProxyMode);
+
+    m_proxyManualBox = new QWidget(groupProxy);
+    auto* form = new QFormLayout(m_proxyManualBox);
+    m_comboProxyType = new QComboBox(m_proxyManualBox);
+    m_comboProxyType->setObjectName("comboProxyType");
+    m_comboProxyType->addItem(tr("HTTP"), "http");
+    m_comboProxyType->addItem(tr("HTTPS"), "https");
+    m_comboProxyType->addItem(tr("SOCKS5 (also used for FTP)"), "socks5");
+    form->addRow(tr("Type:"), m_comboProxyType);
+    m_editProxyHost = new QLineEdit(m_proxyManualBox);
+    m_editProxyHost->setObjectName("editProxyHost");
+    m_editProxyHost->setPlaceholderText(tr("proxy.example.com"));
+    m_editProxyHost->setAccessibleName(tr("Proxy host"));
+    form->addRow(tr("Host:"), m_editProxyHost);
+    m_spinProxyPort = new QSpinBox(m_proxyManualBox);
+    m_spinProxyPort->setObjectName("spinProxyPort");
+    m_spinProxyPort->setRange(1, 65535);
+    form->addRow(tr("Port:"), m_spinProxyPort);
+    m_editProxyUser = new QLineEdit(m_proxyManualBox);
+    m_editProxyUser->setObjectName("editProxyUser");
+    m_editProxyUser->setPlaceholderText(tr("optional"));
+    m_editProxyUser->setAccessibleName(tr("Proxy user name"));
+    form->addRow(tr("User name:"), m_editProxyUser);
+    m_editProxyBypass = new QLineEdit(m_proxyManualBox);
+    m_editProxyBypass->setObjectName("editProxyBypass");
+    m_editProxyBypass->setPlaceholderText(tr("localhost, *.intranet.example, 10.0.0.0/8"));
+    m_editProxyBypass->setAccessibleName(tr("Hosts that bypass the proxy"));
+    form->addRow(tr("Don't use the proxy for:"), m_editProxyBypass);
+    pLayout->addWidget(m_proxyManualBox);
+
+    auto* lblFtp = new QLabel(
+        tr("FTP downloads use the proxy only when it is SOCKS5. Browser links never reach "
+           "local or private addresses through a proxy."), groupProxy);
+    lblFtp->setWordWrap(true);
+    lblFtp->setStyleSheet("color: #8B949E;");
+    pLayout->addWidget(lblFtp);
+
+    connect(m_comboProxyMode, &QComboBox::currentIndexChanged, this, [this]() { updateProxyFields(); });
 
     pLayout->addStretch(1);
     layout->addWidget(groupProxy);
     layout->addStretch(1);
 
     m_tabWidget->addTab(tab, tr("Proxy"));
+}
+
+void OptionsDialog::updateProxyFields()
+{
+    const bool manual = m_comboProxyMode->currentData().toString() == "manual";
+    for (QWidget* w : {static_cast<QWidget*>(m_comboProxyType), static_cast<QWidget*>(m_editProxyHost),
+                       static_cast<QWidget*>(m_spinProxyPort), static_cast<QWidget*>(m_editProxyUser),
+                       static_cast<QWidget*>(m_editProxyBypass)}) {
+        w->setEnabled(manual);
+    }
 }
 
 void OptionsDialog::createSiteLoginsTab()
@@ -456,6 +497,19 @@ void OptionsDialog::loadSettings()
     m_chkShowFileInfoDialog->setChecked(readSetting("general.show_file_info_dialog", "true") == "true");
     m_chkMonitorClipboard->setChecked(readSetting("general.monitor_clipboard", "true") == "true");
 
+    // Proxy (P7-4)
+    auto selectData = [](QComboBox* c, const QString& v) {
+        const int i = c->findData(v);
+        if (i >= 0) c->setCurrentIndex(i);
+    };
+    selectData(m_comboProxyMode, readSetting("proxy.mode", "system"));
+    selectData(m_comboProxyType, readSetting("proxy.type", "http"));
+    m_editProxyHost->setText(readSetting("proxy.host"));
+    m_spinProxyPort->setValue(readSetting("proxy.port", "8080").toInt());
+    m_editProxyUser->setText(readSetting("proxy.username"));
+    m_editProxyBypass->setText(readSetting("proxy.bypass"));
+    updateProxyFields();
+
     // File Types
     m_editMonitoredExtensions->setText(readSetting("file_types.monitored_extensions"));
     m_spinMinFileSize->setValue(readSetting("file_types.min_size_bytes", "0").toInt());
@@ -515,6 +569,14 @@ bool OptionsDialog::saveSettings()
     if (!writeSetting("general.start_on_login", m_chkStartOnLogin->isChecked() ? "true" : "false")) return false;
     if (!writeSetting("general.show_file_info_dialog", m_chkShowFileInfoDialog->isChecked() ? "true" : "false")) return false;
     if (!writeSetting("general.monitor_clipboard", m_chkMonitorClipboard->isChecked() ? "true" : "false")) return false;
+
+    // Proxy (P7-4)
+    if (!writeSetting("proxy.mode", m_comboProxyMode->currentData().toString())) return false;
+    if (!writeSetting("proxy.type", m_comboProxyType->currentData().toString())) return false;
+    if (!writeSetting("proxy.host", m_editProxyHost->text().trimmed())) return false;
+    if (!writeSetting("proxy.port", QString::number(m_spinProxyPort->value()))) return false;
+    if (!writeSetting("proxy.username", m_editProxyUser->text().trimmed())) return false;
+    if (!writeSetting("proxy.bypass", m_editProxyBypass->text().trimmed())) return false;
 
     // File Types
     if (!writeSetting("file_types.monitored_extensions", m_editMonitoredExtensions->text().trimmed())) return false;

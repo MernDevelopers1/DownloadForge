@@ -397,6 +397,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "download-testkit",
  "reqwest",
  "serde",
  "thiserror 1.0.69",

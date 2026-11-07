@@ -994,6 +994,43 @@ private slots:
         QTRY_VERIFY2_WITH_TIMEOUT(refused(), "a browser link reached a loopback host", 5000);
     }
 
+    // P7-4: the Proxy tab writes the engine's proxy.* settings (A5.17) and reads them back; the
+    // manual fields are only editable in manual mode.
+    void optionsProxyTabRoundTrip()
+    {
+        TempEngine e;
+        {
+            OptionsDialog dlg(e.h);
+            auto* mode = dlg.findChild<QComboBox*>("comboProxyMode");
+            auto* host = dlg.findChild<QLineEdit*>("editProxyHost");
+            QVERIFY(mode && host);
+            QVERIFY(mode->isEnabled());
+            QCOMPARE(mode->currentData().toString(), QString("system")); // engine default
+            QVERIFY(!host->isEnabled());
+            mode->setCurrentIndex(mode->findData("manual"));
+            QVERIFY(host->isEnabled());
+            auto* type = dlg.findChild<QComboBox*>("comboProxyType");
+            type->setCurrentIndex(type->findData("socks5"));
+            host->setText(" proxy.lan ");
+            dlg.findChild<QSpinBox*>("spinProxyPort")->setValue(1080);
+            dlg.findChild<QLineEdit*>("editProxyUser")->setText("alice");
+            dlg.findChild<QLineEdit*>("editProxyBypass")->setText("*.corp, files.lan");
+            QVERIFY(dlg.saveSettings());
+        }
+        QCOMPARE(e.get("proxy.mode"), QString("manual"));
+        QCOMPARE(e.get("proxy.type"), QString("socks5"));
+        QCOMPARE(e.get("proxy.host"), QString("proxy.lan"));
+        QCOMPARE(e.get("proxy.port"), QString("1080"));
+        QCOMPARE(e.get("proxy.username"), QString("alice"));
+        QCOMPARE(e.get("proxy.bypass"), QString("*.corp, files.lan"));
+        OptionsDialog again(e.h);
+        QCOMPARE(again.findChild<QComboBox*>("comboProxyType")->currentData().toString(), QString("socks5"));
+        QCOMPARE(again.findChild<QSpinBox*>("spinProxyPort")->value(), 1080);
+        auto* mode = again.findChild<QComboBox*>("comboProxyMode");
+        mode->setCurrentIndex(mode->findData("direct"));
+        QVERIFY(!again.findChild<QLineEdit*>("editProxyHost")->isEnabled());
+    }
+
     // P7-3: an ftp:// URL is a valid download in the Add URL dialog (the FTP run checks size and
     // resume support itself), not "Invalid or missing URL".
     void addDialogAcceptsFtpUrls()

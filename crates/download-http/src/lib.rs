@@ -20,6 +20,9 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub mod policy;
+pub mod proxy;
+
+pub use proxy::{ManualProxy, ProxyConfig, ProxyKind};
 
 /// Time allowed to establish a TCP + TLS connection.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -188,42 +191,109 @@ impl RequestAuth {
     }
 }
 
-#[derive(Clone)]
-pub struct HttpClient {
+struct Clients {
     client: Client,
     /// Same settings, but restricted to public destinations (see [`policy`]).
     public_client: Client,
+    proxy: ProxyConfig,
+}
+
+/// Cheap to clone; every clone sees proxy changes made with [`HttpClient::set_proxy`].
+#[derive(Clone)]
+pub struct HttpClient {
+    inner: std::sync::Arc<std::sync::RwLock<Clients>>,
 }
 
 impl HttpClient {
     pub fn new() -> Result<Self, HttpError> {
-        let builder = || {
-            Client::builder()
-                .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                // No total timeout: a segment may legitimately stream for hours. Stalls are
-                // detected by the engine's read-idle timeout instead.
-                .connect_timeout(CONNECT_TIMEOUT)
-                .pool_max_idle_per_host(32)
-        };
-        let client = builder().build()?;
-        let public_client = builder()
-            .dns_resolver(std::sync::Arc::new(policy::PublicOnlyResolver))
-            .redirect(policy::public_redirect_policy())
-            .build()?;
+        Self::with_proxy(ProxyConfig::System)
+    }
+
+    pub fn with_proxy(proxy: ProxyConfig) -> Result<Self, HttpError> {
         Ok(Self {
-            client,
-            public_client,
+            inner: std::sync::Arc::new(std::sync::RwLock::new(Self::build(proxy)?)),
         })
     }
 
+    fn build(proxy: ProxyConfig) -> Result<Clients, HttpError> {
+        let builder = || {
+            proxy.apply(
+                Client::builder()
+                    .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                    // No total timeout: a segment may legitimately stream for hours. Stalls
+                    // are detected by the engine's read-idle timeout instead.
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .pool_max_idle_per_host(32),
+            )
+        };
+        let client = builder()?.build()?;
+        let public_client = builder()?
+            .dns_resolver(std::sync::Arc::new(policy::PublicOnlyResolver))
+            .redirect(policy::public_redirect_policy())
+            .build()?;
+        Ok(Clients {
+            client,
+            public_client,
+            proxy,
+        })
+    }
+
+    /// Switches every clone to a new proxy configuration (P7-4). Requests already running keep
+    /// their connection; new requests use the new clients.
+    pub fn set_proxy(&self, proxy: ProxyConfig) -> Result<(), HttpError> {
+        if self.proxy() == proxy {
+            return Ok(()); // keep the connection pools
+        }
+        let built = Self::build(proxy)?;
+        *self.inner.write().expect("http clients lock") = built;
+        Ok(())
+    }
+
+    pub fn proxy(&self) -> ProxyConfig {
+        self.inner.read().expect("http clients lock").proxy.clone()
+    }
+
+    /// Enforces the public-only policy on `url` (A5.15): no literal private address, and when
+    /// a proxy may resolve the name itself (so the public-only resolver never sees it), the
+    /// name is resolved here first and every address must be public.
+    pub async fn check_public(&self, url: &reqwest::Url) -> Result<(), HttpError> {
+        policy::check_url(url).map_err(|e| HttpError::Blocked(e.to_string()))?;
+        if !self.proxy().may_proxy() {
+            return Ok(());
+        }
+        let Some(host) = url.host_str() else {
+            return Err(HttpError::Blocked(url.to_string()));
+        };
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return Ok(()); // literal: already checked above
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addrs: Vec<_> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| HttpError::Blocked(format!("{host}: {e}")))?
+            .collect();
+        if addrs.is_empty() || addrs.iter().any(|a| !policy::is_public_ip(a.ip())) {
+            return Err(HttpError::Blocked(format!(
+                "{host} resolves to a local or private network address"
+            )));
+        }
+        Ok(())
+    }
+
     /// Picks the client for a request and enforces the destination policy on its URL.
-    fn client_for(&self, url: &str, auth: Option<&RequestAuth>) -> Result<&Client, HttpError> {
+    async fn client_for(&self, url: &str, auth: Option<&RequestAuth>) -> Result<Client, HttpError> {
         if auth.is_some_and(|a| a.public_only) {
             let parsed = reqwest::Url::parse(url)?;
-            policy::check_url(&parsed).map_err(|e| HttpError::Blocked(e.to_string()))?;
-            Ok(&self.public_client)
+            self.check_public(&parsed).await?;
+            Ok(self
+                .inner
+                .read()
+                .expect("http clients lock")
+                .public_client
+                .clone())
         } else {
-            Ok(&self.client)
+            Ok(self.inner.read().expect("http clients lock").client.clone())
         }
     }
 
@@ -272,11 +342,14 @@ impl HttpClient {
         self.probe_with_auth(url, None).await
     }
 
-    pub fn raw_client(&self, public_only: bool) -> &Client {
+    /// The underlying client (HLS/DASH). With `public_only`, call [`HttpClient::check_public`]
+    /// on every URL before requesting it.
+    pub fn raw_client(&self, public_only: bool) -> Client {
+        let c = self.inner.read().expect("http clients lock");
         if public_only {
-            &self.public_client
+            c.public_client.clone()
         } else {
-            &self.client
+            c.client.clone()
         }
     }
 
@@ -297,7 +370,7 @@ impl HttpClient {
             .send()
         };
 
-        let client = self.client_for(url, auth)?;
+        let client = self.client_for(url, auth).await?;
         let head_res = match send(client.head(url)).await {
             // A policy block will not change on the GET fallbacks; report it directly.
             Err(e) if policy::is_blocked(&e) => return Err(Self::net_error(e)),
@@ -381,7 +454,8 @@ impl HttpClient {
             None => format!("bytes={}-", start),
         };
         let mut req = self
-            .client_for(url, auth)?
+            .client_for(url, auth)
+            .await?
             .get(url)
             .header(RANGE, range_val)
             .header(ACCEPT_ENCODING, "identity");

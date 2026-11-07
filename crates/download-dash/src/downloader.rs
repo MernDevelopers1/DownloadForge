@@ -1,6 +1,6 @@
 use crate::parser::{self, DashManifest, Representation};
 use download_core::muxer;
-use download_http::{policy, HttpClient};
+use download_http::HttpClient;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -76,7 +76,10 @@ impl DashDownloader {
     ) -> Result<DashManifest, DashError> {
         let parsed_url = Url::parse(url_str)?;
         if public_only {
-            policy::check_url(&parsed_url).map_err(|e| DashError::PolicyBlocked(e.to_string()))?;
+            http_client
+                .check_public(&parsed_url)
+                .await
+                .map_err(|e| DashError::PolicyBlocked(e.to_string()))?;
         }
 
         let raw_client = http_client.raw_client(public_only);
@@ -225,7 +228,9 @@ impl DashDownloader {
         if let Some(ref init_ref) = rep.init_segment {
             let init_url = Url::parse(&init_ref.url)?;
             if self.public_only {
-                policy::check_url(&init_url)
+                http_client
+                    .check_public(&init_url)
+                    .await
                     .map_err(|e| DashError::PolicyBlocked(e.to_string()))?;
             }
 
@@ -271,6 +276,7 @@ impl DashDownloader {
             let sem = Arc::clone(&semaphore);
             let cancel = cancel_token.clone();
             let http = raw_client.clone();
+            let checker = http_client.clone();
             let seg_clone = seg.clone();
             let seg_headers = self.headers.clone();
             let parts_dir_buf = parts_dir.to_path_buf();
@@ -286,7 +292,9 @@ impl DashDownloader {
 
                 let parsed = Url::parse(&seg_clone.url)?;
                 if pub_only {
-                    policy::check_url(&parsed)
+                    checker
+                        .check_public(&parsed)
+                        .await
                         .map_err(|e| DashError::PolicyBlocked(e.to_string()))?;
                 }
                 let mut req = http.get(parsed);

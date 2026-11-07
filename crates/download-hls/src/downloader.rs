@@ -4,7 +4,7 @@ use download_core::muxer::find_ffmpeg;
 use download_core::segment::Segment;
 use download_core::state::DownloadStatus;
 use download_files::resolve_unique_path;
-use download_http::{policy, HttpClient, HttpError};
+use download_http::{HttpClient, HttpError};
 use m3u8_rs::{KeyMethod, Playlist};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -101,7 +101,10 @@ impl HlsDownloader {
     ) -> Result<HlsPlaylistInfo, HlsError> {
         let parsed_url = Url::parse(url_str)?;
         if public_only {
-            policy::check_url(&parsed_url).map_err(|e| HlsError::PolicyBlocked(e.to_string()))?;
+            http_client
+                .check_public(&parsed_url)
+                .await
+                .map_err(|e| HlsError::PolicyBlocked(e.to_string()))?;
         }
 
         let raw_client = http_client.raw_client(public_only);
@@ -273,7 +276,9 @@ impl HlsDownloader {
         if let Some(ref init_uri) = info.init_map_uri {
             let parsed_init = Url::parse(init_uri)?;
             if self.public_only {
-                policy::check_url(&parsed_init)
+                http_client
+                    .check_public(&parsed_init)
+                    .await
                     .map_err(|e| HlsError::PolicyBlocked(e.to_string()))?;
             }
 
@@ -301,7 +306,9 @@ impl HlsDownloader {
                 if !keys_cache.contains_key(k_uri) {
                     let parsed_k = Url::parse(k_uri)?;
                     if self.public_only {
-                        policy::check_url(&parsed_k)
+                        http_client
+                            .check_public(&parsed_k)
+                            .await
                             .map_err(|e| HlsError::PolicyBlocked(e.to_string()))?;
                     }
 
@@ -352,6 +359,7 @@ impl HlsDownloader {
             let sem = Arc::clone(&semaphore);
             let cancel = cancel_token.clone();
             let http = raw_client.clone();
+            let checker = http_client.clone();
             let seg_headers = self.headers.clone();
             let seg_key = seg
                 .key_uri
@@ -370,7 +378,9 @@ impl HlsDownloader {
 
                 let seg_url = Url::parse(&seg.uri)?;
                 if pub_only {
-                    policy::check_url(&seg_url)
+                    checker
+                        .check_public(&seg_url)
+                        .await
                         .map_err(|e| HlsError::PolicyBlocked(e.to_string()))?;
                 }
 

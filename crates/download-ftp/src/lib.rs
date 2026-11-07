@@ -7,9 +7,11 @@
 
 pub mod client;
 pub mod downloader;
+pub mod socks;
 
 pub use client::{ClientOptions, Security, Target};
 pub use downloader::{FtpDownloader, FtpJob};
+pub use socks::Socks5;
 
 use thiserror::Error;
 
