@@ -1578,6 +1578,16 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
 
         // One set of HTTP clients for the engine and the FFI, so a proxy change reaches both.
         let http_client = engine.http_client();
+        // P7-5: Site Manager logins answer a server's 401 (Basic, Digest, NTLM) for every HTTP
+        // download, restored ones included. The password comes from the keyring at that moment.
+        {
+            let (storage, secrets) = (Arc::clone(&storage), Arc::clone(&secrets));
+            http_client.set_credential_provider(Some(Arc::new(move |host: &str| {
+                let cred = storage.lock().ok()?.find_credential_for_host(host).ok()??;
+                let cred = with_secret_password(secrets.as_ref(), cred);
+                Some((cred.username, cred.password))
+            })));
+        }
 
         let scheduler = QueueScheduler::new();
         if let Ok(st) = storage.lock() {

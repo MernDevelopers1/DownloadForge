@@ -3,10 +3,11 @@
 //! Each `Faults` flag reproduces a real-world server behaviour that a download manager must
 //! survive without corrupting data (see DOCS/DownloadForge_Master_Implementation_Plan.md, P0-T1).
 
+pub mod auth;
 pub mod ftp;
 pub mod proxy;
 
-use sha2::{Digest, Sha256};
+use sha2_10::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -53,6 +54,9 @@ pub struct Faults {
     /// For the first `drop_count` GETs: write this many body bytes, then hold the socket open
     /// silently for the given duration (a stalled connection, not a clean close).
     pub stall_after_bytes: Option<(u64, Duration)>,
+    /// Require this login on every request (P7-5); 401 with the scheme's challenge otherwise.
+    /// NTLM authenticates the connection (keep-alive is forced for its handshake).
+    pub require_auth: Option<auth::RequireAuth>,
 }
 
 /// Observations recorded by the server, for assertions.
@@ -65,6 +69,10 @@ pub struct Stats {
     pub ranges: Mutex<Vec<String>>,
     pub active_connections: AtomicUsize,
     pub peak_connections: AtomicUsize,
+    /// 401 answers sent.
+    pub auth_challenges: AtomicUsize,
+    /// Requests carrying an `Authorization` header.
+    pub authorized_requests: AtomicUsize,
 }
 
 struct ConnGuard(Arc<Stats>);
@@ -151,6 +159,7 @@ struct Request {
     path: String,
     range: Option<String>,
     if_range: Option<String>,
+    authorization: Option<String>,
 }
 
 async fn read_request(sock: &mut TcpStream) -> std::io::Result<Option<Request>> {
@@ -166,11 +175,13 @@ async fn read_request(sock: &mut TcpStream) -> std::io::Result<Option<Request>> 
             let path = parts.next().unwrap_or("/").to_string();
             let mut range = None;
             let mut if_range = None;
+            let mut authorization = None;
             for l in lines {
                 if let Some((k, v)) = l.split_once(':') {
                     match k.trim().to_ascii_lowercase().as_str() {
                         "range" => range = Some(v.trim().to_string()),
                         "if-range" => if_range = Some(v.trim().to_string()),
+                        "authorization" => authorization = Some(v.trim().to_string()),
                         _ => {}
                     }
                 }
@@ -180,6 +191,7 @@ async fn read_request(sock: &mut TcpStream) -> std::io::Result<Option<Request>> 
                 path,
                 range,
                 if_range,
+                authorization,
             }));
         }
         let n = sock.read(&mut tmp).await?;
@@ -209,12 +221,34 @@ fn parse_range(spec: &str, total: u64) -> Option<(u64, u64)> {
 }
 
 async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
+    let mut conn_auth = auth::ConnAuth::default();
     loop {
         let Some(req) = read_request(&mut sock).await? else {
             return Ok(());
         };
         let f = &ctx.faults;
         let st = &ctx.stats;
+        if req.authorization.is_some() {
+            st.authorized_requests.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(ra) = &f.require_auth {
+            if let auth::Verdict::Challenge(values) = auth::check(
+                ra,
+                &req.method,
+                &req.path,
+                req.authorization.as_deref(),
+                &mut conn_auth,
+            ) {
+                st.auth_challenges.fetch_add(1, Ordering::SeqCst);
+                let mut h = String::from("HTTP/1.1 401 Unauthorized\r\n");
+                for v in values {
+                    h.push_str(&format!("WWW-Authenticate: {v}\r\n"));
+                }
+                h.push_str("Content-Length: 0\r\nConnection: keep-alive\r\n\r\n");
+                sock.write_all(h.as_bytes()).await?;
+                continue;
+            }
+        }
         let req_no = st.requests.fetch_add(1, Ordering::SeqCst) + 1;
         let conn_hdr = if f.keep_alive { "keep-alive" } else { "close" };
 

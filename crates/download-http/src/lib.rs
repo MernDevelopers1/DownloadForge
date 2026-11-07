@@ -6,12 +6,10 @@
 //! When connecting to a URL, if site credentials exist (or auth headers are given),
 //! it attaches `Authorization: Basic base64(user:pass)` and custom headers seamlessly.
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION,
     CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-    IF_RANGE, LAST_MODIFIED, RANGE, RETRY_AFTER,
+    IF_RANGE, LAST_MODIFIED, RANGE, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use reqwest::{Client, StatusCode};
 use std::collections::HashMap;
@@ -19,6 +17,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use thiserror::Error;
 
+pub mod auth;
 pub mod policy;
 pub mod proxy;
 
@@ -198,10 +197,19 @@ struct Clients {
     proxy: ProxyConfig,
 }
 
-/// Cheap to clone; every clone sees proxy changes made with [`HttpClient::set_proxy`].
+/// Looks up a login (user, password) for a host: the Site Manager, with the password from the
+/// OS keyring (P7-5). Only asked when a server answers 401.
+pub type CredentialProvider =
+    std::sync::Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>;
+
+/// Cheap to clone; every clone sees proxy changes made with [`HttpClient::set_proxy`] and the
+/// credential provider.
 #[derive(Clone)]
 pub struct HttpClient {
     inner: std::sync::Arc<std::sync::RwLock<Clients>>,
+    creds: std::sync::Arc<std::sync::RwLock<Option<CredentialProvider>>>,
+    /// Digest state per origin, so later requests answer the challenge up front (nonce count).
+    digests: std::sync::Arc<std::sync::Mutex<HashMap<String, (auth::DigestChallenge, u32)>>>,
 }
 
 impl HttpClient {
@@ -212,25 +220,35 @@ impl HttpClient {
     pub fn with_proxy(proxy: ProxyConfig) -> Result<Self, HttpError> {
         Ok(Self {
             inner: std::sync::Arc::new(std::sync::RwLock::new(Self::build(proxy)?)),
+            creds: Default::default(),
+            digests: Default::default(),
+        })
+    }
+
+    /// One client configuration; `public_only` adds the public-only resolver and redirect rule.
+    fn builder(
+        proxy: &ProxyConfig,
+        public_only: bool,
+    ) -> Result<reqwest::ClientBuilder, reqwest::Error> {
+        let b = proxy.apply(
+            Client::builder()
+                .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                // No total timeout: a segment may legitimately stream for hours. Stalls are
+                // detected by the engine's read-idle timeout instead.
+                .connect_timeout(CONNECT_TIMEOUT)
+                .pool_max_idle_per_host(32),
+        )?;
+        Ok(if public_only {
+            b.dns_resolver(std::sync::Arc::new(policy::PublicOnlyResolver))
+                .redirect(policy::public_redirect_policy())
+        } else {
+            b
         })
     }
 
     fn build(proxy: ProxyConfig) -> Result<Clients, HttpError> {
-        let builder = || {
-            proxy.apply(
-                Client::builder()
-                    .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                    // No total timeout: a segment may legitimately stream for hours. Stalls
-                    // are detected by the engine's read-idle timeout instead.
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .pool_max_idle_per_host(32),
-            )
-        };
-        let client = builder()?.build()?;
-        let public_client = builder()?
-            .dns_resolver(std::sync::Arc::new(policy::PublicOnlyResolver))
-            .redirect(policy::public_redirect_policy())
-            .build()?;
+        let client = Self::builder(&proxy, false)?.build()?;
+        let public_client = Self::builder(&proxy, true)?.build()?;
         Ok(Clients {
             client,
             public_client,
@@ -247,6 +265,190 @@ impl HttpClient {
         let built = Self::build(proxy)?;
         *self.inner.write().expect("http clients lock") = built;
         Ok(())
+    }
+
+    /// Sets where logins come from when a server asks (P7-5). `None` disables it.
+    pub fn set_credential_provider(&self, provider: Option<CredentialProvider>) {
+        *self.creds.write().expect("credential provider lock") = provider;
+    }
+
+    fn credentials_for(&self, host: &str, auth: Option<&RequestAuth>) -> Option<(String, String)> {
+        if let Some(user) = auth.and_then(|a| a.username.clone()) {
+            return Some((
+                user,
+                auth.and_then(|a| a.password.clone()).unwrap_or_default(),
+            ));
+        }
+        let provider = self
+            .creds
+            .read()
+            .expect("credential provider lock")
+            .clone()?;
+        provider(host)
+    }
+
+    /// Sends a request and answers a 401 challenge with the host's login: Digest (SHA-256 over
+    /// MD5), then NTLMv2, then Basic. Nothing secret is sent before the server asks, except a
+    /// Digest answer to a challenge this origin already issued.
+    async fn send_authed(
+        &self,
+        client: &Client,
+        url: &str,
+        method: &str,
+        auth: Option<&RequestAuth>,
+        build: &(dyn Fn(&Client) -> reqwest::RequestBuilder + Send + Sync),
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let parsed = reqwest::Url::parse(url).ok();
+        let host = parsed
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .unwrap_or("")
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let origin = parsed
+            .as_ref()
+            .map(|u| {
+                format!(
+                    "{}://{}:{}",
+                    u.scheme(),
+                    host,
+                    u.port_or_known_default().unwrap_or(0)
+                )
+            })
+            .unwrap_or_default();
+        let uri = parsed
+            .as_ref()
+            .map(|u| match u.query() {
+                Some(q) => format!("{}?{}", u.path(), q),
+                None => u.path().to_string(),
+            })
+            .unwrap_or_else(|| "/".into());
+        let digest_answer = |login: &(String, String)| -> Option<String> {
+            let mut m = self.digests.lock().expect("digest lock");
+            let (challenge, nc) = m.get_mut(&origin)?;
+            *nc += 1;
+            let cnonce = auth::random_bytes::<16>()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            Some(auth::digest_authorization(
+                challenge, &login.0, &login.1, method, &uri, *nc, &cnonce,
+            ))
+        };
+
+        let known_digest = self
+            .digests
+            .lock()
+            .expect("digest lock")
+            .contains_key(&origin);
+        let pre = if known_digest {
+            self.credentials_for(&host, auth)
+                .and_then(|l| digest_answer(&l))
+        } else {
+            None
+        };
+        let mut req = self.apply_auth(build(client), auth);
+        if let Some(h) = &pre {
+            req = req.header(AUTHORIZATION, h);
+        }
+        let res = req.send().await?;
+        if res.status() != StatusCode::UNAUTHORIZED {
+            return Ok(res);
+        }
+        let Some(login) = self.credentials_for(&host, auth) else {
+            return Ok(res);
+        };
+        let challenges = auth::parse_challenges(
+            res.headers()
+                .get_all(WWW_AUTHENTICATE)
+                .iter()
+                .filter_map(|v| v.to_str().ok()),
+        );
+        let digest = challenges
+            .iter()
+            .filter_map(|c| match c {
+                auth::Challenge::Digest(d) => Some(d),
+                _ => None,
+            })
+            .max_by_key(|d| d.algorithm.to_ascii_uppercase().starts_with("SHA-256"));
+        if let Some(d) = digest {
+            // A fresh challenge (new nonce, or our cached answer was refused): start at nc=1.
+            self.digests
+                .lock()
+                .expect("digest lock")
+                .insert(origin.clone(), (d.clone(), 0));
+            let h = digest_answer(&login).expect("just inserted");
+            let res = self
+                .apply_auth(build(client), auth)
+                .header(AUTHORIZATION, h)
+                .send()
+                .await?;
+            if res.status() == StatusCode::UNAUTHORIZED {
+                // Wrong login: forget the state so the next request asks again.
+                self.digests.lock().expect("digest lock").remove(&origin);
+            }
+            return Ok(res);
+        }
+        if challenges
+            .iter()
+            .any(|c| matches!(c, auth::Challenge::Ntlm(_)))
+        {
+            return self.send_ntlm(auth, build, &login).await;
+        }
+        if challenges.contains(&auth::Challenge::Basic) {
+            return self
+                .apply_auth(build(client), auth)
+                .header(AUTHORIZATION, auth::basic_authorization(&login.0, &login.1))
+                .send()
+                .await;
+        }
+        Ok(res)
+    }
+
+    /// NTLM authenticates a TCP connection, so the handshake runs on a client that holds exactly
+    /// one HTTP/1.1 connection: Type 1 -> 401 with Type 2 -> the request again with Type 3.
+    async fn send_ntlm(
+        &self,
+        auth: Option<&RequestAuth>,
+        build: &(dyn Fn(&Client) -> reqwest::RequestBuilder + Send + Sync),
+        login: &(String, String),
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let proxy = self.proxy();
+        let one = Self::builder(&proxy, auth.is_some_and(|a| a.public_only))?
+            .pool_max_idle_per_host(1)
+            .http1_only()
+            .build()?;
+        let first = self
+            .apply_auth(build(&one), auth)
+            .header(AUTHORIZATION, auth::ntlm_negotiate())
+            .send()
+            .await?;
+        if first.status() != StatusCode::UNAUTHORIZED {
+            return Ok(first);
+        }
+        let challenge = first
+            .headers()
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|v| v.strip_prefix("NTLM ").and_then(auth::ntlm_parse_challenge));
+        let Some(challenge) = challenge else {
+            return Ok(first);
+        };
+        // Read the 401 body so the same connection carries the next request.
+        let _ = first.bytes().await;
+        let answer = auth::ntlm_authenticate(
+            &challenge,
+            &login.0,
+            &login.1,
+            auth::random_bytes::<8>(),
+            auth::filetime_now(),
+        );
+        self.apply_auth(build(&one), auth)
+            .header(AUTHORIZATION, answer)
+            .send()
+            .await
     }
 
     pub fn proxy(&self) -> ProxyConfig {
@@ -315,12 +517,8 @@ impl HttpClient {
         auth: Option<&RequestAuth>,
     ) -> reqwest::RequestBuilder {
         if let Some(a) = auth {
-            // Apply HTTP Basic Auth if credentials are provided
-            if let (Some(user), Some(pass)) = (&a.username, &a.password) {
-                let token = format!("{}:{}", user, pass);
-                let encoded = BASE64.encode(token.as_bytes());
-                req = req.header(AUTHORIZATION, format!("Basic {}", encoded));
-            }
+            // Logins are not sent up front: `send_authed` answers the server's 401 challenge
+            // (Basic, Digest or NTLM), so a password never goes to a server that did not ask.
 
             // Apply custom headers (like Cookie, Referer, User-Agent)
             // Filter out transport/range headers so they never override segment range requests
@@ -361,17 +559,26 @@ impl HttpClient {
         auth: Option<&RequestAuth>,
     ) -> Result<ProbeInfo, HttpError> {
         let ok = |s: StatusCode| s.is_success() || s == StatusCode::PARTIAL_CONTENT;
-        let send = |req: reqwest::RequestBuilder| {
-            self.apply_auth(
-                req.header(ACCEPT_ENCODING, "identity")
-                    .timeout(PROBE_TIMEOUT),
-                auth,
-            )
-            .send()
-        };
-
         let client = self.client_for(url, auth).await?;
-        let head_res = match send(client.head(url)).await {
+        let send = |method: &'static str, range: Option<&'static str>| {
+            let client = &client;
+            async move {
+                let build = move |c: &Client| {
+                    let r = if method == "HEAD" {
+                        c.head(url)
+                    } else {
+                        c.get(url)
+                    };
+                    let r = r.header(ACCEPT_ENCODING, "identity").timeout(PROBE_TIMEOUT);
+                    match range {
+                        Some(v) => r.header(RANGE, v),
+                        None => r,
+                    }
+                };
+                self.send_authed(client, url, method, auth, &build).await
+            }
+        };
+        let head_res = match send("HEAD", None).await {
             // A policy block will not change on the GET fallbacks; report it directly.
             Err(e) if policy::is_blocked(&e) => return Err(Self::net_error(e)),
             other => other,
@@ -382,14 +589,14 @@ impl HttpClient {
             }
             _ => {
                 // Fallback 1: GET range 0-0 for media streams (YouTube, CDNs that block HEAD)
-                match send(client.get(url).header(RANGE, "bytes=0-0")).await {
+                match send("GET", Some("bytes=0-0")).await {
                     Ok(res) if ok(res.status()) => res,
                     _ => {
                         // Fallback 2: GET range 0- (open range for TikTok, Instagram, and streaming CDNs)
-                        match send(client.get(url).header(RANGE, "bytes=0-")).await {
+                        match send("GET", Some("bytes=0-")).await {
                             Ok(res) if ok(res.status()) => res,
                             // Fallback 3: Plain GET without Range header
-                            _ => send(client.get(url)).await.map_err(Self::net_error)?,
+                            _ => send("GET", None).await.map_err(Self::net_error)?,
                         }
                     }
                 }
@@ -453,18 +660,19 @@ impl HttpClient {
             Some(e) => format!("bytes={}-{}", start, e),
             None => format!("bytes={}-", start),
         };
-        let mut req = self
-            .client_for(url, auth)
-            .await?
-            .get(url)
-            .header(RANGE, range_val)
-            .header(ACCEPT_ENCODING, "identity");
-        if let Some(val) = validator {
-            req = req.header(IF_RANGE, val);
-        }
+        let client = self.client_for(url, auth).await?;
+        let build = |c: &Client| {
+            let req = c
+                .get(url)
+                .header(RANGE, range_val.as_str())
+                .header(ACCEPT_ENCODING, "identity");
+            match validator {
+                Some(val) => req.header(IF_RANGE, val),
+                None => req,
+            }
+        };
         let res = self
-            .apply_auth(req, auth)
-            .send()
+            .send_authed(&client, url, "GET", auth, &build)
             .await
             .map_err(Self::net_error)?;
         let status = res.status();
@@ -519,6 +727,8 @@ impl HttpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
 
     #[test]
     fn test_request_auth_basic_auth_encoding() {

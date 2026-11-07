@@ -45,6 +45,13 @@ quick-xml = { version = "0.37", features = ["serialize"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0"
+# P7-5 Digest (RFC 7616) and NTLMv2 (user-approved: md-5 + md4). Same digest 0.11 generation
+# as hmac 0.13 / sha2 0.11 already in the build.
+md-5 = "0.11"
+md4 = "0.11"
+hmac = "0.13"
+sha2 = "0.11"
+digest = "0.11"
 # P7-5 (user-approved "keyring 4.2 + Secret Service"): keyring 4.2 is a thin wrapper over these
 # two crates; using them directly avoids bundling the Windows/macOS stores (Phase 9).
 keyring-core = "1"

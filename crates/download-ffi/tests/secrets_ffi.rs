@@ -263,3 +263,115 @@ fn proxy_password_from_the_keyring_logs_in_to_the_proxy() {
     );
     let _ = std::fs::remove_dir_all(&r);
 }
+
+/// P7-5 (A5.16): a Site Manager login answers Digest and NTLM challenges on real engine
+/// downloads (probe and every segment), with the password from the keyring.
+#[test]
+fn site_manager_login_answers_digest_and_ntlm_downloads() {
+    use download_testkit::auth::RequireAuth;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let r = root("http-auth");
+    let h = engine(&r);
+    let log: &'static Log = Box::leak(Box::new(Mutex::new(Vec::new())));
+    unsafe { df_set_progress_callback(h, Some(on_progress), log as *const Log as *mut c_void) };
+    let (pat, user, pass) = (
+        CString::new("127.0.0.1").unwrap(),
+        CString::new(r"CORP\carol").unwrap(),
+        CString::new("Ht7p-Auth-Pw").unwrap(),
+    );
+    assert_eq!(
+        unsafe {
+            df_site_credential_save(
+                h,
+                pat.as_ptr(),
+                user.as_ptr(),
+                pass.as_ptr(),
+                std::ptr::null(),
+            )
+        },
+        DF_OK
+    );
+    for (i, require) in [
+        RequireAuth::Digest {
+            user: r"CORP\carol".into(),
+            pass: "Ht7p-Auth-Pw".into(),
+            sha256: true,
+        },
+        RequireAuth::Ntlm {
+            user: r"CORP\carol".into(),
+            pass: "Ht7p-Auth-Pw".into(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = fixture(1024 * 1024 + 99);
+        let srv = rt.block_on(MockServer::start(
+            body.clone(),
+            Faults {
+                require_auth: Some(require.clone()),
+                keep_alive: true,
+                ..Default::default()
+            },
+        ));
+        let (u, d, n) = (
+            CString::new(srv.url.as_str()).unwrap(),
+            CString::new(r.join(format!("out{i}")).to_str().unwrap()).unwrap(),
+            CString::new("").unwrap(),
+        );
+        let mut id = [0 as c_char; 64];
+        assert_eq!(
+            unsafe {
+                df_download_add(
+                    h,
+                    u.as_ptr(),
+                    n.as_ptr(),
+                    d.as_ptr(),
+                    4,
+                    id.as_mut_ptr(),
+                    64,
+                )
+            },
+            DF_OK
+        );
+        let id_s = unsafe { CStr::from_ptr(id.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(unsafe { df_download_start(h, id.as_ptr()) }, DF_OK);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let path = loop {
+            if let Some(p) = log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| e.0 == id_s && e.1 == DF_STATUS_COMPLETE)
+                .and_then(|e| e.2.clone())
+            {
+                break p;
+            }
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .iter()
+                    .all(|e| !(e.0 == id_s && e.1 == DF_STATUS_ERROR)),
+                "{require:?}: download failed"
+            );
+            assert!(Instant::now() < deadline, "{require:?}: did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            sha256_hex(&std::fs::read(path).unwrap()),
+            sha256_hex(&body),
+            "{require:?}"
+        );
+        assert!(
+            srv.stats.ranges.lock().unwrap().len() >= 2,
+            "{require:?}: not segmented"
+        );
+    }
+    unsafe { df_engine_destroy(h) };
+    let _ = std::fs::remove_dir_all(&r);
+}
