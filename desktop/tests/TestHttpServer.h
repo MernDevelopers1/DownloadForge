@@ -21,6 +21,11 @@
 
 class ThrottledServer {
 public:
+    // Serves exactly `body` (instead of the generated pattern).
+    ThrottledServer(const std::string& body, int chunkDelayMs) : ThrottledServer(body.size(), chunkDelayMs)
+    {
+        m_body = body;
+    }
     ThrottledServer(size_t size, int chunkDelayMs) : m_size(size), m_delay(chunkDelayMs)
     {
         m_fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -93,7 +98,10 @@ private:
             size_t sent = 0;
             while (sent < len && !m_stop) {
                 const size_t n = std::min(chunk.size(), len - sent);
-                for (size_t i = 0; i < n; ++i) chunk[i] = static_cast<char>((from + sent + i) % 251);
+                for (size_t i = 0; i < n; ++i) {
+                    const size_t at = from + sent + i;
+                    chunk[i] = m_body.empty() ? static_cast<char>(at % 251) : m_body[at];
+                }
                 if (::send(c, chunk.data(), n, MSG_NOSIGNAL) <= 0) break;
                 sent += n;
                 std::this_thread::sleep_for(std::chrono::milliseconds(m_delay.load()));
@@ -102,6 +110,7 @@ private:
         ::close(c);
     }
     size_t m_size;
+    std::string m_body;
     std::atomic<int> m_delay;
     int m_fd{-1};
     quint16 m_port{0};

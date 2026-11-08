@@ -107,33 +107,10 @@ private:
         const QString& explicitJobId = QString()
     );
 
-    void startStreamJob(
-        const QString& jobId,
-        const QString& url,
-        const QString& filename,
-        const QJsonObject& headers = QJsonObject()
-    );
-
     void updateStatusBarCounts();
     void handleIpcMessage(const QByteArray& line);
     void removeJob(const QString& jobId);
     DownloadStatusDialog* statusDialogFor(const QString& jobId, const QString& filename);
-
-    struct StreamJob {
-        QString jobId;
-        QString filename;
-        QString outputPath;
-        QString configPath;
-        QString videoPath;
-        QString audioPath;
-        QProcess *process{nullptr};
-        quint64 totalBytes{0};
-        quint64 downloadedBytes{0};
-        qint64 durationUs{0};
-        qint64 positionUs{0};
-        bool stoppedByUser{false};
-    };
-    std::map<QString, StreamJob> m_streamJobs;
 
     static void ffiProgressCallback(const df_progress_data_t* data, void* userData);
     static void ffiQueueFinishedCallback(const char* queueName, int32_t powerAction, void* userData);
@@ -160,10 +137,15 @@ private:
     // limiter button) after start-up and after the Options dialog saved.
     void applyUiSettings();
     // Opens the Download File Info dialog for a browser click (general.show_file_info_dialog).
+    // `outputFormat` is the browser's MP3/M4A/SRT choice, carried to the dialog's accept.
     void showFileInfoForBrowser(const QString& url, const QString& filename, const QString& category,
-                                const QByteArray& headersJson);
+                                const QByteArray& headersJson, const QString& outputFormat = QString());
     void showLinkPicker(const QJsonArray& linksArray);
-    void addFromDialog(class AddDownloadDialog& dlg, const QByteArray& headersJson);
+    // P7-7: format chosen in the browser for the download being handled ("" = none).
+    QString m_pendingOutputFormat;
+    static QString conversionFor(const QString& outputFormat);
+    void addFromDialog(class AddDownloadDialog& dlg, const QByteArray& headersJson,
+                       const QString& outputFormat = QString());
     void onRedownload(const QString& jobId);
     // Last non-zero global limit, so the status-bar toggle can switch it back on.
     uint64_t m_lastSpeedLimitKbps{500};

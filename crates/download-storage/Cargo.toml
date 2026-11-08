@@ -6,8 +6,13 @@ license.workspace = true
 
 [dependencies]
 rusqlite.workspace = true
+keyring-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+# Linux/BSD: the freedesktop Secret Service (GNOME Keyring, KWallet). Windows: Phase 9.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store.workspace = true

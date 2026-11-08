@@ -1,0 +1,28 @@
+[package]
+name = "download-dash"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+download-core = { path = "../download-core" }
+download-http = { path = "../download-http" }
+download-files = { path = "../download-files" }
+download-api = { path = "../download-api" }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+tokio-util = { workspace = true }
+quick-xml = { workspace = true }
+
+[dev-dependencies]
+download-testkit = { path = "../download-testkit" }
+tempfile = "3.10"
+sha2 = "0.10"

@@ -50,3 +50,26 @@ test('SABR avoids unobserved direct URLs and does not treat muxed itags as adapt
  assert.equal(choices(data,[url(18)])[0].url,url(18));
  assert.equal(choices(data,[url(18)])[0].sabrSelection,undefined);
 });
+
+// P7-7: caption tracks become subtitle choices (WebVTT, converted to SRT by the desktop);
+// only YouTube timedtext URLs are accepted from the page.
+test('caption tracks are offered as subtitle downloads',()=>{
+  const timed=(lang,extra='')=>`https://www.youtube.com/api/timedtext?v=wLdZWyLOJCI&lang=${lang}${extra}`;
+  const data=playerData({videoDetails:{videoId:'wLdZWyLOJCI',title:'Talk: part 1/2'},streamingData:{adaptiveFormats:[audio]},
+    captions:{playerCaptionsTracklistRenderer:{captionTracks:[
+      {baseUrl:timed('en'),languageCode:'en',name:{simpleText:'English'}},
+      {baseUrl:timed('de','&kind=asr'),languageCode:'de',name:{runs:[{text:'German (auto-generated)'}]},kind:'asr'},
+      {baseUrl:'https://evil.example/api/timedtext?lang=xx',languageCode:'xx',name:{simpleText:'Evil'}},
+      {baseUrl:'http://www.youtube.com/api/timedtext?lang=yy',languageCode:'yy',name:{simpleText:'Plain http'}}
+    ]}}});
+  const subs=choices(data).filter(c=>c.outputFormat==='srt');
+  assert.equal(subs.length,2);
+  assert.equal(subs[0].quality,'English');
+  assert.equal(subs[0].audioState,'Subtitles');
+  assert.match(subs[0].url,/[?&]fmt=vtt(&|$)/);
+  assert.equal(subs[0].filename,'Talk_ part 1_2.en.vtt');
+  assert.equal(subs[1].quality,'German (auto-generated)');
+  // Re-sanitising page data (the background re-checks what the page sends) keeps them.
+  const again=playerData({...data});
+  assert.equal(choices(again).filter(c=>c.outputFormat==='srt').length,2);
+});

@@ -307,6 +307,13 @@ void OptionsDialog::createConnectionTab()
     m_spinMaxRetries->setToolTip(tr("Retries per connection without progress before the download fails"));
     formLayout->addRow(tr("Max retries on error:"), m_spinMaxRetries);
 
+    // P7-6: yt-dlp for "extended site support" (optional; never bundled or downloaded).
+    m_editYtdlpPath = new QLineEdit(groupConn);
+    m_editYtdlpPath->setObjectName("editYtdlpPath");
+    m_editYtdlpPath->setPlaceholderText(tr("empty: yt-dlp on PATH"));
+    m_editYtdlpPath->setAccessibleName(tr("yt-dlp program"));
+    formLayout->addRow(tr("yt-dlp program:"), m_editYtdlpPath);
+
     layout->addWidget(groupConn);
     layout->addStretch(1);
 
@@ -318,28 +325,89 @@ void OptionsDialog::createProxyTab()
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
 
-    auto* groupProxy = new QGroupBox(tr("Proxy / Socks Configuration"), tab);
+    auto* groupProxy = new QGroupBox(tr("Proxy / SOCKS"), tab);
     auto* pLayout = new QVBoxLayout(groupProxy);
 
-    auto* lblNotice = new QLabel(
-        tr("Proxy support (HTTP, HTTPS, SOCKS5) is scheduled for Phase 7.\n"
-           "You can select your desired proxy configuration mode below:"), groupProxy);
-    lblNotice->setWordWrap(true);
-    lblNotice->setStyleSheet("color: #8B949E; margin-bottom: 10px;");
-    pLayout->addWidget(lblNotice);
-
     m_comboProxyMode = new QComboBox(groupProxy);
-    m_comboProxyMode->addItem(tr("No Proxy (Direct Connection)"), "direct");
-    m_comboProxyMode->addItem(tr("Use System Proxy Settings"), "system");
-    m_comboProxyMode->addItem(tr("Manual Proxy Configuration (Phase 7)"), "manual");
-    laterPhase(m_comboProxyMode, tr("Proxy support arrives in Phase 7 (P7-4)"));
+    m_comboProxyMode->setObjectName("comboProxyMode");
+    m_comboProxyMode->addItem(tr("No proxy (direct connection)"), "direct");
+    m_comboProxyMode->addItem(tr("Use the system proxy (http_proxy / https_proxy / all_proxy)"), "system");
+    m_comboProxyMode->addItem(tr("Manual proxy configuration"), "manual");
     pLayout->addWidget(m_comboProxyMode);
+
+    m_proxyManualBox = new QWidget(groupProxy);
+    auto* form = new QFormLayout(m_proxyManualBox);
+    m_comboProxyType = new QComboBox(m_proxyManualBox);
+    m_comboProxyType->setObjectName("comboProxyType");
+    m_comboProxyType->addItem(tr("HTTP"), "http");
+    m_comboProxyType->addItem(tr("HTTPS"), "https");
+    m_comboProxyType->addItem(tr("SOCKS5 (also used for FTP)"), "socks5");
+    form->addRow(tr("Type:"), m_comboProxyType);
+    m_editProxyHost = new QLineEdit(m_proxyManualBox);
+    m_editProxyHost->setObjectName("editProxyHost");
+    m_editProxyHost->setPlaceholderText(tr("proxy.example.com"));
+    m_editProxyHost->setAccessibleName(tr("Proxy host"));
+    form->addRow(tr("Host:"), m_editProxyHost);
+    m_spinProxyPort = new QSpinBox(m_proxyManualBox);
+    m_spinProxyPort->setObjectName("spinProxyPort");
+    m_spinProxyPort->setRange(1, 65535);
+    form->addRow(tr("Port:"), m_spinProxyPort);
+    m_editProxyUser = new QLineEdit(m_proxyManualBox);
+    m_editProxyUser->setObjectName("editProxyUser");
+    m_editProxyUser->setPlaceholderText(tr("optional"));
+    m_editProxyUser->setAccessibleName(tr("Proxy user name"));
+    form->addRow(tr("User name:"), m_editProxyUser);
+    // P7-5: the password goes to the system keyring and is never shown again.
+    auto* pwRow = new QWidget(m_proxyManualBox);
+    auto* pwLayout = new QHBoxLayout(pwRow);
+    pwLayout->setContentsMargins(0, 0, 0, 0);
+    m_editProxyPassword = new QLineEdit(pwRow);
+    m_editProxyPassword->setObjectName("editProxyPassword");
+    m_editProxyPassword->setEchoMode(QLineEdit::Password);
+    m_editProxyPassword->setAccessibleName(tr("Proxy password"));
+    m_btnForgetProxyPassword = new QPushButton(tr("Forget"), pwRow);
+    m_btnForgetProxyPassword->setObjectName("btnForgetProxyPassword");
+    m_btnForgetProxyPassword->setToolTip(tr("Remove the saved proxy password from the system keyring"));
+    pwLayout->addWidget(m_editProxyPassword, 1);
+    pwLayout->addWidget(m_btnForgetProxyPassword);
+    form->addRow(tr("Password:"), pwRow);
+    connect(m_btnForgetProxyPassword, &QPushButton::clicked, this, [this]() {
+        m_forgetProxyPassword = true;
+        m_editProxyPassword->clear();
+        m_editProxyPassword->setPlaceholderText(tr("Removed when you click OK"));
+        m_btnForgetProxyPassword->setEnabled(false);
+    });
+    m_editProxyBypass = new QLineEdit(m_proxyManualBox);
+    m_editProxyBypass->setObjectName("editProxyBypass");
+    m_editProxyBypass->setPlaceholderText(tr("localhost, *.intranet.example, 10.0.0.0/8"));
+    m_editProxyBypass->setAccessibleName(tr("Hosts that bypass the proxy"));
+    form->addRow(tr("Don't use the proxy for:"), m_editProxyBypass);
+    pLayout->addWidget(m_proxyManualBox);
+
+    auto* lblFtp = new QLabel(
+        tr("FTP downloads use the proxy only when it is SOCKS5. Browser links never reach "
+           "local or private addresses through a proxy."), groupProxy);
+    lblFtp->setWordWrap(true);
+    lblFtp->setStyleSheet("color: #8B949E;");
+    pLayout->addWidget(lblFtp);
+
+    connect(m_comboProxyMode, &QComboBox::currentIndexChanged, this, [this]() { updateProxyFields(); });
 
     pLayout->addStretch(1);
     layout->addWidget(groupProxy);
     layout->addStretch(1);
 
     m_tabWidget->addTab(tab, tr("Proxy"));
+}
+
+void OptionsDialog::updateProxyFields()
+{
+    const bool manual = m_comboProxyMode->currentData().toString() == "manual";
+    for (QWidget* w : {static_cast<QWidget*>(m_comboProxyType), static_cast<QWidget*>(m_editProxyHost),
+                       static_cast<QWidget*>(m_spinProxyPort), static_cast<QWidget*>(m_editProxyUser),
+                       static_cast<QWidget*>(m_editProxyBypass), static_cast<QWidget*>(m_editProxyPassword)}) {
+        w->setEnabled(manual);
+    }
 }
 
 void OptionsDialog::createSiteLoginsTab()
@@ -456,6 +524,22 @@ void OptionsDialog::loadSettings()
     m_chkShowFileInfoDialog->setChecked(readSetting("general.show_file_info_dialog", "true") == "true");
     m_chkMonitorClipboard->setChecked(readSetting("general.monitor_clipboard", "true") == "true");
 
+    // Proxy (P7-4)
+    auto selectData = [](QComboBox* c, const QString& v) {
+        const int i = c->findData(v);
+        if (i >= 0) c->setCurrentIndex(i);
+    };
+    selectData(m_comboProxyMode, readSetting("proxy.mode", "system"));
+    selectData(m_comboProxyType, readSetting("proxy.type", "http"));
+    m_editProxyHost->setText(readSetting("proxy.host"));
+    m_spinProxyPort->setValue(readSetting("proxy.port", "8080").toInt());
+    m_editProxyUser->setText(readSetting("proxy.username"));
+    m_editProxyBypass->setText(readSetting("proxy.bypass"));
+    const bool hasPw = m_engineHandle && df_proxy_has_password(m_engineHandle) == 1;
+    m_editProxyPassword->setPlaceholderText(hasPw ? tr("Saved in the system keyring (type to replace)") : tr("optional"));
+    m_btnForgetProxyPassword->setEnabled(hasPw);
+    updateProxyFields();
+
     // File Types
     m_editMonitoredExtensions->setText(readSetting("file_types.monitored_extensions"));
     m_spinMinFileSize->setValue(readSetting("file_types.min_size_bytes", "0").toInt());
@@ -491,6 +575,7 @@ void OptionsDialog::loadSettings()
     m_spinGlobalSpeedLimit->setValue(readSetting("connection.global_speed_limit_kbps", "0").toInt());
     m_spinTimeoutSeconds->setValue(readSetting("connection.timeout_seconds", "30").toInt());
     m_spinMaxRetries->setValue(readSetting("connection.max_retries", "5").toInt());
+    m_editYtdlpPath->setText(readSetting("ytdlp.path"));
 
     // Sounds
     m_chkSoundsEnabled->setChecked(readSetting("sounds.enabled", "true") == "true");
@@ -515,6 +600,23 @@ bool OptionsDialog::saveSettings()
     if (!writeSetting("general.start_on_login", m_chkStartOnLogin->isChecked() ? "true" : "false")) return false;
     if (!writeSetting("general.show_file_info_dialog", m_chkShowFileInfoDialog->isChecked() ? "true" : "false")) return false;
     if (!writeSetting("general.monitor_clipboard", m_chkMonitorClipboard->isChecked() ? "true" : "false")) return false;
+
+    // Proxy (P7-4)
+    if (!writeSetting("proxy.mode", m_comboProxyMode->currentData().toString())) return false;
+    if (!writeSetting("proxy.type", m_comboProxyType->currentData().toString())) return false;
+    if (!writeSetting("proxy.host", m_editProxyHost->text().trimmed())) return false;
+    if (!writeSetting("proxy.port", QString::number(m_spinProxyPort->value()))) return false;
+    if (!writeSetting("proxy.username", m_editProxyUser->text().trimmed())) return false;
+    if (!writeSetting("proxy.bypass", m_editProxyBypass->text().trimmed())) return false;
+    if (m_engineHandle && (!m_editProxyPassword->text().isEmpty() || m_forgetProxyPassword)) {
+        const QByteArray pw = m_editProxyPassword->text().toUtf8();
+        if (df_proxy_set_password(m_engineHandle, pw.isEmpty() ? nullptr : pw.constData()) != DF_OK) {
+            QMessageBox::warning(this, tr("Proxy password"),
+                tr("The proxy password could not be saved: no system keyring is available. "
+                   "DownloadForge never stores passwords in its own files."));
+            return false;
+        }
+    }
 
     // File Types
     if (!writeSetting("file_types.monitored_extensions", m_editMonitoredExtensions->text().trimmed())) return false;
@@ -548,6 +650,7 @@ bool OptionsDialog::saveSettings()
     if (!writeSetting("connection.global_speed_limit_kbps", QString::number(m_spinGlobalSpeedLimit->value()))) return false;
     if (!writeSetting("connection.timeout_seconds", QString::number(m_spinTimeoutSeconds->value()))) return false;
     if (!writeSetting("connection.max_retries", QString::number(m_spinMaxRetries->value()))) return false;
+    if (!writeSetting("ytdlp.path", m_editYtdlpPath->text().trimmed())) return false;
 
     // Sounds
     if (!writeSetting("sounds.enabled", m_chkSoundsEnabled->isChecked() ? "true" : "false")) return false;

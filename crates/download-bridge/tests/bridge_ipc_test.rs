@@ -242,3 +242,62 @@ async fn test_bridge_rejects_malformed_json_and_schema_violation() {
     let status = child.wait().await.unwrap();
     assert!(status.success());
 }
+
+/// P7-7: the format chosen in the video panel (MP3, M4A, SRT...) reaches the desktop, so the
+/// file is really converted; unknown formats are dropped. Uses a fake desktop socket.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_bridge_forwards_the_chosen_output_format() {
+    use tokio::io::AsyncBufReadExt;
+    let dir = std::env::temp_dir().join(format!("df-bridge-fmt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("desktop.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let info = dir.join("ipc.json");
+    std::fs::write(
+        &info,
+        serde_json::json!({"socket": sock, "token": "tok"}).to_string(),
+    )
+    .unwrap();
+
+    for (fmt, expected) in [
+        ("mp3", serde_json::json!("mp3")),
+        ("exe", serde_json::Value::Null),
+    ] {
+        let msg = serde_json::json!({"action": "download", "protocolVersion": 1,
+            "url": "https://cdn.example/a/audio.m4a", "filename": "Song.mp3", "outputFormat": fmt})
+        .to_string();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_downloadforge-bridge"))
+            .arg("chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/")
+            .env("DOWNLOADFORGE_IPC_INFO", &info)
+            .env("XDG_DATA_HOME", &dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(&(msg.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        stdin.write_all(msg.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+        let (conn, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(conn)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(payload["action"], "download");
+        assert_eq!(payload["output_format"], expected, "{fmt}");
+        drop(stdin);
+        let _ = child.wait().await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -601,7 +601,8 @@ void MainWindow::onAddUrl()
     }
 }
 
-void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headersJson)
+void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headersJson,
+                               const QString& outputFormat)
 {
     DownloadRequest req;
     req.url = dlg.url();
@@ -616,6 +617,10 @@ void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headers
     req.fileExistsOverride = dlg.fileExistsOverride();
     req.queueName = dlg.selectedQueue();
     req.start = dlg.startImmediately();
+    req.resolveWithYtdlp = dlg.useExtendedSites();
+    // P7-7: a browser click's MP3/M4A/SRT choice survives the File Info dialog.
+    req.outputFormat = conversionFor(outputFormat);
+    req.outputTitle = QFileInfo(req.provisionalName).completeBaseName();
 
     const SubmitResult r = submitDownload(m_engineHandle, m_downloadsTable, req);
     if (r.rc != DF_OK) {
@@ -664,13 +669,6 @@ void MainWindow::onStopAll()
     if (m_engineHandle) {
         df_download_stop_all(m_engineHandle);
     }
-    QStringList streamIds;
-    for (const auto& pair : m_streamJobs) {
-        streamIds << pair.first;
-    }
-    for (const QString& id : streamIds) {
-        onStopJob(id);
-    }
 }
 
 void MainWindow::onResumeAll()
@@ -688,11 +686,6 @@ void MainWindow::onResumeAll()
 
 void MainWindow::removeJob(const QString& jobId)
 {
-    auto stream = m_streamJobs.find(jobId);
-    if (stream != m_streamJobs.end() && stream->second.process) {
-        stream->second.stoppedByUser = true;
-        stream->second.process->kill();
-    }
     if (m_engineHandle) {
         // Stops the job if needed and deletes its partial data; finished files are kept.
         df_download_remove(m_engineHandle, jobId.toUtf8().constData());
@@ -828,14 +821,7 @@ void MainWindow::onDownloadDoubleClicked(const QString& jobId)
 
 void MainWindow::onPauseJob(const QString& jobId)
 {
-    auto it = m_streamJobs.find(jobId);
-    if (it != m_streamJobs.end() && it->second.process) {
-        // FFmpeg-based HLS capture cannot resume yet (native HLS: Master Plan P7-1); be honest.
-        it->second.stoppedByUser = true;
-        it->second.process->kill();
-        statusBar()->showMessage("HLS streams cannot be paused yet; the stream was stopped.", 5000);
-        return;
-    }
+    // HLS/DASH/FTP are engine jobs now (P7-1..P7-3): pause works the same for every kind.
     if (m_engineHandle) {
         df_download_pause(m_engineHandle, jobId.toUtf8().constData());
     }
@@ -843,11 +829,6 @@ void MainWindow::onPauseJob(const QString& jobId)
 
 void MainWindow::onStopJob(const QString& jobId)
 {
-    auto it = m_streamJobs.find(jobId);
-    if (it != m_streamJobs.end() && it->second.process) {
-        it->second.stoppedByUser = true;
-        it->second.process->kill();
-    }
     if (m_engineHandle) {
         df_download_stop(m_engineHandle, jobId.toUtf8().constData());
     }
@@ -936,17 +917,13 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
             QJsonObject sabr = obj["sabr"].toObject();
             QJsonObject headers = obj["headers"].toObject();
             QString jobId = obj["job_id"].toString();
+            // P7-7: MP3/M4A/subtitle choices from the video panel are converted on completion.
+            m_pendingOutputFormat = obj["output_format"].toString();
             if (jobId.isEmpty()) {
                 jobId = QUuid::createUuid().toString(QUuid::WithoutBraces);
             }
 
-            bool useHls = url.contains(".m3u8", Qt::CaseInsensitive);
-
-            if (useHls) {
-                startStreamJob(jobId, url, filename, headers);
-            } else {
-                handleIncomingDownload(url, filename, category, audioUrl, headers, sabr, jobId);
-            }
+            handleIncomingDownload(url, filename, category, audioUrl, headers, sabr, jobId);
         } else if (action == "batch_links") {
             QJsonArray links = obj["links"].toArray();
             showLinkPicker(links);
@@ -1032,7 +1009,7 @@ void MainWindow::handleIncomingDownload(
         const bool showInfo = EngineSettings::getBool(m_engineHandle, "general.show_file_info_dialog", true)
                               && !EngineSettings::getBool(m_engineHandle, "downloads.start_immediately", false);
         if (askNow || showInfo) {
-            showFileInfoForBrowser(url, cleanName, cat, headersBytes);
+            showFileInfoForBrowser(url, cleanName, cat, headersBytes, m_pendingOutputFormat);
             return;
         }
 
@@ -1044,6 +1021,8 @@ void MainWindow::handleIncomingDownload(
         req.category = cat.isEmpty() ? categoryForFilename(req.provisionalName) : cat;
         req.connections = conns;
         req.headersJson = headersBytes;
+        req.outputFormat = conversionFor(m_pendingOutputFormat);
+        req.outputTitle = QFileInfo(req.provisionalName).completeBaseName();
         const SubmitResult r = submitDownload(m_engineHandle, m_downloadsTable, req);
         rc = r.rc;
         if (rc == DF_OK) {
@@ -1087,6 +1066,17 @@ void MainWindow::handleIncomingDownload(
                 jobIdBuf,
                 sizeof(jobIdBuf)
             );
+        } else if (isHls) {
+            rc = df_download_add_hls(
+                m_engineHandle,
+                url.toUtf8().constData(),
+                cleanName.toUtf8().constData(),
+                destDir.toUtf8().constData(),
+                conns,
+                headersJsonPtr,
+                jobIdBuf,
+                sizeof(jobIdBuf)
+            );
         } else if (!audioUrl.isEmpty()) {
             rc = df_download_add_adaptive_with_headers(
                 m_engineHandle,
@@ -1124,6 +1114,11 @@ void MainWindow::handleIncomingDownload(
                 entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
                 entry.description = url;
                 m_downloadsTable->upsertDownload(entry);
+                const QByteArray fmt = conversionFor(m_pendingOutputFormat).toUtf8();
+                if (!fmt.isEmpty()) {
+                    const QByteArray title = QFileInfo(cleanName).completeBaseName().toUtf8();
+                    df_download_set_conversion(m_engineHandle, jobIdBuf, fmt.constData(), 0, title.constData());
+                }
                 df_download_start(m_engineHandle, jobIdBuf);
             }
             bringToFront();
@@ -1267,14 +1262,16 @@ void MainWindow::onRedownload(const QString& jobId)
 }
 
 void MainWindow::showFileInfoForBrowser(const QString& url, const QString& filename, const QString& category,
-                                        const QByteArray& headersJson)
+                                        const QByteArray& headersJson, const QString& outputFormat)
 {
     auto *dlg = new AddDownloadDialog(m_engineHandle, this);
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     dlg->setSuggestedFilename(filename);
     dlg->setInitialUrl(url);
     if (!category.isEmpty()) dlg->setInitialCategory(category);
-    connect(dlg, &QDialog::accepted, this, [this, dlg, headersJson]() { addFromDialog(*dlg, headersJson); });
+    connect(dlg, &QDialog::accepted, this, [this, dlg, headersJson, outputFormat]() {
+        addFromDialog(*dlg, headersJson, outputFormat);
+    });
     bringToFront();
     dlg->show();
     dlg->raise();
@@ -1324,165 +1321,9 @@ void MainWindow::showLinkPicker(const QJsonArray& linksArray)
     dlg->activateWindow();
 }
 
-void MainWindow::startStreamJob(
-    const QString& jobId,
-    const QString& url,
-    const QString& filename,
-    const QJsonObject& headers)
+QString MainWindow::conversionFor(const QString& outputFormat)
 {
-    QString cleanName = filename.trimmed();
-    if (cleanName.isEmpty()) {
-        QString pathPart = QUrl(url).path();
-        cleanName = QFileInfo(pathPart).fileName();
-        if (cleanName.isEmpty()) {
-            cleanName = "video.mp4";
-        }
-    }
-    if (cleanName.endsWith(".m3u8", Qt::CaseInsensitive)) {
-        cleanName = cleanName.left(cleanName.length() - 5) + ".mp4";
-    }
-    if (!cleanName.contains('.')) {
-        cleanName += ".mp4";
-    }
-
-    const QString destDir = AppPaths::downloadsDir();
-
-    // Never let `ffmpeg -y` overwrite an existing file: pick "name (n).ext" like the engine does.
-    QString outputPath = destDir + "/" + cleanName;
-    for (int n = 1; QFileInfo::exists(outputPath); ++n) {
-        const QFileInfo fi(cleanName);
-        outputPath = QString("%1/%2 (%3)%4").arg(destDir, fi.completeBaseName()).arg(n)
-                         .arg(fi.suffix().isEmpty() ? QString() : "." + fi.suffix());
-    }
-
-    // Insert entry into table
-    TableDownloadEntry entry;
-    entry.jobId = jobId;
-    entry.filename = cleanName;
-    entry.category = "Video";
-    entry.status = 2; // Downloading / Connecting
-    entry.percent = 0.0;
-    entry.totalBytes = 0;
-    entry.downloadedBytes = 0;
-    entry.speedBytesPerSec = 0;
-    entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
-    entry.description = url;
-    m_downloadsTable->upsertDownload(entry);
-
-    bringToFront();
-
-    auto *proc = new QProcess(this);
-    StreamJob job;
-    job.jobId = jobId;
-    job.filename = cleanName;
-    job.outputPath = outputPath;
-    job.process = proc;
-    m_streamJobs[jobId] = job;
-
-    if (m_statusEngineState) {
-        m_statusEngineState->setText("Engine: Active HLS Stream");
-    }
-    updateStatusBarCounts();
-
-    QStringList args = {"-y"};
-    if (!headers.isEmpty()) {
-        QString headerArg;
-        for (auto it = headers.begin(); it != headers.end(); ++it) {
-            headerArg += QString("%1: %2\r\n").arg(it.key(), it.value().toString());
-        }
-        if (!headerArg.isEmpty()) {
-            args << "-headers" << headerArg;
-        }
-    }
-    args << "-nostdin" << "-i" << url << "-c" << "copy" << "-bsf:a" << "aac_adtstoasc"
-         << "-progress" << "pipe:1" << "-nostats" << outputPath;
-
-    // Real progress: total duration from stderr ("Duration: HH:MM:SS.xx"), position and size
-    // from `-progress pipe:1` key=value lines on stdout.
-    connect(proc, &QProcess::readyReadStandardError, this, [this, jobId, proc]() {
-        const QString text = QString::fromUtf8(proc->readAllStandardError());
-        static const QRegularExpression durationRe("Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)");
-        const auto m = durationRe.match(text);
-        auto it = m_streamJobs.find(jobId);
-        if (m.hasMatch() && it != m_streamJobs.end() && it->second.durationUs == 0) {
-            const double secs = m.captured(1).toDouble() * 3600 + m.captured(2).toDouble() * 60 + m.captured(3).toDouble();
-            it->second.durationUs = static_cast<qint64>(secs * 1e6);
-        }
-    });
-    connect(proc, &QProcess::readyReadStandardOutput, this, [this, jobId, cleanName, proc]() {
-        auto it = m_streamJobs.find(jobId);
-        if (it == m_streamJobs.end()) return;
-        StreamJob& job = it->second;
-        while (proc->canReadLine()) {
-            const QString line = QString::fromUtf8(proc->readLine()).trimmed();
-            if (line.startsWith("out_time_us=")) job.positionUs = line.mid(12).toLongLong();
-            else if (line.startsWith("total_size=")) job.downloadedBytes = line.mid(11).toULongLong();
-            else if (line.startsWith("progress=")) {
-                TableDownloadEntry e;
-                e.jobId = jobId;
-                e.filename = cleanName;
-                e.downloadedBytes = job.downloadedBytes;
-                e.status = 2; // Downloading
-                e.percent = job.durationUs > 0 ? qBound(0.0, 100.0 * job.positionUs / job.durationUs, 99.9) : 0.0;
-                e.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
-                m_downloadsTable->upsertDownload(e);
-            }
-        }
-    });
-
-    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, jobId, cleanName, outputPath, proc](int exitCode, QProcess::ExitStatus) {
-        QFileInfo fi(outputPath);
-        TableDownloadEntry e;
-        e.jobId = jobId;
-        e.filename = cleanName;
-        e.category = "Video";
-        e.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
-
-        bool userStopped = false;
-        auto itStream = m_streamJobs.find(jobId);
-        if (itStream != m_streamJobs.end()) {
-            userStopped = itStream->second.stoppedByUser;
-        }
-
-        if (userStopped) {
-            e.status = 7; // Stopped: FFmpeg HLS capture cannot be resumed
-            e.speedBytesPerSec = 0;
-            e.errorMessage = "";
-            m_downloadsTable->upsertDownload(e);
-            statusBar()->showMessage(QString("Stream stopped: %1").arg(cleanName), 3000);
-        } else if (exitCode == 0 && fi.exists() && fi.size() > 0) {
-            e.status = 5; // Complete
-            e.percent = 100.0;
-            e.totalBytes = fi.size();
-            e.downloadedBytes = fi.size();
-            e.speedBytesPerSec = 0;
-            m_downloadsTable->upsertDownload(e);
-            playCompletionSound();
-            if (m_trayIcon) {
-                m_trayIcon->showMessage("Download Complete", cleanName, QSystemTrayIcon::Information, 4000);
-            }
-        } else {
-            e.status = 6; // Error
-            e.errorMessage = QString("HLS stream extraction failed (FFmpeg exit code %1)").arg(exitCode);
-            m_downloadsTable->upsertDownload(e);
-            statusBar()->showMessage(QString("HLS stream failed: %1 (code %2)").arg(cleanName).arg(exitCode), 10000);
-        }
-
-        auto it = m_streamJobs.find(jobId);
-        if (it != m_streamJobs.end()) {
-            m_streamJobs.erase(it);
-        }
-        proc->deleteLater();
-
-        if (m_statusTotalSpeed) {
-            m_statusTotalSpeed->setText("Speed: 0 KB/s");
-        }
-        if (m_statusEngineState) {
-            m_statusEngineState->setText("Engine: Idle");
-        }
-        updateStatusBarCounts();
-    });
-
-    proc->start("ffmpeg", args);
+    // P7-7: audio and subtitle choices are converted; a video choice keeps its container.
+    const QString f = outputFormat.trimmed().toLower();
+    return (f == "mp3" || f == "m4a" || f == "srt") ? f : QString();
 }

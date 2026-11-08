@@ -51,9 +51,9 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v8 (Phase 6): browser integration parity, adaptive/SABR refresh, and link picker protocol.
+ * v9 (Phase 7): native protocols (HLS, DASH, FTP, proxy, keyring auth, subtitles).
  */
-#define DF_ABI_VERSION         8
+#define DF_ABI_VERSION         9
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -284,6 +284,55 @@ DF_API int32_t df_download_add_adaptive_with_headers(
     df_engine_handle_t handle,
     const char* video_url,
     const char* audio_url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    const char* headers_json,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
+ * @brief Adds a native HLS stream download job to the engine queue.
+ * Fetches master and media playlists, downloads segments in parallel, handles AES-128
+ * decryption, per-segment resume, and container remuxing.
+ * @param handle Engine handle.
+ * @param playlist_url URL of the master or media .m3u8 playlist.
+ * @param filename Target filename (or NULL to auto-detect/infer .mp4).
+ * @param destination_dir Destination directory on disk.
+ * @param connections Number of concurrent segment download connections (1 - 16).
+ * @param headers_json JSON string of custom HTTP headers, or NULL.
+ * @param out_job_id Buffer to receive the generated UUID job identifier.
+ * @param out_job_id_size Size of out_job_id buffer in bytes (at least 37 bytes).
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_add_hls(
+    df_engine_handle_t handle,
+    const char* playlist_url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    const char* headers_json,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
+ * @brief Adds a native MPEG-DASH stream download job to the engine queue.
+ * Parses MPD manifest, downloads video and audio tracks in parallel, and muxes them via FFmpeg.
+ * @param handle Engine handle.
+ * @param mpd_url URL of the .mpd manifest.
+ * @param filename Target filename (or NULL to auto-detect/infer .mp4).
+ * @param destination_dir Destination directory on disk.
+ * @param connections Number of concurrent segment download connections (1 - 16).
+ * @param headers_json JSON string of custom HTTP headers, or NULL.
+ * @param out_job_id Buffer to receive the generated UUID job identifier.
+ * @param out_job_id_size Size of out_job_id buffer in bytes (at least 37 bytes).
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_add_dash(
+    df_engine_handle_t handle,
+    const char* mpd_url,
     const char* filename,
     const char* destination_dir,
     uint32_t connections,
@@ -845,6 +894,89 @@ DF_API int32_t df_site_credential_delete(
  * @brief Frees heap strings allocated inside a df_site_credential_t.
  */
 DF_API void df_site_credential_free(df_site_credential_t* cred);
+
+/**
+ * @brief Adds a BitTorrent download (P7-10): a magnet:? link or a local .torrent file.
+ * Runs only in builds made with the `torrent` feature (see df_torrent_supported); otherwise the
+ * job ends with TORRENT_UNSUPPORTED. Never listens for incoming connections; stops sharing once
+ * complete. Magnet links are refused from the browser path.
+ * @return DF_OK, DF_ERR_NOT_FOUND (missing .torrent file) or DF_ERR_ENGINE.
+ */
+DF_API int32_t df_download_add_torrent(
+    df_engine_handle_t handle,
+    const char* source,
+    const char* destination_dir,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/** @brief 1 when this build downloads torrents (`torrent` feature), else 0. */
+DF_API int32_t df_torrent_supported(void);
+
+/**
+ * @brief Converts the job's file when it completes (P7-7).
+ * format: "mp3" / "m4a" (kbps 32..320, 0 = 192; `title` becomes the title tag), "mkv" / "mp4"
+ * (remux, streams copied) or "srt" (WebVTT subtitles); NULL or "" removes a pending conversion.
+ * The job's COMPLETE event reports the converted file; on failure the job ends in ERROR with
+ * CONVERT_FAILED and the downloaded file is kept. Survives a restart.
+ * @return DF_OK, DF_ERR_NOT_FOUND, or DF_ERR_ENGINE for an unknown format.
+ */
+DF_API int32_t df_download_set_conversion(
+    df_engine_handle_t handle,
+    const char* job_id,
+    const char* format,
+    uint32_t kbps,
+    const char* title
+);
+
+/**
+ * @brief The conversion pending for a job (P7-7), e.g. "mp3", written into `out`.
+ * @return DF_OK, or DF_ERR_NOT_FOUND when the job has none.
+ */
+DF_API int32_t df_download_get_conversion(
+    df_engine_handle_t handle,
+    const char* job_id,
+    char* out,
+    uint32_t out_size
+);
+
+/**
+ * @brief Path of the yt-dlp used for "extended site support" (setting ytdlp.path, else PATH).
+ * Only looks for the file (fast, never runs it). P7-6.
+ * @return DF_OK with the path in `out`, or DF_ERR_NOT_FOUND.
+ */
+DF_API int32_t df_ytdlp_find(df_engine_handle_t handle, char* out, uint32_t out_size);
+
+/**
+ * @brief Adds a download from a web page resolved with yt-dlp (P7-6, ADR-0004).
+ * Returns at once; the job resolves in the background (PROBING, then QUEUED, or ERROR with
+ * YTDLP_MISSING / RESOLVE_FAILED) and becomes a normal or video+audio download that the engine
+ * downloads itself. A retry after the media URLs expired resolves the page again and keeps the
+ * bytes already downloaded (P7-9). headers_json non-NULL marks a browser origin (public_only).
+ */
+DF_API int32_t df_download_add_resolved(
+    df_engine_handle_t handle,
+    const char* page_url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    const char* headers_json,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
+ * @brief Stores the proxy password in the OS keyring (P7-5); NULL or "" removes it.
+ * The password is never written to the database and is applied to the proxy at once.
+ * @return DF_OK, or DF_ERR_ENGINE when no system keyring is available.
+ */
+DF_API int32_t df_proxy_set_password(df_engine_handle_t handle, const char* password);
+
+/**
+ * @brief Whether a proxy password is stored (1) or not (0); negative on error.
+ * The password itself is never returned.
+ */
+DF_API int32_t df_proxy_has_password(df_engine_handle_t handle);
 
 #ifdef __cplusplus
 }

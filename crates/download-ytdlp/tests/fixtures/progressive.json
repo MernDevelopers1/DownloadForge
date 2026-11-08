@@ -1,0 +1,4 @@
+{"id": "redacted01", "title": "Sample Clip: Part 1/2", "ext": "mp4", "webpage_url": "https://video.example/watch/redacted01",
+ "format_id": "18", "url": "https://media.example/v/redacted01/360.mp4?expire=0&sig=REDACTED",
+ "http_headers": {"User-Agent": "Mozilla/5.0 (test)", "Accept": "*/*", "Referer": "https://video.example/"},
+ "filesize": 1048576, "vcodec": "avc1.42001E", "acodec": "mp4a.40.2"}

@@ -25,6 +25,7 @@
 #include "LinkPickerDialog.h"
 #include "MainWindow.h"
 #include "OptionsDialog.h"
+#include <QSpinBox>
 #include "SchedulerDialog.h"
 #include "PowerActionCountdownDialog.h"
 #include "TestHttpServer.h"
@@ -73,6 +74,7 @@ void throughAddDialog(MainWindow& win, const std::function<void(AddDownloadDialo
 
 int main(int argc, char* argv[])
 {
+    qputenv("DOWNLOADFORGE_SECRET_STORE", "memory"); // sandbox: never the real keyring
 #if !defined(Q_OS_UNIX)
     std::cerr << "capture_screenshots needs the POSIX test server" << std::endl;
     return 1;
@@ -86,6 +88,14 @@ int main(int argc, char* argv[])
     qputenv("XDG_CONFIG_HOME", sandbox.filePath("config").toUtf8());
     qputenv("XDG_CACHE_HOME", sandbox.filePath("cache").toUtf8());
     qputenv("XDG_RUNTIME_DIR", sandbox.filePath("runtime").toUtf8());
+    // Downloads comes from user-dirs.dirs, else $HOME/Downloads: without this the dialogs
+    // showed the real home folder (and user name) in committed screenshots.
+    {
+        QFile dirs(sandbox.filePath("config/user-dirs.dirs"));
+        if (dirs.open(QIODevice::WriteOnly)) {
+            dirs.write(QString("XDG_DOWNLOAD_DIR=\"%1\"\n").arg(sandbox.filePath("Downloads")).toUtf8());
+        }
+    }
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "offscreen");
 
     QApplication app(argc, argv);
@@ -207,6 +217,41 @@ int main(int argc, char* argv[])
         }
     });
     QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
+
+    // 10. Phase 7: Options > Proxy in manual SOCKS5 mode (P7-4), real widgets.
+    QTimer::singleShot(0, [&]() {
+        if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
+            if (auto* tabs = dlg->findChild<QTabWidget*>()) {
+                for (int i = 0; i < tabs->count(); ++i) {
+                    if (tabs->tabText(i) == QObject::tr("Proxy")) tabs->setCurrentIndex(i);
+                }
+            }
+            auto* mode = dlg->findChild<QComboBox*>("comboProxyMode");
+            mode->setCurrentIndex(mode->findData("manual"));
+            auto* type = dlg->findChild<QComboBox*>("comboProxyType");
+            type->setCurrentIndex(type->findData("socks5"));
+            dlg->findChild<QLineEdit*>("editProxyHost")->setText("proxy.example.lan");
+            dlg->findChild<QSpinBox*>("spinProxyPort")->setValue(1080);
+            dlg->findChild<QLineEdit*>("editProxyUser")->setText("alice");
+            dlg->findChild<QLineEdit*>("editProxyBypass")->setText("localhost, *.intranet.example");
+            QTimer::singleShot(300, dlg, [&, dlg]() {
+                ok &= save(dlg, outDir, "p7_options_proxy.png");
+                dlg->reject(); // nothing is saved
+            });
+        }
+    });
+    QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
+
+    // 11. Phase 7: Add URL with an FTP link (P7-3) and the yt-dlp option (P7-6).
+    {
+        auto* add = new AddDownloadDialog(win.engineHandle(), &win);
+        add->findChild<QLineEdit*>("editUrl")->setText("ftp://mirror.example.org/pub/distro.iso");
+        add->show();
+        pump(1300); // past the URL debounce, so the FTP status line is shown
+        ok &= save(add, outDir, "p7_add_url_ftp.png");
+        add->close();
+        delete add;
+    }
 
     slow.setDelay(0); // let the transfers finish so the engine shuts down quickly
     std::cout << (ok ? "All screenshots captured." : "Some screenshots are missing.") << std::endl;

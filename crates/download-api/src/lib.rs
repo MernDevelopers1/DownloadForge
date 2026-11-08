@@ -45,6 +45,14 @@ pub enum ErrorCode {
     PermissionDenied,
     PolicyBlocked,
     SabrFailed,
+    HlsFailed,
+    DashFailed,
+    FtpFailed,
+    YtdlpMissing,
+    ResolveFailed,
+    ConvertFailed,
+    TorrentFailed,
+    TorrentUnsupported,
     InvalidState,
     FileAlreadyExists,
     RefreshMismatch,
@@ -53,7 +61,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every variant, for exhaustive tests and catalogue tables.
-    pub const ALL: [ErrorCode; 30] = [
+    pub const ALL: [ErrorCode; 38] = [
         ErrorCode::UrlInvalid,
         ErrorCode::PathInvalid,
         ErrorCode::Network,
@@ -80,6 +88,14 @@ impl ErrorCode {
         ErrorCode::PermissionDenied,
         ErrorCode::PolicyBlocked,
         ErrorCode::SabrFailed,
+        ErrorCode::HlsFailed,
+        ErrorCode::DashFailed,
+        ErrorCode::FtpFailed,
+        ErrorCode::YtdlpMissing,
+        ErrorCode::ResolveFailed,
+        ErrorCode::ConvertFailed,
+        ErrorCode::TorrentFailed,
+        ErrorCode::TorrentUnsupported,
         ErrorCode::InvalidState,
         ErrorCode::FileAlreadyExists,
         ErrorCode::RefreshMismatch,
@@ -115,6 +131,14 @@ impl ErrorCode {
             ErrorCode::PermissionDenied => "PERMISSION_DENIED",
             ErrorCode::PolicyBlocked => "POLICY_BLOCKED",
             ErrorCode::SabrFailed => "SABR_FAILED",
+            ErrorCode::HlsFailed => "HLS_FAILED",
+            ErrorCode::DashFailed => "DASH_FAILED",
+            ErrorCode::FtpFailed => "FTP_FAILED",
+            ErrorCode::YtdlpMissing => "YTDLP_MISSING",
+            ErrorCode::ResolveFailed => "RESOLVE_FAILED",
+            ErrorCode::ConvertFailed => "CONVERT_FAILED",
+            ErrorCode::TorrentFailed => "TORRENT_FAILED",
+            ErrorCode::TorrentUnsupported => "TORRENT_UNSUPPORTED",
             ErrorCode::InvalidState => "INVALID_STATE",
             ErrorCode::FileAlreadyExists => "FILE_ALREADY_EXISTS",
             ErrorCode::RefreshMismatch => "REFRESH_MISMATCH",
@@ -166,6 +190,14 @@ impl ErrorCode {
             "PERMISSION_DENIED" | "IO_PERMISSION" => ErrorCode::PermissionDenied,
             "POLICY_BLOCKED" => ErrorCode::PolicyBlocked,
             "SABR_FAILED" | "SABR_ERROR" => ErrorCode::SabrFailed,
+            "HLS_FAILED" | "HLS_ERROR" => ErrorCode::HlsFailed,
+            "DASH_FAILED" | "DASH_ERROR" => ErrorCode::DashFailed,
+            "FTP_FAILED" | "FTP_ERROR" => ErrorCode::FtpFailed,
+            "YTDLP_MISSING" => ErrorCode::YtdlpMissing,
+            "RESOLVE_FAILED" => ErrorCode::ResolveFailed,
+            "CONVERT_FAILED" => ErrorCode::ConvertFailed,
+            "TORRENT_FAILED" => ErrorCode::TorrentFailed,
+            "TORRENT_UNSUPPORTED" => ErrorCode::TorrentUnsupported,
             "INVALID_STATE" => ErrorCode::InvalidState,
             "FILE_ALREADY_EXISTS" => ErrorCode::FileAlreadyExists,
             "REFRESH_MISMATCH" => ErrorCode::RefreshMismatch,
@@ -216,6 +248,16 @@ impl ErrorCode {
                 "The streaming session expired. Open the video in the browser again to restart."
             }
             ErrorCode::SabrFailed => "The YouTube stream download failed.",
+            ErrorCode::HlsFailed => "The HLS stream download failed.",
+            ErrorCode::DashFailed => "The DASH stream download failed.",
+            ErrorCode::FtpFailed => "The FTP server reported an error.",
+            ErrorCode::YtdlpMissing => {
+                "Extended site support needs yt-dlp. Install it (e.g. `sudo apt install yt-dlp`) or set its path in Options."
+            }
+            ErrorCode::ResolveFailed => "yt-dlp could not find a downloadable video on this page.",
+            ErrorCode::ConvertFailed => "Downloaded, but the conversion failed; the downloaded file was kept.",
+            ErrorCode::TorrentFailed => "The torrent could not be downloaded.",
+            ErrorCode::TorrentUnsupported => "This build of DownloadForge has no torrent support.",
             ErrorCode::ProbeFailed => "Could not reach the server to check the file.",
             ErrorCode::PolicyBlocked => {
                 "Blocked for safety: a browser link pointed to this computer or a private network."

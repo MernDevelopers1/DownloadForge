@@ -100,15 +100,27 @@ pub fn public_redirect_policy() -> reqwest::redirect::Policy {
 }
 
 /// DNS resolver that drops every non-public address; fails if none remain.
+/// `proxy_host`, the configured proxy's own name, is resolved unfiltered: reqwest resolves
+/// the proxy through this resolver too, so a proxy on localhost or the LAN broke every
+/// browser download. Destinations behind a proxy are checked by `HttpClient::check_public`.
 #[derive(Debug, Default)]
-pub struct PublicOnlyResolver;
+pub struct PublicOnlyResolver {
+    pub proxy_host: Option<String>,
+}
 
 impl Resolve for PublicOnlyResolver {
     fn resolve(&self, name: Name) -> Resolving {
+        let is_proxy = self
+            .proxy_host
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(name.as_str()));
         Box::pin(async move {
             let host = name.as_str().to_string();
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if is_proxy {
+                return Ok(Box::new(addrs.into_iter()) as Addrs);
+            }
             let public: Vec<SocketAddr> =
                 addrs.into_iter().filter(|a| is_public_ip(a.ip())).collect();
             if public.is_empty() {
@@ -171,5 +183,23 @@ mod tests {
         assert!(check_url(&u("http://192.168.0.1/admin")).is_err());
         assert!(check_url(&u("https://example.com/file.zip")).is_ok());
         assert!(check_url(&u("https://8.8.8.8/x")).is_ok());
+    }
+
+    /// The configured proxy's own name resolves even when it is local (a proxy on localhost
+    /// broke every browser download); any other local name is still refused.
+    #[tokio::test]
+    async fn the_proxy_host_itself_resolves_through_the_public_only_resolver() {
+        use reqwest::dns::{Name, Resolve};
+        use std::str::FromStr;
+        let r = PublicOnlyResolver {
+            proxy_host: Some("LocalHost".into()),
+        };
+        let ok = r.resolve(Name::from_str("localhost").unwrap()).await;
+        assert!(ok.is_ok_and(|mut a| a.next().is_some()));
+        let plain = PublicOnlyResolver::default();
+        assert!(plain
+            .resolve(Name::from_str("localhost").unwrap())
+            .await
+            .is_err());
     }
 }

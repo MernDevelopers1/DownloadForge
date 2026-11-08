@@ -1,6 +1,7 @@
 //! DownloadForge Core: Multi-connection dynamic segment orchestrator and state engine.
 
 pub mod clock;
+pub mod convert;
 pub mod dynamic_chunker;
 pub mod engine;
 pub mod hooks;

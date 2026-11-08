@@ -89,9 +89,20 @@ private:
     QSpinBox* m_spinGlobalSpeedLimit{nullptr};
     QSpinBox* m_spinTimeoutSeconds{nullptr};
     QSpinBox* m_spinMaxRetries{nullptr};
+    QLineEdit* m_editYtdlpPath{nullptr}; // P7-6
 
-    // Proxy (placeholder)
+    // Proxy (P7-4): engine settings proxy.*; the password goes to the keyring (P7-5).
     QComboBox* m_comboProxyMode{nullptr};
+    QComboBox* m_comboProxyType{nullptr};
+    QLineEdit* m_editProxyHost{nullptr};
+    QSpinBox* m_spinProxyPort{nullptr};
+    QLineEdit* m_editProxyUser{nullptr};
+    QLineEdit* m_editProxyBypass{nullptr};
+    QLineEdit* m_editProxyPassword{nullptr};
+    QPushButton* m_btnForgetProxyPassword{nullptr};
+    bool m_forgetProxyPassword{false};
+    QWidget* m_proxyManualBox{nullptr};
+    void updateProxyFields();
 
     // Site Logins
     QPushButton* m_btnSiteManager{nullptr};

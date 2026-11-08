@@ -32,6 +32,11 @@ static void test_progress_callback(const df_progress_data_t* data, void* user_da
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("DOWNLOADFORGE_SECRET_STORE", "memory"); // never the user's real keyring
+#else
+    setenv("DOWNLOADFORGE_SECRET_STORE", "memory", 1); // never the user's real keyring
+#endif
     std::cout << "[Test C-ABI] Testing DownloadForge native interface..." << std::endl;
 
     // 1. Verify Version export
@@ -40,6 +45,7 @@ int main() {
     CHECK(std::strcmp(version, "0.1.0") == 0);
     std::cout << "[Test C-ABI] Core Version: " << version << " (Verified)" << std::endl;
     CHECK(df_abi_version() == DF_ABI_VERSION);
+    CHECK(DF_ABI_VERSION == 9);
 
     // 2. Verify Engine Lifecycle
     const auto parts_dir = (std::filesystem::temp_directory_path() / "df_test_parts").string();
@@ -213,6 +219,30 @@ int main() {
 
     // Verify Adaptive Refresh export (ABI v8)
     CHECK(df_download_refresh_adaptive(engine, "no-such-job", "http://example.com/v.mp4", "http://example.com/a.mp4", nullptr) == DF_ERR_NOT_FOUND);
+
+    // ABI v9 (P7-5): proxy password in the keyring (memory store in tests), never read back.
+    CHECK(df_proxy_has_password(engine) == 0);
+    CHECK(df_proxy_set_password(engine, "abi-secret") == DF_OK);
+    CHECK(df_proxy_has_password(engine) == 1);
+    CHECK(df_proxy_set_password(engine, nullptr) == DF_OK);
+    CHECK(df_proxy_has_password(engine) == 0);
+
+    // ABI v9 (P7-6): resolver entry points exist; non-http pages are refused at once.
+    char ytdlp[512] = {0};
+    const int32_t found = df_ytdlp_find(engine, ytdlp, sizeof(ytdlp));
+    CHECK(found == DF_OK || found == DF_ERR_NOT_FOUND);
+    char rid[64] = {0};
+    CHECK(df_download_add_resolved(engine, "ftp://example.com/x", nullptr, "/tmp", 4, nullptr, rid, sizeof(rid)) == DF_ERR_ENGINE);
+
+    // ABI v9 (P7-10): torrent entry points exist in every build; a missing .torrent is reported.
+    CHECK(df_torrent_supported() == 0 || df_torrent_supported() == 1);
+    {
+        char fmt[16] = {0};
+        CHECK(df_download_get_conversion(engine, "no-such-job", fmt, sizeof(fmt)) == DF_ERR_NOT_FOUND);
+    }
+    char tid[64] = {0};
+    CHECK(df_download_add_torrent(engine, "/no/such/file.torrent", "/tmp", tid, sizeof(tid)) == DF_ERR_NOT_FOUND);
+    CHECK(df_download_add_torrent(engine, "https://example.com/a.torrent", "/tmp", tid, sizeof(tid)) == DF_ERR_ENGINE);
 
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);

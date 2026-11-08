@@ -62,7 +62,7 @@ void AddDownloadDialog::setupUi()
     formLayout->addWidget(lblUrl, 0, 0);
     m_editUrl = new QLineEdit();
     m_editUrl->setObjectName("editUrl");
-    m_editUrl->setPlaceholderText("http:// or https://");
+    m_editUrl->setPlaceholderText("http://, https:// or ftp://");
     m_editUrl->setAccessibleName(tr("Download address"));
     lblUrl->setBuddy(m_editUrl);
     connect(m_editUrl, &QLineEdit::textChanged, this, &AddDownloadDialog::onUrlChanged);
@@ -156,6 +156,19 @@ void AddDownloadDialog::setupUi()
     // Probe Results GroupBox
     auto *probeGroup = new QGroupBox(tr("Remote File Information (Probe)"), this);
     auto *pLayout = new QFormLayout(probeGroup);
+    // P7-6: extended site support through yt-dlp, offered only when it is installed.
+    m_chkExtendedSites = new QCheckBox(tr("Use extended site support (yt-dlp) for this page"), probeGroup);
+    m_chkExtendedSites->setObjectName("chkExtendedSites");
+    {
+        char path[512] = {0};
+        const bool found = m_engineHandle && df_ytdlp_find(m_engineHandle, path, sizeof(path)) == DF_OK;
+        m_chkExtendedSites->setEnabled(found);
+        m_chkExtendedSites->setToolTip(found
+            ? tr("yt-dlp finds the video on the page; DownloadForge downloads it (%1)").arg(QString::fromUtf8(path))
+            : tr("Install yt-dlp (e.g. sudo apt install yt-dlp) or set its path in Options to download from video pages"));
+    }
+    connect(m_chkExtendedSites, &QCheckBox::toggled, this, [this]() { triggerProbe(); });
+    pLayout->addRow(m_chkExtendedSites);
 
     m_lblFileSize = new QLabel(tr("Pending URL..."), probeGroup);
     m_lblFileSize->setStyleSheet("color: #E6EDF3; font-weight: bold;");
@@ -166,6 +179,7 @@ void AddDownloadDialog::setupUi()
     pLayout->addRow(tr("Resume Support:"), m_lblResumable);
 
     m_lblProbeStatus = new QLabel(tr("Waiting for valid URL..."), probeGroup);
+    m_lblProbeStatus->setObjectName("lblProbeStatus");
     m_lblProbeStatus->setStyleSheet("color: #8B949E; font-style: italic;");
     pLayout->addRow(tr("Status:"), m_lblProbeStatus);
 
@@ -254,6 +268,23 @@ void AddDownloadDialog::onCategoryChanged(const QString& cat)
 void AddDownloadDialog::triggerProbe()
 {
     const QString url = m_editUrl->text().trimmed();
+    if (m_chkExtendedSites && m_chkExtendedSites->isChecked()) {
+        ++*m_probeGen; // discard a running HTTP probe of the page itself
+        m_lblFileSize->setText(tr("Known after resolving"));
+        m_lblResumable->setText(tr("Known after resolving"));
+        m_lblProbeStatus->setText(tr("The page is resolved with yt-dlp when the download starts."));
+        return;
+    }
+    // P7-3: FTP has no separate probe; the download itself checks size and resume support.
+    for (const char* scheme : {"ftp://", "ftps://", "ftpes://"}) {
+        if (url.startsWith(scheme, Qt::CaseInsensitive) && QUrl(url).isValid() && !QUrl(url).host().isEmpty()) {
+            ++*m_probeGen; // discard any HTTP probe still running for an earlier URL
+            m_lblFileSize->setText(tr("Checked when the download starts"));
+            m_lblResumable->setText(tr("Checked when the download starts"));
+            m_lblProbeStatus->setText(tr("FTP link: size and resume support are checked when the download starts."));
+            return;
+        }
+    }
     if (!m_engineHandle || (!url.startsWith("http://", Qt::CaseInsensitive) && !url.startsWith("https://", Qt::CaseInsensitive))) {
         m_lblFileSize->setText(tr("Unknown"));
         m_lblResumable->setText(tr("Unknown"));
@@ -450,4 +481,9 @@ QString AddDownloadDialog::selectedQueue() const
         return QStringLiteral("Main download queue");
     }
     return q;
+}
+
+bool AddDownloadDialog::useExtendedSites() const
+{
+    return m_chkExtendedSites && m_chkExtendedSites->isEnabled() && m_chkExtendedSites->isChecked();
 }

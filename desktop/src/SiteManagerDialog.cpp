@@ -119,7 +119,9 @@ void SiteManagerDialog::onSaveClicked() {
     }
 
     if (m_engineHandle) {
-        const char *hdr = headers.isEmpty() ? nullptr : headers.toUtf8().constData();
+        // Keep the UTF-8 bytes alive for the call (a temporary's constData() would dangle).
+        const QByteArray hdrBytes = headers.toUtf8();
+        const char *hdr = headers.isEmpty() ? nullptr : hdrBytes.constData();
         int rc = df_site_credential_save(
             m_engineHandle,
             pattern.toUtf8().constData(),
@@ -139,9 +141,12 @@ void SiteManagerDialog::onSaveClicked() {
             if (!exists) {
                 m_listSites->addItem(pattern);
             }
-            QMessageBox::information(this, "Success", "Site credentials saved successfully to secure vault.");
+            QMessageBox::information(this, tr("Saved"),
+                tr("The login is saved. The password is kept in the system keyring, not in DownloadForge's files."));
         } else {
-            QMessageBox::critical(this, "Error", "Failed to save site credential to database.");
+            QMessageBox::critical(this, tr("Not saved"),
+                tr("The login could not be saved. Passwords are stored only in the system keyring "
+                   "(GNOME Keyring / KWallet); check that it is running and unlocked."));
         }
     }
 }

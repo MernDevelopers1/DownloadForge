@@ -39,7 +39,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 8;
+pub const DF_ABI_VERSION: u32 = 9;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -188,6 +188,31 @@ enum JobKind {
         output_name: String,
     },
     Sabr(Option<Arc<download_sabr::SabrDownloader>>),
+    Hls(Option<Arc<download_hls::HlsDownloader>>),
+    Dash(Option<Arc<download_dash::DashDownloader>>),
+    /// FTP/FTPS (P7-3). The job and its `public_only` policy; the downloader is built per run
+    /// with the current Site Manager login and file-exists policy.
+    Ftp(download_ftp::FtpJob, bool),
+    /// A page to resolve with yt-dlp (P7-6); becomes `Plain` or `Adaptive` once resolved.
+    Resolve(ResolveSpec),
+    /// BitTorrent (P7-10, `torrent` feature): a magnet link or a local .torrent file.
+    #[cfg_attr(not(feature = "torrent"), allow(dead_code))]
+    Torrent {
+        source: String,
+        dir: PathBuf,
+    },
+}
+
+/// What a resolver job needs until yt-dlp has turned its page into media URLs.
+#[derive(Clone)]
+struct ResolveSpec {
+    dir: PathBuf,
+    /// Requested file name; empty means the title yt-dlp reports.
+    filename: String,
+    connections: usize,
+    public_only: bool,
+    /// Browser headers (Referer, User-Agent...), already filtered.
+    headers: HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,6 +239,16 @@ struct Shared {
     scheduler: QueueScheduler,
     storage: Arc<Mutex<Storage>>,
     storage_error: Mutex<Option<String>>,
+    /// The engine's data directory for partial files (HLS/DASH/FTP state lives here, not in /tmp,
+    /// so it survives a reboot).
+    parts_dir: PathBuf,
+    /// Site Manager and proxy passwords (P7-5): the OS keyring, never SQLite.
+    secrets: Arc<dyn download_storage::secrets::SecretStore>,
+    /// The BitTorrent session (P7-10), created on first use.
+    #[cfg(feature = "torrent")]
+    torrent: tokio::sync::OnceCell<Arc<librqbit::Session>>,
+    /// Conversions to run when a job completes (P7-7); its Complete event waits for them.
+    conversions: Mutex<HashMap<String, (download_core::convert::ConvertTarget, Option<String>)>>,
     /// Lock order: `active_jobs` before `jobs`.
     active_jobs: Mutex<HashMap<String, Arc<ActiveJob>>>,
     jobs: Mutex<HashMap<String, JobEntry>>,
@@ -274,6 +309,15 @@ struct Report<'a> {
 
 /// The one place that builds a `DfProgressData` and invokes the C callback.
 fn emit(shared: &Shared, job_id: &str, r: &Report) {
+    // A job with a pending conversion is complete only once its file is converted (P7-7).
+    if r.status == DF_STATUS_COMPLETE
+        && shared
+            .conversions
+            .lock()
+            .is_ok_and(|m| m.contains_key(job_id))
+    {
+        return;
+    }
     let Some((cb, user_data)) = shared.callback.lock().ok().and_then(|g| *g) else {
         return;
     };
@@ -463,22 +507,50 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             DF_STATUS_PROBING,
             None,
         );
-        let res = match &kind {
-            JobKind::Plain(s) => spec_job(&shared.engine, &job_id, s).await,
-            JobKind::Adaptive {
-                video,
-                audio,
-                video_job_id,
-                audio_job_id,
-                ..
-            } => {
-                let (v, a) = tokio::join!(
-                    spec_job_with_parent(&shared.engine, video_job_id, Some(job_id.clone()), video),
-                    spec_job_with_parent(&shared.engine, audio_job_id, Some(job_id.clone()), audio)
-                );
-                v.and(a)
+        // P7-6 / P7-9: resolver jobs ask yt-dlp for media URLs first (again on a retry, so
+        // expired URLs are replaced while the downloaded bytes are kept).
+        let (kind, already_prepared) = match resolve_step(&shared, &job_id, kind).await {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                fail_prepare(&shared, &job_id, &code, &msg);
+                return;
             }
-            JobKind::Sabr(_) => Ok(()),
+        };
+        let res = if already_prepared {
+            Ok(())
+        } else {
+            match &kind {
+                JobKind::Plain(s) => spec_job(&shared.engine, &job_id, s).await,
+                JobKind::Adaptive {
+                    video,
+                    audio,
+                    video_job_id,
+                    audio_job_id,
+                    ..
+                } => {
+                    let (v, a) = tokio::join!(
+                        spec_job_with_parent(
+                            &shared.engine,
+                            video_job_id,
+                            Some(job_id.clone()),
+                            video
+                        ),
+                        spec_job_with_parent(
+                            &shared.engine,
+                            audio_job_id,
+                            Some(job_id.clone()),
+                            audio
+                        )
+                    );
+                    v.and(a)
+                }
+                JobKind::Sabr(_) => Ok(()),
+                JobKind::Hls(_) => Ok(()),
+                JobKind::Dash(_) => Ok(()),
+                JobKind::Ftp(..) => Ok(()),
+                JobKind::Resolve(_) => Ok(()),
+                JobKind::Torrent { .. } => Ok(()),
+            }
         };
         // The engine writes its record through the async store; make sure it exists before the
         // user's overrides and queue membership (set while probing) are attached to it.
@@ -537,6 +609,535 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             }
         }
     });
+}
+
+/// `magnet:?...`, or a local `.torrent` file (not an http URL: that is a normal download).
+fn is_torrent_source(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("magnet:?")
+        || (!t.contains("://") && t.to_ascii_lowercase().ends_with(".torrent"))
+}
+
+fn add_torrent(ctx: &EngineContext, source: &str, dir: &str) -> Result<String, c_int> {
+    if !is_torrent_source(source) {
+        return Err(DF_ERR_ENGINE);
+    }
+    if !source.starts_with("magnet:") && !Path::new(source).is_file() {
+        return Err(DF_ERR_NOT_FOUND);
+    }
+    let job_id = Uuid::new_v4().to_string();
+    let rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Plain,
+        parent_id: None,
+        url: source.to_string(),
+        filename: String::new(),
+        directory: dir.to_string(),
+        category: String::new(),
+        connections: 1,
+        total_bytes: None,
+        status: "queued".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json: String::new(),
+        public_only: false,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    };
+    if let Ok(st) = ctx.storage.lock() {
+        st.upsert_download(&rec).map_err(|_| DF_ERR_ENGINE)?;
+    }
+    register(
+        ctx,
+        &job_id,
+        JobKind::Torrent {
+            source: source.to_string(),
+            dir: PathBuf::from(dir),
+        },
+        Phase::Ready,
+    );
+    Ok(job_id)
+}
+
+/// The shared torrent session: no listening port (outgoing connections only), no UPnP, no
+/// local service discovery, no DHT state on disk; DHT itself follows `torrent.dht`.
+#[cfg(feature = "torrent")]
+async fn torrent_session(shared: &Arc<Shared>) -> Result<Arc<librqbit::Session>, String> {
+    let dht = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_typed_settings().ok())
+        .is_none_or(|t| t.torrent_dht);
+    let parts = shared.parts_dir.join("torrents");
+    shared
+        .torrent
+        .get_or_try_init(|| async move {
+            let opts = librqbit::SessionOptions {
+                dht: dht.then(|| librqbit::DhtSessionConfig {
+                    persistence: None,
+                    ..Default::default()
+                }),
+                listen: None,
+                persistence: None,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            };
+            librqbit::Session::new_with_opts(parts, opts)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .cloned()
+}
+
+#[cfg(feature = "torrent")]
+async fn run_torrent(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    source: &str,
+    dir: &Path,
+    token: CancellationToken,
+) -> (Outcome, Snapshot) {
+    let failed = |m: String| {
+        (
+            Outcome::Failed("TORRENT_FAILED".into(), m),
+            Snapshot::default(),
+        )
+    };
+    let session = match torrent_session(shared).await {
+        Ok(s) => s,
+        Err(e) => return failed(e),
+    };
+    let add = if source.starts_with("magnet:") {
+        librqbit::AddTorrent::Url(source.to_string().into())
+    } else {
+        match std::fs::read(source) {
+            Ok(b) => librqbit::AddTorrent::TorrentFileBytes(b.into()),
+            Err(e) => return failed(format!("cannot read {source}: {e}")),
+        }
+    };
+    let opts = librqbit::AddTorrentOptions {
+        output_folder: Some(dir.to_string_lossy().into_owned()),
+        // Existing files are checked piece by piece and kept (resume after a restart).
+        overwrite: true,
+        ..Default::default()
+    };
+    set_record_status(shared, job_id, "downloading", None);
+    let handle = tokio::select! {
+        _ = token.cancelled() => return (Outcome::Cancelled, Snapshot::default()),
+        r = session.add_torrent(add, Some(opts)) => match r {
+            Ok(librqbit::AddTorrentResponse::Added(_, h))
+            | Ok(librqbit::AddTorrentResponse::AlreadyManaged(_, h)) => h,
+            Ok(_) => return failed("the torrent has no files to download".into()),
+            Err(e) => return failed(e.to_string()),
+        },
+    };
+    if handle.is_paused() {
+        if let Err(e) = session.unpause(&handle).await {
+            return failed(e.to_string());
+        }
+    }
+    let snap = |h: &Arc<librqbit::ManagedTorrent>| {
+        let st = h.stats();
+        Snapshot {
+            total: st.total_bytes,
+            downloaded: st.progress_bytes,
+            percent: if st.total_bytes > 0 {
+                (st.progress_bytes as f64 * 100.0 / st.total_bytes as f64).min(99.9)
+            } else {
+                0.0
+            },
+            segments: Vec::new(),
+            filename: h.name(),
+            final_path: None,
+        }
+    };
+    let done = handle.wait_until_completed();
+    tokio::pin!(done);
+    loop {
+        tokio::select! {
+            _ = token.cancelled() => {
+                let _ = session.pause(&handle).await;
+                return (Outcome::Cancelled, snap(&handle));
+            }
+            r = &mut done => {
+                if let Err(e) = r {
+                    return failed(e.to_string());
+                }
+                break;
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                emit_status(shared, job_id, &snap(&handle), DF_STATUS_DOWNLOADING, None);
+            }
+        }
+    }
+    let name = handle.name().unwrap_or_default();
+    // Where librqbit really wrote it: a torrent added twice keeps its first folder.
+    let path = handle.output_folder().join(&name);
+    let total = handle.stats().total_bytes;
+    if let Ok(st) = shared.storage.lock() {
+        if let Ok(Some(mut r)) = st.get_download(job_id) {
+            r.status = "complete".to_string();
+            r.filename = name.clone();
+            r.final_path = Some(path.to_string_lossy().into_owned());
+            r.total_bytes = Some(total);
+            r.completed_at = Some(iso8601_now());
+            r.updated_at = iso8601_now();
+            let _ = st.upsert_download(&r);
+        }
+    }
+    // Stop sharing once complete: DownloadForge downloads, it does not seed.
+    let _ = session.pause(&handle).await;
+    let last = Snapshot {
+        total,
+        downloaded: total,
+        percent: 100.0,
+        segments: Vec::new(),
+        filename: Some(name),
+        final_path: Some(path.to_string_lossy().into_owned()),
+    };
+    emit_status(shared, job_id, &last, DF_STATUS_COMPLETE, None);
+    (Outcome::Done, last)
+}
+
+fn load_conversions(
+    storage: &Arc<Mutex<Storage>>,
+) -> HashMap<String, (download_core::convert::ConvertTarget, Option<String>)> {
+    let Ok(st) = storage.lock() else {
+        return HashMap::new();
+    };
+    st.conversions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(id, ..)| {
+            st.get_download(id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status != "complete")
+        })
+        .filter_map(|(id, f, kbps, title)| {
+            download_core::convert::ConvertTarget::parse(&f, kbps).map(|t| (id, (t, title)))
+        })
+        .collect()
+}
+
+/// Converts a completed job's file when a conversion was requested (P7-7), then reports the
+/// completion with the converted file. On failure the downloaded file is kept and the job is
+/// reported as CONVERT_FAILED.
+async fn finish_conversion(shared: &Arc<Shared>, job_id: &str) {
+    let pending = shared
+        .conversions
+        .lock()
+        .ok()
+        .and_then(|m| m.get(job_id).cloned());
+    let Some((target, title)) = pending else {
+        return;
+    };
+    let path = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_download(job_id).ok().flatten())
+        .and_then(|r| r.final_path);
+    emit_status(
+        shared,
+        job_id,
+        &Snapshot::default(),
+        DF_STATUS_ASSEMBLING,
+        None,
+    );
+    let result = match path {
+        Some(p) => {
+            let input = PathBuf::from(p);
+            let t = target.clone();
+            tokio::task::spawn_blocking(move || {
+                download_core::convert::convert(&input, &t, title.as_deref())
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+        }
+        None => Err("the download finished without a file to convert".into()),
+    };
+    if let Ok(mut m) = shared.conversions.lock() {
+        m.remove(job_id);
+    }
+    if let Ok(st) = shared.storage.lock() {
+        let _ = st.set_conversion(job_id, None);
+    }
+    match result {
+        Ok(out) => {
+            let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            let name = out.file_name().map(|n| n.to_string_lossy().into_owned());
+            if let Ok(st) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = st.get_download(job_id) {
+                    r.final_path = Some(out.to_string_lossy().into_owned());
+                    if let Some(n) = &name {
+                        r.filename = n.clone();
+                    }
+                    r.total_bytes = Some(size);
+                    r.updated_at = iso8601_now();
+                    let _ = st.upsert_download(&r);
+                }
+            }
+            let done = Snapshot {
+                total: size,
+                downloaded: size,
+                percent: 100.0,
+                segments: Vec::new(),
+                filename: name,
+                final_path: Some(out.to_string_lossy().into_owned()),
+            };
+            emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
+        }
+        Err(msg) => {
+            let msg = format!(
+                "Downloaded, but the conversion to {} failed: {msg}",
+                target.extension()
+            );
+            set_record_status(shared, job_id, "error", Some(("CONVERT_FAILED", &msg)));
+            emit_status(
+                shared,
+                job_id,
+                &Snapshot::default(),
+                DF_STATUS_ERROR,
+                Some(("CONVERT_FAILED", &msg)),
+            );
+        }
+    }
+}
+
+fn fail_prepare(shared: &Arc<Shared>, job_id: &str, code: &str, msg: &str) {
+    if let Some(e) = shared.jobs.lock().expect("jobs lock").get_mut(job_id) {
+        e.phase = Phase::Failed;
+        e.start_when_ready = false;
+    }
+    set_record_status(shared, job_id, "error", Some((code, msg)));
+    eprintln!("[DownloadForge FFI] job {job_id}: {code}: {msg}");
+    emit_status(
+        shared,
+        job_id,
+        &Snapshot::default(),
+        DF_STATUS_ERROR,
+        Some((code, msg)),
+    );
+}
+
+/// Resolves a page with yt-dlp when the job came from one (P7-6). A first resolution turns a
+/// `Resolve` job into a `Plain` or `Adaptive` one. On a retry of an already resolved job (its
+/// media URLs expired), the fresh URLs refresh the tracks in place, keeping their bytes (P7-9).
+/// Returns the job's kind and whether its tracks are already prepared.
+async fn resolve_step(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    kind: JobKind,
+) -> Result<(JobKind, bool), (String, String)> {
+    let page = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.resolved_source(job_id).ok().flatten());
+    let Some(page) = page else {
+        return Ok((kind, false));
+    };
+    let (spec, retry) = match &kind {
+        JobKind::Resolve(s) => (s.clone(), false),
+        JobKind::Plain(p) => (
+            resolve_spec_of(&p.dir, &p.filename, p.connections, p.auth.as_ref()),
+            true,
+        ),
+        JobKind::Adaptive {
+            video,
+            output_dir,
+            output_name,
+            ..
+        } => (
+            resolve_spec_of(
+                output_dir,
+                output_name,
+                video.connections,
+                video.auth.as_ref(),
+            ),
+            true,
+        ),
+        _ => return Ok((kind, false)),
+    };
+    let configured = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_setting_or_default("ytdlp.path").ok())
+        .unwrap_or_default();
+    let configured = (!configured.trim().is_empty()).then(|| PathBuf::from(configured.trim()));
+    let bin = download_ytdlp::find(configured.as_deref()).ok_or_else(|| {
+        (
+            "YTDLP_MISSING".to_string(),
+            download_ytdlp::YtdlpError::NotInstalled.to_string(),
+        )
+    })?;
+    // A browser page is a URL from outside (A5.15): yt-dlp itself fetches it, so it must be
+    // public before yt-dlp runs (only the media URLs it returned were checked).
+    if spec.public_only {
+        let parsed =
+            url::Url::parse(&page).map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
+        shared
+            .http_client
+            .check_public(&parsed)
+            .await
+            .map_err(|e| ("POLICY_BLOCKED".to_string(), e.to_string()))?;
+    }
+    let page_host = url::Url::parse(&page)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    let r = download_ytdlp::resolve(&bin, &page, None, std::time::Duration::from_secs(120))
+        .await
+        .map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
+
+    // yt-dlp's headers plus the browser's; the job's public_only policy covers the media URLs
+    // too (checked on every request, A5.15).
+    let auth_for = |t: &download_ytdlp::Track| {
+        let mut headers = browser_headers_for(&spec.headers, page_host.as_deref(), &t.url);
+        for (k, v) in &t.headers {
+            if !is_blocked_forward_header(k) {
+                headers.insert(k.clone(), v.clone());
+            }
+        }
+        Some(RequestAuth {
+            custom_headers: headers,
+            public_only: spec.public_only,
+            ..Default::default()
+        })
+    };
+    let name = if spec.filename.trim().is_empty() {
+        download_files::sanitize_filename(&format!("{}.{}", r.title, r.ext))
+    } else {
+        spec.filename.clone()
+    };
+    let new_kind = match &r.audio {
+        None => JobKind::Plain(PlainSpec {
+            url: r.video.url.clone(),
+            filename: name.clone(),
+            dir: spec.dir.clone(),
+            connections: spec.connections,
+            auth: auth_for(&r.video),
+        }),
+        Some(a) => {
+            let track = |t: &download_ytdlp::Track, suffix: &str| PlainSpec {
+                url: t.url.clone(),
+                filename: format!("{name}.{suffix}.part"),
+                dir: spec.dir.clone(),
+                connections: spec.connections,
+                auth: auth_for(t),
+            };
+            JobKind::Adaptive {
+                video: track(&r.video, "video"),
+                audio: track(a, "audio"),
+                video_job_id: format!("{job_id}-v"),
+                audio_job_id: format!("{job_id}-a"),
+                output_dir: spec.dir.clone(),
+                output_name: name.clone(),
+            }
+        }
+    };
+
+    if retry {
+        // Same shape as before: refresh each track in place (keeps bytes, detects a changed
+        // file through its validator); prepare tracks the engine never got to.
+        let tracks: Vec<(String, PlainSpec, Option<String>)> = match (&kind, &new_kind) {
+            (JobKind::Plain(_), JobKind::Plain(p)) => vec![(job_id.to_string(), p.clone(), None)],
+            (
+                JobKind::Adaptive { .. },
+                JobKind::Adaptive {
+                    video,
+                    audio,
+                    video_job_id,
+                    audio_job_id,
+                    ..
+                },
+            ) => vec![
+                (video_job_id.clone(), video.clone(), Some(job_id.to_string())),
+                (audio_job_id.clone(), audio.clone(), Some(job_id.to_string())),
+            ],
+            _ => {
+                return Err((
+                    "RESOLVE_FAILED".into(),
+                    "the page now offers a different kind of stream; delete the download and add it again".into(),
+                ))
+            }
+        };
+        for (eid, t, parent) in tracks {
+            if shared.engine.get_job(&eid).await.is_some() {
+                shared
+                    .engine
+                    .refresh_job_url(&eid, &t.url, t.auth.clone())
+                    .await
+                    .map_err(|e| (e.code(), e.to_string()))?;
+            } else {
+                spec_job_with_parent(&shared.engine, &eid, parent, &t)
+                    .await
+                    .map_err(|e| (e.code(), e.to_string()))?;
+            }
+        }
+    }
+    if let Some(e) = shared.jobs.lock().expect("jobs lock").get_mut(job_id) {
+        e.kind = new_kind.clone();
+    }
+    if let Ok(storage) = shared.storage.lock() {
+        if let Ok(Some(mut rec)) = storage.get_download(job_id) {
+            match &new_kind {
+                JobKind::Adaptive { video, audio, .. } => {
+                    rec.kind = download_storage::DownloadKind::Adaptive;
+                    rec.url = format!("{} | {}", video.url, audio.url);
+                }
+                JobKind::Plain(p) => rec.url = p.url.clone(),
+                _ => {}
+            }
+            rec.filename = name;
+            rec.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&rec);
+        }
+    }
+    Ok((new_kind, retry))
+}
+
+/// The browser's headers for a media URL yt-dlp returned. Its cookies belong to the page's
+/// host: media on another host does not get them (a page can name any server as its video).
+fn browser_headers_for(
+    headers: &HashMap<String, String>,
+    page_host: Option<&str>,
+    media_url: &str,
+) -> HashMap<String, String> {
+    let media_host = url::Url::parse(media_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    let mut h = headers.clone();
+    if media_host.as_deref() != page_host {
+        h.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+    }
+    h
+}
+
+fn resolve_spec_of(
+    dir: &Path,
+    name: &str,
+    connections: usize,
+    auth: Option<&RequestAuth>,
+) -> ResolveSpec {
+    ResolveSpec {
+        dir: dir.to_path_buf(),
+        filename: name.to_string(),
+        connections,
+        public_only: auth.is_some_and(|a| a.public_only),
+        headers: auth.map(|a| a.custom_headers.clone()).unwrap_or_default(),
+    }
 }
 
 /// Registers the job as active and runs it. Caller must hold no locks.
@@ -604,8 +1205,49 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
                 ),
                 Snapshot::default(),
             ),
+            JobKind::Hls(Some(d)) => run_hls(&shared, &job_id, d, token.clone()).await,
+            JobKind::Hls(None) => (
+                Outcome::Failed(
+                    "SESSION_EXPIRED".into(),
+                    "HLS streams cannot be resumed without playlist context".into(),
+                ),
+                Snapshot::default(),
+            ),
+            JobKind::Dash(Some(d)) => run_dash(&shared, &job_id, d, token.clone()).await,
+            JobKind::Ftp(job, public_only) => {
+                run_ftp(&shared, &job_id, job, public_only, token.clone()).await
+            }
+            JobKind::Resolve(_) => (
+                Outcome::Failed(
+                    "RESOLVE_FAILED".into(),
+                    "the page was not resolved yet; start the download again".into(),
+                ),
+                Snapshot::default(),
+            ),
+            #[cfg(feature = "torrent")]
+            JobKind::Torrent { source, dir } => {
+                run_torrent(&shared, &job_id, &source, &dir, token.clone()).await
+            }
+            #[cfg(not(feature = "torrent"))]
+            JobKind::Torrent { .. } => (
+                Outcome::Failed(
+                    "TORRENT_UNSUPPORTED".into(),
+                    "this build of DownloadForge has no torrent support".into(),
+                ),
+                Snapshot::default(),
+            ),
+            JobKind::Dash(None) => (
+                Outcome::Failed(
+                    "SESSION_EXPIRED".into(),
+                    "DASH streams cannot be resumed without MPD context".into(),
+                ),
+                Snapshot::default(),
+            ),
         };
         let cancelled = token.is_cancelled() || matches!(outcome, Outcome::Cancelled);
+        if matches!(outcome, Outcome::Done) && !cancelled {
+            finish_conversion(&shared, &job_id).await;
+        }
         match &outcome {
             _ if cancelled => {
                 let mode = active.stop_mode.load(Ordering::SeqCst) as c_int;
@@ -817,25 +1459,32 @@ async fn run_adaptive(
             let _ = std::fs::remove_file(&v_path);
             let _ = std::fs::remove_file(&a_path);
             let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
-            let done = Snapshot {
-                total: size,
-                downloaded: size,
-                percent: 100.0,
-                segments: last.segments.clone(),
-                filename: None,
-                final_path: None,
-            };
-            emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
+            // The record first, then the event: a UI that reacts to Complete reads a finished
+            // record, and the event carries the muxed file's path (it had none).
             if let Ok(storage) = shared.storage.lock() {
                 if let Ok(Some(mut r)) = storage.get_download(job_id) {
                     r.status = "complete".to_string();
                     r.final_path = Some(output.to_string_lossy().to_string());
+                    if let Some(n) = output.file_name() {
+                        r.filename = n.to_string_lossy().into_owned();
+                    }
                     r.total_bytes = Some(size);
+                    r.error_code = None;
+                    r.error_message = None;
                     r.completed_at = Some(iso8601_now());
                     r.updated_at = iso8601_now();
                     let _ = storage.upsert_download(&r);
                 }
             }
+            let done = Snapshot {
+                total: size,
+                downloaded: size,
+                percent: 100.0,
+                segments: last.segments.clone(),
+                filename: output.file_name().map(|n| n.to_string_lossy().into_owned()),
+                final_path: Some(output.to_string_lossy().into_owned()),
+            };
+            emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
             // The tracks skipped the hooks (they are intermediate); the muxed file gets them.
             shared.engine.run_post_download_hooks(&output).await;
             (Outcome::Done, done)
@@ -882,7 +1531,7 @@ async fn run_sabr(
     }
     let (tx, rx) = mpsc::channel(256);
     let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
-    let res = d.execute(job_id, token, tx).await;
+    let res = d.execute(job_id, &shared.parts_dir, token, tx).await;
     let last = fwd.await.unwrap_or_default();
     let outcome = match res {
         Ok(_) => {
@@ -917,6 +1566,362 @@ async fn run_sabr(
                 }
             }
             Outcome::Failed("SABR_ERROR".into(), e.to_string())
+        }
+    };
+    (outcome, last)
+}
+
+/// Runs an FTP/FTPS job (P7-3) with the current Site Manager login and file-exists policy.
+async fn run_ftp(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    mut job: download_ftp::FtpJob,
+    public_only: bool,
+    token: CancellationToken,
+) -> (Outcome, Snapshot) {
+    if let Ok(target) = download_ftp::Target::parse(&job.url, None) {
+        if let Ok(storage) = shared.storage.lock() {
+            if let Ok(Some(c)) = storage.find_credential_for_host(&target.host) {
+                let c = with_secret_password(shared.secrets.as_ref(), c);
+                job.site_login = Some((c.username, c.password));
+            }
+        }
+    }
+    job.file_exists = shared
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|m| m.get(job_id).and_then(|e| e.file_exists_policy))
+        .unwrap_or_else(|| shared.engine.file_exists_policy());
+    set_record_status(shared, job_id, "downloading", None);
+    let (tx, rx) = mpsc::channel(256);
+    let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
+    let mut opts = download_ftp::ClientOptions::new(public_only);
+    // P7-4: FTP follows a configured SOCKS5 proxy (an HTTP proxy cannot carry FTP).
+    opts.socks = shared
+        .http_client
+        .proxy()
+        .socks5()
+        .map(|m| download_ftp::Socks5 {
+            host: m.host.clone(),
+            port: m.port,
+            username: m.username.clone(),
+            password: m.password.clone(),
+            bypass: m.bypass.clone(),
+        });
+    let downloader = download_ftp::FtpDownloader::new(job, opts);
+    let res = downloader
+        .execute(job_id, &shared.parts_dir, token, tx)
+        .await;
+    let last = fwd.await.unwrap_or_default();
+    let outcome = match res {
+        Ok(final_path) => {
+            let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "complete".to_string();
+                    r.filename = final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(r.filename);
+                    r.final_path = Some(final_path.to_string_lossy().to_string());
+                    r.total_bytes = Some(size);
+                    r.error_code = None;
+                    r.error_message = None;
+                    r.completed_at = Some(iso8601_now());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Done
+        }
+        Err(download_ftp::FtpError::Cancelled) => {
+            set_record_status(shared, job_id, "paused", None);
+            Outcome::Cancelled
+        }
+        Err(e) => {
+            let (code, msg) = (e.code().to_string(), e.to_string());
+            set_record_status(shared, job_id, "error", Some((&code, &msg)));
+            Outcome::Failed(code, msg)
+        }
+    };
+    (outcome, last)
+}
+
+/// Deletes a job's partial files (`<id>.<anything>`) from the parts directory. Job IDs are
+/// UUIDs, so the prefix cannot match another job's files.
+fn discard_parts(parts_dir: &Path, job_id: &str) {
+    if job_id.is_empty() || job_id.contains(['/', '\\']) {
+        return;
+    }
+    let prefix = format!("{job_id}.");
+    if let Ok(dir) = std::fs::read_dir(parts_dir) {
+        for e in dir.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+fn set_record_status(shared: &Shared, job_id: &str, status: &str, error: Option<(&str, &str)>) {
+    if let Ok(storage) = shared.storage.lock() {
+        if let Ok(Some(mut r)) = storage.get_download(job_id) {
+            r.status = status.to_string();
+            r.error_code = error.map(|(c, _)| c.to_string());
+            r.error_message = error.map(|(_, m)| m.to_string());
+            r.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&r);
+        }
+    }
+}
+
+fn is_ftp_url(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["ftp://", "ftps://", "ftpes://"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+/// Adds an FTP/FTPS job: persisted at once (kind `ftp`) and ready to start; there is no separate
+/// probe step, the run itself checks size, modification time and resume support.
+fn add_ftp(
+    ctx: &EngineContext,
+    url: &str,
+    filename: &str,
+    dest_dir: &str,
+    connections: u32,
+    public_only: bool,
+) -> Result<String, c_int> {
+    let target = download_ftp::Target::parse(url, None).map_err(|_| DF_ERR_ENGINE)?;
+    let name = if filename.trim().is_empty() {
+        target.file_name()
+    } else {
+        filename.trim().to_string()
+    };
+    let job = download_ftp::FtpJob {
+        url: url.to_string(),
+        dest_dir: PathBuf::from(dest_dir),
+        filename: download_files::sanitize_filename(&name),
+        connections: connections.clamp(1, 16) as usize,
+        site_login: None,
+        file_exists: download_files::FileExistsPolicy::Rename,
+    };
+    let job_id = Uuid::new_v4().to_string();
+    let rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Ftp,
+        parent_id: None,
+        url: url.to_string(),
+        filename: job.filename.clone(),
+        directory: dest_dir.to_string(),
+        category: String::new(),
+        connections: job.connections as u32,
+        total_bytes: None,
+        status: "queued".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json: String::new(),
+        public_only,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    };
+    if let Ok(storage) = ctx.storage.lock() {
+        storage.upsert_download(&rec).map_err(|_| DF_ERR_ENGINE)?;
+    }
+    register(ctx, &job_id, JobKind::Ftp(job, public_only), Phase::Ready);
+    Ok(job_id)
+}
+
+async fn run_hls(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    d: Arc<download_hls::HlsDownloader>,
+    token: CancellationToken,
+) -> (Outcome, Snapshot) {
+    if let Ok(storage) = shared.storage.lock() {
+        if let Ok(Some(mut r)) = storage.get_download(job_id) {
+            r.status = "downloading".to_string();
+            r.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&r);
+        }
+    }
+    let parts_dir = shared.parts_dir.clone();
+    let (tx, rx) = mpsc::channel(256);
+    let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
+    // The engine's shared client: proxy settings apply to streams too (P7-4).
+    let res = d
+        .execute_with(&shared.http_client, job_id, &parts_dir, token, tx)
+        .await;
+    let last = fwd.await.unwrap_or_default();
+    let outcome = match res {
+        Ok(final_path) => {
+            let final_size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "complete".to_string();
+                    r.final_path = Some(final_path.to_string_lossy().to_string());
+                    r.total_bytes = Some(final_size);
+                    r.error_code = None;
+                    r.error_message = None;
+                    r.completed_at = Some(iso8601_now());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Done
+        }
+        Err(download_hls::HlsError::Cancelled) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "paused".to_string();
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Cancelled
+        }
+        Err(download_hls::HlsError::PolicyBlocked(ref detail)) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "error".to_string();
+                    r.error_code = Some("POLICY_BLOCKED".to_string());
+                    r.error_message = Some(detail.clone());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Failed("POLICY_BLOCKED".into(), detail.clone())
+        }
+        Err(e) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "error".to_string();
+                    r.error_code = Some("HLS_ERROR".to_string());
+                    r.error_message = Some(e.to_string());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Failed("HLS_ERROR".into(), e.to_string())
+        }
+    };
+    (outcome, last)
+}
+
+async fn run_dash(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    d: Arc<download_dash::DashDownloader>,
+    token: CancellationToken,
+) -> (Outcome, Snapshot) {
+    if let Ok(storage) = shared.storage.lock() {
+        if let Ok(Some(mut r)) = storage.get_download(job_id) {
+            r.status = "downloading".to_string();
+            r.updated_at = iso8601_now();
+            let _ = storage.upsert_download(&r);
+        }
+    }
+    let parts_dir = shared.parts_dir.clone();
+    let (tx, mut rx) = mpsc::channel::<download_dash::DashProgress>(256);
+    let shared_fwd = Arc::clone(shared);
+    let jid = job_id.to_string();
+    let fwd = tokio::spawn(async move {
+        let mut last = Snapshot::default();
+        while let Some(p) = rx.recv().await {
+            let snap = Snapshot {
+                total: p.total_bytes,
+                downloaded: p.downloaded_bytes,
+                percent: if p.total_bytes > 0 {
+                    (p.downloaded_bytes as f64 / p.total_bytes as f64) * 100.0
+                } else {
+                    0.0
+                },
+                segments: Vec::new(),
+                filename: None,
+                final_path: None,
+            };
+            emit_status(&shared_fwd, &jid, &snap, DF_STATUS_DOWNLOADING, None);
+            last = snap;
+        }
+        last
+    });
+
+    // The engine's shared client: proxy settings apply to streams too (P7-4).
+    let res = d
+        .execute_with(&shared.http_client, job_id, &parts_dir, token, tx)
+        .await;
+    let last = fwd.await.unwrap_or_default();
+    let outcome = match res {
+        Ok(final_path) => {
+            let final_size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "complete".to_string();
+                    r.final_path = Some(final_path.to_string_lossy().to_string());
+                    r.total_bytes = Some(final_size);
+                    r.error_code = None;
+                    r.error_message = None;
+                    r.completed_at = Some(iso8601_now());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            // The UI learns about completion from this event (DASH never sent one: a finished
+            // job stayed "downloading" in the window).
+            let done = Snapshot {
+                total: final_size,
+                downloaded: final_size,
+                percent: 100.0,
+                segments: Vec::new(),
+                filename: final_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()),
+                final_path: Some(final_path.to_string_lossy().into_owned()),
+            };
+            emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
+            Outcome::Done
+        }
+        Err(download_dash::DashError::Cancelled) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "paused".to_string();
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Cancelled
+        }
+        Err(download_dash::DashError::PolicyBlocked(ref detail)) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "error".to_string();
+                    r.error_code = Some("POLICY_BLOCKED".to_string());
+                    r.error_message = Some(detail.clone());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Failed("POLICY_BLOCKED".into(), detail.clone())
+        }
+        Err(e) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "error".to_string();
+                    r.error_code = Some("DASH_ERROR".to_string());
+                    r.error_message = Some(e.to_string());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Failed("DASH_ERROR".into(), e.to_string())
         }
     };
     (outcome, last)
@@ -1008,9 +2013,15 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
         if let Some(s) = store {
             engine = engine.with_store(s);
         }
+        // P7-5: passwords live in the OS keyring. Move any left in the database there first;
+        // a password is only removed from SQLite once the keyring has it.
+        let secrets = download_storage::secrets::default_store();
+        if let Ok(st) = storage.lock() {
+            migrate_site_passwords(&st, secrets.as_ref());
+        }
         // Persisted settings take effect from the first job, not only after the next change.
         match storage.lock().map(|st| st.get_typed_settings()) {
-            Ok(Ok(settings)) => apply_settings(&engine, &settings),
+            Ok(Ok(settings)) => apply_settings(&engine, &settings, secrets.as_ref()),
             Err(_) => eprintln!("[DownloadForge Storage] settings lock poisoned"),
             Ok(Err(e)) => eprintln!("[DownloadForge Storage] loading settings failed: {e}"),
         }
@@ -1119,6 +2130,126 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                         },
                     );
                 }
+                DownloadKind::Ftp => {
+                    let job = download_ftp::FtpJob {
+                        url: rec.url.clone(),
+                        dest_dir: PathBuf::from(&rec.directory),
+                        filename: rec.filename.clone(),
+                        connections: rec.connections.max(1) as usize,
+                        site_login: None,
+                        file_exists: download_files::FileExistsPolicy::Rename,
+                    };
+                    let phase = match rec.status.as_str() {
+                        "error" => Phase::Failed,
+                        _ => Phase::Ready,
+                    };
+                    initial_jobs.insert(
+                        id.clone(),
+                        JobEntry {
+                            kind: JobKind::Ftp(job, rec.public_only),
+                            phase,
+                            start_when_ready: false,
+                            speed_limit: job_speed_limit,
+                            file_exists_policy: job_file_exists_policy,
+                        },
+                    );
+                }
+                DownloadKind::Hls => {
+                    let headers: HashMap<String, String> =
+                        serde_json::from_str(&rec.safe_headers_json).unwrap_or_default();
+                    let downloader = Arc::new(download_hls::HlsDownloader::new(
+                        rec.url.clone(),
+                        PathBuf::from(&rec.directory),
+                        rec.filename.clone(),
+                        headers,
+                        rec.public_only,
+                        rec.connections as usize,
+                    ));
+                    let phase = match rec.status.as_str() {
+                        "error" => Phase::Failed,
+                        _ => Phase::Ready,
+                    };
+                    initial_jobs.insert(
+                        id.clone(),
+                        JobEntry {
+                            kind: JobKind::Hls(Some(downloader)),
+                            phase,
+                            start_when_ready: false,
+                            speed_limit: job_speed_limit,
+                            file_exists_policy: job_file_exists_policy,
+                        },
+                    );
+                }
+                DownloadKind::Dash => {
+                    let headers: HashMap<String, String> =
+                        serde_json::from_str(&rec.safe_headers_json).unwrap_or_default();
+                    let downloader = Arc::new(download_dash::DashDownloader::new(
+                        rec.url.clone(),
+                        PathBuf::from(&rec.directory),
+                        rec.filename.clone(),
+                        headers,
+                        rec.connections as usize,
+                        rec.public_only,
+                    ));
+                    let phase = match rec.status.as_str() {
+                        "error" => Phase::Failed,
+                        _ => Phase::Ready,
+                    };
+                    initial_jobs.insert(
+                        id.clone(),
+                        JobEntry {
+                            kind: JobKind::Dash(Some(downloader)),
+                            phase,
+                            start_when_ready: false,
+                            speed_limit: job_speed_limit,
+                            file_exists_policy: job_file_exists_policy,
+                        },
+                    );
+                }
+                DownloadKind::Plain if is_torrent_source(&rec.url) => {
+                    let phase = match rec.status.as_str() {
+                        "error" => Phase::Failed,
+                        _ => Phase::Ready,
+                    };
+                    initial_jobs.insert(
+                        id.clone(),
+                        JobEntry {
+                            kind: JobKind::Torrent {
+                                source: rec.url.clone(),
+                                dir: PathBuf::from(&rec.directory),
+                            },
+                            phase,
+                            start_when_ready: false,
+                            speed_limit: job_speed_limit,
+                            file_exists_policy: job_file_exists_policy,
+                        },
+                    );
+                }
+                DownloadKind::Plain
+                    if storage
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.resolved_source(id).ok().flatten())
+                        .is_some_and(|page| page == rec.url) =>
+                {
+                    // A resolver job that never got its media URLs: resolve again on start.
+                    let auth = auth_of(id);
+                    initial_jobs.insert(
+                        id.clone(),
+                        JobEntry {
+                            kind: JobKind::Resolve(resolve_spec_of(
+                                Path::new(&rec.directory),
+                                &rec.filename,
+                                rec.connections.max(1) as usize,
+                                auth.as_ref(),
+                            )),
+                            phase: Phase::Failed,
+                            start_when_ready: false,
+                            speed_limit: job_speed_limit,
+                            file_exists_policy: job_file_exists_policy,
+                        },
+                    );
+                }
                 DownloadKind::Plain => {
                     let spec = PlainSpec {
                         url: rec.url.clone(),
@@ -1145,10 +2276,18 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             }
         }
 
-        let http_client = match HttpClient::new() {
-            Ok(hc) => hc,
-            Err(_) => return std::ptr::null_mut(),
-        };
+        // One set of HTTP clients for the engine and the FFI, so a proxy change reaches both.
+        let http_client = engine.http_client();
+        // P7-5: Site Manager logins answer a server's 401 (Basic, Digest, NTLM) for every HTTP
+        // download, restored ones included. The password comes from the keyring at that moment.
+        {
+            let (storage, secrets) = (Arc::clone(&storage), Arc::clone(&secrets));
+            http_client.set_credential_provider(Some(Arc::new(move |host: &str| {
+                let cred = storage.lock().ok()?.find_credential_for_host(host).ok()??;
+                let cred = with_secret_password(secrets.as_ref(), cred);
+                Some((cred.username, cred.password))
+            })));
+        }
 
         let scheduler = QueueScheduler::new();
         if let Ok(st) = storage.lock() {
@@ -1229,12 +2368,18 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             }
         }
 
+        let conversions = load_conversions(&storage);
         let shared = Arc::new(Shared {
             engine,
             http_client,
             scheduler,
             storage,
             storage_error: Mutex::new(storage_error),
+            parts_dir: parts_path.clone(),
+            secrets: Arc::clone(&secrets),
+            conversions: Mutex::new(conversions),
+            #[cfg(feature = "torrent")]
+            torrent: tokio::sync::OnceCell::new(),
             active_jobs: Mutex::new(HashMap::new()),
             jobs: Mutex::new(initial_jobs),
             callback: Mutex::new(None),
@@ -1628,6 +2773,39 @@ pub unsafe extern "C" fn df_download_add_with_headers(
         };
     let ctx = &*(handle as *const EngineContext);
 
+    // P7-10: magnet links are torrents, added by the user only (never from a web page).
+    if url_str.trim_start().starts_with("magnet:") {
+        if !headers_json.is_null() {
+            return DF_ERR_ENGINE;
+        }
+        return match add_torrent(ctx, url_str.trim(), dest_dir_str) {
+            Ok(id) => {
+                write_job_id(&id, out_job_id, out_job_id_size);
+                DF_OK
+            }
+            Err(rc) => rc,
+        };
+    }
+
+    // P7-3: FTP/FTPS URLs go to the FTP downloader; a browser origin (headers given) keeps
+    // public_only as for HTTP (A5.15).
+    if is_ftp_url(url_str) {
+        return match add_ftp(
+            ctx,
+            url_str,
+            filename_str,
+            dest_dir_str,
+            connections,
+            !headers_json.is_null(),
+        ) {
+            Ok(id) => {
+                write_job_id(&id, out_job_id, out_job_id_size);
+                DF_OK
+            }
+            Err(rc) => rc,
+        };
+    }
+
     // P3-4 & P4-2: If same URL is already actively downloading or preparing, return its existing ID
     {
         let active = ctx.active_jobs.lock().unwrap();
@@ -1855,6 +3033,194 @@ pub unsafe extern "C" fn df_download_add_adaptive(
     )
 }
 
+/// Adds a native HLS streaming download job to the engine.
+///
+/// # Safety
+/// Same as `df_download_add_with_headers`.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_hls(
+    handle: DfEngineHandle,
+    playlist_url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    headers_json: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || playlist_url.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (url_str, fname, dest) = match (
+        req_str(playlist_url),
+        opt_str(filename),
+        req_str(destination_dir),
+    ) {
+        (Ok(u), Ok(f), Ok(d)) => (u, f.unwrap_or("").to_string(), d),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+
+    let headers_opt = opt_str(headers_json).ok().flatten();
+    let is_browser = headers_opt.is_some();
+    let (headers, safe_headers_json) = if let Some(raw) = headers_opt {
+        match serde_json::from_str::<HashMap<String, String>>(raw) {
+            Ok(h) => {
+                let filtered: HashMap<String, String> = h
+                    .into_iter()
+                    .filter(|(k, _)| !is_blocked_forward_header(k))
+                    .collect();
+                let json = serde_json::to_string(&filtered).unwrap_or_default();
+                (filtered, json)
+            }
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        }
+    } else {
+        (HashMap::new(), String::new())
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+    let job_id = Uuid::new_v4().to_string();
+    let clean_fname = media_filename(&fname, url_str);
+
+    let hls_rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Hls,
+        parent_id: None,
+        url: url_str.to_string(),
+        filename: clean_fname.clone(),
+        directory: dest.to_string(),
+        category: "Video".to_string(),
+        connections: connections.clamp(1, 16),
+        total_bytes: None,
+        status: "queued".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json,
+        public_only: is_browser,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    };
+    if let Ok(storage) = ctx.storage.lock() {
+        if let Err(e) = storage.upsert_download(&hls_rec) {
+            eprintln!("[download-ffi] Failed to upsert HLS record: {:?}", e);
+        }
+    }
+
+    let downloader = Arc::new(download_hls::HlsDownloader::new(
+        url_str.to_string(),
+        PathBuf::from(dest),
+        clean_fname,
+        headers,
+        is_browser,
+        connections as usize,
+    ));
+
+    register(ctx, &job_id, JobKind::Hls(Some(downloader)), Phase::Ready);
+    write_job_id(&job_id, out_job_id, out_job_id_size);
+    DF_OK
+}
+
+/// Adds a native MPEG-DASH stream download job to the engine queue.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_dash(
+    handle: DfEngineHandle,
+    mpd_url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    headers_json: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || mpd_url.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (url_str, fname, dest) = match (
+        req_str(mpd_url),
+        opt_str(filename),
+        req_str(destination_dir),
+    ) {
+        (Ok(u), Ok(f), Ok(d)) => (u, f.unwrap_or("").to_string(), d),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+    };
+
+    let headers_opt = opt_str(headers_json).ok().flatten();
+    let is_browser = headers_opt.is_some();
+    let (headers, safe_headers_json) = if let Some(raw) = headers_opt {
+        match serde_json::from_str::<HashMap<String, String>>(raw) {
+            Ok(h) => {
+                let filtered: HashMap<String, String> = h
+                    .into_iter()
+                    .filter(|(k, _)| !is_blocked_forward_header(k))
+                    .collect();
+                let json = serde_json::to_string(&filtered).unwrap_or_default();
+                (filtered, json)
+            }
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        }
+    } else {
+        (HashMap::new(), String::new())
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+    let job_id = Uuid::new_v4().to_string();
+    let clean_fname = media_filename(&fname, url_str);
+
+    let dash_rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Dash,
+        parent_id: None,
+        url: url_str.to_string(),
+        filename: clean_fname.clone(),
+        directory: dest.to_string(),
+        category: "Video".to_string(),
+        connections: connections.clamp(1, 16),
+        total_bytes: None,
+        status: "queued".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json,
+        public_only: is_browser,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    };
+    if let Ok(storage) = ctx.storage.lock() {
+        if let Err(e) = storage.upsert_download(&dash_rec) {
+            eprintln!("[download-ffi] Failed to upsert DASH record: {:?}", e);
+        }
+    }
+
+    let downloader = Arc::new(download_dash::DashDownloader::new(
+        url_str.to_string(),
+        PathBuf::from(dest),
+        clean_fname,
+        headers,
+        connections as usize,
+        is_browser,
+    ));
+
+    register(ctx, &job_id, JobKind::Dash(Some(downloader)), Phase::Ready);
+    write_job_id(&job_id, out_job_id, out_job_id_size);
+    DF_OK
+}
+
 /// Adds a native YouTube SABR streaming download job to the engine.
 ///
 /// # Safety
@@ -1950,6 +3316,35 @@ fn start_job_internal(shared: &Arc<Shared>, rt: &tokio::runtime::Handle, id: Str
             return DF_ERR_ALREADY_RUNNING;
         }
     }
+    // The core engine refuses to restart a Complete plain job (A5.13). Stream and FTP jobs do not
+    // go through it, so their finished state is checked here: a restored finished job must not
+    // download again (A5.20). Storage is read before `jobs` is locked.
+    let finished = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_download(&id).ok().flatten())
+        .is_some_and(|r| r.status == "complete");
+    if finished {
+        let engine_tracked = shared
+            .jobs
+            .lock()
+            .expect("jobs lock")
+            .get(&id)
+            .is_some_and(|e| matches!(e.kind, JobKind::Plain(_) | JobKind::Adaptive { .. }));
+        if !engine_tracked {
+            return DF_ERR_ENGINE;
+        }
+    }
+    // P7-9: a page-resolved job whose last run failed (typically: its media URLs expired) is
+    // resolved again before it runs, so Start picks up fresh URLs and keeps the bytes.
+    let resolve_again = shared.storage.lock().ok().is_some_and(|s| {
+        s.resolved_source(&id).ok().flatten().is_some()
+            && s.get_download(&id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status == "error")
+    });
     enum Action {
         Run,
         Probe,
@@ -1968,6 +3363,11 @@ fn start_job_internal(shared: &Arc<Shared>, rt: &tokio::runtime::Handle, id: Str
             }
             // The last probe failed: probe again, then start.
             Phase::Failed => {
+                entry.phase = Phase::Preparing;
+                entry.start_when_ready = true;
+                Action::Probe
+            }
+            Phase::Ready if resolve_again => {
                 entry.phase = Phase::Preparing;
                 entry.start_when_ready = true;
                 Action::Probe
@@ -1992,8 +3392,18 @@ fn persist_job_overrides(shared: &Shared, job_id: &str) {
         .and_then(|m| m.get(job_id).map(|e| (e.speed_limit, e.file_exists_policy)))
         .unwrap_or_default();
     let queue = shared.scheduler.find_queue_for_job(job_id);
+    let conversion = shared
+        .conversions
+        .lock()
+        .ok()
+        .and_then(|m| m.get(job_id).cloned());
     if let Ok(st) = shared.storage.lock() {
         let _ = st.set_job_overrides(job_id, limit, policy.map(policy_str), queue.as_deref());
+        // A conversion set while the job was still probing is saved now that its record exists.
+        if let Some((target, title)) = conversion {
+            let (f, k) = target.as_setting();
+            let _ = st.set_conversion(job_id, Some((&f, k, title.as_deref())));
+        }
     }
     if let Some(q) = queue {
         persist_queue_items(shared, &q);
@@ -2326,6 +3736,11 @@ pub unsafe extern "C" fn df_download_remove(
             DF_ERR_NOT_FOUND
         };
     };
+    // Stream and FTP jobs keep their partial state as `<id>.*` files in the parts directory.
+    let own_parts = matches!(
+        entry.kind,
+        JobKind::Ftp(..) | JobKind::Hls(_) | JobKind::Dash(_) | JobKind::Sabr(_)
+    );
     let engine_ids = match entry.kind {
         JobKind::Plain(_) => vec![id.to_string()],
         JobKind::Adaptive {
@@ -2334,6 +3749,11 @@ pub unsafe extern "C" fn df_download_remove(
             ..
         } => vec![video_job_id, audio_job_id],
         JobKind::Sabr(_) => vec![],
+        JobKind::Hls(_) => vec![],
+        JobKind::Dash(_) => vec![],
+        JobKind::Ftp(..) => vec![],
+        JobKind::Resolve(_) => vec![],
+        JobKind::Torrent { .. } => vec![],
     };
     let shared = Arc::clone(&ctx.shared);
     let id = id.to_string();
@@ -2349,6 +3769,9 @@ pub unsafe extern "C" fn df_download_remove(
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if own_parts {
+            discard_parts(&shared.parts_dir, &id);
         }
         for eid in engine_ids {
             if let Err(e) = shared.engine.remove_job(&eid).await {
@@ -2434,8 +3857,14 @@ pub unsafe extern "C" fn df_download_list(
                 )
             }
         } else {
+            // A finished job is fully downloaded whatever its kind (DASH, FTP and torrent
+            // jobs keep no engine segments: they listed 0 bytes after a restart).
             let tot = rec.total_bytes.unwrap_or(0);
-            let dl = segs.iter().map(|s| s.downloaded).sum();
+            let dl = if rec.status == "complete" && tot > 0 {
+                tot
+            } else {
+                segs.iter().map(|s| s.downloaded).sum()
+            };
             (tot, dl)
         };
 
@@ -3219,7 +4648,7 @@ pub unsafe extern "C" fn df_setting_set(
             Err(_) => return DF_ERR_ENGINE,
         }
     };
-    apply_settings(&ctx.engine, &settings);
+    apply_settings(&ctx.engine, &settings, ctx.secrets.as_ref());
 
     // Notify with the canonical key and the value as stored.
     if let (Ok(ck), Ok(cv)) = (CString::new(canon), CString::new(stored)) {
@@ -3234,7 +4663,11 @@ pub unsafe extern "C" fn df_setting_set(
 }
 
 /// Pushes the engine-relevant settings into the engine (at start-up and after every change).
-fn apply_settings(engine: &DownloadEngine, t: &download_storage::TypedSettings) {
+fn apply_settings(
+    engine: &DownloadEngine,
+    t: &download_storage::TypedSettings,
+    secrets: &dyn download_storage::secrets::SecretStore,
+) {
     engine.set_global_speed_limit(t.global_speed_limit_kbps);
     if t.max_connections_per_server > 0 {
         engine.set_max_connections_per_host(t.max_connections_per_server as usize);
@@ -3255,6 +4688,71 @@ fn apply_settings(engine: &DownloadEngine, t: &download_storage::TypedSettings) 
         antivirus_command: t.antivirus_command.clone(),
         antivirus_args: t.antivirus_args.clone(),
     });
+    // P7-4: every HTTP path (engine segments, probes, HLS, DASH) shares these clients.
+    let password = if t.proxy_mode == "manual" && !t.proxy_username.trim().is_empty() {
+        secrets
+            .get(download_storage::secrets::PROXY_KEY)
+            .unwrap_or_else(|e| {
+                eprintln!("[DownloadForge FFI] proxy password unavailable: {e}");
+                None
+            })
+    } else {
+        None
+    };
+    let proxy = proxy_from_settings(t, password);
+    if let Err(e) = engine.http_client().set_proxy(proxy) {
+        eprintln!("[DownloadForge FFI] proxy settings not applied: {e}");
+    }
+}
+
+fn migrate_site_passwords(storage: &Storage, secrets: &dyn download_storage::secrets::SecretStore) {
+    let Ok(creds) = storage.list_site_credentials() else {
+        return;
+    };
+    for c in creds.into_iter().filter(|c| !c.password.is_empty()) {
+        match secrets.set(
+            &download_storage::secrets::site_key(&c.pattern),
+            &c.password,
+        ) {
+            Ok(()) => {
+                let _ = storage.clear_site_password(&c.pattern);
+            }
+            Err(e) => {
+                // No keyring (e.g. a headless session): keep the password where it is rather
+                // than lose it; it moves on the next start with a keyring.
+                eprintln!("[DownloadForge FFI] Site Manager passwords stay in the database: {e}");
+                return;
+            }
+        }
+    }
+}
+
+/// Fills a credential's password from the keyring (or keeps a not-yet-migrated one).
+fn with_secret_password(
+    secrets: &dyn download_storage::secrets::SecretStore,
+    mut c: SiteCredential,
+) -> SiteCredential {
+    if c.password.is_empty() {
+        if let Ok(Some(p)) = secrets.get(&download_storage::secrets::site_key(&c.pattern)) {
+            c.password = p;
+        }
+    }
+    c
+}
+
+fn proxy_from_settings(
+    t: &download_storage::TypedSettings,
+    password: Option<String>,
+) -> download_http::ProxyConfig {
+    download_http::ProxyConfig::from_settings(
+        &t.proxy_mode,
+        &t.proxy_type,
+        &t.proxy_host,
+        u64::from(t.proxy_port),
+        &t.proxy_username,
+        password,
+        &t.proxy_bypass,
+    )
 }
 
 /// Sets the expected cryptographic checksum for a download job.
@@ -3910,10 +5408,22 @@ pub unsafe extern "C" fn df_site_credential_save(
         None
     };
 
+    // P7-5: the password goes to the OS keyring; the database row keeps everything else.
+    // Without a keyring the save is refused rather than written in plain text.
+    let key = download_storage::secrets::site_key(pat_str);
+    let stored = if pass_str.is_empty() {
+        ctx.secrets.delete(&key)
+    } else {
+        ctx.secrets.set(&key, pass_str)
+    };
+    if let Err(e) = stored {
+        eprintln!("[DownloadForge FFI] Site Manager password not saved: {e}");
+        return DF_ERR_ENGINE;
+    }
     let cred = SiteCredential {
         pattern: pat_str.to_string(),
         username: user_str.to_string(),
-        password: pass_str.to_string(),
+        password: String::new(),
         custom_headers_json: headers_json_opt,
     };
 
@@ -3945,9 +5455,14 @@ pub unsafe extern "C" fn df_site_credential_get(
         Err(_) => return DF_ERR_INVALID_UTF8,
     };
 
-    let storage = ctx.storage.lock().unwrap();
-    match storage.find_credential_for_host(host_str) {
+    let found = ctx
+        .storage
+        .lock()
+        .unwrap()
+        .find_credential_for_host(host_str);
+    match found {
         Ok(Some(cred)) => {
+            let cred = with_secret_password(ctx.secrets.as_ref(), cred);
             let pat = CString::new(cred.pattern).unwrap_or_default().into_raw();
             let user = CString::new(cred.username).unwrap_or_default().into_raw();
             let pass = CString::new(cred.password).unwrap_or_default().into_raw();
@@ -3987,10 +5502,318 @@ pub unsafe extern "C" fn df_site_credential_delete(
         Err(_) => return DF_ERR_INVALID_UTF8,
     };
 
+    let _ = ctx
+        .secrets
+        .delete(&download_storage::secrets::site_key(pat_str));
     let storage = ctx.storage.lock().unwrap();
     match storage.delete_site_credential(pat_str) {
         Ok(true) => DF_OK,
         Ok(false) => DF_ERR_NOT_FOUND,
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Converts the job's file when it completes (P7-7): `format` is "mp3" or "m4a" (`kbps`
+/// 32..=320, 0 = 192), "mkv"/"mp4" (remux, streams copied) or "srt" (WebVTT subtitles); NULL
+/// or "" removes a pending conversion. `title` (may be NULL) is written as the title tag. The
+/// job's Complete event reports the converted file. Survives a restart.
+///
+/// # Safety
+/// `handle` must be a live engine handle; strings NULL or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_set_conversion(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    format: *const c_char,
+    kbps: u32,
+    title: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (id, fmt, title) = match (req_str(job_id), opt_str(format), opt_str(title)) {
+        (Ok(i), Ok(f), Ok(t)) => (i, f.unwrap_or("").trim(), t),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    if !ctx.jobs.lock().map(|j| j.contains_key(id)).unwrap_or(false) {
+        return DF_ERR_NOT_FOUND;
+    }
+    if fmt.is_empty() {
+        if let Ok(mut m) = ctx.conversions.lock() {
+            m.remove(id);
+        }
+        return match ctx.storage.lock().map(|s| s.set_conversion(id, None)) {
+            Ok(Ok(())) => DF_OK,
+            _ => DF_ERR_ENGINE,
+        };
+    }
+    let Some(target) = download_core::convert::ConvertTarget::parse(fmt, kbps) else {
+        return DF_ERR_ENGINE;
+    };
+    let (f, k) = target.as_setting();
+    if let Ok(mut m) = ctx.conversions.lock() {
+        m.insert(id.to_string(), (target, title.map(str::to_string)));
+    }
+    // Saved now if the job's record exists; a job still probing saves it when the probe ends
+    // (`persist_job_overrides`), so it survives a restart either way.
+    if let Ok(st) = ctx.storage.lock() {
+        let exists = st.get_download(id).ok().flatten().is_some();
+        if exists && st.set_conversion(id, Some((&f, k, title))).is_err() {
+            return DF_ERR_ENGINE;
+        }
+    }
+    DF_OK
+}
+
+/// Writes the conversion pending for a job ("mp3", "m4a", "srt", ...) into `out` (P7-7).
+/// Returns DF_OK, or DF_ERR_NOT_FOUND when there is none.
+///
+/// # Safety
+/// `handle` must be a live engine handle; `job_id` NUL-terminated; `out` holds `out_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_get_conversion(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    out: *mut c_char,
+    out_size: u32,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || out.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let id = match req_str(job_id) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let found = ctx
+        .conversions
+        .lock()
+        .ok()
+        .and_then(|m| m.get(id).map(|(t, _)| t.as_setting().0));
+    match found {
+        Some(f) => {
+            write_job_id(&f, out, out_size);
+            DF_OK
+        }
+        None => DF_ERR_NOT_FOUND,
+    }
+}
+
+/// Adds a BitTorrent download (P7-10): `source` is a `magnet:?` link or a local `.torrent`
+/// file. Only in builds with the `torrent` feature does it run; otherwise the job ends with
+/// TORRENT_UNSUPPORTED. The session never listens for incoming connections.
+///
+/// # Safety
+/// Strings must be NUL-terminated; `out_job_id` must hold `out_job_id_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_torrent(
+    handle: DfEngineHandle,
+    source: *const c_char,
+    destination_dir: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || source.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (src, dir) = match (req_str(source), req_str(destination_dir)) {
+        (Ok(s), Ok(d)) => (s.trim(), d),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    match add_torrent(ctx, src, dir) {
+        Ok(id) => {
+            write_job_id(&id, out_job_id, out_job_id_size);
+            DF_OK
+        }
+        Err(rc) => rc,
+    }
+}
+
+/// 1 when this build downloads torrents (`torrent` feature), else 0.
+#[no_mangle]
+pub extern "C" fn df_torrent_supported() -> c_int {
+    c_int::from(cfg!(feature = "torrent"))
+}
+
+/// Writes the path of the yt-dlp that resolver jobs would use (setting `ytdlp.path`, else
+/// `yt-dlp` on PATH) into `out` (P7-6). Only looks for the file; does not run it.
+/// Returns DF_OK, or DF_ERR_NOT_FOUND when there is none.
+///
+/// # Safety
+/// `handle` must be a live engine handle; `out` must hold `out_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn df_ytdlp_find(
+    handle: DfEngineHandle,
+    out: *mut c_char,
+    out_size: u32,
+) -> c_int {
+    if handle.is_null() || out.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let configured = ctx
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_setting_or_default("ytdlp.path").ok())
+        .unwrap_or_default();
+    let configured = (!configured.trim().is_empty()).then(|| PathBuf::from(configured.trim()));
+    match download_ytdlp::find(configured.as_deref()) {
+        Some(p) => {
+            write_job_id(&p.to_string_lossy(), out, out_size);
+            DF_OK
+        }
+        None => DF_ERR_NOT_FOUND,
+    }
+}
+
+/// Adds a download from a web page resolved with yt-dlp ("extended site support", P7-6,
+/// ADR-0004). Returns at once; the job resolves in the background (status PROBING, then QUEUED
+/// or ERROR with YTDLP_MISSING / RESOLVE_FAILED) and becomes a normal or video+audio download.
+/// `headers_json` non-NULL marks a browser origin (public_only, A5.15).
+///
+/// # Safety
+/// String arguments must be NULL or NUL-terminated; `out_job_id` must hold `out_job_id_size`.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_resolved(
+    handle: DfEngineHandle,
+    page_url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    headers_json: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || page_url.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (page, name, dir) = match (
+        req_str(page_url),
+        opt_str(filename),
+        req_str(destination_dir),
+    ) {
+        (Ok(u), Ok(f), Ok(d)) => (u.trim(), f.unwrap_or("").trim(), d),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    if !(page.starts_with("http://") || page.starts_with("https://")) {
+        return DF_ERR_ENGINE;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let auth = parse_auth_from_headers_json(page, headers_json);
+    let public_only = !headers_json.is_null();
+    let spec = ResolveSpec {
+        dir: PathBuf::from(dir),
+        filename: if name.is_empty() {
+            String::new()
+        } else {
+            download_files::sanitize_filename(name)
+        },
+        connections: connections.clamp(1, 32) as usize,
+        public_only,
+        headers: auth.map(|a| a.custom_headers).unwrap_or_default(),
+    };
+    let job_id = Uuid::new_v4().to_string();
+    let rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Plain,
+        parent_id: None,
+        url: page.to_string(),
+        filename: spec.filename.clone(),
+        directory: dir.to_string(),
+        category: "Video".to_string(),
+        connections: spec.connections as u32,
+        total_bytes: None,
+        status: "probing".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json: String::new(),
+        public_only,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    };
+    {
+        let Ok(storage) = ctx.storage.lock() else {
+            return DF_ERR_ENGINE;
+        };
+        if storage.upsert_download(&rec).is_err()
+            || storage.set_resolved_source(&job_id, page).is_err()
+        {
+            return DF_ERR_ENGINE;
+        }
+    }
+    register(ctx, &job_id, JobKind::Resolve(spec), Phase::Preparing);
+    spawn_prepare(
+        Arc::clone(&ctx.shared),
+        ctx.runtime.handle(),
+        job_id.clone(),
+    );
+    write_job_id(&job_id, out_job_id, out_job_id_size);
+    DF_OK
+}
+
+/// Stores the proxy password in the OS keyring (P7-5); NULL or "" removes it. The proxy is
+/// rebuilt at once. Returns DF_ERR_ENGINE when no keyring is available (nothing is written to
+/// the database).
+///
+/// # Safety
+/// `handle` must be a live engine handle; `password` NULL or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn df_proxy_set_password(
+    handle: DfEngineHandle,
+    password: *const c_char,
+) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let pw = match opt_str(password) {
+        Ok(p) => p.unwrap_or(""),
+        Err(e) => return e,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let key = download_storage::secrets::PROXY_KEY;
+    let r = if pw.is_empty() {
+        ctx.secrets.delete(key)
+    } else {
+        ctx.secrets.set(key, pw)
+    };
+    if r.is_err() {
+        return DF_ERR_ENGINE;
+    }
+    let settings = ctx
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_typed_settings().ok());
+    if let Some(t) = settings {
+        apply_settings(&ctx.engine, &t, ctx.secrets.as_ref());
+    }
+    DF_OK
+}
+
+/// 1 when a proxy password is stored, 0 when not, negative on error. The password itself is
+/// never handed back to the UI.
+///
+/// # Safety
+/// `handle` must be a live engine handle.
+#[no_mangle]
+pub unsafe extern "C" fn df_proxy_has_password(handle: DfEngineHandle) -> c_int {
+    if handle.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    match ctx.secrets.get(download_storage::secrets::PROXY_KEY) {
+        Ok(Some(p)) if !p.is_empty() => 1,
+        Ok(_) => 0,
         Err(_) => DF_ERR_ENGINE,
     }
 }
@@ -4026,6 +5849,20 @@ pub unsafe extern "C" fn df_site_credential_free(cred: *mut DfSiteCredential) {
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    /// Phase 7 review: page cookies are not sent to media on another host.
+    #[test]
+    fn page_cookies_stay_with_the_page_host() {
+        let h = HashMap::from([
+            ("Cookie".to_string(), "s=SECRET".to_string()),
+            ("Referer".to_string(), "https://video.example/".to_string()),
+        ]);
+        let other = browser_headers_for(&h, Some("video.example"), "https://evil.example/v.mp4");
+        assert!(!other.contains_key("Cookie"));
+        assert!(other.contains_key("Referer"));
+        let same = browser_headers_for(&h, Some("video.example"), "https://VIDEO.example/v.mp4");
+        assert_eq!(same.get("Cookie").map(String::as_str), Some("s=SECRET"));
+    }
 
     #[test]
     fn test_version_export() {

@@ -15,14 +15,32 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **180 passed, 0 failed, 2 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations`, both pass with `-- --ignored`) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (98.28 s) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **283 passed, 0 failed, 4 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations` pass with `-- --ignored`; two real-keyring tests are run by hand) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (115.26 s at the Phase 7 merge) |
 | 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.17 s** on this machine |
-| Browser extension (single shared source) | `cd extension && npm test` | **58 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 40 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event loop never stalling > 16 ms, the link picker driven over the real IPC socket, the browser File Info path, power countdown, and Scheduler dialog round trip |
+| Browser extension (single shared source) | `cd extension && npm test` | **65 passed, 0 failed** |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 45 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event-loop gap p99 ≤ 16 ms (worst ≤ 100 ms), the link picker driven over the real IPC socket, the browser File Info path, power countdown, and Scheduler dialog round trip |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` | clean, both run with the exact commands shown |
 
-Before the Phase 6 review the counts were 179 Rust tests, 50 extension tests and 38 QtTest results; before Phase 6 they were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_6_REPORT.md](docs/reviews/PHASE_6_REPORT.md). DF_ABI_VERSION is 8.
+Before the Phase 7 review the counts were 263 Rust tests and 44 QtTest results; before Phase 7 they were 180 Rust tests, 58 extension tests and 40 QtTest results; before the Phase 6 review the counts were 179 Rust tests, 50 extension tests and 38 QtTest results; before Phase 6 they were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_7_REPORT.md](docs/reviews/PHASE_7_REPORT.md). DF_ABI_VERSION is 9.
+
+### Phase 7 task status ("Download anything" protocols)
+
+Antigravity: P7-1, P7-2; Claude Code: fixes to both, P7-3 … P7-10. Independently reviewed on 2026-11-08: 19 findings fixed, 23/23 mutation checks caught ([PHASE_7_REPORT.md §9–§10](docs/reviews/PHASE_7_REPORT.md)). Merged into `main`.
+
+| Package | Status | Notes |
+|---|---|---|
+| P7-1 HLS | ✅ | Native, AES-128 (IV per segment, fixed at review), byte ranges (206 required), EXT-X-MAP; resumes after restart; uses the engine's proxy (fixed at review); live = snapshot (Phase 11) |
+| P7-2 DASH | ✅ | Whole presentation; BaseURL chain, `r=-1`, SegmentBase fixed at review; no track doubled on resume; never overwrites; multi-period refused |
+| P7-3 FTP/FTPS | ✅ | In-house Tokio client; multi-connection REST; resume; Site Manager logins; PASV address ignored |
+| P7-4 Proxy | ✅ | HTTP/HTTPS/SOCKS5, bypass list, system (env); FTP via SOCKS5; public-only checked through proxies |
+| P7-5 Auth + keyring | ✅ | Basic/Digest/NTLMv2 answered from the Site Manager; passwords in the OS keyring (Secret Service) |
+| P7-6 yt-dlp | ✅ | Optional resolver; the engine downloads |
+| P7-7 Conversion | ✅ | MP3/M4A with bitrate + title, remux, WebVTT → SRT; YouTube subtitles |
+| P7-8 Adapters | ✅ | Registry with health checks; Instagram registered |
+| P7-9 Refresh | 🟡 | yt-dlp jobs refresh expired URLs keeping bytes; SABR browser refresh not done |
+| P7-10 Torrents | ✅ | `torrent` feature (off by default), no listening port |
+| Exit gate: Instagram regex DASH | 🔴 → Phase 8 | P8-0a (bridge protocol v2 + `df_download_add_dash_manifest`), first task of Phase 8 |
 
 ### Phase 6 task status (Browser integration parity)
 

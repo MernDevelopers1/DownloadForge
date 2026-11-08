@@ -20,6 +20,8 @@ pub enum SettingKind {
     /// One of `dark`, `light`.
     Theme,
     Text,
+    /// One of the listed values (lower case).
+    OneOf(&'static [&'static str]),
 }
 
 /// `(canonical key, aliases, kind)`.
@@ -149,6 +151,29 @@ const SCHEMA: &[(&str, &[&str], SettingKind)] = &[
         SettingKind::Text,
     ),
     ("antivirus.args", &["antivirus_args"], SettingKind::Text),
+    // P7-4 proxy. The password is a secret and lives in the OS keyring, not here (P7-5).
+    (
+        "proxy.mode",
+        &["proxy_mode"],
+        SettingKind::OneOf(&["direct", "system", "manual"]),
+    ),
+    (
+        "proxy.type",
+        &["proxy_type"],
+        SettingKind::OneOf(&["http", "https", "socks5"]),
+    ),
+    ("proxy.host", &["proxy_host"], SettingKind::Text),
+    (
+        "proxy.port",
+        &["proxy_port"],
+        SettingKind::UInt { min: 1, max: 65535 },
+    ),
+    ("proxy.username", &["proxy_username"], SettingKind::Text),
+    ("proxy.bypass", &["proxy_bypass"], SettingKind::Text),
+    // P7-6: yt-dlp to use; empty means `yt-dlp` on PATH.
+    ("ytdlp.path", &["ytdlp_path"], SettingKind::Text),
+    // P7-10 (torrent builds): find peers through the DHT (needed by most magnet links).
+    ("torrent.dht", &["torrent_dht"], SettingKind::Bool),
 ];
 
 /// Why a setting write was refused.
@@ -209,6 +234,14 @@ pub struct TypedSettings {
     pub antivirus_enabled: bool,
     pub antivirus_command: String,
     pub antivirus_args: String,
+    pub proxy_mode: String,
+    pub proxy_type: String,
+    pub proxy_host: String,
+    pub proxy_port: u32,
+    pub proxy_username: String,
+    pub proxy_bypass: String,
+    pub ytdlp_path: String,
+    pub torrent_dht: bool,
 }
 
 impl Default for TypedSettings {
@@ -249,6 +282,15 @@ impl Default for TypedSettings {
             antivirus_enabled: false,
             antivirus_command: String::new(),
             antivirus_args: String::new(),
+            // reqwest's default: the proxy from the environment, if any.
+            proxy_mode: "system".to_string(),
+            proxy_type: "http".to_string(),
+            proxy_host: String::new(),
+            proxy_port: 8080,
+            proxy_username: String::new(),
+            proxy_bypass: String::new(),
+            ytdlp_path: String::new(),
+            torrent_dht: true,
         }
     }
 }
@@ -295,6 +337,13 @@ impl TypedSettings {
                 _ => return Err(invalid()),
             },
             SettingKind::Text => value.to_string(),
+            SettingKind::OneOf(options) => {
+                let v = v.to_ascii_lowercase();
+                if !options.contains(&v.as_str()) {
+                    return Err(invalid());
+                }
+                v
+            }
         };
         Ok((canon, normalised))
     }
@@ -340,6 +389,14 @@ impl TypedSettings {
             "antivirus.enabled" => def.antivirus_enabled.to_string(),
             "antivirus.command" => def.antivirus_command,
             "antivirus.args" => def.antivirus_args,
+            "proxy.mode" => def.proxy_mode,
+            "proxy.type" => def.proxy_type,
+            "proxy.host" => def.proxy_host,
+            "proxy.port" => def.proxy_port.to_string(),
+            "proxy.username" => def.proxy_username,
+            "proxy.bypass" => def.proxy_bypass,
+            "ytdlp.path" => def.ytdlp_path,
+            "torrent.dht" => def.torrent_dht.to_string(),
             _ => return None,
         };
         Some(v)
@@ -369,6 +426,7 @@ impl TypedSettings {
         let timeout = num("connection.timeout_seconds", def.timeout_seconds as u64)?;
         let retries = num("connection.max_retries", def.max_retries as u64)?;
         let min_size = num("file_types.min_size_bytes", def.min_file_size_bytes)?;
+        let proxy_port = num("proxy.port", def.proxy_port as u64)?;
         let mut flag = |k: &str, d: bool| -> Result<bool, E> {
             Ok(get(k)?.and_then(|s| s.trim().parse().ok()).unwrap_or(d))
         };
@@ -389,6 +447,7 @@ impl TypedSettings {
         )?;
         let snd_on = flag("sounds.enabled", def.sounds_enabled)?;
         let av = flag("antivirus.enabled", def.antivirus_enabled)?;
+        let dht = flag("torrent.dht", def.torrent_dht)?;
         let mut text = |k: &str, d: String| -> Result<String, E> { Ok(get(k)?.unwrap_or(d)) };
         Ok(Self {
             max_connections_per_download: max_conn_dl as u32,
@@ -435,6 +494,14 @@ impl TypedSettings {
             antivirus_enabled: av,
             antivirus_command: text("antivirus.command", def.antivirus_command)?,
             antivirus_args: text("antivirus.args", def.antivirus_args)?,
+            proxy_mode: text("proxy.mode", def.proxy_mode)?,
+            proxy_type: text("proxy.type", def.proxy_type)?,
+            proxy_host: text("proxy.host", def.proxy_host)?,
+            proxy_port: proxy_port.min(65535) as u32,
+            proxy_username: text("proxy.username", def.proxy_username)?,
+            proxy_bypass: text("proxy.bypass", def.proxy_bypass)?,
+            ytdlp_path: text("ytdlp.path", def.ytdlp_path)?,
+            torrent_dht: dht,
         })
     }
 
@@ -536,6 +603,14 @@ impl TypedSettings {
             ("antivirus.enabled", self.antivirus_enabled.to_string()),
             ("antivirus.command", self.antivirus_command.clone()),
             ("antivirus.args", self.antivirus_args.clone()),
+            ("proxy.mode", self.proxy_mode.clone()),
+            ("proxy.type", self.proxy_type.clone()),
+            ("proxy.host", self.proxy_host.clone()),
+            ("proxy.port", self.proxy_port.to_string()),
+            ("proxy.username", self.proxy_username.clone()),
+            ("proxy.bypass", self.proxy_bypass.clone()),
+            ("ytdlp.path", self.ytdlp_path.clone()),
+            ("torrent.dht", self.torrent_dht.to_string()),
         ]
     }
 }

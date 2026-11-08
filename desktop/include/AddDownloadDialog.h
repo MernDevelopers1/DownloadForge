@@ -43,6 +43,8 @@ public:
     uint32_t connections() const;
     QString selectedQueue() const;
     bool startImmediately() const;
+    // P7-6: resolve the page with yt-dlp ("extended site support").
+    bool useExtendedSites() const;
     // The user's answer to the duplicate question (None when it was not asked).
     ExistsChoice existsChoice() const { return m_existsChoice; }
     // "overwrite"/"rename" for df_download_set_file_exists_policy, or empty.
@@ -66,6 +68,7 @@ private slots:
 
 private:
     void setupUi();
+    class QCheckBox* m_chkExtendedSites{nullptr};
     void triggerProbe();
     bool checkDuplicateAndAsk();
     ExistsChoice askExists(const QString& name, const QString& dir);

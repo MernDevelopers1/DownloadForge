@@ -165,8 +165,8 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn abi_version_is_8() {
-    assert_eq!(df_abi_version(), 8);
+fn abi_version_is_9() {
+    assert_eq!(df_abi_version(), 9);
 }
 
 #[test]
@@ -559,6 +559,27 @@ fn test_adaptive_persistence_recovery_and_mux() {
         1,
         "Expected exactly 1 muxed mp4 output file"
     );
+    // Phase 7 review: the Complete event names the muxed file (it had no path), and the record
+    // is already complete when the UI receives it.
+    let done = log
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.job == job_id && e.status == DF_STATUS_COMPLETE)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        done.final_path.as_deref().map(std::path::PathBuf::from),
+        Some(final_files[0].path()),
+        "Complete without the muxed file's path"
+    );
+    unsafe {
+        let mut list: *mut DfJobInfo = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        assert_eq!(df_download_list(handle2, &mut list, &mut count), DF_OK);
+        assert_eq!((*list).status, DF_STATUS_COMPLETE);
+        df_download_list_free(list, count);
+    }
 
     unsafe {
         df_engine_destroy(handle2);

@@ -21,7 +21,7 @@ fn test_migration_empty_and_idempotent() {
             .connection()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     // Open second time (idempotent, must not fail)
@@ -31,7 +31,7 @@ fn test_migration_empty_and_idempotent() {
             .connection()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     let _ = fs::remove_dir_all(&test_dir);
@@ -93,7 +93,7 @@ fn test_migration_from_legacy_table() {
             .connection()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     let _ = fs::remove_dir_all(&test_dir);
@@ -245,4 +245,107 @@ fn test_attempts_and_settings() {
         storage.get_setting("max_connections").unwrap(),
         Some("32".to_string())
     );
+}
+
+/// P7 review: upgrading a real Phase 6 database (user_version 2, kind CHECK without the new
+/// kinds) keeps every download, segment and queue item, accepts the new kinds, and leaves
+/// foreign keys on. The table rebuild runs in one transaction, so an interrupted upgrade
+/// cannot lose the downloads table.
+#[test]
+fn test_migration_v2_to_v3_keeps_data_and_accepts_new_kinds() {
+    let dir = std::env::temp_dir().join(format!("df_storage_v2_v3_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("downloads.db");
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE downloads (
+                id TEXT PRIMARY KEY, kind TEXT CHECK(kind IN ('plain','adaptive','sabr')),
+                parent_id TEXT NULL, url TEXT NOT NULL, filename TEXT NOT NULL, directory TEXT NOT NULL,
+                category TEXT NOT NULL, connections INT NOT NULL, total_bytes INT NULL, status TEXT NOT NULL,
+                validator TEXT NULL, ranges INT NOT NULL DEFAULT 1, safe_headers_json TEXT NOT NULL DEFAULT '{}',
+                public_only INT NOT NULL DEFAULT 0, error_code TEXT NULL, error_message TEXT NULL,
+                final_path TEXT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT NULL,
+                speed_limit INT NOT NULL DEFAULT 0, file_exists_policy TEXT NULL, queue_name TEXT NULL);
+             CREATE TABLE segments (download_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                idx INT NOT NULL, start INT NOT NULL, end INT NOT NULL, downloaded INT NOT NULL DEFAULT 0,
+                done INT NOT NULL DEFAULT 0, PRIMARY KEY(download_id, idx));
+             CREATE TABLE attempts (download_id TEXT NOT NULL, at TEXT NOT NULL, code TEXT NOT NULL, message TEXT NOT NULL);
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE site_credentials (pattern TEXT PRIMARY KEY, username TEXT NOT NULL, password TEXT NOT NULL,
+                custom_headers_json TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+             CREATE TABLE queues (name TEXT PRIMARY KEY, schedule_type INT NOT NULL DEFAULT 0, start_time_secs INT,
+                stop_time_secs INT, days_mask INT NOT NULL DEFAULT 127, max_simultaneous INT NOT NULL DEFAULT 1,
+                retry_count INT NOT NULL DEFAULT 0, power_action INT NOT NULL DEFAULT 0, is_sync INT NOT NULL DEFAULT 0,
+                sync_interval_secs INT NOT NULL DEFAULT 300, is_running INT NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+             CREATE TABLE queue_items (queue_name TEXT NOT NULL REFERENCES queues(name) ON DELETE CASCADE,
+                job_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE, position INT NOT NULL,
+                PRIMARY KEY(queue_name, job_id));
+             INSERT INTO downloads (id, kind, url, filename, directory, category, connections, status, public_only,
+                created_at, updated_at, speed_limit, queue_name)
+                VALUES ('job-1', 'plain', 'https://example.com/a.iso', 'a.iso', '/d', 'Programs', 8, 'paused', 1,
+                        't0', 't1', 512, 'Main');
+             INSERT INTO segments VALUES ('job-1', 0, 0, 99, 50, 0), ('job-1', 1, 100, 199, 100, 1);
+             INSERT INTO queues (name) VALUES ('Main');
+             INSERT INTO queue_items VALUES ('Main', 'job-1', 0);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+
+    let st = Storage::open(&db).expect("upgrade from v2");
+    let c = st.connection();
+    assert_eq!(
+        c.query_row("PRAGMA user_version;", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        c.query_row("PRAGMA foreign_keys;", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let rec = st.get_download("job-1").unwrap().expect("download kept");
+    assert_eq!(
+        (rec.status.as_str(), rec.public_only, rec.speed_limit),
+        ("paused", true, 512)
+    );
+    assert_eq!(rec.queue_name.as_deref(), Some("Main"));
+    let segs: i64 = c
+        .query_row(
+            "SELECT count(*) FROM segments WHERE download_id='job-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let items: i64 = c
+        .query_row("SELECT count(*) FROM queue_items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((segs, items), (2, 1), "segments or queue items lost");
+    assert!(
+        c.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='downloads_new'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap()
+            == 0
+    );
+
+    let mut ftp = rec.clone();
+    ftp.id = "job-ftp".into();
+    ftp.kind = DownloadKind::Ftp;
+    ftp.queue_name = None;
+    st.upsert_download(&ftp)
+        .expect("new kinds accepted after the upgrade");
+    // Foreign keys still point at the rebuilt table: deleting the job cascades.
+    st.delete_download("job-1").unwrap();
+    let segs: i64 = c
+        .query_row("SELECT count(*) FROM segments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(segs, 0, "segments not cascaded after the rebuild");
+    drop(st);
+    let _ = fs::remove_dir_all(&dir);
 }

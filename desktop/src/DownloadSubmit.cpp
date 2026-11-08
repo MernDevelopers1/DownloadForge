@@ -16,15 +16,27 @@ SubmitResult submitDownload(df_engine_handle_t engine, DownloadsTableView* table
     const QByteArray name = req.filename.trimmed().toUtf8();
     const QByteArray dir = req.directory.toUtf8();
     char jobIdBuf[64] = {0};
-    result.rc = df_download_add_with_headers(
-        engine,
-        url.constData(),
-        name.isEmpty() ? nullptr : name.constData(),
-        dir.constData(),
-        req.connections == 0 ? 1 : req.connections,
-        req.headersJson.isEmpty() ? nullptr : req.headersJson.constData(),
-        jobIdBuf,
-        sizeof(jobIdBuf));
+    if (req.resolveWithYtdlp) {
+        result.rc = df_download_add_resolved(
+            engine,
+            url.constData(),
+            name.isEmpty() ? nullptr : name.constData(),
+            dir.constData(),
+            req.connections == 0 ? 1 : req.connections,
+            req.headersJson.isEmpty() ? nullptr : req.headersJson.constData(),
+            jobIdBuf,
+            sizeof(jobIdBuf));
+    } else {
+        result.rc = df_download_add_with_headers(
+            engine,
+            url.constData(),
+            name.isEmpty() ? nullptr : name.constData(),
+            dir.constData(),
+            req.connections == 0 ? 1 : req.connections,
+            req.headersJson.isEmpty() ? nullptr : req.headersJson.constData(),
+            jobIdBuf,
+            sizeof(jobIdBuf));
+    }
     if (result.rc != DF_OK) return result;
     result.jobId = QString::fromUtf8(jobIdBuf);
 
@@ -52,6 +64,13 @@ SubmitResult submitDownload(df_engine_handle_t engine, DownloadsTableView* table
     entry.description = req.url.trimmed();
     table->upsertDownload(entry);
 
+    // Before the start, so even a tiny file cannot complete unconverted.
+    if (!req.outputFormat.isEmpty()) {
+        const QByteArray fmt = req.outputFormat.toUtf8();
+        const QByteArray title = req.outputTitle.toUtf8();
+        df_download_set_conversion(engine, jobIdBuf, fmt.constData(), 0,
+                                   title.isEmpty() ? nullptr : title.constData());
+    }
     if (req.start) {
         df_download_start(engine, jobIdBuf);
     }

@@ -179,8 +179,14 @@ async fn handle(request: NativeRequest) -> NativeResponse {
             request_headers,
             audio_url,
             sabr,
+            output_format,
             ..
         } => {
+            // P7-7: the chosen output (MP3/M4A conversion, remux, SRT subtitles); anything else
+            // is dropped rather than passed to the desktop.
+            let output_format = output_format
+                .map(|f| f.trim().to_ascii_lowercase())
+                .filter(|f| ["mp3", "m4a", "mkv", "mp4", "srt"].contains(&f.as_str()));
             let is_sabr = sabr.is_some() || url.contains("googlevideo.com/videoplayback");
             let is_page_url =
                 url.contains("youtube.com/watch") || url.contains("youtube.com/shorts");
@@ -217,6 +223,7 @@ async fn handle(request: NativeRequest) -> NativeResponse {
                 "sabr": sabr,
                 "headers": headers,
                 "category": if is_media { "Video" } else { "" },
+                "output_format": output_format,
             });
             if !ipc::deliver(&payload).await {
                 return NativeResponse::error(

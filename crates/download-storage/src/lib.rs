@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
 
+pub mod secrets;
 pub mod settings;
 pub use settings::{SettingError, TypedSettings};
 
@@ -25,6 +26,9 @@ pub enum DownloadKind {
     Plain,
     Adaptive,
     Sabr,
+    Hls,
+    Dash,
+    Ftp,
 }
 
 impl DownloadKind {
@@ -33,6 +37,9 @@ impl DownloadKind {
             DownloadKind::Plain => "plain",
             DownloadKind::Adaptive => "adaptive",
             DownloadKind::Sabr => "sabr",
+            DownloadKind::Hls => "hls",
+            DownloadKind::Dash => "dash",
+            DownloadKind::Ftp => "ftp",
         }
     }
 
@@ -41,6 +48,9 @@ impl DownloadKind {
             "plain" => Some(DownloadKind::Plain),
             "adaptive" => Some(DownloadKind::Adaptive),
             "sabr" => Some(DownloadKind::Sabr),
+            "hls" => Some(DownloadKind::Hls),
+            "dash" => Some(DownloadKind::Dash),
+            "ftp" => Some(DownloadKind::Ftp),
             _ => None,
         }
     }
@@ -110,6 +120,9 @@ pub struct AttemptRecord {
 }
 
 /// Site Login / Credential entry stored in SQLite.
+/// (job id, format, kbps, title) of a conversion waiting for its download (P7-7).
+pub type PendingConversion = (String, String, u32, Option<String>);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SiteCredential {
     pub pattern: String,
@@ -129,7 +142,8 @@ impl Storage {
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;",
         )?;
 
         run_migrations(&conn)?;
@@ -577,17 +591,85 @@ impl Storage {
             return Ok(exact);
         }
 
+        // `*.example.com` covers example.com and its subdomains, never `evilexample.com`: these
+        // logins answer any 401 automatically (P7-5), so a loose match leaks the password.
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
         let all = self.list_site_credentials()?;
         for cred in all {
-            if cred.pattern.starts_with("*.") {
-                let suffix = &cred.pattern[2..];
-                if host.ends_with(suffix) {
+            if let Some(suffix) = cred.pattern.strip_prefix("*.") {
+                let suffix = suffix.trim_end_matches('.').to_ascii_lowercase();
+                if !suffix.is_empty() && (host == suffix || host.ends_with(&format!(".{suffix}"))) {
                     return Ok(Some(cred));
                 }
             }
         }
 
         Ok(None)
+    }
+
+    /// Sets (or with `format = None` clears) the conversion applied on completion (P7-7).
+    pub fn set_conversion(
+        &self,
+        job_id: &str,
+        format: Option<(&str, u32, Option<&str>)>,
+    ) -> Result<(), StorageError> {
+        match format {
+            Some((f, kbps, title)) => self.conn.execute(
+                "INSERT INTO post_conversions (job_id, format, kbps, title) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(job_id) DO UPDATE SET format = excluded.format, kbps = excluded.kbps,
+                 title = excluded.title;",
+                rusqlite::params![job_id, f, kbps as i64, title],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM post_conversions WHERE job_id = ?1;",
+                rusqlite::params![job_id],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Every pending conversion.
+    pub fn conversions(&self) -> Result<Vec<PendingConversion>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT job_id, format, kbps, title FROM post_conversions;")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u32, r.get(3)?))
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Remembers the page a resolver job was created from (P7-6).
+    pub fn set_resolved_source(&self, job_id: &str, page_url: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO resolved_sources (job_id, page_url) VALUES (?1, ?2)
+             ON CONFLICT(job_id) DO UPDATE SET page_url = excluded.page_url;",
+            rusqlite::params![job_id, page_url],
+        )?;
+        Ok(())
+    }
+
+    pub fn resolved_source(&self, job_id: &str) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT page_url FROM resolved_sources WHERE job_id = ?1;",
+                rusqlite::params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Empties the stored password of a credential once it is in the OS keyring (P7-5).
+    pub fn clear_site_password(&self, pattern: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE site_credentials SET password = '' WHERE pattern = ?1;",
+            rusqlite::params![pattern],
+        )?;
+        // Leave no copy of the old value in the WAL or in free pages (`secure_delete` is on).
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()))?;
+        Ok(())
     }
 
     /// Deletes a credential entry by domain pattern.
@@ -769,7 +851,7 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS downloads (
                 id TEXT PRIMARY KEY,
-                kind TEXT CHECK(kind IN ('plain','adaptive','sabr')),
+                kind TEXT CHECK(kind IN ('plain','adaptive','sabr','hls','dash','ftp')),
                 parent_id TEXT NULL,
                 url TEXT NOT NULL,
                 filename TEXT NOT NULL,
@@ -847,42 +929,119 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
 
             CREATE INDEX IF NOT EXISTS idx_queue_items_pos ON queue_items(queue_name, position);
 
-            PRAGMA user_version = 2;",
+            PRAGMA user_version = 3;",
         )?;
-    } else if user_version < 2 {
-        conn.execute_batch(
-            "ALTER TABLE downloads ADD COLUMN speed_limit INT NOT NULL DEFAULT 0;
-             ALTER TABLE downloads ADD COLUMN file_exists_policy TEXT NULL;
-             ALTER TABLE downloads ADD COLUMN queue_name TEXT NULL;
+    } else {
+        if user_version < 2 {
+            conn.execute_batch(
+                "ALTER TABLE downloads ADD COLUMN speed_limit INT NOT NULL DEFAULT 0;
+                 ALTER TABLE downloads ADD COLUMN file_exists_policy TEXT NULL;
+                 ALTER TABLE downloads ADD COLUMN queue_name TEXT NULL;
 
-             CREATE TABLE IF NOT EXISTS queues (
-                 name TEXT PRIMARY KEY,
-                 schedule_type INT NOT NULL DEFAULT 0,
-                 start_time_secs INT,
-                 stop_time_secs INT,
-                 days_mask INT NOT NULL DEFAULT 127,
-                 max_simultaneous INT NOT NULL DEFAULT 1,
-                 retry_count INT NOT NULL DEFAULT 0,
-                 power_action INT NOT NULL DEFAULT 0,
-                 is_sync INT NOT NULL DEFAULT 0,
-                 sync_interval_secs INT NOT NULL DEFAULT 300,
-                 is_running INT NOT NULL DEFAULT 0,
-                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-             );
+                 CREATE TABLE IF NOT EXISTS queues (
+                     name TEXT PRIMARY KEY,
+                     schedule_type INT NOT NULL DEFAULT 0,
+                     start_time_secs INT,
+                     stop_time_secs INT,
+                     days_mask INT NOT NULL DEFAULT 127,
+                     max_simultaneous INT NOT NULL DEFAULT 1,
+                     retry_count INT NOT NULL DEFAULT 0,
+                     power_action INT NOT NULL DEFAULT 0,
+                     is_sync INT NOT NULL DEFAULT 0,
+                     sync_interval_secs INT NOT NULL DEFAULT 300,
+                     is_running INT NOT NULL DEFAULT 0,
+                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                 );
 
-             CREATE TABLE IF NOT EXISTS queue_items (
-                 queue_name TEXT NOT NULL REFERENCES queues(name) ON DELETE CASCADE,
-                 job_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
-                 position INT NOT NULL,
-                 PRIMARY KEY(queue_name, job_id)
-             );
+                 CREATE TABLE IF NOT EXISTS queue_items (
+                     queue_name TEXT NOT NULL REFERENCES queues(name) ON DELETE CASCADE,
+                     job_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                     position INT NOT NULL,
+                     PRIMARY KEY(queue_name, job_id)
+                 );
 
-             CREATE INDEX IF NOT EXISTS idx_queue_items_pos ON queue_items(queue_name, position);
+                 CREATE INDEX IF NOT EXISTS idx_queue_items_pos ON queue_items(queue_name, position);",
+            )?;
+        }
+        if user_version < 3 {
+            // Rebuild `downloads` with the wider kind CHECK ('hls','dash','ftp'). SQLite cannot
+            // alter a CHECK, so the table is copied. All of it runs in one transaction: an
+            // interrupted upgrade leaves the v2 table untouched instead of losing it between DROP
+            // and RENAME. `foreign_keys` cannot change inside a transaction, hence outside.
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            let rebuilt = conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 DROP TABLE IF EXISTS downloads_new;
+                 CREATE TABLE downloads_new (
+                     id TEXT PRIMARY KEY,
+                     kind TEXT CHECK(kind IN ('plain','adaptive','sabr','hls','dash','ftp')),
+                     parent_id TEXT NULL,
+                     url TEXT NOT NULL,
+                     filename TEXT NOT NULL,
+                     directory TEXT NOT NULL,
+                     category TEXT NOT NULL,
+                     connections INT NOT NULL,
+                     total_bytes INT NULL,
+                     status TEXT NOT NULL,
+                     validator TEXT NULL,
+                     ranges INT NOT NULL DEFAULT 1,
+                     safe_headers_json TEXT NOT NULL DEFAULT '{}',
+                     public_only INT NOT NULL DEFAULT 0,
+                     error_code TEXT NULL,
+                     error_message TEXT NULL,
+                     final_path TEXT NULL,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     completed_at TEXT NULL,
+                     speed_limit INT NOT NULL DEFAULT 0,
+                     file_exists_policy TEXT NULL,
+                     queue_name TEXT NULL
+                 );
 
-             PRAGMA user_version = 2;",
-        )?;
+                 INSERT INTO downloads_new (
+                     id, kind, parent_id, url, filename, directory, category,
+                     connections, total_bytes, status, validator, ranges,
+                     safe_headers_json, public_only, error_code, error_message,
+                     final_path, created_at, updated_at, completed_at,
+                     speed_limit, file_exists_policy, queue_name
+                 ) SELECT
+                     id, kind, parent_id, url, filename, directory, category,
+                     connections, total_bytes, status, validator, ranges,
+                     safe_headers_json, public_only, error_code, error_message,
+                     final_path, created_at, updated_at, completed_at,
+                     speed_limit, file_exists_policy, queue_name
+                 FROM downloads;
+
+                 DROP TABLE downloads;
+                 ALTER TABLE downloads_new RENAME TO downloads;
+                 PRAGMA user_version = 3;
+                 COMMIT;",
+            );
+            if rebuilt.is_err() {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            rebuilt?;
+        }
     }
 
+    // P7-7: conversion to apply when a download completes (MP3/M4A, remux, SRT).
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS post_conversions (
+             job_id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,
+             format TEXT NOT NULL,
+             kbps INT NOT NULL DEFAULT 0,
+             title TEXT NULL
+         );",
+    )?;
+    // P7-6: the page a resolver (yt-dlp) job came from, so an expired media URL can be resolved
+    // again (P7-9). Deleted with its download.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS resolved_sources (
+             job_id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,
+             page_url TEXT NOT NULL
+         );",
+    )?;
     Ok(())
 }
 
@@ -925,6 +1084,23 @@ mod tests {
 
         let none = storage.find_credential_for_host("google.com").unwrap();
         assert!(none.is_none());
+        // Phase 7 review: a wildcard is a domain boundary, case-insensitive.
+        assert!(storage
+            .find_credential_for_host("evilcorp.internal")
+            .unwrap()
+            .is_none());
+        assert!(storage
+            .find_credential_for_host("xcorp.internal")
+            .unwrap()
+            .is_none());
+        assert!(storage
+            .find_credential_for_host("Files.CORP.internal.")
+            .unwrap()
+            .is_some());
+        assert!(storage
+            .find_credential_for_host("corp.internal")
+            .unwrap()
+            .is_some());
 
         assert!(storage.delete_site_credential("rapidgator.net").unwrap());
         assert_eq!(storage.list_site_credentials().unwrap().len(), 1);

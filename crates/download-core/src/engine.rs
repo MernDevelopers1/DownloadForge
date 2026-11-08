@@ -282,6 +282,11 @@ impl DownloadEngine {
 
     /// A connection that delivers no bytes for this long is treated as stalled and retried.
     /// Applies from the next transfer pass.
+    /// The engine's HTTP clients (shared by clones; see `HttpClient::set_proxy`).
+    pub fn http_client(&self) -> HttpClient {
+        self.http_client.clone()
+    }
+
     pub fn set_idle_timeout(&self, timeout: Duration) {
         let mut c = self.config.write().unwrap_or_else(|p| p.into_inner());
         c.idle_timeout = timeout.max(Duration::from_secs(1));
