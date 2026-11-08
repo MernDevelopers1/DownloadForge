@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
 use tokio::fs::OpenOptions;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -119,6 +119,8 @@ impl HlsDownloader {
                 resp.status()
             )));
         }
+        // Relative URIs resolve against the URL the playlist finally came from (redirects).
+        let parsed_url = resp.url().clone();
         let bytes = resp.bytes().await?;
 
         match m3u8_rs::parse_playlist_res(&bytes) {
@@ -144,7 +146,10 @@ impl HlsDownloader {
                 let is_live = !media.end_list;
                 let mut init_map_uri = None;
                 let mut current_key_uri = None;
-                let mut current_iv = None;
+                // The key's explicit IV, if any; otherwise each segment's IV is its own media
+                // sequence number (RFC 8216 §5.2). m3u8-rs attaches the key only to the first
+                // segment after the tag, so this is tracked here.
+                let mut explicit_iv: Option<[u8; 16]> = None;
 
                 let mut segments = Vec::with_capacity(media.segments.len());
                 let mut current_offset: u64 = 0;
@@ -159,22 +164,38 @@ impl HlsDownloader {
                             if let Some(ref uri) = key.uri {
                                 current_key_uri = Some(parsed_url.join(uri)?.to_string());
                             }
-                            if let Some(ref iv_str) = key.iv {
-                                current_iv = parse_hex_iv(iv_str);
-                            } else {
-                                let seq = media.media_sequence + idx as u64;
-                                let mut iv = [0u8; 16];
-                                iv[8..16].copy_from_slice(&seq.to_be_bytes());
-                                current_iv = Some(iv);
-                            }
+                            explicit_iv = match key.iv {
+                                Some(ref iv_str) => {
+                                    Some(parse_hex_iv(iv_str).ok_or_else(|| {
+                                        HlsError::Parse(format!("bad IV {iv_str}"))
+                                    })?)
+                                }
+                                None => None,
+                            };
                         } else if key.method == KeyMethod::None {
                             current_key_uri = None;
-                            current_iv = None;
+                            explicit_iv = None;
+                        } else {
+                            return Err(HlsError::Parse(format!(
+                                "encryption {:?} is not supported",
+                                key.method
+                            )));
                         }
                     }
+                    let current_iv = current_key_uri.as_ref().map(|_| {
+                        explicit_iv.unwrap_or_else(|| {
+                            let seq = media.media_sequence + idx as u64;
+                            let mut iv = [0u8; 16];
+                            iv[8..16].copy_from_slice(&seq.to_be_bytes());
+                            iv
+                        })
+                    });
 
                     let seg_url = parsed_url.join(&seg.uri)?.to_string();
                     let byte_range = if let Some(ref br) = seg.byte_range {
+                        if br.length == 0 {
+                            return Err(HlsError::Parse("empty EXT-X-BYTERANGE".into()));
+                        }
                         let offset = br.offset.unwrap_or(current_offset);
                         current_offset = offset + br.length;
                         Some((offset, br.length))
@@ -192,9 +213,12 @@ impl HlsDownloader {
                     });
                 }
 
+                if segments.is_empty() {
+                    return Err(HlsError::InvalidPlaylist);
+                }
                 Ok(HlsPlaylistInfo {
                     is_master: false,
-                    selected_media_url: url_str.to_string(),
+                    selected_media_url: parsed_url.to_string(),
                     init_map_uri,
                     segments,
                     target_duration: media.target_duration as f32,
@@ -205,7 +229,7 @@ impl HlsDownloader {
         }
     }
 
-    /// Executes the HLS download job.
+    /// Executes the HLS download job with a fresh client (no proxy settings; tests).
     pub async fn execute(
         &self,
         job_id: &str,
@@ -213,9 +237,23 @@ impl HlsDownloader {
         cancel_token: CancellationToken,
         progress_tx: mpsc::Sender<ProgressEvent>,
     ) -> Result<PathBuf, HlsError> {
-        let http_client = HttpClient::new()?;
+        let client = HttpClient::new()?;
+        self.execute_with(&client, job_id, parts_dir, cancel_token, progress_tx)
+            .await
+    }
+
+    /// Executes the HLS download job through `http_client`: the engine passes its shared
+    /// client, so the configured proxy and logins apply to streams too (P7-4).
+    pub async fn execute_with(
+        &self,
+        http_client: &HttpClient,
+        job_id: &str,
+        parts_dir: &Path,
+        cancel_token: CancellationToken,
+        progress_tx: mpsc::Sender<ProgressEvent>,
+    ) -> Result<PathBuf, HlsError> {
         let info = Self::parse_manifest(
-            &http_client,
+            http_client,
             &self.playlist_url,
             &self.headers,
             self.public_only,
@@ -263,16 +301,9 @@ impl HlsDownloader {
             }
         }
 
-        let mut raw_file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&raw_part_path)
-            .await?;
-
         let raw_client = http_client.raw_client(self.public_only);
 
+        let mut init_bytes = Vec::new();
         if let Some(ref init_uri) = info.init_map_uri {
             let parsed_init = Url::parse(init_uri)?;
             if self.public_only {
@@ -293,11 +324,7 @@ impl HlsDownloader {
                     resp.status()
                 )));
             }
-            let init_bytes = resp.bytes().await?;
-            if raw_file.metadata().await?.len() == 0 {
-                raw_file.write_all(&init_bytes).await?;
-                raw_file.flush().await?;
-            }
+            init_bytes = resp.bytes().await?.to_vec();
         }
 
         let mut keys_cache: HashMap<String, [u8; 16]> = HashMap::new();
@@ -338,11 +365,10 @@ impl HlsDownloader {
         }
 
         let total_segments = info.segments.len();
-        let downloaded_bytes = Arc::new(AtomicU64::new(raw_file.metadata().await?.len()));
+        let downloaded_bytes = Arc::new(AtomicU64::new(init_bytes.len() as u64));
         let completed_count = Arc::new(tokio::sync::Mutex::new(completed_segments));
 
         let semaphore = Arc::new(Semaphore::new(self.max_concurrency));
-        let raw_file_lock = Arc::new(tokio::sync::Mutex::new(raw_file));
 
         let mut tasks = Vec::new();
         let start_time = Instant::now();
@@ -353,8 +379,15 @@ impl HlsDownloader {
             let seg_file = parts_dir.join(format!("{}.seg_{}.tmp", job_id, seg.index));
             let is_done = {
                 let mut guard = completed_count.lock().await;
-                if !guard.contains(&seg.index) && seg_file.exists() {
+                // Only a segment whose file is there is done (the state file alone is not
+                // proof: its segment files may be gone).
+                if seg_file.exists() {
                     guard.insert(seg.index);
+                    if let Ok(m) = std::fs::metadata(&seg_file) {
+                        downloaded_bytes.fetch_add(m.len(), Ordering::Relaxed);
+                    }
+                } else {
+                    guard.remove(&seg.index);
                 }
                 guard.contains(&seg.index)
             };
@@ -401,11 +434,17 @@ impl HlsDownloader {
                 }
 
                 let resp = req.send().await?;
-                if !resp.status().is_success()
-                    && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
-                {
+                if !resp.status().is_success() {
                     return Err(HlsError::Parse(format!(
                         "Segment HTTP error: {}",
+                        resp.status()
+                    )));
+                }
+                // A byte range answered with the whole resource would be written as the segment.
+                if seg.byte_range.is_some() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                {
+                    return Err(HlsError::Parse(format!(
+                        "the server ignored the byte range (HTTP {})",
                         resp.status()
                     )));
                 }
@@ -485,22 +524,32 @@ impl HlsDownloader {
             }
         }
 
+        // Rebuilt from scratch every time (never appended to a raw file left by an earlier run),
+        // and every segment must be there. Segment files go only once the raw file is durable.
         {
-            let mut file_guard = raw_file_lock.lock().await;
-            file_guard.seek(SeekFrom::End(0)).await?;
-
-            for idx in 0..total_segments {
-                let seg_path = parts_dir.join(format!("{}.seg_{}.tmp", job_id, idx));
-                if seg_path.exists() {
-                    let seg_bytes = tokio::fs::read(&seg_path).await?;
-                    file_guard.write_all(&seg_bytes).await?;
-                    let _ = tokio::fs::remove_file(&seg_path).await;
-                }
+            let mut raw_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&raw_part_path)
+                .await?;
+            raw_file.write_all(&init_bytes).await?;
+            for seg in &info.segments {
+                let seg_path = parts_dir.join(format!("{}.seg_{}.tmp", job_id, seg.index));
+                let seg_bytes = tokio::fs::read(&seg_path).await.map_err(|e| {
+                    HlsError::Parse(format!("segment {} is missing: {e}", seg.index))
+                })?;
+                raw_file.write_all(&seg_bytes).await?;
             }
-            file_guard.flush().await?;
+            raw_file.flush().await?;
+            raw_file.sync_all().await?;
         }
-
         let _ = tokio::fs::remove_file(&progress_state_path).await;
+        for seg in &info.segments {
+            let _ =
+                tokio::fs::remove_file(parts_dir.join(format!("{}.seg_{}.tmp", job_id, seg.index)))
+                    .await;
+        }
 
         remux_to_mp4(&raw_part_path, &final_dest_path).await?;
         let _ = tokio::fs::remove_file(&raw_part_path).await;
@@ -582,6 +631,10 @@ async fn remux_to_mp4(input: &Path, output: &Path) -> Result<(), HlsError> {
         }
     }
 
-    tokio::fs::rename(input, output).await?;
+    // No ffmpeg (or it failed): keep the raw stream. Copy across file systems.
+    if tokio::fs::rename(input, output).await.is_err() {
+        tokio::fs::copy(input, output).await?;
+        tokio::fs::remove_file(input).await?;
+    }
     Ok(())
 }

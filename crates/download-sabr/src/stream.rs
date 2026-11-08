@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use prost::Message;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, USER_AGENT};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use thiserror::Error;
 use tokio::fs::File;
@@ -75,6 +75,7 @@ impl SabrDownloader {
     pub async fn execute(
         &self,
         job_id: &str,
+        parts_dir: &Path,
         cancel_token: CancellationToken,
         progress_tx: mpsc::Sender<ProgressEvent>,
     ) -> Result<PathBuf, SabrStreamError> {
@@ -90,8 +91,9 @@ impl SabrDownloader {
 
         let final_dest_path = resolve_unique_path(&self.dest_dir, &clean_filename).await;
 
-        let parts_dir = std::env::temp_dir().join("downloadforge").join("parts");
-        tokio::fs::create_dir_all(&parts_dir).await?;
+        // The engine's parts directory (it was /tmp: a RAM disk on many systems, and the
+        // files of a deleted job were never removed).
+        tokio::fs::create_dir_all(parts_dir).await?;
 
         let has_video = self.session.video_format.is_some();
         let video_part_path = parts_dir.join(format!("{}.video.mp4", job_id));

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::fs::OpenOptions;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -91,10 +91,13 @@ impl DashDownloader {
         if !resp.status().is_success() {
             return Err(DashError::Parse(format!("Manifest HTTP {}", resp.status())));
         }
+        // Relative URLs resolve against where the MPD finally came from (redirects).
+        let final_url = resp.url().to_string();
         let text = resp.text().await?;
-        parser::parse_mpd(&text, url_str).map_err(DashError::Parse)
+        parser::parse_mpd(&text, &final_url).map_err(DashError::Parse)
     }
 
+    /// Runs the job with a fresh client (no proxy settings; tests).
     pub async fn execute(
         &self,
         job_id: &str,
@@ -102,9 +105,23 @@ impl DashDownloader {
         cancel_token: CancellationToken,
         progress_tx: mpsc::Sender<DashProgress>,
     ) -> Result<PathBuf, DashError> {
-        let http_client = HttpClient::new()?;
+        let client = HttpClient::new()?;
+        self.execute_with(&client, job_id, parts_dir, cancel_token, progress_tx)
+            .await
+    }
+
+    /// Runs the job through `http_client`: the engine passes its shared client, so the
+    /// configured proxy applies to DASH too (P7-4).
+    pub async fn execute_with(
+        &self,
+        http_client: &HttpClient,
+        job_id: &str,
+        parts_dir: &Path,
+        cancel_token: CancellationToken,
+        progress_tx: mpsc::Sender<DashProgress>,
+    ) -> Result<PathBuf, DashError> {
         let manifest = Self::parse_manifest(
-            &http_client,
+            http_client,
             &self.manifest_url,
             &self.headers,
             self.public_only,
@@ -132,8 +149,6 @@ impl DashDownloader {
             self.filename.clone()
         };
 
-        let final_dest = self.output_dir.join(&clean_name);
-
         let video_dest = parts_dir.join(format!("{}.video.mp4", job_id));
         let audio_dest = parts_dir.join(format!("{}.audio.mp4", job_id));
 
@@ -147,7 +162,7 @@ impl DashDownloader {
                 "video",
                 video_rep,
                 &video_dest,
-                &http_client,
+                http_client,
                 total_downloaded.clone(),
                 cancel_token.clone(),
                 progress_tx.clone(),
@@ -163,7 +178,7 @@ impl DashDownloader {
                 "audio",
                 audio_rep,
                 &audio_dest,
-                &http_client,
+                http_client,
                 total_downloaded.clone(),
                 cancel_token.clone(),
                 progress_tx.clone(),
@@ -175,6 +190,9 @@ impl DashDownloader {
             return Err(DashError::Cancelled);
         }
 
+        // The final name is chosen only now, so an existing file is never overwritten.
+        tokio::fs::create_dir_all(&self.output_dir).await?;
+        let final_dest = download_files::resolve_unique_path(&self.output_dir, &clean_name).await;
         // Remux or move
         if best_video.is_some() && best_audio.is_some() {
             muxer::mux_video_and_audio(&video_dest, &audio_dest, &final_dest)
@@ -216,15 +234,14 @@ impl DashDownloader {
             }
         }
 
-        let mut out_file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dest_path)
-            .await?;
+        if rep.segments.is_empty() {
+            return Err(DashError::Parse(format!(
+                "the {track_tag} track lists no media segments"
+            )));
+        }
 
-        // 1. Init segment
+        // 1. Init segment (kept in memory; the track file is rebuilt from scratch at the end)
+        let mut init_data = Vec::new();
         if let Some(ref init_ref) = rep.init_segment {
             let init_url = Url::parse(&init_ref.url)?;
             if self.public_only {
@@ -234,7 +251,7 @@ impl DashDownloader {
                     .map_err(|e| DashError::PolicyBlocked(e.to_string()))?;
             }
 
-            if out_file.metadata().await?.len() == 0 {
+            {
                 let mut req = raw_client.get(init_url);
                 for (k, v) in &self.headers {
                     req = req.header(k, v);
@@ -243,18 +260,9 @@ impl DashDownloader {
                     req = req.header("Range", format!("bytes={}-{}", s, e));
                 }
                 let resp = req.send().await?;
-                if !resp.status().is_success()
-                    && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
-                {
-                    return Err(DashError::Parse(format!(
-                        "Failed to fetch init segment: HTTP {}",
-                        resp.status()
-                    )));
-                }
-                let init_bytes = resp.bytes().await?;
-                out_file.write_all(&init_bytes).await?;
-                out_file.flush().await?;
-                total_downloaded.fetch_add(init_bytes.len() as u64, Ordering::Relaxed);
+                check_status(&resp, init_ref.range_start.is_some(), "init segment")?;
+                init_data = resp.bytes().await?.to_vec();
+                total_downloaded.fetch_add(init_data.len() as u64, Ordering::Relaxed);
             }
         }
 
@@ -269,11 +277,14 @@ impl DashDownloader {
             let seg_file = parts_dir.join(format!("{}.{}.seg_{}.tmp", job_id, track_tag, idx));
             let is_done = {
                 let mut guard = completed_count.lock().await;
-                if !guard.contains(&idx) && seg_file.exists() {
+                // A segment is done only if its file is there (the state alone is no proof).
+                if seg_file.exists() {
                     guard.insert(idx);
                     if let Ok(m) = std::fs::metadata(&seg_file) {
                         total_downloaded.fetch_add(m.len(), Ordering::Relaxed);
                     }
+                } else {
+                    guard.remove(&idx);
                 }
                 guard.contains(&idx)
             };
@@ -315,14 +326,7 @@ impl DashDownloader {
                 }
 
                 let resp = req.send().await?;
-                if !resp.status().is_success()
-                    && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
-                {
-                    return Err(DashError::Parse(format!(
-                        "Segment HTTP error: {}",
-                        resp.status()
-                    )));
-                }
+                check_status(&resp, seg_clone.range_start.is_some(), "segment")?;
                 let bytes = resp.bytes().await?.to_vec();
 
                 let seg_path =
@@ -368,19 +372,32 @@ impl DashDownloader {
             }
         }
 
-        // Stitch segments in sequential order 0..total_segments
-        out_file.seek(SeekFrom::End(0)).await?;
+        // Stitch in order into a fresh file (never appended to one left by an earlier run: a
+        // track finished before a pause used to be downloaded and appended a second time).
+        // Every segment must be there; segment files go only once the track file is durable.
+        let mut out_file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(dest_path)
+            .await?;
+        out_file.write_all(&init_data).await?;
         for idx in 0..total_segments {
             let seg_path = parts_dir.join(format!("{}.{}.seg_{}.tmp", job_id, track_tag, idx));
-            if seg_path.exists() {
-                let seg_bytes = tokio::fs::read(&seg_path).await?;
-                out_file.write_all(&seg_bytes).await?;
-                let _ = tokio::fs::remove_file(&seg_path).await;
-            }
+            let seg_bytes = tokio::fs::read(&seg_path).await.map_err(|e| {
+                DashError::Parse(format!("{track_tag} segment {idx} is missing: {e}"))
+            })?;
+            out_file.write_all(&seg_bytes).await?;
         }
         out_file.flush().await?;
-
+        out_file.sync_all().await?;
         let _ = tokio::fs::remove_file(&progress_state_path).await;
+        for idx in 0..total_segments {
+            let _ = tokio::fs::remove_file(
+                parts_dir.join(format!("{}.{}.seg_{}.tmp", job_id, track_tag, idx)),
+            )
+            .await;
+        }
 
         let final_size = out_file.metadata().await?.len();
         let _ = progress_tx
@@ -393,6 +410,15 @@ impl DashDownloader {
 
         Ok(())
     }
+}
+
+/// A 2xx, and a 206 when a byte range was asked for (a 200 would be the whole resource).
+fn check_status(resp: &reqwest::Response, ranged: bool, what: &str) -> Result<(), DashError> {
+    let st = resp.status();
+    if !st.is_success() || (ranged && st != reqwest::StatusCode::PARTIAL_CONTENT) {
+        return Err(DashError::Parse(format!("{what}: HTTP {st}")));
+    }
+    Ok(())
 }
 
 /// Rename, or copy + remove across file systems. A failure is an error, never a silent

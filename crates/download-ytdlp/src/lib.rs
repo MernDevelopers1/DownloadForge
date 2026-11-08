@@ -204,6 +204,7 @@ pub async fn resolve(
     }
     let mut cmd = Command::new(bin);
     cmd.args([
+        "--ignore-config",
         "--dump-single-json",
         "--no-playlist",
         "--no-warnings",

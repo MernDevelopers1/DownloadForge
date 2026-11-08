@@ -87,3 +87,65 @@ async fn test_dash_public_only_refuses_loopback() {
         "Public only policy must refuse loopback DASH manifest/segments"
     );
 }
+
+// ---- Phase 7 independent review: each failed before its fix. ----
+
+const TWO_SEG_MPD: &str = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2S">
+  <Period><AdaptationSet mimeType="video/mp4" contentType="video">
+    <SegmentTemplate timescale="1000" initialization="video_init.mp4" media="video_seg_$Number$.m4s" startNumber="0">
+      <SegmentTimeline><S t="0" d="1000" r="1" /></SegmentTimeline>
+    </SegmentTemplate>
+    <Representation id="v" bandwidth="1" width="1" height="1" />
+  </AdaptationSet></Period>
+</MPD>"#;
+
+async fn run_two(
+    prepare: impl FnOnce(&std::path::Path, &std::path::Path),
+) -> (std::path::PathBuf, Vec<u8>, std::path::PathBuf) {
+    let init = b"INIT".to_vec();
+    let segs = vec![b"SEG_ZERO".to_vec(), b"SEG_ONE".to_vec()];
+    let expected = [init.clone(), segs.concat()].concat();
+    let server = MockDashServer::start(TWO_SEG_MPD.into(), init, segs, None, vec![]).await;
+    let root = tempfile::tempdir().unwrap().keep();
+    let (parts, out) = (root.join("parts"), root.join("out"));
+    std::fs::create_dir_all(&parts).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    prepare(&parts, &out);
+    let d = DashDownloader::new(
+        format!("{}/manifest.mpd", server.base_url),
+        out.clone(),
+        "clip.mp4".into(),
+        HashMap::new(),
+        2,
+        false,
+    );
+    let (tx, mut rx) = mpsc::channel(32);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let path = d
+        .execute("job_review", &parts, CancellationToken::new(), tx)
+        .await
+        .expect("download");
+    (path, expected, out)
+}
+
+/// A track file left by an earlier run (finished track, then a pause or a failed mux) is
+/// rebuilt: it used to be downloaded again and appended, doubling the track.
+#[tokio::test]
+async fn a_track_left_by_an_earlier_run_is_not_appended_to() {
+    let (path, expected, _) = run_two(|parts, _| {
+        std::fs::write(parts.join("job_review.video.mp4"), b"INITSEG_ZEROSEG_ONE").unwrap()
+    })
+    .await;
+    assert_eq!(std::fs::read(path).unwrap(), expected);
+}
+
+/// An existing file with the output's name is kept; the download gets a new name.
+#[tokio::test]
+async fn an_existing_file_is_never_overwritten() {
+    let (path, expected, out) =
+        run_two(|_, out| std::fs::write(out.join("clip.mp4"), b"USER FILE").unwrap()).await;
+    assert_eq!(std::fs::read(out.join("clip.mp4")).unwrap(), b"USER FILE");
+    assert_ne!(path, out.join("clip.mp4"));
+    assert_eq!(std::fs::read(path).unwrap(), expected);
+}

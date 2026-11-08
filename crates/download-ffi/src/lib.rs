@@ -983,6 +983,20 @@ async fn resolve_step(
             download_ytdlp::YtdlpError::NotInstalled.to_string(),
         )
     })?;
+    // A browser page is a URL from outside (A5.15): yt-dlp itself fetches it, so it must be
+    // public before yt-dlp runs (only the media URLs it returned were checked).
+    if spec.public_only {
+        let parsed =
+            url::Url::parse(&page).map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
+        shared
+            .http_client
+            .check_public(&parsed)
+            .await
+            .map_err(|e| ("POLICY_BLOCKED".to_string(), e.to_string()))?;
+    }
+    let page_host = url::Url::parse(&page)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
     let r = download_ytdlp::resolve(&bin, &page, None, std::time::Duration::from_secs(120))
         .await
         .map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
@@ -990,7 +1004,7 @@ async fn resolve_step(
     // yt-dlp's headers plus the browser's; the job's public_only policy covers the media URLs
     // too (checked on every request, A5.15).
     let auth_for = |t: &download_ytdlp::Track| {
-        let mut headers = spec.headers.clone();
+        let mut headers = browser_headers_for(&spec.headers, page_host.as_deref(), &t.url);
         for (k, v) in &t.headers {
             if !is_blocked_forward_header(k) {
                 headers.insert(k.clone(), v.clone());
@@ -1092,6 +1106,23 @@ async fn resolve_step(
         }
     }
     Ok((new_kind, retry))
+}
+
+/// The browser's headers for a media URL yt-dlp returned. Its cookies belong to the page's
+/// host: media on another host does not get them (a page can name any server as its video).
+fn browser_headers_for(
+    headers: &HashMap<String, String>,
+    page_host: Option<&str>,
+    media_url: &str,
+) -> HashMap<String, String> {
+    let media_host = url::Url::parse(media_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    let mut h = headers.clone();
+    if media_host.as_deref() != page_host {
+        h.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+    }
+    h
 }
 
 fn resolve_spec_of(
@@ -1428,25 +1459,32 @@ async fn run_adaptive(
             let _ = std::fs::remove_file(&v_path);
             let _ = std::fs::remove_file(&a_path);
             let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
-            let done = Snapshot {
-                total: size,
-                downloaded: size,
-                percent: 100.0,
-                segments: last.segments.clone(),
-                filename: None,
-                final_path: None,
-            };
-            emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
+            // The record first, then the event: a UI that reacts to Complete reads a finished
+            // record, and the event carries the muxed file's path (it had none).
             if let Ok(storage) = shared.storage.lock() {
                 if let Ok(Some(mut r)) = storage.get_download(job_id) {
                     r.status = "complete".to_string();
                     r.final_path = Some(output.to_string_lossy().to_string());
+                    if let Some(n) = output.file_name() {
+                        r.filename = n.to_string_lossy().into_owned();
+                    }
                     r.total_bytes = Some(size);
+                    r.error_code = None;
+                    r.error_message = None;
                     r.completed_at = Some(iso8601_now());
                     r.updated_at = iso8601_now();
                     let _ = storage.upsert_download(&r);
                 }
             }
+            let done = Snapshot {
+                total: size,
+                downloaded: size,
+                percent: 100.0,
+                segments: last.segments.clone(),
+                filename: output.file_name().map(|n| n.to_string_lossy().into_owned()),
+                final_path: Some(output.to_string_lossy().into_owned()),
+            };
+            emit_status(shared, job_id, &done, DF_STATUS_COMPLETE, None);
             // The tracks skipped the hooks (they are intermediate); the muxed file gets them.
             shared.engine.run_post_download_hooks(&output).await;
             (Outcome::Done, done)
@@ -1493,7 +1531,7 @@ async fn run_sabr(
     }
     let (tx, rx) = mpsc::channel(256);
     let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
-    let res = d.execute(job_id, token, tx).await;
+    let res = d.execute(job_id, &shared.parts_dir, token, tx).await;
     let last = fwd.await.unwrap_or_default();
     let outcome = match res {
         Ok(_) => {
@@ -1610,6 +1648,22 @@ async fn run_ftp(
     (outcome, last)
 }
 
+/// Deletes a job's partial files (`<id>.<anything>`) from the parts directory. Job IDs are
+/// UUIDs, so the prefix cannot match another job's files.
+fn discard_parts(parts_dir: &Path, job_id: &str) {
+    if job_id.is_empty() || job_id.contains(['/', '\\']) {
+        return;
+    }
+    let prefix = format!("{job_id}.");
+    if let Ok(dir) = std::fs::read_dir(parts_dir) {
+        for e in dir.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 fn set_record_status(shared: &Shared, job_id: &str, status: &str, error: Option<(&str, &str)>) {
     if let Ok(storage) = shared.storage.lock() {
         if let Ok(Some(mut r)) = storage.get_download(job_id) {
@@ -1702,7 +1756,10 @@ async fn run_hls(
     let parts_dir = shared.parts_dir.clone();
     let (tx, rx) = mpsc::channel(256);
     let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
-    let res = d.execute(job_id, &parts_dir, token, tx).await;
+    // The engine's shared client: proxy settings apply to streams too (P7-4).
+    let res = d
+        .execute_with(&shared.http_client, job_id, &parts_dir, token, tx)
+        .await;
     let last = fwd.await.unwrap_or_default();
     let outcome = match res {
         Ok(final_path) => {
@@ -1712,6 +1769,8 @@ async fn run_hls(
                     r.status = "complete".to_string();
                     r.final_path = Some(final_path.to_string_lossy().to_string());
                     r.total_bytes = Some(final_size);
+                    r.error_code = None;
+                    r.error_message = None;
                     r.completed_at = Some(iso8601_now());
                     r.updated_at = iso8601_now();
                     let _ = storage.upsert_download(&r);
@@ -1795,7 +1854,10 @@ async fn run_dash(
         last
     });
 
-    let res = d.execute(job_id, &parts_dir, token, tx).await;
+    // The engine's shared client: proxy settings apply to streams too (P7-4).
+    let res = d
+        .execute_with(&shared.http_client, job_id, &parts_dir, token, tx)
+        .await;
     let last = fwd.await.unwrap_or_default();
     let outcome = match res {
         Ok(final_path) => {
@@ -1805,6 +1867,8 @@ async fn run_dash(
                     r.status = "complete".to_string();
                     r.final_path = Some(final_path.to_string_lossy().to_string());
                     r.total_bytes = Some(final_size);
+                    r.error_code = None;
+                    r.error_message = None;
                     r.completed_at = Some(iso8601_now());
                     r.updated_at = iso8601_now();
                     let _ = storage.upsert_download(&r);
@@ -3672,7 +3736,11 @@ pub unsafe extern "C" fn df_download_remove(
             DF_ERR_NOT_FOUND
         };
     };
-    let is_ftp = matches!(entry.kind, JobKind::Ftp(..));
+    // Stream and FTP jobs keep their partial state as `<id>.*` files in the parts directory.
+    let own_parts = matches!(
+        entry.kind,
+        JobKind::Ftp(..) | JobKind::Hls(_) | JobKind::Dash(_) | JobKind::Sabr(_)
+    );
     let engine_ids = match entry.kind {
         JobKind::Plain(_) => vec![id.to_string()],
         JobKind::Adaptive {
@@ -3702,8 +3770,8 @@ pub unsafe extern "C" fn df_download_remove(
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        if is_ftp {
-            download_ftp::FtpDownloader::discard(&shared.parts_dir, &id);
+        if own_parts {
+            discard_parts(&shared.parts_dir, &id);
         }
         for eid in engine_ids {
             if let Err(e) = shared.engine.remove_job(&eid).await {
@@ -3788,17 +3856,15 @@ pub unsafe extern "C" fn df_download_list(
                     },
                 )
             }
-        } else if rec.kind == DownloadKind::Hls || rec.kind == DownloadKind::Sabr {
+        } else {
+            // A finished job is fully downloaded whatever its kind (DASH, FTP and torrent
+            // jobs keep no engine segments: they listed 0 bytes after a restart).
             let tot = rec.total_bytes.unwrap_or(0);
             let dl = if rec.status == "complete" && tot > 0 {
                 tot
             } else {
                 segs.iter().map(|s| s.downloaded).sum()
             };
-            (tot, dl)
-        } else {
-            let tot = rec.total_bytes.unwrap_or(0);
-            let dl = segs.iter().map(|s| s.downloaded).sum();
             (tot, dl)
         };
 
@@ -5500,6 +5566,40 @@ pub unsafe extern "C" fn df_download_set_conversion(
     DF_OK
 }
 
+/// Writes the conversion pending for a job ("mp3", "m4a", "srt", ...) into `out` (P7-7).
+/// Returns DF_OK, or DF_ERR_NOT_FOUND when there is none.
+///
+/// # Safety
+/// `handle` must be a live engine handle; `job_id` NUL-terminated; `out` holds `out_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_get_conversion(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    out: *mut c_char,
+    out_size: u32,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || out.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let id = match req_str(job_id) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let found = ctx
+        .conversions
+        .lock()
+        .ok()
+        .and_then(|m| m.get(id).map(|(t, _)| t.as_setting().0));
+    match found {
+        Some(f) => {
+            write_job_id(&f, out, out_size);
+            DF_OK
+        }
+        None => DF_ERR_NOT_FOUND,
+    }
+}
+
 /// Adds a BitTorrent download (P7-10): `source` is a `magnet:?` link or a local `.torrent`
 /// file. Only in builds with the `torrent` feature does it run; otherwise the job ends with
 /// TORRENT_UNSUPPORTED. The session never listens for incoming connections.
@@ -5749,6 +5849,20 @@ pub unsafe extern "C" fn df_site_credential_free(cred: *mut DfSiteCredential) {
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    /// Phase 7 review: page cookies are not sent to media on another host.
+    #[test]
+    fn page_cookies_stay_with_the_page_host() {
+        let h = HashMap::from([
+            ("Cookie".to_string(), "s=SECRET".to_string()),
+            ("Referer".to_string(), "https://video.example/".to_string()),
+        ]);
+        let other = browser_headers_for(&h, Some("video.example"), "https://evil.example/v.mp4");
+        assert!(!other.contains_key("Cookie"));
+        assert!(other.contains_key("Referer"));
+        let same = browser_headers_for(&h, Some("video.example"), "https://VIDEO.example/v.mp4");
+        assert_eq!(same.get("Cookie").map(String::as_str), Some("s=SECRET"));
+    }
 
     #[test]
     fn test_version_export() {

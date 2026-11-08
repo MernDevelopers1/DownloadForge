@@ -68,8 +68,40 @@ pub struct TimelineEntry {
 }
 
 enum TextTarget {
-    AdaptationBaseUrl,
-    RepBaseUrl,
+    Mpd,
+    Period,
+    Adaptation,
+    Rep,
+}
+
+/// The BaseURL chain (MPD > Period > AdaptationSet > Representation) applied to `root`.
+fn effective_base(root: &Url, chain: &[&Option<String>]) -> Url {
+    let mut base = root.clone();
+    for b in chain.iter().filter_map(|b| b.as_deref()) {
+        if let Ok(u) = base.join(b.trim()) {
+            base = u;
+        }
+    }
+    base
+}
+
+/// A Representation's SegmentTemplate inherits what it leaves out from its AdaptationSet's.
+fn merge_template(
+    rep: SegmentTemplateInfo,
+    adapt: &Option<SegmentTemplateInfo>,
+) -> SegmentTemplateInfo {
+    let Some(a) = adapt else { return rep };
+    SegmentTemplateInfo {
+        media: rep.media.or_else(|| a.media.clone()),
+        initialization: rep.initialization.or_else(|| a.initialization.clone()),
+        duration: rep.duration.or(a.duration),
+        timeline: if rep.timeline.is_empty() {
+            a.timeline.clone()
+        } else {
+            rep.timeline
+        },
+        ..rep
+    }
 }
 
 /// Parses an MPD XML document.
@@ -88,6 +120,13 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
     let mut current_adapt_mime: Option<String> = None;
     let mut current_adapt_template: Option<SegmentTemplateInfo> = None;
     let mut current_adapt_base_url: Option<String> = None;
+    let mut mpd_base_url: Option<String> = None;
+    let mut period_base_url: Option<String> = None;
+    let mut in_period = false;
+    let mut in_adapt = false;
+    let mut periods = 0usize;
+    // Subtitle/text AdaptationSets are not audio: skipped (they used to be muxed as audio).
+    let mut current_adapt_is_text = false;
 
     let mut current_rep: Option<RepBuilder> = None;
     let mut current_text_target: Option<TextTarget> = None;
@@ -99,20 +138,35 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
     let presentation_secs = std::cell::Cell::new(None::<f64>);
     let template_error = std::cell::RefCell::new(None::<String>);
 
+    // `base` is the effective BaseURL of the Representation's parents; SegmentURL and
+    // Initialization URLs were kept as written and are resolved here.
     let finish_representation = |mut rep: RepBuilder,
+                                 parent_base: &Url,
                                  adapt_template: &Option<SegmentTemplateInfo>,
                                  v_reps: &mut Vec<Representation>,
                                  a_reps: &mut Vec<Representation>| {
-        let tmpl = rep.template.clone().or_else(|| adapt_template.clone());
+        let base = effective_base(parent_base, &[&rep.base_url]);
+        for seg in rep.segments.iter_mut() {
+            seg.url = resolve_url(&base, &seg.url);
+        }
+        if let Some(init) = rep.init_segment.as_mut() {
+            init.url = resolve_url(&base, &init.url);
+        }
+        let tmpl = match rep.template.clone() {
+            Some(t) => Some(merge_template(t, adapt_template)),
+            None => adapt_template.clone(),
+        };
         if rep.segments.is_empty() {
             if let Some(ref t) = tmpl {
                 if let Err(e) = expand_template(&base, &mut rep, t, presentation_secs.get()) {
                     template_error.borrow_mut().get_or_insert(e);
                 }
-            } else if let Some(ref single_url) = rep.base_url {
-                let resolved = resolve_url(&base, single_url);
+            } else if rep.base_url.is_some() {
+                // SegmentBase / a single file: the file already starts with its init bytes, so
+                // they are not fetched (and written) a second time.
+                rep.init_segment = None;
                 rep.segments.push(SegmentRef {
-                    url: resolved,
+                    url: base.to_string(),
                     range_start: None,
                     range_end: None,
                 });
@@ -152,13 +206,20 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
                         }
                     }
                     "Period" => {
+                        periods += 1;
+                        in_period = true;
                         if let Some(d) = attrs.get("duration").and_then(|d| iso8601_secs(d)) {
                             presentation_secs.set(Some(d));
                         }
                     }
                     "AdaptationSet" => {
+                        in_adapt = true;
                         let mime = attrs.get("mimeType").cloned();
                         let content_type = attrs.get("contentType").cloned();
+                        current_adapt_is_text = content_type.as_deref() == Some("text")
+                            || mime.as_deref().is_some_and(|m| {
+                                m.starts_with("text/") || m.contains("ttml") || m.contains("vtt")
+                            });
                         current_adapt_mime = mime.clone();
                         if let Some(ref ct) = content_type {
                             if ct.starts_with("video") {
@@ -237,11 +298,15 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
                         });
                     }
                     "BaseURL" => {
-                        if current_rep.is_some() {
-                            current_text_target = Some(TextTarget::RepBaseUrl);
+                        current_text_target = Some(if current_rep.is_some() {
+                            TextTarget::Rep
+                        } else if in_adapt {
+                            TextTarget::Adaptation
+                        } else if in_period {
+                            TextTarget::Period
                         } else {
-                            current_text_target = Some(TextTarget::AdaptationBaseUrl);
-                        }
+                            TextTarget::Mpd
+                        });
                     }
                     _ => {}
                 }
@@ -290,12 +355,19 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
                             init_segment: None,
                             segments: Vec::new(),
                         };
-                        finish_representation(
-                            rep,
-                            &current_adapt_template,
-                            &mut video_representations,
-                            &mut audio_representations,
-                        );
+                        if !current_adapt_is_text {
+                            let parent = effective_base(
+                                &base,
+                                &[&mpd_base_url, &period_base_url, &current_adapt_base_url],
+                            );
+                            finish_representation(
+                                rep,
+                                &parent,
+                                &current_adapt_template,
+                                &mut video_representations,
+                                &mut audio_representations,
+                            );
+                        }
                     }
                     "SegmentTemplate" => {
                         let timescale = attrs
@@ -346,8 +418,9 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
                                     .clone()
                                     .or_else(|| current_adapt_base_url.clone())
                                     .unwrap_or_default();
+                                let _ = init_url; // resolved against the rep's BaseURL later
                                 rep.init_segment = Some(SegmentRef {
-                                    url: resolve_url(&base, &init_url),
+                                    url: String::new(),
                                     range_start: start,
                                     range_end: end,
                                 });
@@ -355,7 +428,7 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
                         } else if let Some(source) = attrs.get("sourceURL") {
                             if let Some(ref mut rep) = current_rep {
                                 rep.init_segment = Some(SegmentRef {
-                                    url: resolve_url(&base, source),
+                                    url: source.clone(),
                                     range_start: None,
                                     range_end: None,
                                 });
@@ -370,7 +443,7 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
                                 .unwrap_or((None, None));
                             if let Some(ref mut rep) = current_rep {
                                 rep.segments.push(SegmentRef {
-                                    url: resolve_url(&base, media),
+                                    url: media.clone(),
                                     range_start: start,
                                     range_end: end,
                                 });
@@ -384,10 +457,12 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
                 let text = e.unescape().map_err(|err| err.to_string())?.to_string();
                 if let Some(ref target) = current_text_target {
                     match target {
-                        TextTarget::AdaptationBaseUrl => {
+                        TextTarget::Mpd => mpd_base_url = Some(text),
+                        TextTarget::Period => period_base_url = Some(text),
+                        TextTarget::Adaptation => {
                             current_adapt_base_url = Some(text);
                         }
-                        TextTarget::RepBaseUrl => {
+                        TextTarget::Rep => {
                             if let Some(ref mut rep) = current_rep {
                                 rep.base_url = Some(text);
                             }
@@ -411,16 +486,27 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
                         }
                     }
                     "Representation" => {
-                        if let Some(rep) = current_rep.take() {
+                        if let Some(rep) = current_rep.take().filter(|_| !current_adapt_is_text) {
+                            let parent = effective_base(
+                                &base,
+                                &[&mpd_base_url, &period_base_url, &current_adapt_base_url],
+                            );
                             finish_representation(
                                 rep,
+                                &parent,
                                 &current_adapt_template,
                                 &mut video_representations,
                                 &mut audio_representations,
                             );
                         }
                     }
+                    "Period" => {
+                        in_period = false;
+                        period_base_url = None;
+                    }
                     "AdaptationSet" => {
+                        in_adapt = false;
+                        current_adapt_is_text = false;
                         current_adapt_set_kind = None;
                         current_adapt_mime = None;
                         current_adapt_template = None;
@@ -436,6 +522,12 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
         buf.clear();
     }
 
+    if periods > 1 {
+        // Joining periods is not implemented; one period alone would be a silently short file.
+        return Err(format!(
+            "this MPD has {periods} periods; multi-period streams are not supported yet"
+        ));
+    }
     if let Some(e) = template_error.into_inner() {
         return Err(e);
     }
@@ -509,11 +601,34 @@ fn expand_template(
             let mut current_time = 0u64;
             let mut seg_num = tmpl.start_number;
 
-            for entry in &tmpl.timeline {
+            let timescale = tmpl.timescale.max(1);
+            for (i, entry) in tmpl.timeline.iter().enumerate() {
                 if let Some(t) = entry.t {
                     current_time = t;
                 }
-                let count = if entry.r < 0 { 1 } else { entry.r + 1 };
+                let count = if entry.r >= 0 {
+                    entry.r + 1
+                } else {
+                    // r = -1: repeat until the next S@t, or the end of the period.
+                    if entry.d == 0 {
+                        return Err("SegmentTimeline entry with d=0".into());
+                    }
+                    let end = match tmpl.timeline.get(i + 1).and_then(|n| n.t) {
+                        Some(t) => t,
+                        None => {
+                            let secs = presentation_secs.ok_or_else(|| {
+                                "an open-ended SegmentTimeline needs the presentation length"
+                                    .to_string()
+                            })?;
+                            (secs * timescale as f64).round() as u64
+                        }
+                    };
+                    let n = end.saturating_sub(current_time).div_ceil(entry.d);
+                    if n == 0 || n > 1_000_000 {
+                        return Err(format!("implausible segment count {n}"));
+                    }
+                    n as i64
+                };
                 for _ in 0..count {
                     let replaced = replace_identifiers(
                         media_pattern,
@@ -691,5 +806,106 @@ mod review_tests {
         assert_eq!(iso8601_secs("P1DT1S"), Some(86401.0));
         assert_eq!(iso8601_secs("PT0S"), Some(0.0));
         assert_eq!(iso8601_secs("1H"), None);
+    }
+
+    // ---- Phase 7 independent review: each failed before its fix. ----
+
+    /// BaseURL at every level (MPD > Period > AdaptationSet > Representation) applies to
+    /// template, SegmentList and init URLs (they resolved against the MPD URL).
+    #[test]
+    fn base_urls_chain_through_every_level() {
+        let xml = r#"<MPD type="static" mediaPresentationDuration="PT4S"><BaseURL>https://cdn.example/root/</BaseURL><Period><BaseURL>p1/</BaseURL>
+<AdaptationSet mimeType="video/mp4"><BaseURL>video/</BaseURL>
+<SegmentTemplate media="s$Number$.m4s" initialization="init.mp4" duration="2"/>
+<Representation id="v" bandwidth="1"><BaseURL>hd/</BaseURL></Representation></AdaptationSet>
+<AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="1"><BaseURL>https://other.example/a/</BaseURL>
+<SegmentList><Initialization sourceURL="ai.mp4"/><SegmentURL media="a1.m4s"/></SegmentList></Representation></AdaptationSet>
+</Period></MPD>"#;
+        let m = parse_mpd(xml, "https://origin.example/path/x.mpd").unwrap();
+        let v = &m.video_representations[0];
+        assert_eq!(
+            v.segments[0].url,
+            "https://cdn.example/root/p1/video/hd/s1.m4s"
+        );
+        assert_eq!(
+            v.init_segment.as_ref().unwrap().url,
+            "https://cdn.example/root/p1/video/hd/init.mp4"
+        );
+        let a = &m.audio_representations[0];
+        assert_eq!(a.segments[0].url, "https://other.example/a/a1.m4s");
+        assert_eq!(
+            a.init_segment.as_ref().unwrap().url,
+            "https://other.example/a/ai.mp4"
+        );
+    }
+
+    /// `<S r="-1">` repeats to the next S@t or the end of the period (it gave one segment).
+    #[test]
+    fn open_ended_timeline_repeats_to_the_end() {
+        let m = parse_mpd(
+            &mpd(
+                r#"mediaPresentationDuration="PT10S""#,
+                r#"<SegmentTemplate media="s$Time$.m4s" timescale="1000"><SegmentTimeline><S t="0" d="2000" r="-1"/></SegmentTimeline></SegmentTemplate>"#,
+            ),
+            "http://h/x.mpd",
+        )
+        .unwrap();
+        assert_eq!(m.video_representations[0].segments.len(), 5);
+        let m = parse_mpd(
+            &mpd(
+                r#"mediaPresentationDuration="PT10S""#,
+                r#"<SegmentTemplate media="s$Time$.m4s" timescale="1000"><SegmentTimeline><S t="0" d="1000" r="-1"/><S t="3000" d="1000"/></SegmentTimeline></SegmentTemplate>"#,
+            ),
+            "http://h/x.mpd",
+        )
+        .unwrap();
+        let segs = &m.video_representations[0].segments;
+        assert_eq!(segs.len(), 4);
+        assert!(segs[3].url.ends_with("/s3000.m4s"));
+    }
+
+    /// SegmentBase (one file with an init range): the file is fetched once, without writing its
+    /// init bytes twice.
+    #[test]
+    fn segment_base_files_are_not_prefixed_with_their_init_again() {
+        let m = parse_mpd(
+            &mpd(
+                r#"mediaPresentationDuration="PT10S""#,
+                r#"<BaseURL>v.mp4</BaseURL><SegmentBase indexRange="801-900"><Initialization range="0-800"/></SegmentBase>"#,
+            ),
+            "http://h/d/x.mpd",
+        )
+        .unwrap();
+        let v = &m.video_representations[0];
+        assert!(v.init_segment.is_none());
+        assert_eq!(v.segments.len(), 1);
+        assert_eq!(v.segments[0].url, "http://h/d/v.mp4");
+    }
+
+    /// A Representation's partial SegmentTemplate inherits `media` from its AdaptationSet.
+    #[test]
+    fn representation_templates_inherit_from_the_adaptation_set() {
+        let xml = r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period><AdaptationSet mimeType="video/mp4">
+<SegmentTemplate media="s$Number$.m4s" duration="2"/>
+<Representation id="v" bandwidth="1"><SegmentTemplate startNumber="0"/></Representation></AdaptationSet></Period></MPD>"#;
+        let m = parse_mpd(xml, "http://h/x.mpd").unwrap();
+        let segs = &m.video_representations[0].segments;
+        assert_eq!(segs.len(), 2);
+        assert!(segs[0].url.ends_with("/s0.m4s"));
+    }
+
+    /// Multi-period MPDs are refused (one period alone was a silently short file); subtitle
+    /// AdaptationSets are not taken for audio.
+    #[test]
+    fn multi_period_is_refused_and_text_tracks_are_not_audio() {
+        let two = r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period duration="PT2S"><AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1"><BaseURL>a.mp4</BaseURL></Representation></AdaptationSet></Period>
+<Period duration="PT2S"><AdaptationSet mimeType="video/mp4"><Representation id="w" bandwidth="1"><BaseURL>b.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#;
+        assert!(parse_mpd(two, "http://h/x.mpd")
+            .unwrap_err()
+            .contains("periods"));
+        let subs = r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1"><BaseURL>a.mp4</BaseURL></Representation></AdaptationSet>
+<AdaptationSet contentType="text" mimeType="text/vtt"><Representation id="en" bandwidth="1"><BaseURL>en.vtt</BaseURL></Representation></AdaptationSet></Period></MPD>"#;
+        let m = parse_mpd(subs, "http://h/x.mpd").unwrap();
+        assert!(m.audio_representations.is_empty());
     }
 }

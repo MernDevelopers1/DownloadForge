@@ -2,6 +2,34 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
+/// Variations of the mock's playlists and behaviour (review tests).
+#[derive(Clone, Debug)]
+pub struct MockHlsOptions {
+    /// `IV=0x…01` on the key tag; without it each segment's IV is its media sequence number.
+    pub explicit_iv: bool,
+    /// `#EXT-X-MEDIA-SEQUENCE` of the first segment.
+    pub media_sequence: u64,
+    /// Relative URIs in the playlists, served under `/hls/`; `/moved/<name>.m3u8` redirects
+    /// there (and anything else under `/moved/` is 404), so a client must resolve against the
+    /// URL it was redirected to.
+    pub relative_uris: bool,
+    /// Answer byte-range requests with the whole resource (200), as a broken CDN does.
+    pub ignore_range: bool,
+    pub segment_delay: std::time::Duration,
+}
+
+impl Default for MockHlsOptions {
+    fn default() -> Self {
+        Self {
+            explicit_iv: true,
+            media_sequence: 0,
+            relative_uris: false,
+            ignore_range: false,
+            segment_delay: std::time::Duration::ZERO,
+        }
+    }
+}
+
 /// Mock HLS test server with master, media playlist, AES-128 encryption, byte ranges, and EXT-X-MAP.
 pub struct MockHlsServer {
     pub base_url: String,
@@ -34,6 +62,27 @@ impl MockHlsServer {
         init_map: Option<Vec<u8>>,
         segment_delay: std::time::Duration,
     ) -> Self {
+        Self::start_opts(
+            segments,
+            key,
+            use_byte_ranges,
+            init_map,
+            MockHlsOptions {
+                segment_delay,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn start_opts(
+        segments: Vec<Vec<u8>>,
+        key: Option<[u8; 16]>,
+        use_byte_ranges: bool,
+        init_map: Option<Vec<u8>>,
+        opts: MockHlsOptions,
+    ) -> Self {
+        let segment_delay = opts.segment_delay;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let base_url = format!("http://127.0.0.1:{}", port);
@@ -57,7 +106,12 @@ impl MockHlsServer {
                         let segs = Arc::clone(&segments);
                         let init_data = Arc::clone(&init_map);
                         let counter = Arc::clone(&requests_counter);
-                        let base = format!("http://127.0.0.1:{}", port);
+                        let opts = opts.clone();
+                        let base = if opts.relative_uris {
+                            String::new()
+                        } else {
+                            format!("http://127.0.0.1:{}/", port)
+                        };
 
                         tokio::spawn(async move {
                             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -70,7 +124,18 @@ impl MockHlsServer {
                             let first_line = req.lines().next().unwrap_or("");
                             let parts: Vec<&str> = first_line.split_whitespace().collect();
                             if parts.len() < 2 { return; }
-                            let path = parts[1];
+                            let full_path = parts[1];
+                            if let Some(rest) = full_path.strip_prefix("/moved/") {
+                                let resp = if rest.ends_with(".m3u8") {
+                                    format!("HTTP/1.1 302 Found\r\nLocation: /hls/{rest}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                } else {
+                                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                                };
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                            let name = format!("/{}", full_path.rsplit('/').next().unwrap_or(""));
+                            let path = name.as_str();
 
                             let mut range_header = None;
                             for line in req.lines() {
@@ -83,7 +148,7 @@ impl MockHlsServer {
                                 let body = format!(
                                     "#EXTM3U\n\
                                      #EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n\
-                                     {}/media.m3u8\n",
+                                     {}media.m3u8\n",
                                     base
                                 );
                                 let resp = format!(
@@ -92,14 +157,15 @@ impl MockHlsServer {
                                 );
                                 let _ = stream.write_all(resp.as_bytes()).await;
                             } else if path == "/media.m3u8" {
-                                let mut body = String::from("#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:10\n");
+                                let mut body = format!("#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:{}\n", opts.media_sequence);
                                 if init_data.is_some() {
-                                    body.push_str(&format!("#EXT-X-MAP:URI=\"{}/init.mp4\"\n", base));
+                                    body.push_str(&format!("#EXT-X-MAP:URI=\"{}init.mp4\"\n", base));
                                 }
                                 if key.is_some() {
+                                    let iv = if opts.explicit_iv { ",IV=0x00000000000000000000000000000001" } else { "" };
                                     body.push_str(&format!(
-                                        "#EXT-X-KEY:METHOD=AES-128,URI=\"{}/enc.key\",IV=0x00000000000000000000000000000001\n",
-                                        base
+                                        "#EXT-X-KEY:METHOD=AES-128,URI=\"{}enc.key\"{}\n",
+                                        base, iv
                                     ));
                                 }
 
@@ -107,7 +173,7 @@ impl MockHlsServer {
                                     let mut offset = 0;
                                     for seg in segs.iter() {
                                         body.push_str(&format!(
-                                            "#EXTINF:2.0,\n#EXT-X-BYTERANGE:{}@{}\n{}/all_segments.bin\n",
+                                            "#EXTINF:2.0,\n#EXT-X-BYTERANGE:{}@{}\n{}all_segments.bin\n",
                                             seg.len(), offset, base
                                         ));
                                         offset += seg.len();
@@ -115,7 +181,7 @@ impl MockHlsServer {
                                 } else {
                                     for (i, _) in segs.iter().enumerate() {
                                         body.push_str(&format!(
-                                            "#EXTINF:2.0,\n{}/seg_{}.ts\n",
+                                            "#EXTINF:2.0,\n{}seg_{}.ts\n",
                                             base, i
                                         ));
                                     }
@@ -154,7 +220,7 @@ impl MockHlsServer {
                                 for seg in segs.iter() {
                                     all_bytes.extend_from_slice(seg);
                                 }
-                                if let Some(range) = range_header {
+                                if let Some(range) = range_header.filter(|_| !opts.ignore_range) {
                                     let parts: Vec<&str> = range.split('-').collect();
                                     let start: usize = parts[0].parse().unwrap_or(0);
                                     let end: usize = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(all_bytes.len() - 1);

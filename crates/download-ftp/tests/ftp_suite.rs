@@ -446,3 +446,64 @@ async fn ftp_goes_through_socks5_and_honours_the_bypass_list() {
         "bypassed host went through the proxy"
     );
 }
+
+// ---- Phase 7 independent review: each failed (hung) before its fix. ----
+
+/// A server that accepts the connection, then optionally sends `greeting`, then goes silent.
+async fn silent_server(greeting: &'static [u8]) -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = s.write_all(greeting).await;
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            });
+        }
+    });
+    port
+}
+
+/// Implicit FTPS against a server that never answers the TLS ClientHello: the handshake times
+/// out (it waited forever, and Pause could not stop it).
+#[tokio::test]
+async fn a_stalled_tls_handshake_times_out() {
+    let port = silent_server(b"").await;
+    let target = download_ftp::Target::parse(&format!("ftps://127.0.0.1:{port}/f"), None).unwrap();
+    let mut opts = local_opts();
+    opts.timeout = Duration::from_millis(300);
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        download_ftp::client::Session::open(&target, &opts),
+    )
+    .await
+    .expect("the TLS handshake hung");
+    assert!(r.is_err());
+}
+
+/// A reply line that never ends is refused once it passes the cap (memory grew unbounded).
+#[tokio::test]
+async fn an_endless_reply_line_is_refused() {
+    static LONG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let line: &'static [u8] = LONG.get_or_init(|| {
+        let mut v = b"220-".to_vec();
+        v.extend(std::iter::repeat_n(b'x', 64 * 1024));
+        v
+    });
+    let port = silent_server(line).await;
+    let target = download_ftp::Target::parse(&format!("ftp://127.0.0.1:{port}/f"), None).unwrap();
+    let mut opts = local_opts();
+    opts.timeout = Duration::from_secs(5);
+    let r = tokio::time::timeout(
+        Duration::from_secs(4),
+        download_ftp::client::Session::open(&target, &opts),
+    )
+    .await
+    .expect("kept reading the endless line until the reply timeout");
+    assert!(
+        matches!(r, Err(FtpError::Protocol(ref m)) if m.contains("too long")),
+        "{:?}",
+        r.err()
+    );
+}

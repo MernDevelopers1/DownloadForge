@@ -124,6 +124,29 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+const MAX_REPLY_LINE: usize = 8 * 1024;
+
+/// A TLS handshake bounded by the session timeout (a server that accepts TCP and then never
+/// answers the ClientHello used to hang the job, and Pause with it).
+async fn tls_connect(
+    opts: &ClientOptions,
+    name: ServerName<'static>,
+    tcp: TcpStream,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, FtpError> {
+    tokio::time::timeout(
+        opts.timeout,
+        TlsConnector::from(Arc::clone(&opts.tls)).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| {
+        FtpError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TLS handshake timed out",
+        ))
+    })?
+    .map_err(FtpError::Tls)
+}
+
 /// Connection policy shared by every session of a job.
 #[derive(Clone)]
 pub struct ClientOptions {
@@ -299,12 +322,7 @@ impl Session {
             .map_err(|_| FtpError::Protocol(format!("invalid host name {}", target.host)))?;
 
         let stream = if target.security == Security::Implicit {
-            Stream::Tls(Box::new(
-                TlsConnector::from(Arc::clone(&opts.tls))
-                    .connect(server_name.clone(), tcp)
-                    .await
-                    .map_err(FtpError::Tls)?,
-            ))
+            Stream::Tls(Box::new(tls_connect(opts, server_name.clone(), tcp).await?))
         } else {
             Stream::Plain(tcp)
         };
@@ -334,10 +352,7 @@ impl Session {
                     "explicit TLS needs a plain connection".into(),
                 ));
             };
-            let tls = TlsConnector::from(Arc::clone(&opts.tls))
-                .connect(s.server_name.clone(), tcp)
-                .await
-                .map_err(FtpError::Tls)?;
+            let tls = tls_connect(opts, s.server_name.clone(), tcp).await?;
             s.ctrl = BufReader::new(Stream::Tls(Box::new(tls)));
             s.protect_data = true;
         }
@@ -384,9 +399,21 @@ impl Session {
             })?
     }
 
+    /// One reply line, at most `MAX_REPLY_LINE` bytes (a server sending an endless line would
+    /// otherwise grow memory for the whole reply timeout).
+    async fn read_capped_line(&mut self, line: &mut String) -> Result<usize, FtpError> {
+        let n = tokio::io::AsyncReadExt::take(&mut self.ctrl, MAX_REPLY_LINE as u64)
+            .read_line(line)
+            .await?;
+        if n >= MAX_REPLY_LINE && !line.ends_with('\n') {
+            return Err(FtpError::Protocol("reply line too long".into()));
+        }
+        Ok(n)
+    }
+
     async fn read_reply_inner(&mut self) -> Result<Reply, FtpError> {
         let mut line = String::new();
-        if self.ctrl.read_line(&mut line).await? == 0 {
+        if self.read_capped_line(&mut line).await? == 0 {
             return Err(FtpError::Io(io::ErrorKind::UnexpectedEof.into()));
         }
         let code: u16 = line
@@ -399,7 +426,7 @@ impl Session {
             let end = format!("{code} ");
             loop {
                 line.clear();
-                if self.ctrl.read_line(&mut line).await? == 0 {
+                if self.read_capped_line(&mut line).await? == 0 {
                     return Err(FtpError::Io(io::ErrorKind::UnexpectedEof.into()));
                 }
                 if line.starts_with(&end) {
@@ -487,10 +514,7 @@ impl Session {
         let r = self.command(&format!("RETR {path}")).await?;
         self.expect(r, &[1])?;
         if self.protect_data {
-            let tls = TlsConnector::from(Arc::clone(&self.opts.tls))
-                .connect(self.server_name.clone(), tcp)
-                .await
-                .map_err(FtpError::Tls)?;
+            let tls = tls_connect(&self.opts, self.server_name.clone(), tcp).await?;
             Ok(Stream::Tls(Box::new(tls)))
         } else {
             Ok(Stream::Plain(tcp))

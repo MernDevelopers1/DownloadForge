@@ -116,6 +116,9 @@ fn test_ffi_dash_download_lifecycle_and_sha256() {
                 if current_id == job_id {
                     if info.status == DF_STATUS_COMPLETE {
                         finished = true;
+                        // Phase 7 review: a finished DASH job lists all its bytes (it listed 0).
+                        assert!(info.total_bytes > 0);
+                        assert_eq!(info.downloaded_bytes, info.total_bytes);
                         if !info.final_path.is_null() {
                             final_path = Some(unsafe {
                                 CStr::from_ptr(info.final_path)

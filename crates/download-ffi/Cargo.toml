@@ -23,6 +23,7 @@ download-hls = { path = "../download-hls" }
 download-dash = { path = "../download-dash" }
 download-ftp = { path = "../download-ftp" }
 download-ytdlp = { path = "../download-ytdlp" }
+url = { workspace = true }
 librqbit = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-util.workspace = true

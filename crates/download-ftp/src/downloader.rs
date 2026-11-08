@@ -337,7 +337,10 @@ async fn transfer(shared: &Shared, seg: &SegState, done: &AtomicU64) -> Result<(
         s = Session::open(&shared.target, &shared.opts) => s?,
     };
     let mut pos = seg.start + done.load(Ordering::SeqCst);
-    let mut data = session.retr(&shared.target.path, pos).await?;
+    let mut data = tokio::select! {
+        _ = cancel.cancelled() => return Err(FtpError::Cancelled),
+        d = session.retr(&shared.target.path, pos) => d?,
+    };
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let want = match seg.end {

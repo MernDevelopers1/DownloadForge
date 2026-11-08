@@ -591,11 +591,14 @@ impl Storage {
             return Ok(exact);
         }
 
+        // `*.example.com` covers example.com and its subdomains, never `evilexample.com`: these
+        // logins answer any 401 automatically (P7-5), so a loose match leaks the password.
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
         let all = self.list_site_credentials()?;
         for cred in all {
-            if cred.pattern.starts_with("*.") {
-                let suffix = &cred.pattern[2..];
-                if host.ends_with(suffix) {
+            if let Some(suffix) = cred.pattern.strip_prefix("*.") {
+                let suffix = suffix.trim_end_matches('.').to_ascii_lowercase();
+                if !suffix.is_empty() && (host == suffix || host.ends_with(&format!(".{suffix}"))) {
                     return Ok(Some(cred));
                 }
             }
@@ -1081,6 +1084,23 @@ mod tests {
 
         let none = storage.find_credential_for_host("google.com").unwrap();
         assert!(none.is_none());
+        // Phase 7 review: a wildcard is a domain boundary, case-insensitive.
+        assert!(storage
+            .find_credential_for_host("evilcorp.internal")
+            .unwrap()
+            .is_none());
+        assert!(storage
+            .find_credential_for_host("xcorp.internal")
+            .unwrap()
+            .is_none());
+        assert!(storage
+            .find_credential_for_host("Files.CORP.internal.")
+            .unwrap()
+            .is_some());
+        assert!(storage
+            .find_credential_for_host("corp.internal")
+            .unwrap()
+            .is_some());
 
         assert!(storage.delete_site_credential("rapidgator.net").unwrap());
         assert_eq!(storage.list_site_credentials().unwrap().len(), 1);

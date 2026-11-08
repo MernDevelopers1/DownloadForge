@@ -164,9 +164,32 @@ impl ProxyConfig {
                         proxy = proxy.basic_auth(u, m.password.as_deref().unwrap_or(""));
                     }
                 }
-                proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&m.bypass));
+                proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&normalize_bypass(&m.bypass)));
                 Ok(builder.proxy(proxy))
             }
+        }
+    }
+}
+
+/// The bypass list as the UI documents it (comma or space separated, `*.example.com`) in
+/// reqwest's `NoProxy` syntax (comma separated; a bare domain also covers its subdomains, and
+/// `*.x` would match nothing).
+pub fn normalize_bypass(list: &str) -> String {
+    list.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| e.strip_prefix("*.").unwrap_or(e))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+impl ProxyConfig {
+    /// The manual proxy's own host name, which the public-only resolver must still resolve
+    /// (a proxy on localhost or the LAN is the user's choice, not a download destination).
+    pub fn proxy_host(&self) -> Option<&str> {
+        match self {
+            Self::Manual(m) => Some(m.host.trim_start_matches('[').trim_end_matches(']')),
+            _ => None,
         }
     }
 }
@@ -232,5 +255,17 @@ mod tests {
                 .build()
                 .unwrap();
         }
+    }
+
+    /// The bypass list as documented in the UI: spaces or commas, `*.example.com`.
+    #[test]
+    fn bypass_lists_accept_wildcards_and_spaces() {
+        assert_eq!(
+            normalize_bypass("*.corp, files.lan  10.0.0.0/8,,"),
+            "corp,files.lan,10.0.0.0/8"
+        );
+        let np = reqwest::NoProxy::from_string(&normalize_bypass("*.corp files.lan")).unwrap();
+        let _ = np; // matching itself is reqwest's; the format is what was wrong
+        assert_eq!(ProxyConfig::Direct.proxy_host(), None);
     }
 }

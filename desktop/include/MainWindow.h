@@ -137,13 +137,15 @@ private:
     // limiter button) after start-up and after the Options dialog saved.
     void applyUiSettings();
     // Opens the Download File Info dialog for a browser click (general.show_file_info_dialog).
+    // `outputFormat` is the browser's MP3/M4A/SRT choice, carried to the dialog's accept.
     void showFileInfoForBrowser(const QString& url, const QString& filename, const QString& category,
-                                const QByteArray& headersJson);
+                                const QByteArray& headersJson, const QString& outputFormat = QString());
     void showLinkPicker(const QJsonArray& linksArray);
     // P7-7: format chosen in the browser for the download being handled ("" = none).
     QString m_pendingOutputFormat;
     static QString conversionFor(const QString& outputFormat);
-    void addFromDialog(class AddDownloadDialog& dlg, const QByteArray& headersJson);
+    void addFromDialog(class AddDownloadDialog& dlg, const QByteArray& headersJson,
+                       const QString& outputFormat = QString());
     void onRedownload(const QString& jobId);
     // Last non-zero global limit, so the status-bar toggle can switch it back on.
     uint64_t m_lastSpeedLimitKbps{500};

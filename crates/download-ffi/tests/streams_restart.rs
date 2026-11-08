@@ -242,3 +242,104 @@ fn dash_resumes_after_a_restart_without_refetching_finished_segments() {
     unsafe { df_engine_destroy(h) };
     let _ = std::fs::remove_dir_all(&r);
 }
+
+fn own_files(parts: &Path, id: &str) -> Vec<String> {
+    std::fs::read_dir(parts)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(&format!("{id}.")))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Phase 7 review: deleting a stream job mid-download removes its partial files from the
+/// parts directory (segment files of deleted HLS/DASH jobs stayed there for good).
+#[test]
+fn deleting_a_stream_job_removes_its_partial_files() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let srv = rt.block_on(MockHlsServer::start_with_delay(
+        segments(30, 16 * 1024, 0x11),
+        None,
+        false,
+        None,
+        Duration::from_millis(40),
+    ));
+    let r = root("hls-delete");
+    let (h, log) = open(&r);
+    let id = add(
+        h,
+        df_download_add_hls,
+        &format!("{}/master.m3u8", srv.base_url),
+        "gone.ts",
+        &r.join("out"),
+    );
+    assert_eq!(start(h, &id), DF_OK);
+    wait(
+        log,
+        &id,
+        |e| e.status == DF_STATUS_DOWNLOADING && e.downloaded >= 4 * 16 * 1024,
+        "progress",
+    );
+    assert!(
+        !own_files(&r.join("parts"), &id).is_empty(),
+        "no partial files to test with"
+    );
+    let cid = CString::new(id.clone()).unwrap();
+    assert_eq!(unsafe { df_download_remove(h, cid.as_ptr()) }, DF_OK);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !own_files(&r.join("parts"), &id).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(own_files(&r.join("parts"), &id), Vec::<String>::new());
+    unsafe { df_engine_destroy(h) };
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// Phase 7 review: HLS follows the proxy configured in Options (it built its own client and
+/// went direct, leaking the user's address with a SOCKS proxy set).
+#[test]
+fn hls_goes_through_the_configured_proxy() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let segs = segments(3, 4 * 1024, 0x22);
+    let expected = segs.concat();
+    let srv = rt.block_on(MockHlsServer::start(segs, None, false, None));
+    let proxy = rt.block_on(download_testkit::proxy::MockProxy::socks5(None));
+    let r = root("hls-proxy");
+    let (h, log) = open(&r);
+    for (k, v) in [
+        ("proxy.mode", "manual".to_string()),
+        ("proxy.type", "socks5".to_string()),
+        ("proxy.host", "127.0.0.1".to_string()),
+        ("proxy.port", proxy.port.to_string()),
+    ] {
+        let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
+        assert_eq!(unsafe { df_setting_set(h, k.as_ptr(), v.as_ptr()) }, DF_OK);
+    }
+    let id = add(
+        h,
+        df_download_add_hls,
+        &format!("{}/master.m3u8", srv.base_url),
+        "proxied.ts",
+        &r.join("out"),
+    );
+    assert_eq!(start(h, &id), DF_OK);
+    let done = wait(log, &id, |e| e.status == DF_STATUS_COMPLETE, "complete");
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.final_path.unwrap()).unwrap()),
+        sha256_hex(&expected)
+    );
+    assert!(
+        proxy.stats.connections.load(Ordering::SeqCst) >= 5,
+        "HLS requests bypassed the proxy"
+    );
+    unsafe { df_engine_destroy(h) };
+    let _ = std::fs::remove_dir_all(&r);
+}

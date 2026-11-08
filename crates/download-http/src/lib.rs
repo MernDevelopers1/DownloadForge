@@ -239,8 +239,10 @@ impl HttpClient {
                 .pool_max_idle_per_host(32),
         )?;
         Ok(if public_only {
-            b.dns_resolver(std::sync::Arc::new(policy::PublicOnlyResolver))
-                .redirect(policy::public_redirect_policy())
+            b.dns_resolver(std::sync::Arc::new(policy::PublicOnlyResolver {
+                proxy_host: proxy.proxy_host().map(str::to_string),
+            }))
+            .redirect(policy::public_redirect_policy())
         } else {
             b
         })

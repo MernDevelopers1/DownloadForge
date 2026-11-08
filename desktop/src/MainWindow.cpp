@@ -601,7 +601,8 @@ void MainWindow::onAddUrl()
     }
 }
 
-void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headersJson)
+void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headersJson,
+                               const QString& outputFormat)
 {
     DownloadRequest req;
     req.url = dlg.url();
@@ -617,6 +618,9 @@ void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headers
     req.queueName = dlg.selectedQueue();
     req.start = dlg.startImmediately();
     req.resolveWithYtdlp = dlg.useExtendedSites();
+    // P7-7: a browser click's MP3/M4A/SRT choice survives the File Info dialog.
+    req.outputFormat = conversionFor(outputFormat);
+    req.outputTitle = QFileInfo(req.provisionalName).completeBaseName();
 
     const SubmitResult r = submitDownload(m_engineHandle, m_downloadsTable, req);
     if (r.rc != DF_OK) {
@@ -1005,7 +1009,7 @@ void MainWindow::handleIncomingDownload(
         const bool showInfo = EngineSettings::getBool(m_engineHandle, "general.show_file_info_dialog", true)
                               && !EngineSettings::getBool(m_engineHandle, "downloads.start_immediately", false);
         if (askNow || showInfo) {
-            showFileInfoForBrowser(url, cleanName, cat, headersBytes);
+            showFileInfoForBrowser(url, cleanName, cat, headersBytes, m_pendingOutputFormat);
             return;
         }
 
@@ -1258,14 +1262,16 @@ void MainWindow::onRedownload(const QString& jobId)
 }
 
 void MainWindow::showFileInfoForBrowser(const QString& url, const QString& filename, const QString& category,
-                                        const QByteArray& headersJson)
+                                        const QByteArray& headersJson, const QString& outputFormat)
 {
     auto *dlg = new AddDownloadDialog(m_engineHandle, this);
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     dlg->setSuggestedFilename(filename);
     dlg->setInitialUrl(url);
     if (!category.isEmpty()) dlg->setInitialCategory(category);
-    connect(dlg, &QDialog::accepted, this, [this, dlg, headersJson]() { addFromDialog(*dlg, headersJson); });
+    connect(dlg, &QDialog::accepted, this, [this, dlg, headersJson, outputFormat]() {
+        addFromDialog(*dlg, headersJson, outputFormat);
+    });
     bringToFront();
     dlg->show();
     dlg->raise();

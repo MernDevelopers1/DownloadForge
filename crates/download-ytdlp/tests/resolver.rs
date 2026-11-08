@@ -87,6 +87,9 @@ async fn runs_extraction_only_with_the_url_after_double_dash() {
         .collect();
     assert!(args.contains(&"--dump-single-json".to_string()));
     assert!(args.contains(&"--no-playlist".to_string()));
+    // A yt-dlp.conf next to the binary or in the working directory must not change what runs
+    // (e.g. --exec, --netrc-cmd, --cookies-from-browser).
+    assert!(args.contains(&"--ignore-config".to_string()));
     let dd = args
         .iter()
         .position(|a| a == "--")

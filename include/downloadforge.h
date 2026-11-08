@@ -930,6 +930,17 @@ DF_API int32_t df_download_set_conversion(
 );
 
 /**
+ * @brief The conversion pending for a job (P7-7), e.g. "mp3", written into `out`.
+ * @return DF_OK, or DF_ERR_NOT_FOUND when the job has none.
+ */
+DF_API int32_t df_download_get_conversion(
+    df_engine_handle_t handle,
+    const char* job_id,
+    char* out,
+    uint32_t out_size
+);
+
+/**
  * @brief Path of the yt-dlp used for "extended site support" (setting ytdlp.path, else PATH).
  * Only looks for the file (fast, never runs it). P7-6.
  * @return DF_OK with the path in `out`, or DF_ERR_NOT_FOUND.

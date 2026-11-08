@@ -236,6 +236,10 @@ int main() {
 
     // ABI v9 (P7-10): torrent entry points exist in every build; a missing .torrent is reported.
     CHECK(df_torrent_supported() == 0 || df_torrent_supported() == 1);
+    {
+        char fmt[16] = {0};
+        CHECK(df_download_get_conversion(engine, "no-such-job", fmt, sizeof(fmt)) == DF_ERR_NOT_FOUND);
+    }
     char tid[64] = {0};
     CHECK(df_download_add_torrent(engine, "/no/such/file.torrent", "/tmp", tid, sizeof(tid)) == DF_ERR_NOT_FOUND);
     CHECK(df_download_add_torrent(engine, "https://example.com/a.torrent", "/tmp", tid, sizeof(tid)) == DF_ERR_ENGINE);

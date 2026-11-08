@@ -339,3 +339,22 @@ fn quitting_while_resolving_resolves_again_after_restart() {
         sha256_hex(&body)
     );
 }
+
+/// A5.15: a browser page on a local address is refused before yt-dlp runs (yt-dlp fetches the
+/// page itself; only the media URLs it returned were checked).
+#[test]
+fn a_local_browser_page_is_not_given_to_ytdlp() {
+    let e = Env::new("local-page");
+    let marker = e.root.join("bin/ran");
+    let bin = e.root.join("bin/yt-dlp");
+    std::fs::write(
+        &bin,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let id = e.add("http://127.0.0.1:9/admin", Some("{}"));
+    let err = e.wait(&id, DF_STATUS_ERROR, 0);
+    assert_eq!(err.code.as_deref(), Some("POLICY_BLOCKED"), "{err:?}");
+    assert!(!marker.exists(), "yt-dlp was asked to fetch a local page");
+}
