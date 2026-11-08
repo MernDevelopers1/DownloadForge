@@ -33,21 +33,13 @@
       }
 
       if (typeof curr.video_dash_manifest === 'string' && matchesShortcode) {
-        const vMatch = curr.video_dash_manifest.match(/<AdaptationSet[^>]*contentType=["']video["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
-        const aMatch = curr.video_dash_manifest.match(/<AdaptationSet[^>]*contentType=["']audio["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
-        const unescapeXml = s => s ? s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').trim() : '';
-        const videoUrl = unescapeXml(vMatch?.[1]);
-        const audioUrl = unescapeXml(aMatch?.[1]);
-        if (videoUrl) {
-          results.push({
-            url: videoUrl,
-            audioUrl: audioUrl || undefined,
-            format: 'MP4',
-            outputFormat: 'mp4',
-            quality: 'HD',
-            audioState: audioUrl ? 'Video + audio' : 'Audio not verified'
-          });
-        }
+        results.push({
+          format: 'MP4',
+          outputFormat: 'mp4',
+          dashManifest: curr.video_dash_manifest,
+          quality: 'HD',
+          audioState: 'Video + audio'
+        });
         return;
       }
 

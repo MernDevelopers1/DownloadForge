@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 2;
 
 // One request is parsed per browser message and handled immediately; boxing buys nothing.
 #[allow(clippy::large_enum_variant)]
@@ -36,6 +36,10 @@ pub enum NativeRequest {
         youtube_format: Option<String>,
         #[serde(default)]
         sabr: Option<serde_json::Value>,
+        #[serde(rename = "dashManifest", default)]
+        dash_manifest: Option<String>,
+        #[serde(rename = "baseUrl", default)]
+        base_url: Option<String>,
     },
     Formats {
         #[serde(rename = "protocolVersion", default)]

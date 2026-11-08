@@ -104,7 +104,9 @@ private:
         const QString& audioUrl = QString(),
         const QJsonObject& headers = QJsonObject(),
         const QJsonObject& sabr = QJsonObject(),
-        const QString& explicitJobId = QString()
+        const QString& explicitJobId = QString(),
+        const QString& dashManifest = QString(),
+        const QString& baseUrl = QString()
     );
 
     void updateStatusBarCounts();

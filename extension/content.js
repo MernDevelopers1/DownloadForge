@@ -169,15 +169,13 @@
           audioState: 'Video + audio',
           codecs: 'avc1,mp4a'
         }));
-      } else if (pageRecord.dashVideo) {
+      } else if (pageRecord.dashManifest) {
         directItems = [{
-          url: pageRecord.dashVideo,
-          audioUrl: pageRecord.dashAudio || undefined,
           format: 'MP4',
           outputFormat: 'mp4',
+          dashManifest: pageRecord.dashManifest,
           quality: 'HD',
-          audioState: pageRecord.dashAudio ? 'Video + audio' : 'Audio not verified',
-          codecs: 'avc1'
+          audioState: 'Video + audio'
         }];
       }
     }

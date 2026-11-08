@@ -45,7 +45,7 @@ int main() {
     CHECK(std::strcmp(version, "0.1.0") == 0);
     std::cout << "[Test C-ABI] Core Version: " << version << " (Verified)" << std::endl;
     CHECK(df_abi_version() == DF_ABI_VERSION);
-    CHECK(DF_ABI_VERSION == 9);
+    CHECK(DF_ABI_VERSION == 10);
 
     // 2. Verify Engine Lifecycle
     const auto parts_dir = (std::filesystem::temp_directory_path() / "df_test_parts").string();
@@ -243,6 +243,12 @@ int main() {
     char tid[64] = {0};
     CHECK(df_download_add_torrent(engine, "/no/such/file.torrent", "/tmp", tid, sizeof(tid)) == DF_ERR_NOT_FOUND);
     CHECK(df_download_add_torrent(engine, "https://example.com/a.torrent", "/tmp", tid, sizeof(tid)) == DF_ERR_ENGINE);
+
+    // ABI v10 (P8-0a): inline DASH manifest
+    char dash_id[64] = {0};
+    const char* sample_mpd = "<MPD><Period><AdaptationSet><Representation id=\"1\" bandwidth=\"1000\"><BaseURL>http://example.com/seg.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>";
+    CHECK(df_download_add_dash_manifest(engine, sample_mpd, "http://example.com/video", "test.mp4", "/tmp", 2, nullptr, dash_id, sizeof(dash_id)) == DF_OK);
+    CHECK(std::strlen(dash_id) > 0);
 
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);

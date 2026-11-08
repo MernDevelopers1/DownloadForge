@@ -51,9 +51,9 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v9 (Phase 7): native protocols (HLS, DASH, FTP, proxy, keyring auth, subtitles).
+ * v10 (Phase 8): inline DASH manifest, SABR browser refresh, power tools.
  */
-#define DF_ABI_VERSION         9
+#define DF_ABI_VERSION         10
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -333,6 +333,32 @@ DF_API int32_t df_download_add_hls(
 DF_API int32_t df_download_add_dash(
     df_engine_handle_t handle,
     const char* mpd_url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    const char* headers_json,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
+ * @brief Adds a native MPEG-DASH stream download job with an inline MPD manifest string.
+ * Stores the manifest XML text in the engine's parts directory so the job survives restarts.
+ * @param handle Engine handle.
+ * @param manifest_xml Raw MPD XML manifest text.
+ * @param base_url Base URL used to resolve relative segment URLs in the manifest.
+ * @param filename Target filename (or NULL to auto-detect/infer .mp4).
+ * @param destination_dir Destination directory on disk.
+ * @param connections Number of concurrent segment download connections (1 - 16).
+ * @param headers_json JSON string of custom HTTP headers, or NULL.
+ * @param out_job_id Buffer to receive the generated UUID job identifier.
+ * @param out_job_id_size Size of out_job_id buffer in bytes (at least 37 bytes).
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_add_dash_manifest(
+    df_engine_handle_t handle,
+    const char* manifest_xml,
+    const char* base_url,
     const char* filename,
     const char* destination_dir,
     uint32_t connections,

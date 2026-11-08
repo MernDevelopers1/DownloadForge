@@ -39,7 +39,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 9;
+pub const DF_ABI_VERSION: u32 = 10;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -2183,14 +2183,38 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                 DownloadKind::Dash => {
                     let headers: HashMap<String, String> =
                         serde_json::from_str(&rec.safe_headers_json).unwrap_or_default();
-                    let downloader = Arc::new(download_dash::DashDownloader::new(
-                        rec.url.clone(),
-                        PathBuf::from(&rec.directory),
-                        rec.filename.clone(),
-                        headers,
-                        rec.connections as usize,
-                        rec.public_only,
-                    ));
+                    let manifest_path = parts_path.join(format!("{}.mpd", rec.id));
+                    let downloader = if manifest_path.exists() {
+                        if let Ok(content) = std::fs::read_to_string(&manifest_path) {
+                            Arc::new(download_dash::DashDownloader::with_manifest_content(
+                                content,
+                                rec.url.clone(),
+                                PathBuf::from(&rec.directory),
+                                rec.filename.clone(),
+                                headers,
+                                rec.connections as usize,
+                                rec.public_only,
+                            ))
+                        } else {
+                            Arc::new(download_dash::DashDownloader::new(
+                                rec.url.clone(),
+                                PathBuf::from(&rec.directory),
+                                rec.filename.clone(),
+                                headers,
+                                rec.connections as usize,
+                                rec.public_only,
+                            ))
+                        }
+                    } else {
+                        Arc::new(download_dash::DashDownloader::new(
+                            rec.url.clone(),
+                            PathBuf::from(&rec.directory),
+                            rec.filename.clone(),
+                            headers,
+                            rec.connections as usize,
+                            rec.public_only,
+                        ))
+                    };
                     let phase = match rec.status.as_str() {
                         "error" => Phase::Failed,
                         _ => Phase::Ready,
@@ -3209,6 +3233,114 @@ pub unsafe extern "C" fn df_download_add_dash(
 
     let downloader = Arc::new(download_dash::DashDownloader::new(
         url_str.to_string(),
+        PathBuf::from(dest),
+        clean_fname,
+        headers,
+        connections as usize,
+        is_browser,
+    ));
+
+    register(ctx, &job_id, JobKind::Dash(Some(downloader)), Phase::Ready);
+    write_job_id(&job_id, out_job_id, out_job_id_size);
+    DF_OK
+}
+
+/// Adds a native MPEG-DASH stream download job with an inline MPD manifest string.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_dash_manifest(
+    handle: DfEngineHandle,
+    manifest_xml: *const c_char,
+    base_url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    headers_json: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || manifest_xml.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (xml_str, base_str, fname, dest) = match (
+        req_str(manifest_xml),
+        opt_str(base_url),
+        opt_str(filename),
+        req_str(destination_dir),
+    ) {
+        (Ok(x), Ok(b), Ok(f), Ok(d)) => (x, b.unwrap_or(""), f.unwrap_or("").to_string(), d),
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => return e,
+    };
+
+    let headers_opt = opt_str(headers_json).ok().flatten();
+    let is_browser = headers_opt.is_some();
+    let (headers, safe_headers_json) = if let Some(raw) = headers_opt {
+        match serde_json::from_str::<HashMap<String, String>>(raw) {
+            Ok(h) => {
+                let filtered: HashMap<String, String> = h
+                    .into_iter()
+                    .filter(|(k, _)| !is_blocked_forward_header(k))
+                    .collect();
+                let json = serde_json::to_string(&filtered).unwrap_or_default();
+                (filtered, json)
+            }
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        }
+    } else {
+        (HashMap::new(), String::new())
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+    let job_id = Uuid::new_v4().to_string();
+    let clean_fname = media_filename(&fname, base_str);
+
+    // Persist manifest XML to parts_dir/<job_id>.mpd so job survives restarts
+    let parts_dir = ctx.parts_dir.clone();
+    let _ = std::fs::create_dir_all(&parts_dir);
+    let manifest_file = parts_dir.join(format!("{}.mpd", job_id));
+    if let Err(e) = std::fs::write(&manifest_file, xml_str) {
+        eprintln!("[download-ffi] Failed to write DASH manifest: {:?}", e);
+    }
+
+    let dash_rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Dash,
+        parent_id: None,
+        url: base_str.to_string(),
+        filename: clean_fname.clone(),
+        directory: dest.to_string(),
+        category: "Video".to_string(),
+        connections: connections.clamp(1, 16),
+        total_bytes: None,
+        status: "queued".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json,
+        public_only: is_browser,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    };
+    if let Ok(storage) = ctx.storage.lock() {
+        if let Err(e) = storage.upsert_download(&dash_rec) {
+            eprintln!(
+                "[download-ffi] Failed to upsert DASH manifest record: {:?}",
+                e
+            );
+        }
+    }
+
+    let downloader = Arc::new(download_dash::DashDownloader::with_manifest_content(
+        xml_str.to_string(),
+        base_str.to_string(),
         PathBuf::from(dest),
         clean_fname,
         headers,

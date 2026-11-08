@@ -915,6 +915,8 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
             QString category = obj["category"].toString();
             QString audioUrl = obj["audio_url"].toString();
             QJsonObject sabr = obj["sabr"].toObject();
+            QString dashManifest = obj["dash_manifest"].toString();
+            QString baseUrl = obj["base_url"].toString();
             QJsonObject headers = obj["headers"].toObject();
             QString jobId = obj["job_id"].toString();
             // P7-7: MP3/M4A/subtitle choices from the video panel are converted on completion.
@@ -923,7 +925,7 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
                 jobId = QUuid::createUuid().toString(QUuid::WithoutBraces);
             }
 
-            handleIncomingDownload(url, filename, category, audioUrl, headers, sabr, jobId);
+            handleIncomingDownload(url, filename, category, audioUrl, headers, sabr, jobId, dashManifest, baseUrl);
         } else if (action == "batch_links") {
             QJsonArray links = obj["links"].toArray();
             showLinkPicker(links);
@@ -985,16 +987,19 @@ void MainWindow::handleIncomingDownload(
     const QString& audioUrl,
     const QJsonObject& headers,
     const QJsonObject& sabr,
-    const QString& explicitJobId)
+    const QString& explicitJobId,
+    const QString& dashManifest,
+    const QString& baseUrl)
 {
-    if (!m_engineHandle || (url.isEmpty() && sabr.isEmpty())) return;
+    if (!m_engineHandle || (url.isEmpty() && sabr.isEmpty() && dashManifest.isEmpty())) return;
 
     // Always non-NULL: this is the browser path, which the engine restricts to public destinations.
     const QByteArray headersBytes = QJsonDocument(headers).toJson(QJsonDocument::Compact);
     const uint32_t conns = static_cast<uint32_t>(
         qMax(1, EngineSettings::get(m_engineHandle, "connection.max_connections_per_download", "8").toInt()));
     const bool isHls = QUrl(url).path().endsWith(".m3u8", Qt::CaseInsensitive);
-    const bool isMedia = !sabr.isEmpty() || !audioUrl.isEmpty() || isHls;
+    const bool isDashManifest = !dashManifest.isEmpty();
+    const bool isMedia = !sabr.isEmpty() || isDashManifest || !audioUrl.isEmpty() || isHls;
 
     QString cleanName = filename.trimmed();
     QString cat = category;
@@ -1062,6 +1067,18 @@ void MainWindow::handleIncomingDownload(
                 sabrBytes.constData(),
                 cleanName.toUtf8().constData(),
                 destDir.toUtf8().constData(),
+                headersJsonPtr,
+                jobIdBuf,
+                sizeof(jobIdBuf)
+            );
+        } else if (isDashManifest) {
+            rc = df_download_add_dash_manifest(
+                m_engineHandle,
+                dashManifest.toUtf8().constData(),
+                baseUrl.toUtf8().constData(),
+                cleanName.toUtf8().constData(),
+                destDir.toUtf8().constData(),
+                conns,
                 headersJsonPtr,
                 jobIdBuf,
                 sizeof(jobIdBuf)

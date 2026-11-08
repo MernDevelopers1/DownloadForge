@@ -54,24 +54,19 @@
       }));
     }
 
-    let dashVideo = '';
-    let dashAudio = '';
+    let dashManifest = '';
     if (typeof node.video_dash_manifest === 'string') {
-      const vMatch = node.video_dash_manifest.match(/<AdaptationSet[^>]*contentType=["']video["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
-      const aMatch = node.video_dash_manifest.match(/<AdaptationSet[^>]*contentType=["']audio["'][^>]*>[\s\S]*?<BaseURL[^>]*>(.*?)<\/BaseURL>/i);
-      dashVideo = stripByteRanges(unescapeXml(vMatch?.[1]));
-      dashAudio = stripByteRanges(unescapeXml(aMatch?.[1]));
+      dashManifest = node.video_dash_manifest;
     }
 
-    if (progressiveUrls.length === 0 && !dashVideo) return null;
+    if (progressiveUrls.length === 0 && !dashManifest) return null;
 
     return {
       shortcode,
       user,
       caption: caption.replace(/\s+/g, ' ').slice(0, 100),
       progressiveUrls,
-      dashVideo,
-      dashAudio
+      dashManifest
     };
   }
 
@@ -124,7 +119,6 @@
       for (const p of record.progressiveUrls) {
         if (p.url) mediaByUrl.set(cleanUrl(p.url), record);
       }
-      if (record.dashVideo) mediaByUrl.set(cleanUrl(record.dashVideo), record);
     }
 
     for (const key of Object.keys(node)) {

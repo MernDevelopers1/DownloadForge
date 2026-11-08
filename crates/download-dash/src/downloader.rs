@@ -42,6 +42,7 @@ pub struct DashProgress {
 
 pub struct DashDownloader {
     pub manifest_url: String,
+    pub manifest_content: Option<String>,
     pub output_dir: PathBuf,
     pub filename: String,
     pub headers: HashMap<String, String>,
@@ -60,6 +61,27 @@ impl DashDownloader {
     ) -> Self {
         Self {
             manifest_url,
+            manifest_content: None,
+            output_dir,
+            filename,
+            headers,
+            max_connections: max_connections.clamp(1, 16),
+            public_only,
+        }
+    }
+
+    pub fn with_manifest_content(
+        manifest_content: String,
+        base_url: String,
+        output_dir: PathBuf,
+        filename: String,
+        headers: HashMap<String, String>,
+        max_connections: usize,
+        public_only: bool,
+    ) -> Self {
+        Self {
+            manifest_url: base_url,
+            manifest_content: Some(manifest_content),
             output_dir,
             filename,
             headers,
@@ -120,13 +142,17 @@ impl DashDownloader {
         cancel_token: CancellationToken,
         progress_tx: mpsc::Sender<DashProgress>,
     ) -> Result<PathBuf, DashError> {
-        let manifest = Self::parse_manifest(
-            http_client,
-            &self.manifest_url,
-            &self.headers,
-            self.public_only,
-        )
-        .await?;
+        let manifest = if let Some(content) = &self.manifest_content {
+            parser::parse_mpd(content, &self.manifest_url).map_err(DashError::Parse)?
+        } else {
+            Self::parse_manifest(
+                http_client,
+                &self.manifest_url,
+                &self.headers,
+                self.public_only,
+            )
+            .await?
+        };
 
         let best_video = manifest
             .video_representations
