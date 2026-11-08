@@ -1,0 +1,266 @@
+//! SABR download lifecycle, offline end-to-end testing, and browser session refresh.
+
+use download_ffi::*;
+use download_sabr::{MockSabrOptions, MockSabrServer};
+use sha2::{Digest, Sha256};
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::path::PathBuf;
+use std::time::Duration;
+
+struct Fixture {
+    handle: DfEngineHandle,
+    out: PathBuf,
+    parts: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir()
+            .join("df_ffi_sabr_test")
+            .join(name)
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        let parts_c = CString::new(parts.to_str().unwrap()).unwrap();
+        let handle = unsafe { df_engine_create(parts_c.as_ptr()) };
+        assert!(!handle.is_null());
+        Self {
+            handle,
+            out: dir.join("out"),
+            parts,
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        unsafe { df_engine_destroy(self.handle) };
+        let _ = std::fs::remove_dir_all(self.out.parent().unwrap());
+    }
+}
+
+fn sample_sabr_json(url: &str) -> String {
+    format!(
+        r#"{{
+        "videoId": "dQw4w9WgXcQ",
+        "serverAbrStreamingUrl": "{}",
+        "videoPlaybackUstreamerConfig": "ZHVtbXlfdXN0cmVhbWVyX2NvbmZpZw==",
+        "audioItag": 140,
+        "formats": [
+            {{
+                "itag": 140,
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "contentLength": "128",
+                "approxDurationMs": "2000"
+            }}
+        ]
+    }}"#,
+        url
+    )
+}
+
+#[test]
+fn test_sabr_offline_end_to_end_and_parts_location() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    let audio_chunk1 = b"SABR_AUDIO_CHUNK_PART_1_HELLO_WORLD_TEST".to_vec();
+    let audio_chunk2 = b"_SABR_AUDIO_CHUNK_PART_2_FINISHED".to_vec();
+    let mut expected_audio = Vec::new();
+    expected_audio.extend_from_slice(&audio_chunk1);
+    expected_audio.extend_from_slice(&audio_chunk2);
+
+    let expected_sha256 = format!("{:x}", Sha256::digest(&expected_audio));
+
+    let server = rt.block_on(MockSabrServer::start(MockSabrOptions {
+        audio_chunks: vec![audio_chunk1, audio_chunk2],
+        ..Default::default()
+    }));
+
+    let f = Fixture::new("sabr_e2e");
+    let sabr_json = sample_sabr_json(&server.base_url);
+    let c_sabr = CString::new(sabr_json).unwrap();
+    let c_dest = CString::new(f.out.to_str().unwrap()).unwrap();
+    let c_name = CString::new("song.mp4").unwrap();
+
+    let mut id_buf = [0 as c_char; 64];
+    let rc = unsafe {
+        df_download_add_sabr(
+            f.handle,
+            c_sabr.as_ptr(),
+            c_name.as_ptr(),
+            c_dest.as_ptr(),
+            std::ptr::null(),
+            id_buf.as_mut_ptr(),
+            id_buf.len() as u32,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let job_id = unsafe { CStr::from_ptr(id_buf.as_ptr()).to_str().unwrap() }.to_string();
+
+    let c_job_id = CString::new(job_id.clone()).unwrap();
+    let start_rc = unsafe { df_download_start(f.handle, c_job_id.as_ptr()) };
+    assert_eq!(start_rc, DF_OK);
+
+    // Wait until download completes
+    let mut finished = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let mut list: *mut DfJobInfo = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let rc = unsafe { df_download_list(f.handle, &mut list, &mut count) };
+        if rc == DF_OK && count > 0 {
+            let item = unsafe { &*list };
+            if item.status == DF_STATUS_COMPLETE {
+                finished = true;
+                unsafe { df_download_list_free(list, count) };
+                break;
+            }
+            if item.status == DF_STATUS_ERROR {
+                let err_msg = if item.error_message.is_null() {
+                    "null"
+                } else {
+                    unsafe { CStr::from_ptr(item.error_message).to_str().unwrap() }
+                };
+                panic!("SABR job failed unexpectedly with error: {}", err_msg);
+            }
+            unsafe { df_download_list_free(list, count) };
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(finished, "SABR job did not complete within deadline");
+
+    // Verify final file
+    let final_file = f.out.join("song.mp4");
+    assert!(final_file.exists(), "Final downloaded file does not exist");
+    let downloaded_bytes = std::fs::read(&final_file).unwrap();
+
+    let actual_sha256 = format!("{:x}", Sha256::digest(&downloaded_bytes));
+    assert_eq!(actual_sha256, expected_sha256);
+
+    // Verify R18: partial parts lived in the engine parts dir during transfer and are cleaned up on completion
+    let audio_part_path = f.parts.join(format!("{}.audio.mp4", job_id));
+    assert!(
+        !audio_part_path.exists(),
+        "Part file should have been moved/cleaned after completion"
+    );
+    // Ensure no files were leaked in /tmp
+    let tmp_audio = std::path::Path::new("/tmp").join(format!("{}.audio.mp4", job_id));
+    assert!(!tmp_audio.exists(), "Part file was leaked in /tmp");
+}
+
+#[test]
+fn test_sabr_browser_session_refresh_and_resume() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    // Server 1 returns SABR error SESSION_EXPIRED
+    let server_expired = rt.block_on(MockSabrServer::start(MockSabrOptions {
+        return_sabr_error: true,
+        ..Default::default()
+    }));
+
+    let audio_chunk1 = b"REFRESHED_SABR_AUDIO_PART_DATA_123456789".to_vec();
+    let expected_sha256 = format!("{:x}", Sha256::digest(&audio_chunk1));
+
+    // Server 2 delivers the audio successfully
+    let server_fresh = rt.block_on(MockSabrServer::start(MockSabrOptions {
+        audio_chunks: vec![audio_chunk1],
+        ..Default::default()
+    }));
+
+    let f = Fixture::new("sabr_refresh");
+    let sabr_json_expired = sample_sabr_json(&server_expired.base_url);
+    let c_sabr = CString::new(sabr_json_expired).unwrap();
+    let c_dest = CString::new(f.out.to_str().unwrap()).unwrap();
+    let c_name = CString::new("refreshed_video.mp4").unwrap();
+
+    let mut id_buf = [0 as c_char; 64];
+    let rc = unsafe {
+        df_download_add_sabr(
+            f.handle,
+            c_sabr.as_ptr(),
+            c_name.as_ptr(),
+            c_dest.as_ptr(),
+            std::ptr::null(),
+            id_buf.as_mut_ptr(),
+            id_buf.len() as u32,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let job_id = unsafe { CStr::from_ptr(id_buf.as_ptr()).to_str().unwrap() }.to_string();
+    let c_job_id = CString::new(job_id.clone()).unwrap();
+
+    // Start job against expired server
+    let start_rc = unsafe { df_download_start(f.handle, c_job_id.as_ptr()) };
+    assert_eq!(start_rc, DF_OK);
+
+    // Wait until it transitions to ERROR
+    let mut saw_error = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let mut list: *mut DfJobInfo = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let rc = unsafe { df_download_list(f.handle, &mut list, &mut count) };
+        if rc == DF_OK && count > 0 {
+            let item = unsafe { &*list };
+            if item.status == DF_STATUS_ERROR {
+                saw_error = true;
+                unsafe { df_download_list_free(list, count) };
+                break;
+            }
+            unsafe { df_download_list_free(list, count) };
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_error, "SABR job did not fail with error as expected");
+
+    // Now perform browser refresh: df_download_refresh_sabr with fresh session JSON
+    let sabr_json_fresh = sample_sabr_json(&server_fresh.base_url);
+    let c_fresh_sabr = CString::new(sabr_json_fresh).unwrap();
+
+    let refresh_rc = unsafe {
+        df_download_refresh_sabr(
+            f.handle,
+            c_job_id.as_ptr(),
+            c_fresh_sabr.as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(refresh_rc, DF_OK);
+
+    // Restart the refreshed job
+    let restart_rc = unsafe { df_download_start(f.handle, c_job_id.as_ptr()) };
+    assert_eq!(restart_rc, DF_OK);
+
+    // Wait until it completes
+    let mut finished = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let mut list: *mut DfJobInfo = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let rc = unsafe { df_download_list(f.handle, &mut list, &mut count) };
+        if rc == DF_OK && count > 0 {
+            let item = unsafe { &*list };
+            if item.status == DF_STATUS_COMPLETE {
+                finished = true;
+                unsafe { df_download_list_free(list, count) };
+                break;
+            }
+            unsafe { df_download_list_free(list, count) };
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        finished,
+        "Refreshed SABR job did not complete within deadline"
+    );
+
+    // Verify downloaded content and checksum
+    let final_file = f.out.join("refreshed_video.mp4");
+    assert!(final_file.exists());
+    let downloaded_bytes = std::fs::read(&final_file).unwrap();
+
+    let actual_sha256 = format!("{:x}", Sha256::digest(&downloaded_bytes));
+    assert_eq!(actual_sha256, expected_sha256);
+}

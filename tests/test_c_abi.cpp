@@ -220,6 +220,9 @@ int main() {
     // Verify Adaptive Refresh export (ABI v8)
     CHECK(df_download_refresh_adaptive(engine, "no-such-job", "http://example.com/v.mp4", "http://example.com/a.mp4", nullptr) == DF_ERR_NOT_FOUND);
 
+    // Verify SABR Refresh export (ABI v10)
+    CHECK(df_download_refresh_sabr(engine, "no-such-job", "{}", nullptr) == DF_ERR_ENGINE);
+
     // ABI v9 (P7-5): proxy password in the keyring (memory store in tests), never read back.
     CHECK(df_proxy_has_password(engine) == 0);
     CHECK(df_proxy_set_password(engine, "abi-secret") == DF_OK);

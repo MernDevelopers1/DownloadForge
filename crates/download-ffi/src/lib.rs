@@ -1531,13 +1531,22 @@ async fn run_sabr(
     }
     let (tx, rx) = mpsc::channel(256);
     let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
-    let res = d.execute(job_id, &shared.parts_dir, token, tx).await;
+    let res = d
+        .execute_with(&shared.http_client, job_id, &shared.parts_dir, token, tx)
+        .await;
     let last = fwd.await.unwrap_or_default();
     let outcome = match res {
-        Ok(_) => {
+        Ok(final_path) => {
+            let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
             if let Ok(storage) = shared.storage.lock() {
                 if let Ok(Some(mut r)) = storage.get_download(job_id) {
                     r.status = "complete".to_string();
+                    r.filename = final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(r.filename);
+                    r.final_path = Some(final_path.to_string_lossy().to_string());
+                    r.total_bytes = Some(size);
                     r.completed_at = Some(iso8601_now());
                     r.updated_at = iso8601_now();
                     let _ = storage.upsert_download(&r);
@@ -4659,6 +4668,105 @@ pub unsafe extern "C" fn df_download_refresh_adaptive(
             rec.error_message = None;
             rec.updated_at = iso8601_now();
             let _ = storage.upsert_download(&rec);
+        }
+    }
+
+    emit_status(
+        &ctx.shared,
+        id_str,
+        &Snapshot::default(),
+        DF_STATUS_QUEUED,
+        None,
+    );
+
+    DF_OK
+}
+
+/// Refreshes an expired or failed YouTube SABR streaming download job with fresh session JSON.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_refresh_sabr(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    sabr_json: *const c_char,
+    headers_json: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || sabr_json.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (id_str, sabr_str) = match (req_str(job_id), req_str(sabr_json)) {
+        (Ok(i), Ok(s)) => (i, s),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+
+    if ctx
+        .active_jobs
+        .lock()
+        .map(|a| a.contains_key(id_str))
+        .unwrap_or(false)
+    {
+        return DF_ERR_ALREADY_RUNNING;
+    }
+
+    let session = match download_sabr::NormalizedSabrSession::parse_from_json(sabr_str) {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+
+    let (dest_dir, filename) = {
+        let storage = match ctx.storage.lock() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        match storage.get_download(id_str) {
+            Ok(Some(rec)) => {
+                if rec.kind != download_storage::DownloadKind::Sabr {
+                    return DF_ERR_ENGINE;
+                }
+                (rec.directory.clone(), rec.filename.clone())
+            }
+            _ => return DF_ERR_NOT_FOUND,
+        }
+    };
+
+    let headers: HashMap<String, String> = opt_str(headers_json)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    let downloader = Arc::new(download_sabr::SabrDownloader::new(
+        session,
+        PathBuf::from(&dest_dir),
+        filename,
+        headers,
+    ));
+
+    {
+        let mut jobs = match ctx.jobs.lock() {
+            Ok(j) => j,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        if let Some(entry) = jobs.get_mut(id_str) {
+            entry.kind = JobKind::Sabr(Some(downloader));
+            entry.phase = Phase::Ready;
+        } else {
+            return DF_ERR_NOT_FOUND;
+        }
+    }
+
+    {
+        if let Ok(storage) = ctx.storage.lock() {
+            if let Ok(Some(mut rec)) = storage.get_download(id_str) {
+                rec.status = "queued".to_string();
+                rec.error_code = None;
+                rec.error_message = None;
+                rec.updated_at = iso8601_now();
+                let _ = storage.upsert_download(&rec);
+            }
         }
     }
 

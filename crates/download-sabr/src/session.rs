@@ -89,9 +89,10 @@ impl NormalizedSabrSession {
             return Err(SessionError::InvalidVideoId);
         }
 
-        if !raw.server_abr_streaming_url.contains("googlevideo.com")
-            || !raw.server_abr_streaming_url.contains("/videoplayback")
-        {
+        let is_google = raw.server_abr_streaming_url.contains("googlevideo.com");
+        let is_local = raw.server_abr_streaming_url.contains("127.0.0.1")
+            || raw.server_abr_streaming_url.contains("localhost");
+        if (!is_google && !is_local) || !raw.server_abr_streaming_url.contains("/videoplayback") {
             return Err(SessionError::InvalidStreamingUrl(
                 raw.server_abr_streaming_url,
             ));

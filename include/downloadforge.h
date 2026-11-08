@@ -562,6 +562,22 @@ DF_API int32_t df_download_refresh_adaptive(
     const char* headers_json
 );
 
+/**
+ * @brief Refreshes an expired or failed YouTube SABR streaming download job with a fresh session JSON.
+ * Replaces the SABR session configuration and resumes the download preserving existing partial progress.
+ * @param handle Engine handle.
+ * @param job_id UUID of the SABR job to refresh.
+ * @param sabr_json Fresh SABR session JSON from the browser.
+ * @param headers_json Optional JSON headers (Cookie, Referer, User-Agent) or NULL.
+ * @return DF_OK, DF_ERR_ALREADY_RUNNING, DF_ERR_NOT_FOUND, or DF_ERR_ENGINE.
+ */
+DF_API int32_t df_download_refresh_sabr(
+    df_engine_handle_t handle,
+    const char* job_id,
+    const char* sabr_json,
+    const char* headers_json
+);
+
 /* --- Settings Service API --- */
 
 /**
