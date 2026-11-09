@@ -1,4 +1,11 @@
 #include "MainWindow.h"
+#include "BatchDownloadDialog.h"
+#include "DropTargetWindow.h"
+#include "ClipboardMonitor.h"
+#include <QFileDialog>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonObject>
 #include "AddDownloadDialog.h"
 #include "SchedulerDialog.h"
 #include "SiteManagerDialog.h"
@@ -58,6 +65,10 @@ MainWindow::MainWindow(QWidget *parent)
     setupUi();
     setupEngine();
     setupIpcServer();
+
+    m_clipboardMonitor = new ClipboardMonitor(this);
+    connect(m_clipboardMonitor, &ClipboardMonitor::urlDetected, this, &MainWindow::onClipboardUrlDetected);
+
 }
 
 MainWindow::~MainWindow()
@@ -274,6 +285,13 @@ void MainWindow::createMenus()
 
     auto *tasksMenu = menuBar->addMenu("&Tasks");
     tasksMenu->addAction("&Add new download...", QKeySequence::New, this, &MainWindow::onAddUrl);
+    tasksMenu->addAction("Add &batch download (wildcard)...", this, &MainWindow::onAddBatch);
+    tasksMenu->addSeparator();
+    tasksMenu->addAction("&Import from URL list (.txt, .lst, .csv)...", this, &MainWindow::onImportUrls);
+    tasksMenu->addAction("&Export URL list...", this, &MainWindow::onExportUrls);
+    tasksMenu->addAction("Export &all downloads as JSON...", this, &MainWindow::onExportAllJson);
+    tasksMenu->addSeparator();
+    tasksMenu->addAction("Toggle &Drop Target window", this, &MainWindow::onToggleDropTarget);
     tasksMenu->addSeparator();
     tasksMenu->addAction("&Exit", QKeySequence::Quit, this, &MainWindow::quitApplication);
 
@@ -1343,4 +1361,192 @@ QString MainWindow::conversionFor(const QString& outputFormat)
     // P7-7: audio and subtitle choices are converted; a video choice keeps its container.
     const QString f = outputFormat.trimmed().toLower();
     return (f == "mp3" || f == "m4a" || f == "srt") ? f : QString();
+}
+
+
+void MainWindow::onAddBatch() {
+    BatchDownloadDialog dlg(this);
+    if (dlg.exec() == QDialog::Accepted) {
+        QStringList urls = dlg.expandedUrls();
+        QString destDir = dlg.destinationDirectory();
+        QString qName = dlg.targetQueue();
+        if (qName.startsWith("Default")) {
+            qName = QString();
+        }
+        for (const QString& u : urls) {
+            char out_id[64] = {0};
+            int32_t rc = df_download_add(
+                m_engineHandle,
+                u.toUtf8().constData(),
+                "",
+                destDir.toUtf8().constData(),
+                8,
+                out_id,
+                sizeof(out_id)
+            );
+            if (rc == DF_OK && !qName.isEmpty()) {
+                df_queue_add_job(m_engineHandle, qName.toUtf8().constData(), out_id);
+            }
+        }
+        // Refresh table list
+        df_job_info_t* jobList = nullptr;
+        uint32_t jobCount = 0;
+        if (df_download_list(m_engineHandle, &jobList, &jobCount) == DF_OK) {
+            for (uint32_t i = 0; i < jobCount; ++i) {
+                m_downloadsTable->upsertDownload(tableEntryFromJobInfo(jobList[i]));
+            }
+            df_download_list_free(jobList, jobCount);
+        }
+    }
+}
+
+void MainWindow::onImportUrls() {
+    QString path = QFileDialog::getOpenFileName(this, tr("Import URL List"), QString(), tr("Text / CSV Files (*.txt *.lst *.csv);;All Files (*)"));
+    if (path.isEmpty()) return;
+
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return;
+    QByteArray bytes = file.readAll();
+    file.close();
+
+    char* out_json = nullptr;
+    QString hint = path.endsWith(".csv", Qt::CaseInsensitive) ? "csv" : "txt";
+    int32_t rc = df_urllist_import(bytes.constData(), hint.toUtf8().constData(), &out_json);
+    if (rc == DF_OK && out_json != nullptr) {
+        QJsonDocument doc = QJsonDocument::fromJson(QByteArray(out_json));
+        df_string_free(out_json);
+        if (doc.isArray()) {
+            QString defaultDir = AppPaths::downloadsDir();
+            for (const auto& val : doc.array()) {
+                QJsonObject obj = val.toObject();
+                QString url = obj.value("url").toString();
+                if (url.isEmpty()) continue;
+                QString filename = obj.value("filename").toString();
+                QString dir = obj.value("directory").toString();
+                if (dir.isEmpty()) dir = defaultDir;
+                QString q = obj.value("queue").toString();
+
+                char out_id[64] = {0};
+                int32_t r = df_download_add(
+                    m_engineHandle,
+                    url.toUtf8().constData(),
+                    filename.toUtf8().constData(),
+                    dir.toUtf8().constData(),
+                    8,
+                    out_id,
+                    sizeof(out_id)
+                );
+                if (r == DF_OK && !q.isEmpty()) {
+                    df_queue_add_job(m_engineHandle, q.toUtf8().constData(), out_id);
+                }
+            }
+            df_job_info_t* jobList = nullptr;
+            uint32_t jobCount = 0;
+            if (df_download_list(m_engineHandle, &jobList, &jobCount) == DF_OK) {
+                for (uint32_t i = 0; i < jobCount; ++i) {
+                    m_downloadsTable->upsertDownload(tableEntryFromJobInfo(jobList[i]));
+                }
+                df_download_list_free(jobList, jobCount);
+            }
+        }
+    }
+}
+
+void MainWindow::onExportUrls() {
+    QString path = QFileDialog::getSaveFileName(this, tr("Export URL List"), "urls.txt", tr("Text File (*.txt);;LST File (*.lst);;CSV File (*.csv)"));
+    if (path.isEmpty()) return;
+
+    char* out_json = nullptr;
+    int32_t rc = df_download_export_all_json(m_engineHandle, &out_json);
+    if (rc != DF_OK || out_json == nullptr) return;
+
+    QJsonDocument doc = QJsonDocument::fromJson(QByteArray(out_json));
+    df_string_free(out_json);
+    if (!doc.isArray()) return;
+
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) return;
+
+    if (path.endsWith(".csv", Qt::CaseInsensitive)) {
+        file.write("url,filename,directory,queue\n");
+        for (const auto& val : doc.array()) {
+            QJsonObject obj = val.toObject();
+            QString line = QString("\"%1\",\"%2\",\"%3\",\"%4\"\n")
+                .arg(obj.value("url").toString().replace('"', "\"\""))
+                .arg(obj.value("filename").toString().replace('"', "\"\""))
+                .arg(obj.value("directory").toString().replace('"', "\"\""))
+                .arg(obj.value("queue_name").toString().replace('"', "\"\""));
+            file.write(line.toUtf8());
+        }
+    } else {
+        for (const auto& val : doc.array()) {
+            QJsonObject obj = val.toObject();
+            QString u = obj.value("url").toString();
+            if (!u.isEmpty()) {
+                file.write(QString("%1\n").arg(u).toUtf8());
+            }
+        }
+    }
+    file.close();
+}
+
+void MainWindow::onExportAllJson() {
+    QString path = QFileDialog::getSaveFileName(this, tr("Export All Downloads JSON"), "downloads.json", tr("JSON Files (*.json)"));
+    if (path.isEmpty()) return;
+
+    char* out_json = nullptr;
+    int32_t rc = df_download_export_all_json(m_engineHandle, &out_json);
+    if (rc == DF_OK && out_json != nullptr) {
+        QFile file(path);
+        if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            file.write(out_json);
+            file.close();
+        }
+        df_string_free(out_json);
+    }
+}
+
+void MainWindow::onToggleDropTarget() {
+    if (!m_dropTarget) {
+        m_dropTarget = new DropTargetWindow(this);
+        connect(m_dropTarget, &DropTargetWindow::urlsDropped, this, [this](const QStringList& urls) {
+            QString defaultDir = AppPaths::downloadsDir();
+            for (const QString& u : urls) {
+                char out_id[64] = {0};
+                df_download_add(
+                    m_engineHandle,
+                    u.toUtf8().constData(),
+                    "",
+                    defaultDir.toUtf8().constData(),
+                    8,
+                    out_id,
+                    sizeof(out_id)
+                );
+            }
+            df_job_info_t* jobList = nullptr;
+            uint32_t jobCount = 0;
+            if (df_download_list(m_engineHandle, &jobList, &jobCount) == DF_OK) {
+                for (uint32_t i = 0; i < jobCount; ++i) {
+                    m_downloadsTable->upsertDownload(tableEntryFromJobInfo(jobList[i]));
+                }
+                df_download_list_free(jobList, jobCount);
+            }
+        });
+    }
+    if (m_dropTarget->isVisible()) {
+        m_dropTarget->hide();
+    } else {
+        m_dropTarget->show();
+    }
+}
+
+void MainWindow::onClipboardUrlDetected(const QString& url) {
+    if (m_trayIcon) {
+        m_trayIcon->showMessage(tr("DownloadForge: URL Captured"), tr("Captured from clipboard: %1").arg(url), QSystemTrayIcon::Information, 3000);
+    }
+    AddDownloadDialog dlg(m_engineHandle, this);
+    dlg.setInitialUrl(url);
+    if (dlg.exec() == QDialog::Accepted) {
+        addFromDialog(dlg, QByteArray());
+    }
 }

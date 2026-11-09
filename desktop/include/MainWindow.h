@@ -149,6 +149,12 @@ private:
     void addFromDialog(class AddDownloadDialog& dlg, const QByteArray& headersJson,
                        const QString& outputFormat = QString());
     void onRedownload(const QString& jobId);
+    void onAddBatch();
+    void onImportUrls();
+    void onExportUrls();
+    void onExportAllJson();
+    void onToggleDropTarget();
+    void onClipboardUrlDetected(const QString& url);
     // Last non-zero global limit, so the status-bar toggle can switch it back on.
     uint64_t m_lastSpeedLimitKbps{500};
 
@@ -160,6 +166,8 @@ private:
     QString m_ipcToken;
     std::map<class QLocalSocket*, IpcLineBuffer> m_ipcBuffers;
     bool m_isQuitting{false};
+    class DropTargetWindow* m_dropTarget{nullptr};
+    class ClipboardMonitor* m_clipboardMonitor{nullptr};
     void setupSystemTray();
     void playCompletionSound();
 };

@@ -253,6 +253,26 @@ int main() {
     CHECK(df_download_add_dash_manifest(engine, sample_mpd, "http://example.com/video", "test.mp4", "/tmp", 2, nullptr, dash_id, sizeof(dash_id)) == DF_OK);
     CHECK(std::strlen(dash_id) > 0);
 
+    // P8-1: Verify Wildcard Expansion export
+    char* wc_json = nullptr;
+    CHECK(df_wildcard_expand("http://example.com/ch[1-2].zip", &wc_json) == DF_OK);
+    CHECK(wc_json != nullptr);
+    CHECK(std::strstr(wc_json, "http://example.com/ch1.zip") != nullptr);
+    CHECK(std::strstr(wc_json, "http://example.com/ch2.zip") != nullptr);
+    df_string_free(wc_json);
+
+    // P8-2: Verify URL List Import & Export exports
+    char* imp_json = nullptr;
+    const char* sample_list = "http://example.com/a.iso\nhttp://example.com/b.iso\n";
+    CHECK(df_urllist_import(sample_list, "txt", &imp_json) == DF_OK);
+    CHECK(imp_json != nullptr);
+    CHECK(std::strstr(imp_json, "http://example.com/a.iso") != nullptr);
+    df_string_free(imp_json);
+
+    char* exp_all_json = nullptr;
+    CHECK(df_download_export_all_json(engine, &exp_all_json) == DF_OK);
+    CHECK(exp_all_json != nullptr);
+    df_string_free(exp_all_json);
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;

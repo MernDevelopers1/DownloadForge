@@ -83,6 +83,9 @@ set(APP_SOURCES
     src/LinkPickerDialog.cpp
     src/DownloadSubmit.cpp
     src/AppTheme.cpp
+    src/BatchDownloadDialog.cpp
+    src/DropTargetWindow.cpp
+    src/ClipboardMonitor.cpp
 )
 
 set(SOURCES
@@ -112,6 +115,9 @@ set(HEADERS
     include/SoundManager.h
     include/DownloadSubmit.h
     include/AppTheme.h
+    src/BatchDownloadDialog.h
+    src/DropTargetWindow.h
+    src/ClipboardMonitor.h
 )
 
 # Desktop executable

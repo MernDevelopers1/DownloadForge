@@ -1020,6 +1020,25 @@ DF_API int32_t df_proxy_set_password(df_engine_handle_t handle, const char* pass
  */
 DF_API int32_t df_proxy_has_password(df_engine_handle_t handle);
 
+/**
+ * @brief Expands a wildcard URL template ([001-250], [a-z], step) into a JSON array of URLs (P8-1).
+ * Returns DF_OK with allocated JSON string in *out_json (free with df_string_free), or DF_ERR_ENGINE.
+ */
+DF_API int32_t df_wildcard_expand(const char* pattern, char** out_json);
+
+/**
+ * @brief Imports URLs from text content (.txt, .lst, .csv) into a JSON array of objects (P8-2).
+ * Each object contains: {"url": "...", "filename": "...", "directory": "...", "queue": "..."}.
+ * Returns DF_OK with allocated JSON string in *out_json (free with df_string_free), or DF_ERR_ENGINE.
+ */
+DF_API int32_t df_urllist_import(const char* content, const char* format_hint, char** out_json);
+
+/**
+ * @brief Exports all downloads from storage as a JSON string (P8-2).
+ * Returns DF_OK with allocated JSON string in *out_json (free with df_string_free), or DF_ERR_ENGINE.
+ */
+DF_API int32_t df_download_export_all_json(df_engine_handle_t handle, char** out_json);
+
 #ifdef __cplusplus
 }
 #endif

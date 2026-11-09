@@ -6080,6 +6080,117 @@ pub unsafe extern "C" fn df_proxy_has_password(handle: DfEngineHandle) -> c_int 
     }
 }
 
+/// Expands a wildcard URL template ([001-250], [a-z], step) into a JSON array of URLs (P8-1).
+///
+/// # Safety
+///  must be a valid NUL-terminated string.  must be a non-null pointer to *char.
+#[no_mangle]
+pub unsafe extern "C" fn df_wildcard_expand(
+    pattern: *const c_char,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    if pattern.is_null() || out_json.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let pat_str = match CStr::from_ptr(pattern).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    match download_core::expand_wildcard(pat_str) {
+        Ok(urls) => match serde_json::to_string(&urls) {
+            Ok(json) => match CString::new(json) {
+                Ok(c_str) => {
+                    *out_json = c_str.into_raw();
+                    DF_OK
+                }
+                Err(_) => DF_ERR_ENGINE,
+            },
+            Err(_) => DF_ERR_ENGINE,
+        },
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Imports URLs from text content (.txt, .lst, .csv) into a JSON array of objects (P8-2).
+///
+/// # Safety
+///  must be a valid NUL-terminated string.  must be a non-null pointer to *char.
+#[no_mangle]
+pub unsafe extern "C" fn df_urllist_import(
+    content: *const c_char,
+    format_hint: *const c_char,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    if content.is_null() || out_json.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let text = match CStr::from_ptr(content).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    let hint = if format_hint.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(format_hint).to_str().unwrap_or("")
+    };
+
+    let items = if hint.eq_ignore_ascii_case("csv")
+        || text.lines().next().is_some_and(|l| {
+            l.contains(',') && l.to_ascii_lowercase().contains("url")
+        }) {
+        download_core::parse_csv(text)
+    } else {
+        download_core::parse_plain_or_lst(text)
+    };
+
+    match serde_json::to_string(&items) {
+        Ok(json) => match CString::new(json) {
+            Ok(c_str) => {
+                *out_json = c_str.into_raw();
+                DF_OK
+            }
+            Err(_) => DF_ERR_ENGINE,
+        },
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Exports all downloads from storage as a JSON string (P8-2).
+///
+/// # Safety
+///  must be a valid engine handle.  must be a non-null pointer to *char.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_export_all_json(
+    handle: DfEngineHandle,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    if handle.is_null() || out_json.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let storage = match ctx.storage.lock() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    match storage.load_all() {
+        Ok(items) => {
+            let records: Vec<download_storage::DownloadRecord> =
+                items.into_iter().map(|(r, _)| r).collect();
+            match serde_json::to_string_pretty(&records) {
+                Ok(json) => match CString::new(json) {
+                    Ok(c_str) => {
+                        *out_json = c_str.into_raw();
+                        DF_OK
+                    }
+                    Err(_) => DF_ERR_ENGINE,
+                },
+                Err(_) => DF_ERR_ENGINE,
+            }
+        }
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
 /// Frees strings allocated inside a DfSiteCredential.
 ///
 /// # Safety

@@ -1,3 +1,6 @@
+#include "../src/BatchDownloadDialog.h"
+#include "../src/DropTargetWindow.h"
+#include "../src/ClipboardMonitor.h"
 // P0-T4: unit tests for desktop logic that has no widget dependency.
 #include <QCoreApplication>
 #include <QFile>
@@ -1217,6 +1220,30 @@ private slots:
         char fmt[16] = {0};
         QCOMPARE(df_download_get_conversion(h, jobId.toUtf8().constData(), fmt, sizeof(fmt)), DF_OK);
         QCOMPARE(QString::fromUtf8(fmt), QString("srt"));
+    }
+
+    void batchDownloadDialogExpandsWildcards() {
+        BatchDownloadDialog dlg;
+        auto* edit = dlg.findChild<QLineEdit*>();
+        QVERIFY(edit);
+        edit->setText("http://example.com/item_[01-03].zip");
+        QCOMPARE(dlg.expandedUrls().size(), 3);
+        QCOMPARE(dlg.expandedUrls().at(0), QString("http://example.com/item_01.zip"));
+        QCOMPARE(dlg.expandedUrls().at(2), QString("http://example.com/item_03.zip"));
+    }
+
+    void dropTargetWindowAcceptsDropsAndIsAlwaysOnTop() {
+        DropTargetWindow win;
+        QVERIFY(win.windowFlags() & Qt::WindowStaysOnTopHint);
+        QVERIFY(win.acceptDrops());
+    }
+
+    void clipboardMonitorDetectsMonitoredExtensions() {
+        ClipboardMonitor mon;
+        QVERIFY(mon.isEnabled());
+        QVERIFY(mon.monitoredExtensions().contains("zip"));
+        mon.setEnabled(false);
+        QVERIFY(!mon.isEnabled());
     }
 
 };
