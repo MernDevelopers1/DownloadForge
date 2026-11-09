@@ -42,6 +42,9 @@ pub struct SpiderConfig {
     pub include_patterns: Vec<String>,
     #[serde(default)]
     pub exclude_patterns: Vec<String>,
+    /// File extensions to keep (`["zip", "png"]`); empty keeps every file.
+    #[serde(default)]
+    pub file_types: Vec<String>,
     #[serde(default = "default_max_pages")]
     pub max_pages: usize,
     #[serde(default = "default_max_files")]
@@ -95,6 +98,7 @@ impl Default for SpiderConfig {
             same_domain_only: true,
             include_patterns: Vec::new(),
             exclude_patterns: Vec::new(),
+            file_types: Vec::new(),
             max_pages: 50,
             max_files: 500,
             crawl_delay: Duration::ZERO,
@@ -117,6 +121,9 @@ pub struct Spider {
     client: Arc<HttpClient>,
 }
 
+/// Largest HTML page the grabber reads (robots.txt uses the same cap).
+const MAX_PAGE_BYTES: usize = 4 << 20;
+
 impl Spider {
     pub fn new(config: SpiderConfig, client: Arc<HttpClient>) -> Self {
         Self { config, client }
@@ -125,102 +132,132 @@ impl Spider {
     /// Executes the crawling process and returns the discovered downloadable files.
     pub async fn crawl(&self) -> Result<Vec<DiscoveredFile>, SpiderError> {
         let start = Url::parse(&self.config.start_url)?;
-        let start_host = start.host_str().unwrap_or("").to_lowercase();
+        if !matches!(start.scheme(), "http" | "https") {
+            return Err(SpiderError::PolicyBlocked(format!(
+                "unsupported scheme: {}",
+                start.scheme()
+            )));
+        }
+        let start_host = start.host_str().unwrap_or("").to_ascii_lowercase();
+        let mut fetched_any = false;
 
-        // 1. Parse robots.txt if enabled
-        let disallowed_paths = if self.config.respect_robots_txt {
-            self.fetch_disallowed_paths(&start).await
+        // 1. robots.txt rules of the start host (other hosts are only reached with
+        //    same-domain off and are not crawled further than their own links).
+        let robots = if self.config.respect_robots_txt {
+            fetched_any = true;
+            self.fetch_robots(&start).await
         } else {
             Vec::new()
         };
+        let blocked_by_robots = |u: &Url| {
+            u.host_str().unwrap_or("").eq_ignore_ascii_case(&start_host) && {
+                let mut pq = u.path().to_string();
+                if let Some(q) = u.query() {
+                    pq.push('?');
+                    pq.push_str(q);
+                }
+                is_disallowed(&pq, &robots)
+            }
+        };
 
         let mut queue: VecDeque<(Url, usize)> = VecDeque::new();
-        let mut visited_pages: HashSet<String> = HashSet::new();
+        let mut queued: HashSet<String> = HashSet::new();
+        let mut pages_fetched = 0usize;
         let mut discovered_files: Vec<DiscoveredFile> = Vec::new();
         let mut seen_file_urls: HashSet<String> = HashSet::new();
 
+        queued.insert(start.to_string());
         queue.push_back((start, 0));
 
         while let Some((page_url, depth)) = queue.pop_front() {
-            if visited_pages.len() >= self.config.max_pages {
+            if pages_fetched >= self.config.max_pages {
                 break;
             }
-
-            let page_url_str = page_url.to_string();
-            if visited_pages.contains(&page_url_str) {
-                continue;
-            }
-            visited_pages.insert(page_url_str.clone());
-
-            // Check robots.txt disallow
-            if is_disallowed(page_url.path(), &disallowed_paths) {
+            if blocked_by_robots(&page_url) {
                 continue;
             }
 
-            // Polite crawl delay
-            if !self.config.crawl_delay.is_zero() && !visited_pages.is_empty() {
+            // Polite crawl delay between requests (not before the first one).
+            if fetched_any && !self.config.crawl_delay.is_zero() {
                 tokio::time::sleep(self.config.crawl_delay).await;
             }
+            fetched_any = true;
 
-            // Fetch page HTML
-            let html = match self.client.get_text(&page_url_str).await {
-                Ok(text) => text,
-                Err(_) => continue, // Skip unreadable pages
+            let page_url_str = page_url.to_string();
+            let fetched = match self
+                .client
+                .get_page_with_policy(&page_url_str, self.config.public_only, MAX_PAGE_BYTES)
+                .await
+            {
+                Ok(f) => f,
+                Err(download_http::HttpError::Blocked(why)) if depth == 0 => {
+                    return Err(SpiderError::PolicyBlocked(why));
+                }
+                Err(_) => continue, // Skip unreadable or blocked pages
             };
 
-            // Extract links from HTML
-            let links = extract_html_links(&html, &page_url);
+            let html = match fetched.body {
+                Some(body)
+                    if fetched.content_type.is_empty() || fetched.content_type.contains("html") =>
+                {
+                    body
+                }
+                _ => {
+                    // A link without a known extension that turned out to be a file.
+                    if depth > 0 {
+                        let file_type = file_type_for(&page_url, &fetched.content_type);
+                        self.push_file(
+                            &mut discovered_files,
+                            &mut seen_file_urls,
+                            page_url,
+                            file_type,
+                            depth,
+                            String::new(),
+                        );
+                        if discovered_files.len() >= self.config.max_files {
+                            return Ok(discovered_files);
+                        }
+                    }
+                    continue;
+                }
+            };
+            pages_fetched += 1;
+            // Relative links resolve against the page's final URL (after redirects).
+            let base = Url::parse(&fetched.final_url).unwrap_or_else(|_| page_url.clone());
 
-            for (link_url, is_page) in links {
+            for (link_url, is_page) in extract_html_links(&html, &base) {
                 let link_str = link_url.to_string();
 
-                // Exclude pattern check
                 if self
                     .config
                     .exclude_patterns
                     .iter()
-                    .any(|p| link_str.contains(p))
+                    .any(|p| !p.is_empty() && link_str.contains(p.as_str()))
                 {
                     continue;
                 }
-
-                // Include pattern check
-                if !self.config.include_patterns.is_empty()
-                    && !self
-                        .config
-                        .include_patterns
-                        .iter()
-                        .any(|p| link_str.contains(p))
-                {
+                if blocked_by_robots(&link_url) {
                     continue;
                 }
-
-                // Check robots.txt disallow for the target path
-                if is_disallowed(link_url.path(), &disallowed_paths) {
-                    continue;
-                }
-
-                // Check domain constraint
-                let link_host = link_url.host_str().unwrap_or("").to_lowercase();
-                let allow_domain = !self.config.same_domain_only || link_host == start_host;
-                if !allow_domain {
+                let link_host = link_url.host_str().unwrap_or("").to_ascii_lowercase();
+                if self.config.same_domain_only && link_host != start_host {
                     continue;
                 }
 
                 if is_page {
-                    if depth < self.config.max_depth && !visited_pages.contains(&link_str) {
+                    if depth < self.config.max_depth && queued.insert(link_str) {
                         queue.push_back((link_url, depth + 1));
                     }
-                } else if !seen_file_urls.contains(&link_str) {
-                    seen_file_urls.insert(link_str.clone());
-                    let ext = get_file_type(&link_url);
-                    discovered_files.push(DiscoveredFile {
-                        url: link_str,
-                        file_type: ext,
+                } else {
+                    let file_type = file_type_for(&link_url, "");
+                    self.push_file(
+                        &mut discovered_files,
+                        &mut seen_file_urls,
+                        link_url,
+                        file_type,
                         depth,
-                        parent_page: page_url_str.clone(),
-                    });
-
+                        page_url_str.clone(),
+                    );
                     if discovered_files.len() >= self.config.max_files {
                         return Ok(discovered_files);
                     }
@@ -231,121 +268,261 @@ impl Spider {
         Ok(discovered_files)
     }
 
-    async fn fetch_disallowed_paths(&self, base: &Url) -> Vec<String> {
+    /// Records a file if it passes the include patterns and type filter. Include patterns and
+    /// types apply to files only: pages are always followed (within depth and exclusions).
+    fn push_file(
+        &self,
+        out: &mut Vec<DiscoveredFile>,
+        seen: &mut HashSet<String>,
+        url: Url,
+        file_type: String,
+        depth: usize,
+        parent_page: String,
+    ) {
+        let url_str = url.to_string();
+        let included = self.config.include_patterns.iter().all(|p| p.is_empty())
+            || self
+                .config
+                .include_patterns
+                .iter()
+                .any(|p| !p.is_empty() && url_str.contains(p.as_str()));
+        let typed = self.config.file_types.is_empty()
+            || self.config.file_types.iter().any(|t| {
+                t.trim()
+                    .trim_start_matches('.')
+                    .eq_ignore_ascii_case(&file_type)
+            });
+        if included && typed && seen.insert(url_str.clone()) {
+            out.push(DiscoveredFile {
+                url: url_str,
+                file_type,
+                depth,
+                parent_page,
+            });
+        }
+    }
+
+    async fn fetch_robots(&self, base: &Url) -> Vec<RobotsRule> {
         let mut robots_url = base.clone();
         robots_url.set_path("/robots.txt");
         robots_url.set_query(None);
+        robots_url.set_fragment(None);
 
-        if let Ok(text) = self.client.get_text(robots_url.as_str()).await {
-            parse_robots_disallow(&text)
-        } else {
-            Vec::new()
+        match self
+            .client
+            .get_page_with_policy(robots_url.as_str(), self.config.public_only, MAX_PAGE_BYTES)
+            .await
+        {
+            Ok(page) => page
+                .body
+                .map(|t| parse_robots_disallow(&t))
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
         }
     }
 }
 
-/// Parses Disallow rules for User-agent: * from robots.txt content.
-pub fn parse_robots_disallow(content: &str) -> Vec<String> {
-    let mut disallows = Vec::new();
-    let mut is_target_agent = true; // default apply
+/// One `Allow`/`Disallow` line of the group that applies to us.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RobotsRule {
+    pub allow: bool,
+    pub pattern: String,
+}
+
+/// Parses robots.txt (RFC 9309): consecutive `User-agent` lines form one group; the groups
+/// naming `DownloadForge` apply if there are any, otherwise the `*` groups. Keys are
+/// case-insensitive.
+pub fn parse_robots_disallow(content: &str) -> Vec<RobotsRule> {
+    let mut ours = Vec::new();
+    let mut star = Vec::new();
+    let (mut agents, mut in_agents) = (Vec::<String>::new(), false);
+    let mut group: Vec<RobotsRule> = Vec::new();
+
+    let mut flush = |agents: &Vec<String>, group: &mut Vec<RobotsRule>| {
+        if agents
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("downloadforge"))
+        {
+            ours.append(&mut group.clone());
+        }
+        if agents.iter().any(|a| a == "*") {
+            star.append(&mut group.clone());
+        }
+        group.clear();
+    };
 
     for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || trimmed.is_empty() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once(':') else {
             continue;
-        }
-
-        if let Some(agent) = trimmed.strip_prefix("User-agent:") {
-            let a = agent.trim();
-            is_target_agent = a == "*" || a.eq_ignore_ascii_case("DownloadForge");
-        } else if is_target_agent {
-            if let Some(path) = trimmed.strip_prefix("Disallow:") {
-                let p = path.trim();
-                if !p.is_empty() {
-                    disallows.push(p.to_string());
+        };
+        let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
+        match key.as_str() {
+            "user-agent" => {
+                if !in_agents {
+                    flush(&agents, &mut group);
+                    agents.clear();
+                    in_agents = true;
+                }
+                agents.push(value.to_string());
+            }
+            "allow" | "disallow" => {
+                in_agents = false;
+                if !value.is_empty() {
+                    group.push(RobotsRule {
+                        allow: key == "allow",
+                        pattern: value.to_string(),
+                    });
                 }
             }
+            _ => {}
         }
     }
-    disallows
+    flush(&agents, &mut group);
+    if ours.is_empty() {
+        star
+    } else {
+        ours
+    }
 }
 
-fn is_disallowed(path: &str, disallowed: &[String]) -> bool {
-    for d in disallowed {
-        if path.starts_with(d) {
-            return true;
+/// Longest matching rule wins; `Allow` wins a tie. Supports `*` and a trailing `$`.
+fn is_disallowed(path: &str, rules: &[RobotsRule]) -> bool {
+    let mut best: Option<(usize, bool)> = None;
+    for r in rules {
+        if robots_match(&r.pattern, path) {
+            let len = r.pattern.len();
+            best = match best {
+                Some((l, a)) if l > len || (l == len && a) => Some((l, a)),
+                _ => Some((len, r.allow)),
+            };
         }
     }
-    false
+    matches!(best, Some((_, false)))
 }
 
-/// Simple and fast robust tag attribute parser without external dependencies.
-/// Extracts (resolved_url, is_page) from `href` and `src` attributes.
+fn robots_match(pattern: &str, path: &str) -> bool {
+    let (pat, anchored) = match pattern.strip_suffix('$') {
+        Some(p) => (p, true),
+        None => (pattern, false),
+    };
+    fn go(p: &[u8], s: &[u8], anchored: bool) -> bool {
+        match p.split_first() {
+            None => !anchored || s.is_empty(),
+            Some((b'*', rest)) => (0..=s.len()).any(|i| go(rest, &s[i..], anchored)),
+            Some((c, rest)) => s.first() == Some(c) && go(rest, &s[1..], anchored),
+        }
+    }
+    go(pat.as_bytes(), path.as_bytes(), anchored)
+}
+
+/// Dependency-free extraction of (resolved_url, is_page) from `href`/`src` attributes.
+/// Works on an ASCII-lower-cased copy, which keeps byte offsets identical to the original.
 pub fn extract_html_links(html: &str, base: &Url) -> Vec<(Url, bool)> {
-    let mut results = Vec::new();
-    let lower = html.to_lowercase();
-    let _bytes = lower.as_bytes();
+    let lower = html.to_ascii_lowercase();
+    let mut base = base.clone();
+    if let Some((s, e)) = find_tag(&lower, "base", 0) {
+        if let Some(b) = attribute_value(&html[s..e], &lower[s..e], "href")
+            .and_then(|v| base.join(&decode_entities(v.trim())).ok())
+        {
+            base = b;
+        }
+    }
 
     let tag_attrs = [
-        ("<a", "href"),
-        ("<img", "src"),
-        ("<video", "src"),
-        ("<audio", "src"),
-        ("<source", "src"),
-        ("<link", "href"),
+        ("a", "href"),
+        ("img", "src"),
+        ("video", "src"),
+        ("audio", "src"),
+        ("source", "src"),
+        ("link", "href"),
     ];
-
-    for (tag, attr) in &tag_attrs {
+    let mut found: Vec<(usize, Url, bool)> = Vec::new();
+    for (tag, attr) in tag_attrs {
         let mut pos = 0;
-        while let Some(start) = lower[pos..].find(tag) {
-            let tag_start = pos + start;
-            let tag_end = match lower[tag_start..].find('>') {
-                Some(e) => tag_start + e,
-                None => break,
+        while let Some((s, e)) = find_tag(&lower, tag, pos) {
+            pos = e;
+            let Some(val) = attribute_value(&html[s..e], &lower[s..e], attr) else {
+                continue;
             };
-
-            let tag_content = &html[tag_start..tag_end];
-            if let Some(val) = extract_attribute_value(tag_content, attr) {
-                let val_trimmed = val.trim();
-                if !val_trimmed.is_empty()
-                    && !val_trimmed.starts_with('#')
-                    && !val_trimmed.starts_with("javascript:")
-                {
-                    if let Ok(resolved) = base.join(val_trimmed) {
-                        let is_page = *tag == "<a" && !is_known_media_ext(&resolved);
-                        results.push((resolved, is_page));
-                    }
-                }
+            let val = decode_entities(val.trim());
+            if val.is_empty() || val.starts_with('#') {
+                continue;
             }
-            pos = tag_end;
+            let Ok(mut resolved) = base.join(&val) else {
+                continue;
+            };
+            if !matches!(resolved.scheme(), "http" | "https") {
+                continue;
+            }
+            resolved.set_fragment(None);
+            let is_page = tag == "a" && !is_known_media_ext(&resolved);
+            found.push((s, resolved, is_page));
         }
     }
-
-    results
+    found.sort_by_key(|(s, _, _)| *s);
+    found.into_iter().map(|(_, u, p)| (u, p)).collect()
 }
 
-fn extract_attribute_value<'a>(tag_str: &'a str, attr_name: &str) -> Option<&'a str> {
-    let lower = tag_str.to_lowercase();
-    let search = format!("{}=", attr_name);
-    let idx = lower.find(&search)?;
-    let val_part = tag_str[idx + search.len()..].trim_start();
-
-    if let Some(stripped) = val_part.strip_prefix('"') {
-        let end = stripped.find('"')?;
-        Some(&stripped[..end])
-    } else if let Some(stripped) = val_part.strip_prefix('\'') {
-        let end = stripped.find('\'')?;
-        Some(&stripped[..end])
-    } else {
-        let end = val_part
-            .find(|c: char| c.is_whitespace() || c == '>')
-            .unwrap_or(val_part.len());
-        Some(&val_part[..end])
+/// Finds the next `<tag ...>` at or after `from`; the name must end at whitespace, `/` or `>`
+/// (so `<a` does not match `<abbr>`). Returns the byte range of the tag's inside.
+fn find_tag(lower: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
+    let needle = format!("<{tag}");
+    let mut pos = from;
+    while let Some(i) = lower.get(pos..)?.find(&needle) {
+        let start = pos + i;
+        let after = start + needle.len();
+        let end = after + lower[after..].find('>')?;
+        match lower.as_bytes().get(after) {
+            Some(b) if b.is_ascii_whitespace() || *b == b'/' || *b == b'>' => {
+                return Some((after, end));
+            }
+            _ => pos = after,
+        }
     }
+    None
+}
+
+/// Value of `name` inside one tag. The name must start the attribute (not `data-href`), and
+/// spaces around `=` are allowed.
+fn attribute_value<'a>(orig: &'a str, lower: &str, name: &str) -> Option<&'a str> {
+    let bytes = lower.as_bytes();
+    let mut pos = 0;
+    while let Some(i) = lower[pos..].find(name) {
+        let at = pos + i;
+        pos = at + name.len();
+        let before_ok = at == 0 || bytes[at - 1].is_ascii_whitespace() || bytes[at - 1] == b'/';
+        let rest = lower[pos..].trim_start();
+        if !before_ok || !rest.starts_with('=') {
+            continue;
+        }
+        let val_at = lower.len() - rest.len() + 1;
+        let val = orig[val_at..].trim_start();
+        return if let Some(v) = val.strip_prefix('"') {
+            v.find('"').map(|e| &v[..e])
+        } else if let Some(v) = val.strip_prefix('\'') {
+            v.find('\'').map(|e| &v[..e])
+        } else {
+            let e = val
+                .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                .unwrap_or(val.len());
+            Some(&val[..e])
+        };
+    }
+    None
+}
+
+fn decode_entities(v: &str) -> String {
+    v.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 fn is_known_media_ext(url: &Url) -> bool {
-    let path = url.path().to_lowercase();
+    let path = url.path().to_ascii_lowercase();
     [
         ".zip", ".rar", ".7z", ".tar", ".gz", ".iso", ".exe", ".msi", ".mp4", ".mkv", ".avi",
         ".mov", ".webm", ".ts", ".mp3", ".m4a", ".flac", ".wav", ".jpg", ".jpeg", ".png", ".gif",
@@ -355,15 +532,29 @@ fn is_known_media_ext(url: &Url) -> bool {
     .any(|ext| path.ends_with(ext))
 }
 
-fn get_file_type(url: &Url) -> String {
+/// The extension of the URL path, else the MIME subtype (`application/x-zip` → `zip`), else
+/// `bin`.
+fn file_type_for(url: &Url, content_type: &str) -> String {
     let path = url.path();
     if let Some(dot) = path.rfind('.') {
         let ext = &path[dot + 1..];
-        if !ext.contains('/') && ext.len() <= 6 {
-            return ext.to_lowercase();
+        if !ext.is_empty() && !ext.contains('/') && ext.len() <= 6 {
+            return ext.to_ascii_lowercase();
         }
     }
-    "bin".into()
+    let sub = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .split('/')
+        .nth(1)
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("x-");
+    match sub {
+        "" | "octet-stream" => "bin".into(),
+        s => s.split('+').next().unwrap_or(s).to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -417,9 +608,61 @@ mod tests {
         "#;
 
         let rules = parse_robots_disallow(robots);
-        assert_eq!(rules, vec!["/admin/", "/private/"]);
         assert!(is_disallowed("/admin/panel", &rules));
         assert!(is_disallowed("/private/data.zip", &rules));
         assert!(!is_disallowed("/public/data.zip", &rules));
+        assert!(!is_disallowed("/google/x", &rules));
+    }
+
+    // Review fix: keys are case-insensitive, consecutive User-agent lines form one group, and
+    // the longest matching rule wins with Allow winning a tie (RFC 9309).
+    #[test]
+    fn robots_txt_follows_rfc_9309_groups_and_allow() {
+        let robots = "user-agent: Googlebot\nUser-Agent: *\nDISALLOW: /a\nallow: /a/open\n\nUser-agent: OtherBot\nDisallow: /\n";
+        let rules = parse_robots_disallow(robots);
+        assert!(is_disallowed("/a/closed", &rules));
+        assert!(!is_disallowed("/a/open/file.zip", &rules));
+        assert!(
+            !is_disallowed("/b", &rules),
+            "OtherBot's rules must not apply"
+        );
+    }
+
+    // Review fix: offsets found in a lower-cased copy were used on the original; Unicode
+    // lower-casing changes byte lengths, so this HTML panicked (and aborted through the FFI).
+    #[test]
+    fn non_ascii_html_does_not_panic() {
+        let base = Url::parse("http://example.com/").unwrap();
+        let html = "İİİİ<a href=\"x.zip\">K</a>KKK<A HREF='y.zip'>";
+        let urls: Vec<String> = extract_html_links(html, &base)
+            .into_iter()
+            .map(|(u, _)| u.to_string())
+            .collect();
+        assert_eq!(
+            urls,
+            vec!["http://example.com/x.zip", "http://example.com/y.zip"]
+        );
+    }
+
+    // Review fix: fragments, entities, other schemes and look-alike tags.
+    #[test]
+    fn link_extraction_normalises_urls() {
+        let base = Url::parse("http://example.com/dir/").unwrap();
+        let html = r#"<abbr href="/no1.zip"><article data-href="/no2.zip">
+            <a href="p.html#top">a</a><a href="p.html#bottom">b</a>
+            <a href="get.zip?a=1&amp;b=2">c</a>
+            <a href="JavaScript:alert(1)">d</a><a href="mailto:x@y">e</a>"#;
+        let urls: Vec<String> = extract_html_links(html, &base)
+            .into_iter()
+            .map(|(u, _)| u.to_string())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "http://example.com/dir/p.html",
+                "http://example.com/dir/p.html",
+                "http://example.com/dir/get.zip?a=1&b=2"
+            ]
+        );
     }
 }

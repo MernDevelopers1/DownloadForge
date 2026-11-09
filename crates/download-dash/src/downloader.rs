@@ -143,7 +143,7 @@ impl DashDownloader {
         progress_tx: mpsc::Sender<DashProgress>,
     ) -> Result<PathBuf, DashError> {
         let manifest = if let Some(content) = &self.manifest_content {
-            parser::parse_mpd(content, &self.manifest_url).map_err(DashError::Parse)?
+            parse_inline(content, &self.manifest_url)?
         } else {
             Self::parse_manifest(
                 http_client,
@@ -490,4 +490,28 @@ async fn move_file(from: &Path, to: &Path) -> Result<(), DashError> {
     tokio::fs::copy(from, to).await?;
     tokio::fs::remove_file(from).await?;
     Ok(())
+}
+
+/// Placeholder base for an inline manifest sent without its URL (Instagram: the extension has
+/// only the MPD text). Absolute BaseURLs resolve normally; anything that resolved against the
+/// placeholder was relative and cannot be fetched.
+const INLINE_BASE: &str = "https://inline-manifest.invalid/";
+
+fn parse_inline(content: &str, base_url: &str) -> Result<parser::DashManifest, DashError> {
+    if !base_url.trim().is_empty() {
+        return parser::parse_mpd(content, base_url).map_err(DashError::Parse);
+    }
+    let manifest = parser::parse_mpd(content, INLINE_BASE).map_err(DashError::Parse)?;
+    let relative = manifest
+        .video_representations
+        .iter()
+        .chain(manifest.audio_representations.iter())
+        .flat_map(|r| r.init_segment.iter().chain(r.segments.iter()))
+        .any(|seg| seg.url.starts_with(INLINE_BASE));
+    if relative {
+        return Err(DashError::Parse(
+            "the inline manifest has relative segment URLs and no base URL".into(),
+        ));
+    }
+    Ok(manifest)
 }

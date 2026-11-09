@@ -1,6 +1,7 @@
 #include "ClipboardMonitor.h"
 #include <QApplication>
 #include <QUrl>
+#include <QRegularExpression>
 
 ClipboardMonitor::ClipboardMonitor(QObject* parent)
     : QObject(parent)
@@ -48,37 +49,30 @@ void ClipboardMonitor::onClipboardChanged() {
     }
     m_lastText = text;
 
-    QUrl u(text);
-    if (!u.isValid() || u.scheme().isEmpty()) {
-        return;
-    }
-
-    QString scheme = u.scheme().toLower();
-    if (scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ftps") {
-        return;
-    }
-
-    QString path = u.path();
-    bool matches = false;
-
-    // Check extension
-    for (const QString& ext : m_extensions) {
-        if (path.endsWith("." + ext, Qt::CaseInsensitive)) {
-            matches = true;
-            break;
-        }
-    }
-
-    // Phase 6/8 gap: links without an extension (/download?id=...) are also captured if valid URL
-    if (!matches) {
-        int lastSlash = path.lastIndexOf('/');
-        QString filePart = (lastSlash >= 0) ? path.mid(lastSlash + 1) : path;
-        if (!filePart.contains('.') && (u.hasQuery() || filePart.isEmpty() || filePart.contains("download", Qt::CaseInsensitive))) {
-            matches = true;
-        }
-    }
-
-    if (matches) {
+    if (matches(text)) {
         emit urlDetected(text);
     }
+}
+
+bool ClipboardMonitor::matches(const QString& text) const {
+    if (text.isEmpty() || text.contains(QRegularExpression("\\s"))) return false;
+    const QUrl u(text, QUrl::StrictMode);
+    if (!u.isValid() || u.host().isEmpty()) return false;
+    const QString scheme = u.scheme().toLower();
+    if (scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ftps") return false;
+
+    // Only links that name a file of a monitored type. A link without an extension (a search
+    // page, "/download?id=5") is not enough: copying ordinary links must not pop up dialogs.
+    const QString name = u.fileName();
+    const int dot = name.lastIndexOf('.');
+    if (dot <= 0 || dot == name.size() - 1) return false;
+    const QString ext = name.mid(dot + 1);
+    for (const QString& pattern : m_extensions) {
+        const QString p = pattern.trimmed();
+        if (p.isEmpty()) continue;
+        const QRegularExpression re(QRegularExpression::wildcardToRegularExpression(p),
+                                    QRegularExpression::CaseInsensitiveOption);
+        if (re.match(ext).hasMatch()) return true;
+    }
+    return false;
 }

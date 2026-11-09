@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <downloadforge.h>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
@@ -12,11 +13,16 @@ class BatchDownloadDialog : public QDialog {
     Q_OBJECT
 
 public:
-    explicit BatchDownloadDialog(QWidget* parent = nullptr);
+    // `engine` supplies the queue list (the real queue names, including the user's own).
+    explicit BatchDownloadDialog(df_engine_handle_t engine = nullptr, QWidget* parent = nullptr);
+    // df_engine_handle_t is a void*: without this, `BatchDownloadDialog(&window)` compiled and
+    // passed the window as the engine handle.
+    explicit BatchDownloadDialog(QWidget* parent) = delete;
 
     QLineEdit* patternEdit() const { return m_patternEdit; }
     QStringList expandedUrls() const;
     QString destinationDirectory() const;
+    // Empty when the downloads should not join a queue (they start at once).
     QString targetQueue() const;
 
 private slots:

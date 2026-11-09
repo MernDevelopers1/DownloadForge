@@ -254,3 +254,112 @@ async fn no_basic_auth_over_plain_http_without_opt_in() {
         .expect("opted-in succeeds");
     assert_eq!(probe_opted.total_bytes, Some(1024));
 }
+
+/// Raw HTTP fixtures for the redirect-then-401 path: `localhost:A` answers 302 to
+/// `127.0.0.1:B/file` (a different host), and B demands Basic auth. B records every request head.
+mod redirect_fixture {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    pub type Heads = Arc<Mutex<Vec<String>>>;
+
+    async fn head(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = vec![0u8; 8192];
+        let n = stream.read(&mut buf).await.unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+    }
+
+    pub async fn start() -> (String, Heads) {
+        let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_url = format!(
+            "http://127.0.0.1:{}/file",
+            dest.local_addr().unwrap().port()
+        );
+        let heads: Heads = Arc::default();
+        let log = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = dest.accept().await {
+                let h = head(&mut s).await;
+                log.lock().unwrap().push(h.clone());
+                let resp = if h.contains("\r\nauthorization: basic") {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nEFGH".to_string()
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"b\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_url = format!(
+            "http://localhost:{}/file",
+            origin.local_addr().unwrap().port()
+        );
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = origin.accept().await {
+                let _ = head(&mut s).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {dest_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        (origin_url, heads)
+    }
+}
+
+fn dest_login_provider(c: &HttpClient) {
+    c.set_credential_provider(Some(Arc::new(|host: &str| {
+        (host == "127.0.0.1").then(|| ("u".to_string(), "p".to_string()))
+    })));
+}
+
+// Review fix: after a redirect the 401 was answered with a request rebuilt from scratch that
+// kept only `Range`, dropping `If-Range` and `Accept-Encoding: identity`. Without If-Range a
+// changed file answers 206 and the segment mixes bytes of two versions (A5.2).
+#[tokio::test]
+async fn reauth_after_redirect_keeps_the_range_validators() {
+    let (url, heads) = redirect_fixture::start().await;
+    let c = HttpClient::new().unwrap();
+    dest_login_provider(&c);
+    let res = c
+        .fetch_range_with_auth(&url, 4, Some(7), Some("\"v1\""), None)
+        .await
+        .expect("redirected range answered after 401");
+    assert_eq!(res.bytes().await.unwrap().as_ref(), b"EFGH");
+    let heads = heads.lock().unwrap().clone();
+    let authed = heads
+        .iter()
+        .find(|h| h.contains("\r\nauthorization: basic"))
+        .expect("an authorized request");
+    assert!(authed.contains("\r\nrange: bytes=4-7"), "{authed}");
+    assert!(authed.contains("\r\nif-range: \"v1\""), "{authed}");
+    assert!(authed.contains("\r\naccept-encoding: identity"), "{authed}");
+}
+
+// Review fix: the job's own login and its browser cookies were sent to whatever host the
+// redirect led to. A different host gets its own Site Manager login and no cookies.
+#[tokio::test]
+async fn reauth_after_a_cross_host_redirect_uses_that_hosts_login_only() {
+    let (url, heads) = redirect_fixture::start().await;
+    let c = HttpClient::new().unwrap();
+    dest_login_provider(&c);
+    let job = RequestAuth::new(Some("job"), Some("jobpw")).with_header("Cookie", "sid=secret");
+    let res = c
+        .fetch_range_with_auth(&url, 4, Some(7), None, Some(&job))
+        .await
+        .expect("answered with the destination's login");
+    assert_eq!(res.status().as_u16(), 206);
+    let heads = heads.lock().unwrap().clone();
+    // base64("u:p") = dTpw, base64("job:jobpw") = am9iOmpvYnB3
+    assert!(heads
+        .iter()
+        .any(|h| h.contains("authorization: basic dtpw")));
+    for h in &heads {
+        assert!(!h.contains("am9iompvynb3"), "job login leaked: {h}");
+        assert!(
+            !h.contains("sid=secret"),
+            "cookie leaked to another host: {h}"
+        );
+    }
+}

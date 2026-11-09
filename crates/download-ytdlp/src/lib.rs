@@ -223,8 +223,17 @@ pub async fn resolve_with_proxy(
         "-f",
         format.unwrap_or("bv*+ba/b"),
     ]);
+    // A proxy with a login goes in a private config file: argv is world-readable through
+    // /proc/<pid>/cmdline. The file is removed when `_secret_cfg` drops (after the run).
+    let mut _secret_cfg = None;
     if let Some(p) = proxy.filter(|p| !p.trim().is_empty()) {
-        cmd.args(["--proxy", p]);
+        if p.contains('@') {
+            let cfg = PrivateConfig::write(&format!("--proxy {p}\n"))?;
+            cmd.arg("--config-locations").arg(&cfg.0);
+            _secret_cfg = Some(cfg);
+        } else {
+            cmd.args(["--proxy", p]);
+        }
     }
     cmd.args(["--", page_url])
         .stdin(std::process::Stdio::null())
@@ -242,4 +251,37 @@ pub async fn resolve_with_proxy(
         return Err(YtdlpError::Failed(line.trim().chars().take(300).collect()));
     }
     parse(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// A yt-dlp config file readable only by this user, deleted on drop.
+struct PrivateConfig(std::path::PathBuf);
+
+impl PrivateConfig {
+    fn write(content: &str) -> std::io::Result<Self> {
+        use std::io::Write;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "downloadforge-ytdlp-{}-{nonce}.conf",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path)?;
+        f.write_all(content.as_bytes())?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for PrivateConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }

@@ -258,7 +258,7 @@ int main(int argc, char* argv[])
 
     // 12. Phase 8: Batch download with wildcards (P8-1).
     {
-        auto* batch = new BatchDownloadDialog(&win);
+        auto* batch = new BatchDownloadDialog(win.engineHandle(), &win);
         batch->patternEdit()->setText("https://cdn.example.org/archives/vol_[001-020].tar.gz");
         batch->show();
         pump(300);

@@ -3,7 +3,7 @@
 > **Document Version:** 1.0.0  
 > **Workspace:** `/run/media/.../IDM CLONE IN NATIVE/downloadforge/`  
 > **Target Audience:** Core Developer (with MERN Stack context & analogies)  
-> **Status Summary (verified 2026-11-06, after Phase 6 completion):** Phase 6 Browser Integration Parity complete on branch `phase-6-browser`. All P6 tasks (P6-1 … P6-8) ✅ complete. Next: Phase 7 ("Download anything" protocols). Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
+> **Status Summary (verified 2026-11-09, after the Phase 8 review):** Phases 0–8 merged into `main`. Phase 8 (bulk and power-user tools) was reviewed independently: 20 findings fixed ([PHASE_8_REPORT.md §9](docs/reviews/PHASE_8_REPORT.md)). Next: Phase 9 (P9-0 Phase 8 leftovers, then Windows). Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
 
 ---
 
@@ -15,30 +15,31 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **305 passed, 0 failed, 4 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations` pass with `-- --ignored`; two real-keyring tests are run by hand) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (97.87 s at the Phase 8 completion) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **327 passed, 0 failed, 4 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations` pass with `-- --ignored`; two real-keyring tests are run by hand) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (103.4 s at the Phase 8 review) |
 | 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.17 s** on this machine |
 | Browser extension (single shared source) | `cd extension && npm test` | **65 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 50 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event-loop gap p99 ≤ 16 ms (worst ≤ 100 ms), the link picker driven over the real IPC socket, the browser File Info path, power countdown, Scheduler dialog round trip, wildcard batch expansion, drop target, clipboard monitor, site grabber, and CLI IPC command dispatch |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 52 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event-loop gap p99 ≤ 16 ms (worst ≤ 100 ms), the link picker driven over the real IPC socket, the browser File Info path, power countdown, Scheduler dialog round trip, wildcard batch expansion, drop target, clipboard monitor, site grabber, and CLI IPC command dispatch |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` | clean, both run with the exact commands shown |
 
-Before the Phase 8 review the counts were 305 Rust tests and 50 QtTest results; before the Phase 7 review the counts were 263 Rust tests and 44 QtTest results; before Phase 7 they were 180 Rust tests, 58 extension tests and 40 QtTest results; before the Phase 6 review the counts were 179 Rust tests, 50 extension tests and 38 QtTest results; before Phase 6 they were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review reports: [PHASE_7_REPORT.md](docs/reviews/PHASE_7_REPORT.md), [PHASE_8_REPORT.md](docs/reviews/PHASE_8_REPORT.md). DF_ABI_VERSION is 10.
+Before the Phase 8 review the counts were 305 Rust tests and 50 QtTest results (the review added 22 and 2); before the Phase 7 review the counts were 263 Rust tests and 44 QtTest results; before Phase 7 they were 180 Rust tests, 58 extension tests and 40 QtTest results; before the Phase 6 review the counts were 179 Rust tests, 50 extension tests and 38 QtTest results; before Phase 6 they were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review reports: [PHASE_7_REPORT.md](docs/reviews/PHASE_7_REPORT.md), [PHASE_8_REPORT.md](docs/reviews/PHASE_8_REPORT.md). DF_ABI_VERSION is 10.
 
 ### Phase 8 task status (Bulk and power-user tools)
 
-Branch: `phase-8-power-tools`. Full report: [PHASE_8_REPORT.md](docs/reviews/PHASE_8_REPORT.md).
+Antigravity implemented it on `phase-8-power-tools`. An independent review on 2026-11-09 fixed 20 findings (23 of 24 scripted mutations caught; the one survivor is triple-guarded and its replacement was caught mutation checks): [PHASE_8_REPORT.md §9–§10](docs/reviews/PHASE_8_REPORT.md). Merged into `main`.
 
 | Package | Status | Notes |
 |---|---|---|
-| P8-0a Instagram inline DASH | ✅ | MPD text passed via bridge protocol v2; `df_download_add_dash_manifest` persists across restarts; regex parsing deleted |
-| P8-0b SABR refresh from browser | ✅ | Offline end-to-end SABR test with browser session refresh |
-| P8-0c Phase 7 leftovers (§9.3) | ✅ | FTP 421 limit, FTPS TLS session reuse, proxy host validation, yt-dlp `--proxy`, off-UI keyring, plain HTTP Basic auth restrictions, segment retry, stripped creds |
-| P8-1 Batch download | ✅ | Wildcard expansion `[001-250]`, `[a-z]`, step size, and preview dialog |
-| P8-2 Import and export | ✅ | .txt, .lst, .csv import/export and full JSON export |
-| P8-3 Clipboard monitor | ✅ | Background polling for monitored extensions with toast notifications |
-| P8-4 Drop-target window | ✅ | Frameless, always-on-top window receiving drag-and-drop URLs |
-| P8-5 Site Grabber (spider) | ✅ | Recursive crawler with depth, same-domain, filter patterns, robots.txt politeness, and link picker handoff |
-| P8-6 CLI IPC forwarding | ✅ | `downloadforge --add ...` forwards parameters via authenticated QLocalSocket IPC |
+| P8-0a Instagram inline DASH | ✅ | Fixed at review: the real extension sends no base URL, and the parser refused that. Now SHA-256 tested without a base URL; public-only enforced; survives a restart; regex parsing gone; bridge protocol v2. |
+| P8-0b SABR refresh from browser | ✅ | Fixed at review: `df_download_add_sabr` continues an unfinished job of the same video (also after a restart); the desktop starts it. |
+| P8-0c Phase 7 leftovers (§9.3) | 🟡 | Done: yt-dlp proxy (password in a private config file), FTPS session reuse, the FTP URL password in the keyring, segment retry. Also 401-after-redirect: the right host's login, cookies dropped across hosts, `If-Range` kept. **Open → P9-0:** FTP 421 concurrency step, proxy host validation, keyring calls off the UI thread, retry backoff, Basic-over-http opt-in UI. |
+| P8-1 Batch download | ✅ | Wildcards `[001-250]`, `[a-z]`, step. Bounded before allocation; real queue names. |
+| P8-2 Import and export | ✅ | .txt/.lst/.csv and JSON. Untrusted lists: only http(s)/ftp(s), the directory column ignored, public-only. |
+| P8-3 Clipboard monitor | 🟡 | Follows `general.monitor_clipboard` and the monitored extensions; public-only. **Open → P9-0:** browser interception of links without an extension. |
+| P8-4 Drop-target window | ✅ | Dropped links are public-only and start at once. |
+| P8-5 Site Grabber (spider) | ✅ | Asynchronous FFI (callback); public-only; depth, same-domain, type/include/exclude filters, page/file limits, delay, RFC 9309 robots.txt; detects files behind extension-less links by Content-Type. |
+| P8-6 CLI | ✅ | `downloadforge --add URL [--dir] [--name] [--queue] [--start] [--silent]`, both cold start and forwarded over the IPC. |
+| P8-7 Global hotkeys | ⏭ | Optional, not done. |
 
 ### Phase 7 task status ("Download anything" protocols)
 

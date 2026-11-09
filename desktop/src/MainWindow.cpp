@@ -69,6 +69,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     m_clipboardMonitor = new ClipboardMonitor(this);
     connect(m_clipboardMonitor, &ClipboardMonitor::urlDetected, this, &MainWindow::onClipboardUrlDetected);
+    applyClipboardSettings();
 
 }
 
@@ -989,57 +990,7 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
         } else if (action == "show_window" || action == "focus" || action == "open") {
             bringToFront();
         } else if (action == "cli_add") {
-            QString url = obj["url"].toString();
-            QString dir = obj["dir"].toString();
-            QString name = obj["name"].toString();
-            QString queue = obj["queue"].toString();
-            bool start = obj["start"].toBool(true);
-            bool silent = obj["silent"].toBool(false);
-
-            if (!url.isEmpty() && m_engineHandle) {
-                DownloadRequest req;
-                req.url = url;
-                req.filename = name;
-                req.provisionalName = name.isEmpty() ? QFileInfo(QUrl(url).path()).fileName() : name;
-                req.category = categoryForFilename(req.provisionalName);
-                req.directory = dir.isEmpty() ? EngineSettings::destinationFor(m_engineHandle, req.category) : dir;
-                req.connections = static_cast<uint32_t>(qMax(1, EngineSettings::get(m_engineHandle, "connection.max_connections_per_download", "8").toInt()));
-                req.headersJson = "{}"; // public_only preserved for CLI input (A5.15)
-                req.queueName = queue;
-
-                if (silent) {
-                    char outJobId[64] = {0};
-                    int rc = df_download_add(
-                        m_engineHandle,
-                        req.url.toUtf8().constData(),
-                        req.filename.isEmpty() ? nullptr : req.filename.toUtf8().constData(),
-                        req.directory.toUtf8().constData(),
-                        req.connections,
-                        outJobId,
-                        sizeof(outJobId)
-                    );
-                    if (rc == DF_OK) {
-                        TableDownloadEntry entry;
-                        entry.jobId = QString::fromUtf8(outJobId);
-                        entry.filename = req.filename.isEmpty() ? req.provisionalName : req.filename;
-                        entry.category = req.category;
-                        entry.status = 1; // DF_STATUS_PROBING
-                        entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
-                        entry.description = req.url;
-                        m_downloadsTable->upsertDownload(entry);
-
-                        if (!queue.isEmpty()) {
-                            df_queue_add_job(m_engineHandle, queue.toUtf8().constData(), outJobId);
-                        }
-                        if (start) {
-                            df_download_start(m_engineHandle, outJobId);
-                        }
-                    }
-                } else {
-                    submitDownload(m_engineHandle, m_downloadsTable, req);
-                    bringToFront();
-                }
-            }
+            handleCliAdd(obj);
         }
     }
 }
@@ -1209,6 +1160,10 @@ void MainWindow::handleIncomingDownload(
                     df_download_set_conversion(m_engineHandle, jobIdBuf, fmt.constData(), 0, title.constData());
                 }
                 df_download_start(m_engineHandle, jobIdBuf);
+            } else if (!sabr.isEmpty()) {
+                // P8-0b: the engine continued an unfinished job of this video with the fresh
+                // session; start it (a running job just answers "already running").
+                df_download_start(m_engineHandle, jobIdBuf);
             }
             bringToFront();
             return;
@@ -1297,6 +1252,7 @@ void MainWindow::applyGlobalSpeedLimit(uint64_t kbps)
 void MainWindow::applyUiSettings()
 {
     if (!m_engineHandle) return;
+    applyClipboardSettings();
     // Download folder: the browser path and the dialogs read it through AppPaths.
     const QString dir = EngineSettings::get(m_engineHandle, "downloads.default_directory").trimmed();
     AppPaths::setDownloadsDir(dir);
@@ -1418,39 +1374,93 @@ QString MainWindow::conversionFor(const QString& outputFormat)
 }
 
 
+// A download whose URL came from outside the app (CLI, drop target, URL list, clipboard,
+// grabber): the engine resolves the name, the category picks the folder, and non-empty
+// headers ("{}") make the job public-only (A5.15).
+static DownloadRequest externalRequest(df_engine_handle_t engine, const QString& url,
+                                       const QString& name = QString())
+{
+    DownloadRequest req;
+    req.url = url.trimmed();
+    req.filename = name.trimmed();
+    req.provisionalName = req.filename.isEmpty() ? QFileInfo(QUrl(req.url).path()).fileName() : req.filename;
+    req.category = categoryForFilename(req.provisionalName);
+    req.directory = EngineSettings::destinationFor(engine, req.category);
+    req.connections = static_cast<uint32_t>(
+        qMax(1, EngineSettings::get(engine, "connection.max_connections_per_download", "8").toInt()));
+    req.headersJson = "{}";
+    return req;
+}
+
+void MainWindow::handleCliAdd(const QJsonObject& cmd)
+{
+    const QString url = cmd.value("url").toString().trimmed();
+    if (url.isEmpty() || !m_engineHandle) return;
+    DownloadRequest req = externalRequest(m_engineHandle, url, cmd.value("name").toString());
+    const QString dir = cmd.value("dir").toString().trimmed();
+    if (!dir.isEmpty()) req.directory = dir;
+    req.queueName = cmd.value("queue").toString().trimmed();
+    // Without --start the download is only added (to the queue, if one was named).
+    req.start = cmd.value("start").toBool(false);
+    const SubmitResult r = submitDownload(m_engineHandle, m_downloadsTable, req);
+    if (r.rc != DF_OK) {
+        statusBar()->showMessage(tr("Command line download not added (code %1)").arg(r.rc), 8000);
+    }
+    if (!cmd.value("silent").toBool(false)) bringToFront();
+}
+
 void MainWindow::onAddBatch() {
-    BatchDownloadDialog dlg(this);
-    if (dlg.exec() == QDialog::Accepted) {
-        QStringList urls = dlg.expandedUrls();
-        QString destDir = dlg.destinationDirectory();
-        QString qName = dlg.targetQueue();
-        if (qName.startsWith("Default")) {
-            qName = QString();
-        }
-        for (const QString& u : urls) {
-            char out_id[64] = {0};
-            int32_t rc = df_download_add(
-                m_engineHandle,
-                u.toUtf8().constData(),
-                "",
-                destDir.toUtf8().constData(),
-                8,
-                out_id,
-                sizeof(out_id)
-            );
-            if (rc == DF_OK && !qName.isEmpty()) {
-                df_queue_add_job(m_engineHandle, qName.toUtf8().constData(), out_id);
-            }
-        }
-        // Refresh table list
-        df_job_info_t* jobList = nullptr;
-        uint32_t jobCount = 0;
-        if (df_download_list(m_engineHandle, &jobList, &jobCount) == DF_OK) {
-            for (uint32_t i = 0; i < jobCount; ++i) {
-                m_downloadsTable->upsertDownload(tableEntryFromJobInfo(jobList[i]));
-            }
-            df_download_list_free(jobList, jobCount);
-        }
+    BatchDownloadDialog dlg(m_engineHandle, this);
+    if (dlg.exec() != QDialog::Accepted) return;
+    const QString queue = dlg.targetQueue();
+    for (const QString& u : dlg.expandedUrls()) {
+        // Typed by the user, like the Add URL dialog: not public-only.
+        DownloadRequest req = externalRequest(m_engineHandle, u);
+        req.headersJson.clear();
+        req.directory = dlg.destinationDirectory();
+        req.queueName = queue;
+        req.start = queue.isEmpty();
+        submitDownload(m_engineHandle, m_downloadsTable, req);
+    }
+}
+
+int MainWindow::importUrlList(const QByteArray& content, const QString& formatHint)
+{
+    char* out_json = nullptr;
+    if (!m_engineHandle
+        || df_urllist_import(content.constData(), formatHint.toUtf8().constData(), &out_json) != DF_OK
+        || !out_json) {
+        return 0;
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(QByteArray(out_json));
+    df_string_free(out_json);
+    int added = 0;
+    for (const auto& val : doc.array()) {
+        const QJsonObject obj = val.toObject();
+        // The list is untrusted: its "directory" column is ignored (a crafted list could
+        // otherwise choose where files land), the category picks the folder as usual.
+        DownloadRequest req = externalRequest(m_engineHandle, obj.value("url").toString(),
+                                              obj.value("filename").toString());
+        req.queueName = obj.value("queue").toString();
+        req.start = false;
+        if (submitDownload(m_engineHandle, m_downloadsTable, req).rc == DF_OK) ++added;
+    }
+    return added;
+}
+
+void MainWindow::onImportUrls() {
+    QString path = QFileDialog::getOpenFileName(this, tr("Import URL List"), QString(), tr("Text / CSV Files (*.txt *.lst *.csv);;All Files (*)"));
+    if (path.isEmpty()) return;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return;
+    const int added = importUrlList(file.readAll(), path.endsWith(".csv", Qt::CaseInsensitive) ? "csv" : "txt");
+    statusBar()->showMessage(tr("%1 downloads imported").arg(added), 6000);
+}
+
+void MainWindow::addDroppedUrls(const QStringList& urls)
+{
+    for (const QString& u : urls) {
+        submitDownload(m_engineHandle, m_downloadsTable, externalRequest(m_engineHandle, u));
     }
 }
 
@@ -1499,58 +1509,6 @@ void MainWindow::onSiteGrabber() {
         }
     });
     wizard.exec();
-}
-
-void MainWindow::onImportUrls() {
-    QString path = QFileDialog::getOpenFileName(this, tr("Import URL List"), QString(), tr("Text / CSV Files (*.txt *.lst *.csv);;All Files (*)"));
-    if (path.isEmpty()) return;
-
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return;
-    QByteArray bytes = file.readAll();
-    file.close();
-
-    char* out_json = nullptr;
-    QString hint = path.endsWith(".csv", Qt::CaseInsensitive) ? "csv" : "txt";
-    int32_t rc = df_urllist_import(bytes.constData(), hint.toUtf8().constData(), &out_json);
-    if (rc == DF_OK && out_json != nullptr) {
-        QJsonDocument doc = QJsonDocument::fromJson(QByteArray(out_json));
-        df_string_free(out_json);
-        if (doc.isArray()) {
-            QString defaultDir = AppPaths::downloadsDir();
-            for (const auto& val : doc.array()) {
-                QJsonObject obj = val.toObject();
-                QString url = obj.value("url").toString();
-                if (url.isEmpty()) continue;
-                QString filename = obj.value("filename").toString();
-                QString dir = obj.value("directory").toString();
-                if (dir.isEmpty()) dir = defaultDir;
-                QString q = obj.value("queue").toString();
-
-                char out_id[64] = {0};
-                int32_t r = df_download_add(
-                    m_engineHandle,
-                    url.toUtf8().constData(),
-                    filename.toUtf8().constData(),
-                    dir.toUtf8().constData(),
-                    8,
-                    out_id,
-                    sizeof(out_id)
-                );
-                if (r == DF_OK && !q.isEmpty()) {
-                    df_queue_add_job(m_engineHandle, q.toUtf8().constData(), out_id);
-                }
-            }
-            df_job_info_t* jobList = nullptr;
-            uint32_t jobCount = 0;
-            if (df_download_list(m_engineHandle, &jobList, &jobCount) == DF_OK) {
-                for (uint32_t i = 0; i < jobCount; ++i) {
-                    m_downloadsTable->upsertDownload(tableEntryFromJobInfo(jobList[i]));
-                }
-                df_download_list_free(jobList, jobCount);
-            }
-        }
-    }
 }
 
 void MainWindow::onExportUrls() {
@@ -1610,34 +1568,18 @@ void MainWindow::onExportAllJson() {
 void MainWindow::onToggleDropTarget() {
     if (!m_dropTarget) {
         m_dropTarget = new DropTargetWindow(this);
-        connect(m_dropTarget, &DropTargetWindow::urlsDropped, this, [this](const QStringList& urls) {
-            QString defaultDir = AppPaths::downloadsDir();
-            for (const QString& u : urls) {
-                char out_id[64] = {0};
-                df_download_add(
-                    m_engineHandle,
-                    u.toUtf8().constData(),
-                    "",
-                    defaultDir.toUtf8().constData(),
-                    8,
-                    out_id,
-                    sizeof(out_id)
-                );
-            }
-            df_job_info_t* jobList = nullptr;
-            uint32_t jobCount = 0;
-            if (df_download_list(m_engineHandle, &jobList, &jobCount) == DF_OK) {
-                for (uint32_t i = 0; i < jobCount; ++i) {
-                    m_downloadsTable->upsertDownload(tableEntryFromJobInfo(jobList[i]));
-                }
-                df_download_list_free(jobList, jobCount);
-            }
-        });
+        connect(m_dropTarget, &DropTargetWindow::urlsDropped, this, &MainWindow::addDroppedUrls);
     }
-    if (m_dropTarget->isVisible()) {
-        m_dropTarget->hide();
-    } else {
-        m_dropTarget->show();
+    m_dropTarget->setVisible(!m_dropTarget->isVisible());
+}
+
+void MainWindow::applyClipboardSettings()
+{
+    if (!m_clipboardMonitor || !m_engineHandle) return;
+    m_clipboardMonitor->setEnabled(EngineSettings::getBool(m_engineHandle, "general.monitor_clipboard", true));
+    const QString exts = EngineSettings::get(m_engineHandle, "file_types.monitored_extensions");
+    if (!exts.trimmed().isEmpty()) {
+        m_clipboardMonitor->setMonitoredExtensions(exts.split(QRegularExpression("[,;\\s]+"), Qt::SkipEmptyParts));
     }
 }
 
@@ -1648,6 +1590,7 @@ void MainWindow::onClipboardUrlDetected(const QString& url) {
     AddDownloadDialog dlg(m_engineHandle, this);
     dlg.setInitialUrl(url);
     if (dlg.exec() == QDialog::Accepted) {
-        addFromDialog(dlg, QByteArray());
+        // Clipboard text can be put there by any web page: public-only (A5.15).
+        addFromDialog(dlg, QByteArray("{}"));
     }
 }

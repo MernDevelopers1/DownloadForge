@@ -30,6 +30,14 @@ public:
     df_engine_handle_t engineHandle() const { return m_engineHandle; }
     void handleIpcMessage(const QByteArray& line);
     QString ipcToken() const { return m_ipcToken; }
+    // P8-6: `downloadforge --add URL [--dir] [--name] [--queue] [--start] [--silent]`, from the
+    // IPC (a second launch) or directly (the launch that started the app).
+    void handleCliAdd(const QJsonObject& cmd);
+    // P8-2: adds the URLs of a .txt/.lst/.csv list (not started); returns how many were added.
+    int importUrlList(const QByteArray& content, const QString& formatHint);
+    // P8-4: links dropped on the drop target (started at once).
+    void addDroppedUrls(const QStringList& urls);
+    class ClipboardMonitor* clipboardMonitor() const { return m_clipboardMonitor; }
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -157,6 +165,7 @@ private:
     void onExportAllJson();
     void onToggleDropTarget();
     void onClipboardUrlDetected(const QString& url);
+    void applyClipboardSettings();
     // Last non-zero global limit, so the status-bar toggle can switch it back on.
     uint64_t m_lastSpeedLimitKbps{500};
 

@@ -9,7 +9,7 @@
 #include <QJsonArray>
 #include <QStandardPaths>
 
-BatchDownloadDialog::BatchDownloadDialog(QWidget* parent)
+BatchDownloadDialog::BatchDownloadDialog(df_engine_handle_t engine, QWidget* parent)
     : QDialog(parent)
 {
     setWindowTitle(tr("Batch Download with Wildcards"));
@@ -42,9 +42,16 @@ BatchDownloadDialog::BatchDownloadDialog(QWidget* parent)
     auto* queueLayout = new QHBoxLayout();
     queueLayout->addWidget(new QLabel(tr("Queue:"), this));
     m_queueCombo = new QComboBox(this);
-    m_queueCombo->addItem(tr("Default / None"));
-    m_queueCombo->addItem(tr("Main Download Queue"));
-    m_queueCombo->addItem(tr("Synchronization Queue"));
+    m_queueCombo->addItem(tr("None (start now)"), QString());
+    df_queue_info_t* queues = nullptr;
+    uint32_t count = 0;
+    if (engine && df_queue_list(engine, &queues, &count) == DF_OK) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const QString name = QString::fromUtf8(queues[i].name);
+            m_queueCombo->addItem(name, name);
+        }
+        df_queue_list_free(queues, count);
+    }
     queueLayout->addWidget(m_queueCombo, 1);
     mainLayout->addLayout(queueLayout);
 
@@ -116,5 +123,5 @@ QString BatchDownloadDialog::destinationDirectory() const {
 }
 
 QString BatchDownloadDialog::targetQueue() const {
-    return m_queueCombo->currentText();
+    return m_queueCombo->currentData().toString();
 }

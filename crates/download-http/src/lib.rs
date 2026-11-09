@@ -151,6 +151,14 @@ fn check_identity_encoding(headers: &HeaderMap) -> Result<(), HttpError> {
     }
 }
 
+/// Result of [`HttpClient::get_page_with_policy`]. `body` is `None` for non-text responses.
+#[derive(Debug, Clone)]
+pub struct FetchedPage {
+    pub final_url: String,
+    pub content_type: String,
+    pub body: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProbeInfo {
     pub url: String,
@@ -381,8 +389,43 @@ impl HttpClient {
             None => final_url.path().to_string(),
         };
 
-        let Some(login) = self.credentials_for(&host, auth) else {
+        // The job's own login (and its browser cookies) belong to the host the job named. After
+        // a redirect to another host, only that host's Site Manager login may answer.
+        let orig_host = parsed
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .unwrap_or("")
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        let cross_host = !host.eq_ignore_ascii_case(&orig_host);
+        let job_auth = if cross_host { None } else { auth };
+        let Some(login) = self.credentials_for(&host, job_auth) else {
             return Ok(res);
+        };
+        // Answer the challenge with the *same* request (Range, If-Range, Accept-Encoding,
+        // timeout: A5.2) sent to the final URL, plus the Authorization header.
+        let target = final_url.clone();
+        let replay = |authz: String| {
+            let target = target.clone();
+            let rebuilt = req.try_clone().and_then(|b| b.build().ok());
+            let fallback = self.apply_auth(build(client), job_auth);
+            async move {
+                let mut request = match rebuilt {
+                    Some(r) => r,
+                    None => fallback.build()?,
+                };
+                *request.url_mut() = target;
+                let headers = request.headers_mut();
+                headers.remove(AUTHORIZATION);
+                if cross_host {
+                    headers.remove(reqwest::header::COOKIE);
+                }
+                if let Ok(v) = HeaderValue::from_str(&authz) {
+                    headers.insert(AUTHORIZATION, v);
+                }
+                client.execute(request).await
+            }
         };
         let challenges = auth::parse_challenges(
             res.headers()
@@ -404,29 +447,7 @@ impl HttpClient {
                 .expect("digest lock")
                 .insert(origin.clone(), (d.clone(), 0));
             let h = digest_answer(&origin, &uri, &login).expect("just inserted");
-            let req_builder = if final_url.as_str() != url {
-                let (_, r_res) = req
-                    .try_clone()
-                    .unwrap_or_else(|| build(client))
-                    .build_split();
-                let mut r = match method {
-                    "HEAD" => client.head(final_url.as_str()),
-                    _ => client.get(final_url.as_str()),
-                };
-                if let Ok(orig_req) = r_res {
-                    if let Some(range_hdr) = orig_req.headers().get(RANGE) {
-                        r = r.header(RANGE, range_hdr.clone());
-                    }
-                }
-                r
-            } else {
-                build(client)
-            };
-            let res = self
-                .apply_auth(req_builder, auth)
-                .header(AUTHORIZATION, h)
-                .send()
-                .await?;
+            let res = replay(h).await?;
             if res.status() == StatusCode::UNAUTHORIZED {
                 // Wrong login: forget the state so the next request asks again.
                 self.digests.lock().expect("digest lock").remove(&origin);
@@ -463,29 +484,7 @@ impl HttpClient {
             if !is_secure {
                 return Ok(res);
             }
-            let req_builder = if final_url.as_str() != url {
-                let (_, r_res) = req
-                    .try_clone()
-                    .unwrap_or_else(|| build(client))
-                    .build_split();
-                let mut r = match method {
-                    "HEAD" => client.head(final_url.as_str()),
-                    _ => client.get(final_url.as_str()),
-                };
-                if let Ok(orig_req) = r_res {
-                    if let Some(range_hdr) = orig_req.headers().get(RANGE) {
-                        r = r.header(RANGE, range_hdr.clone());
-                    }
-                }
-                r
-            } else {
-                build(client)
-            };
-            return self
-                .apply_auth(req_builder, auth)
-                .header(AUTHORIZATION, auth::basic_authorization(&login.0, &login.1))
-                .send()
-                .await;
+            return replay(auth::basic_authorization(&login.0, &login.1)).await;
         }
         Ok(res)
     }
@@ -650,6 +649,58 @@ impl HttpClient {
             });
         }
         Ok(resp.text().await?)
+    }
+
+    /// One crawler GET (Site Grabber): the final URL after redirects, the Content-Type and, only
+    /// for HTML or text, the body capped at `max_bytes`. Other bodies (files behind links without
+    /// an extension) are never read, so a multi-GB file costs one request header, not memory.
+    pub async fn get_page_with_policy(
+        &self,
+        url: &str,
+        public_only: bool,
+        max_bytes: usize,
+    ) -> Result<FetchedPage, HttpError> {
+        let parsed = reqwest::Url::parse(url)?;
+        if public_only {
+            self.check_public(&parsed).await?;
+        }
+        let raw = self.raw_client(public_only);
+        let mut resp = self
+            .send_authed(&raw, url, "GET", None, &|c| c.get(parsed.clone()))
+            .await?;
+        if !resp.status().is_success() {
+            return Err(HttpError::HttpStatus {
+                code: resp.status().as_u16(),
+                retry_after: None,
+            });
+        }
+        let final_url = resp.url().to_string();
+        let content_type = header_str(resp.headers(), CONTENT_TYPE)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_text = content_type.is_empty()
+            || content_type.contains("html")
+            || content_type.starts_with("text/");
+        if !is_text {
+            return Ok(FetchedPage {
+                final_url,
+                content_type,
+                body: None,
+            });
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(Self::net_error)? {
+            let room = max_bytes.saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if buf.len() >= max_bytes {
+                break;
+            }
+        }
+        Ok(FetchedPage {
+            final_url,
+            content_type,
+            body: Some(String::from_utf8_lossy(&buf).into_owned()),
+        })
     }
 
     /// The underlying client (HLS/DASH). With `public_only`, call [`HttpClient::check_public`]

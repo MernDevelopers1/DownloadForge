@@ -305,3 +305,109 @@ fn test_ffi_dash_manifest_inline_and_restart_survival() {
     unsafe { df_engine_destroy(new_handle) };
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Adds an Instagram-shaped inline manifest (absolute BaseURL, no base URL: the extension sends
+/// only the MPD text), starts it and returns (status, error_code, output bytes, error_message).
+fn run_inline_without_base(name: &str, headers: Option<&str>) -> (i32, String, Vec<u8>, String) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        MockDashServer::start(
+            String::new(),
+            b"INLINE_SINGLE_FILE_BYTES".to_vec(),
+            vec![b"SEG0".to_vec()],
+            None,
+            vec![],
+        )
+        .await
+    });
+    let mpd = format!(
+        r#"<MPD type="static" mediaPresentationDuration="PT1S"><Period><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v" bandwidth="1000"><BaseURL>{}/video_init.mp4?a=1&amp;b=2</BaseURL></Representation></AdaptationSet></Period></MPD>"#,
+        server.base_url
+    );
+    let f = Fixture::new(name);
+    let mpd_c = CString::new(mpd).unwrap();
+    let name_c = CString::new("ig.mp4").unwrap();
+    let out_c = CString::new(f.out.to_str().unwrap()).unwrap();
+    let headers_c = headers.map(|h| CString::new(h).unwrap());
+    let mut id_buf = [0 as std::os::raw::c_char; 64];
+    let rc = unsafe {
+        df_download_add_dash_manifest(
+            f.handle,
+            mpd_c.as_ptr(),
+            std::ptr::null(),
+            name_c.as_ptr(),
+            out_c.as_ptr(),
+            2,
+            headers_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            id_buf.as_mut_ptr(),
+            id_buf.len() as u32,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let id = unsafe { CStr::from_ptr(id_buf.as_ptr()) }
+        .to_str()
+        .unwrap()
+        .to_string();
+    let id_c = CString::new(id.clone()).unwrap();
+    assert_eq!(unsafe { df_download_start(f.handle, id_c.as_ptr()) }, DF_OK);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let mut list: *mut DfJobInfo = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        assert_eq!(
+            unsafe { df_download_list(f.handle, &mut list, &mut count) },
+            DF_OK
+        );
+        let mut done = None;
+        for i in 0..count as usize {
+            let info = unsafe { &*list.add(i) };
+            let s = |p: *const std::os::raw::c_char| {
+                if p.is_null() {
+                    String::new()
+                } else {
+                    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+                }
+            };
+            if info.status == DF_STATUS_COMPLETE || info.status == DF_STATUS_ERROR {
+                done = Some((
+                    info.status,
+                    s(info.error_code),
+                    std::fs::read(s(info.final_path)).unwrap_or_default(),
+                    s(info.error_message),
+                ));
+            }
+        }
+        unsafe { df_download_list_free(list, count) };
+        if let Some(d) = done {
+            return d;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "inline DASH job never finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+// Review fix (P8-0a production path): the extension sends only the MPD text, so the base URL is
+// empty. The parser used to reject that ("relative URL without a base") although Instagram's
+// BaseURLs are absolute, so every real Instagram inline DASH download failed.
+#[test]
+fn inline_manifest_without_a_base_url_downloads() {
+    let (status, code, bytes, msg) = run_inline_without_base("inline_nobase", None);
+    assert_eq!(status, DF_STATUS_COMPLETE, "error {code}: {msg}");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        format!("{:x}", Sha256::digest(b"INLINE_SINGLE_FILE_BYTES"))
+    );
+}
+
+// A5.15 for P8-0a: an inline manifest from the browser (non-NULL headers) is public-only, so a
+// BaseURL pointing at loopback is refused rather than fetched.
+#[test]
+fn browser_inline_manifest_with_a_loopback_base_url_is_blocked() {
+    let (status, code, _, _) = run_inline_without_base("inline_blocked", Some("{}"));
+    assert_eq!(status, DF_STATUS_ERROR);
+    assert_eq!(code, "POLICY_BLOCKED");
+}

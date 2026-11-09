@@ -465,3 +465,37 @@ fn stripped_ftp_url_passwords_in_db_and_json_state() {
     }
     let _ = std::fs::remove_dir_all(&r);
 }
+
+// Review fix (P8-0c): a password typed into an `ftp://user:pass@` URL went to SQLite in plain
+// text (a Site Manager row written directly). It belongs in the keyring; after a restart the
+// job still logs in.
+#[test]
+fn url_password_goes_to_the_keyring_not_the_database_and_survives_a_restart() {
+    let content = fixture(32 * 1024);
+    let f = ftp_with_login("/kr.bin", content.clone(), false, "kruser", "kr-secret-pw");
+    let r = root("url_pwd_keyring");
+    // `localhost`, not 127.0.0.1: the in-memory secret store is shared by the whole test process
+    // and other tests keep a password under `site:127.0.0.1`.
+    let raw_url = format!("ftp://kruser:kr-secret-pw@localhost:{}/kr.bin", f.srv.port);
+    let id = {
+        let e = Engine::open(&r);
+        e.add(&raw_url, &r.join("out"), 1, None)
+    }; // engine dropped: restart
+
+    for name in ["parts/downloads.db", "parts/downloads.db-wal"] {
+        if let Ok(bytes) = std::fs::read(r.join(name)) {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("kr-secret-pw"), "password stored in {name}");
+        }
+    }
+
+    let e = Engine::open(&r);
+    assert_eq!(e.call(df_download_start, &id), DF_OK);
+    e.wait(
+        &id,
+        |e| e.status == DF_STATUS_COMPLETE,
+        "complete after restart",
+    );
+    drop(e);
+    let _ = std::fs::remove_dir_all(&r);
+}

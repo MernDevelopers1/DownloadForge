@@ -34,11 +34,30 @@ enum Segment {
     Alpha {
         start: char,
         end: char,
-        step: usize,
+        step: u32,
     },
 }
 
 impl Segment {
+    /// Number of values `expand` would produce, computed without allocating them.
+    fn count(&self) -> Result<u128, WildcardError> {
+        let span_count = |a: i128, b: i128, step: i128| -> Result<u128, WildcardError> {
+            if step <= 0 {
+                return Err(WildcardError::InvalidStep);
+            }
+            Ok(((a - b).unsigned_abs() / step as u128) + 1)
+        };
+        match self {
+            Segment::Literal(_) => Ok(1),
+            Segment::Numeric {
+                start, end, step, ..
+            } => span_count(*start as i128, *end as i128, *step as i128),
+            Segment::Alpha { start, end, step } => {
+                span_count(*start as i128, *end as i128, *step as i128)
+            }
+        }
+    }
+
     fn expand(&self) -> Result<Vec<String>, WildcardError> {
         match self {
             Segment::Literal(s) => Ok(vec![s.clone()]),
@@ -85,30 +104,15 @@ impl Segment {
                 if *step == 0 {
                     return Err(WildcardError::InvalidStep);
                 }
-                let mut res = Vec::new();
-                if (*start as u32) <= (*end as u32) {
-                    let mut curr = *start as u32;
-                    let end_u = *end as u32;
-                    while curr <= end_u {
-                        if let Some(c) = char::from_u32(curr) {
-                            res.push(c.to_string());
-                        }
-                        curr += *step as u32;
-                    }
-                } else {
-                    let mut curr = *start as u32;
-                    let end_u = *end as u32;
-                    while curr >= end_u {
-                        if let Some(c) = char::from_u32(curr) {
-                            res.push(c.to_string());
-                        }
-                        if curr < *step as u32 {
-                            break;
-                        }
-                        curr -= *step as u32;
-                    }
-                }
-                Ok(res)
+                let (a, b) = (*start as u32, *end as u32);
+                let n = a.abs_diff(b) / *step + 1;
+                Ok((0..n)
+                    .filter_map(|i| {
+                        let off = i * *step;
+                        char::from_u32(if a <= b { a + off } else { a - off })
+                    })
+                    .map(|c| c.to_string())
+                    .collect())
             }
         }
     }
@@ -125,14 +129,19 @@ pub fn expand_wildcard_with_limit(
     limit: usize,
 ) -> Result<Vec<String>, WildcardError> {
     let segments = parse_segments(pattern)?;
+    // Count first: the preview expands on every keystroke, so nothing large may be allocated.
+    let mut total: u128 = 1;
+    for seg in &segments {
+        total = total.saturating_mul(seg.count()?);
+        if total > limit as u128 {
+            return Err(WildcardError::LimitExceeded(limit));
+        }
+    }
     let mut combinations = vec![String::new()];
 
     for seg in segments {
         let values = seg.expand()?;
         let new_len = combinations.len().saturating_mul(values.len());
-        if new_len > limit {
-            return Err(WildcardError::LimitExceeded(limit));
-        }
 
         let mut next_comb = Vec::with_capacity(new_len);
         for prefix in &combinations {
@@ -215,12 +224,20 @@ fn parse_wildcard_spec(inner: &str) -> Result<Segment, WildcardError> {
         if c1.is_ascii_alphabetic() && c2.is_ascii_alphabetic() {
             // Must have matching case
             if c1.is_ascii_lowercase() == c2.is_ascii_lowercase() {
-                let step: usize = match step_str {
-                    Some(st) => st.trim().parse().map_err(|_| {
-                        WildcardError::InvalidSyntax(format!("Invalid step: {}", st))
-                    })?,
+                // A step that does not fit u32 cannot be a meaningful letter step.
+                let step: u32 = match step_str {
+                    Some(st) => {
+                        let st = st.trim();
+                        let wide: u64 = st.parse().map_err(|_| {
+                            WildcardError::InvalidSyntax(format!("Invalid step: {}", st))
+                        })?;
+                        u32::try_from(wide).map_err(|_| WildcardError::InvalidStep)?
+                    }
                     None => 1,
                 };
+                if step == 0 {
+                    return Err(WildcardError::InvalidStep);
+                }
                 return Ok(Segment::Alpha {
                     start: c1,
                     end: c2,
@@ -331,5 +348,39 @@ mod tests {
     fn test_limit_exceeded() {
         let res = expand_wildcard_with_limit("http://example.com/[1-100]", 50);
         assert_eq!(res, Err(WildcardError::LimitExceeded(50)));
+    }
+
+    // Review fix: the dialog expands on every keystroke, so the count must be checked before
+    // anything is allocated (a huge range used to build the whole Vec first).
+    #[test]
+    fn huge_range_is_rejected_before_it_is_built() {
+        let t = std::time::Instant::now();
+        assert_eq!(
+            expand_wildcard("http://x/[0-9223372036854775807].bin"),
+            Err(WildcardError::LimitExceeded(MAX_EXPANSION_LIMIT))
+        );
+        assert_eq!(
+            expand_wildcard("http://x/[9223372036854775807-0:1].bin"),
+            Err(WildcardError::LimitExceeded(MAX_EXPANSION_LIMIT))
+        );
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    // Review fix: a step that does not fit the character range used to truncate to 0 (endless
+    // loop) or overflow (panic).
+    #[test]
+    fn oversized_alphabetic_step_is_an_error_not_a_hang() {
+        assert_eq!(
+            expand_wildcard("http://x/[a-z:4294967296]"),
+            Err(WildcardError::InvalidStep)
+        );
+        assert_eq!(
+            expand_wildcard("http://x/[a-z:4294967295]").unwrap(),
+            vec!["http://x/a"]
+        );
+        assert_eq!(
+            expand_wildcard("http://x/[z-a:30]").unwrap(),
+            vec!["http://x/z"]
+        );
     }
 }

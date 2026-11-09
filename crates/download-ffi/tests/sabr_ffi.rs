@@ -264,3 +264,120 @@ fn test_sabr_browser_session_refresh_and_resume() {
     let actual_sha256 = format!("{:x}", Sha256::digest(&downloaded_bytes));
     assert_eq!(actual_sha256, expected_sha256);
 }
+
+fn job_status(h: DfEngineHandle, id: &str) -> Option<i32> {
+    let mut list: *mut DfJobInfo = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    if unsafe { df_download_list(h, &mut list, &mut count) } != DF_OK {
+        return None;
+    }
+    let mut out = None;
+    for i in 0..count as usize {
+        let item = unsafe { &*list.add(i) };
+        if unsafe { CStr::from_ptr(item.id) }.to_str().unwrap() == id {
+            out = Some(item.status);
+        }
+    }
+    unsafe { df_download_list_free(list, count) };
+    out
+}
+
+fn wait_status(h: DfEngineHandle, id: &str, want: i32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if job_status(h, id) == Some(want) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "job {id} never reached status {want}: {:?}",
+        job_status(h, id)
+    );
+}
+
+fn add_sabr(
+    h: DfEngineHandle,
+    json: &str,
+    dest: &std::path::Path,
+    headers: Option<&str>,
+) -> String {
+    let c_sabr = CString::new(json).unwrap();
+    let c_dest = CString::new(dest.to_str().unwrap()).unwrap();
+    let c_name = CString::new("resent.mp4").unwrap();
+    let c_headers = headers.map(|s| CString::new(s).unwrap());
+    let mut id_buf = [0 as c_char; 64];
+    let rc = unsafe {
+        df_download_add_sabr(
+            h,
+            c_sabr.as_ptr(),
+            c_name.as_ptr(),
+            c_dest.as_ptr(),
+            c_headers.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            id_buf.as_mut_ptr(),
+            id_buf.len() as u32,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    unsafe { CStr::from_ptr(id_buf.as_ptr()) }
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+// P8-0b through the production path: the desktop calls `df_download_add_sabr` whenever the
+// browser sends a YouTube video. After the session expired (and here, after a restart, where a
+// SABR job comes back with no session at all), the browser's fresh session must continue the
+// same job instead of creating a duplicate that leaves the failed one behind.
+#[test]
+fn browser_resend_continues_the_failed_sabr_job_after_a_restart() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let expired = rt.block_on(MockSabrServer::start(MockSabrOptions {
+        return_sabr_error: true,
+        ..Default::default()
+    }));
+    let audio = b"RESENT_FROM_BROWSER_AUDIO_BYTES_0123456789".to_vec();
+    let expected_sha256 = format!("{:x}", Sha256::digest(&audio));
+    let fresh = rt.block_on(MockSabrServer::start(MockSabrOptions {
+        audio_chunks: vec![audio],
+        ..Default::default()
+    }));
+
+    let f = Fixture::new("sabr_resend");
+    let id = add_sabr(
+        f.handle,
+        &sample_sabr_json(&expired.base_url),
+        &f.out,
+        Some("{}"),
+    );
+    let c_id = CString::new(id.clone()).unwrap();
+    assert_eq!(unsafe { df_download_start(f.handle, c_id.as_ptr()) }, DF_OK);
+    wait_status(f.handle, &id, DF_STATUS_ERROR);
+
+    // Restart the engine on the same data.
+    unsafe { df_engine_destroy(f.handle) };
+    let parts_c = CString::new(f.parts.to_str().unwrap()).unwrap();
+    let h = unsafe { df_engine_create(parts_c.as_ptr()) };
+    assert!(!h.is_null());
+
+    let again = add_sabr(h, &sample_sabr_json(&fresh.base_url), &f.out, Some("{}"));
+    assert_eq!(
+        again, id,
+        "the re-sent video must continue the existing job"
+    );
+    assert_eq!(unsafe { df_download_start(h, c_id.as_ptr()) }, DF_OK);
+    wait_status(h, &id, DF_STATUS_COMPLETE);
+
+    let bytes = std::fs::read(f.out.join("resent.mp4")).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected_sha256);
+
+    let mut list: *mut DfJobInfo = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    assert_eq!(unsafe { df_download_list(h, &mut list, &mut count) }, DF_OK);
+    unsafe { df_download_list_free(list, count) };
+    assert_eq!(count, 1, "no duplicate job");
+
+    // The Fixture destroys its (already destroyed) handle on drop: hand it the live one.
+    let mut f = f;
+    f.handle = h;
+}

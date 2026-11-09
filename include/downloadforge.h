@@ -1040,12 +1040,24 @@ DF_API int32_t df_urllist_import(const char* content, const char* format_hint, c
 DF_API int32_t df_download_export_all_json(df_engine_handle_t handle, char** out_json);
 
 /**
- * @brief Runs the Site Grabber spider crawl synchronously on the engine runtime (P8-5).
- * @param handle Valid engine handle.
- * @param config_json Serialized SpiderConfig JSON object.
- * @param out_json Returns allocated JSON array of DiscoveredFile objects (free with df_string_free).
+ * @brief Called once when a Site Grabber crawl ends (P8-5), on an engine thread.
+ * @param rc DF_OK with @p json a JSON array of {url, file_type, depth, parent_page}, or
+ *           DF_ERR_ENGINE with @p json = {"error_code", "message"} (e.g. POLICY_BLOCKED).
+ * @param json Valid only during the call.
  */
-DF_API int32_t df_spider_crawl(df_engine_handle_t handle, const char* config_json, char** out_json);
+typedef void (*df_spider_callback_t)(void* user_data, int32_t rc, const char* json);
+
+/**
+ * @brief Starts a Site Grabber crawl and returns immediately (A5.4).
+ * @param config_json Serialized SpiderConfig: start_url, max_depth, same_domain_only,
+ *        file_types, include_patterns, exclude_patterns, max_pages, max_files,
+ *        crawl_delay (ms), respect_robots_txt, public_only.
+ * @param callback Fires exactly once unless the engine is destroyed first.
+ * @return DF_OK when the crawl started, DF_ERR_NULL_PTR, DF_ERR_INVALID_UTF8 or
+ *         DF_ERR_ENGINE (config is not valid JSON).
+ */
+DF_API int32_t df_spider_crawl(df_engine_handle_t handle, const char* config_json,
+                               df_spider_callback_t callback, void* user_data);
 
 #ifdef __cplusplus
 }

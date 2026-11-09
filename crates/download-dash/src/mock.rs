@@ -117,7 +117,8 @@ impl MockDashServer {
                             if parts.len() < 2 {
                                 return;
                             }
-                            let path = parts[1];
+                            // Signed CDN URLs (Instagram) carry a query; routes match the path.
+                            let path = parts[1].split('?').next().unwrap_or("");
 
                             if path == "/manifest.mpd" {
                                 let body = xml.as_bytes();

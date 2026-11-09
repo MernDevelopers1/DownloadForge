@@ -1725,17 +1725,23 @@ fn add_ftp(
     };
     let job_id = Uuid::new_v4().to_string();
     let sanitized_url = target.sanitized_url();
-    // If the URL contained user credentials, save password to site credentials if not present
+    // A login typed into the URL becomes a Site Manager entry for the host (unless one exists),
+    // with the password in the OS keyring like every other saved password (P7-5): only the
+    // sanitized URL is stored. Without a keyring nothing is saved in plain text; the login then
+    // lasts for this session only.
     if !target.user.is_empty() && target.user != "anonymous" && !target.pass.is_empty() {
         if let Ok(storage) = ctx.storage.lock() {
             if let Ok(None) = storage.find_credential_for_host(&target.host) {
-                let cred = download_storage::SiteCredential {
-                    pattern: target.host.clone(),
-                    username: target.user.clone(),
-                    password: target.pass.clone(),
-                    custom_headers_json: None,
-                };
-                let _ = storage.save_site_credential(&cred);
+                let key = download_storage::secrets::site_key(&target.host);
+                if ctx.secrets.set(&key, &target.pass).is_ok() {
+                    let cred = download_storage::SiteCredential {
+                        pattern: target.host.clone(),
+                        username: target.user.clone(),
+                        password: String::new(),
+                        custom_headers_json: None,
+                    };
+                    let _ = storage.save_site_credential(&cred);
+                }
             }
         }
     }
@@ -3423,6 +3429,28 @@ pub unsafe extern "C" fn df_download_add_sabr(
         .unwrap_or_default();
 
     let ctx = &*(handle as *const EngineContext);
+
+    // P8-0b: the browser re-sent a video whose job is not finished (its session expired, or the
+    // app restarted, which leaves a SABR job without a session). Continue that job with the
+    // fresh session instead of adding a duplicate.
+    let watch_url = format!("https://www.youtube.com/watch?v={}", session.video_id);
+    let existing = ctx.storage.lock().ok().and_then(|st| {
+        st.load_all().ok()?.into_iter().find_map(|(r, _)| {
+            (r.kind == download_storage::DownloadKind::Sabr
+                && r.url == watch_url
+                && r.status != "complete")
+                .then_some(r.id)
+        })
+    });
+    if let Some(id) = existing {
+        let rc = refresh_sabr_job(ctx, &id, session, opt_str(headers_json).ok().flatten());
+        if rc == DF_OK || rc == DF_ERR_ALREADY_RUNNING {
+            write_job_id(&id, out_job_id, out_job_id_size);
+            return DF_OK;
+        }
+        return rc;
+    }
+
     let job_id = Uuid::new_v4().to_string();
     let clean_fname = if fname.is_empty() {
         format!("{}.mp4", session.video_id)
@@ -4723,7 +4751,22 @@ pub unsafe extern "C" fn df_download_refresh_sabr(
         _ => return DF_ERR_INVALID_UTF8,
     };
     let ctx = &*(handle as *const EngineContext);
+    let session = match download_sabr::NormalizedSabrSession::parse_from_json(sabr_str) {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    refresh_sabr_job(ctx, id_str, session, opt_str(headers_json).ok().flatten())
+}
 
+/// Gives an existing SABR job a fresh browser session and puts it back to Queued (P8-0b).
+/// Used by `df_download_refresh_sabr` and by `df_download_add_sabr` when the browser re-sends
+/// a video whose job failed (the production path: the user clicks the video again).
+fn refresh_sabr_job(
+    ctx: &EngineContext,
+    id_str: &str,
+    session: download_sabr::NormalizedSabrSession,
+    headers_json: Option<&str>,
+) -> c_int {
     if ctx
         .active_jobs
         .lock()
@@ -4732,11 +4775,6 @@ pub unsafe extern "C" fn df_download_refresh_sabr(
     {
         return DF_ERR_ALREADY_RUNNING;
     }
-
-    let session = match download_sabr::NormalizedSabrSession::parse_from_json(sabr_str) {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_ENGINE,
-    };
 
     let (dest_dir, filename) = {
         let storage = match ctx.storage.lock() {
@@ -4754,11 +4792,12 @@ pub unsafe extern "C" fn df_download_refresh_sabr(
         }
     };
 
-    let headers: HashMap<String, String> = opt_str(headers_json)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+    let headers: HashMap<String, String> = headers_json
+        .and_then(|s| serde_json::from_str::<HashMap<String, String>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| !is_blocked_forward_header(k))
+        .collect();
 
     let downloader = Arc::new(download_sabr::SabrDownloader::new(
         session,
@@ -6134,12 +6173,13 @@ pub unsafe extern "C" fn df_urllist_import(
         CStr::from_ptr(format_hint).to_str().unwrap_or("")
     };
 
-    let items = if hint.eq_ignore_ascii_case("csv")
-        || text
+    // An explicit hint wins; the first line is sniffed only when the caller has none.
+    let sniffed_csv = hint.is_empty()
+        && text
             .lines()
             .next()
-            .is_some_and(|l| l.contains(',') && l.to_ascii_lowercase().contains("url"))
-    {
+            .is_some_and(|l| l.contains(',') && l.to_ascii_lowercase().contains("url"));
+    let items = if hint.eq_ignore_ascii_case("csv") || sniffed_csv {
         download_core::parse_csv(text)
     } else {
         download_core::parse_plain_or_lst(text)
@@ -6193,21 +6233,32 @@ pub unsafe extern "C" fn df_download_export_all_json(
     }
 }
 
-/// Runs the Site Grabber spider crawl synchronously on the engine runtime (P8-5).
-/// `config_json` is serialized `SpiderConfig`.
-/// `out_json` receives an array of `DiscoveredFile` objects serialized to JSON.
+/// Called once when a Site Grabber crawl ends. `rc` is `DF_OK` with `json` a JSON array of
+/// `DiscoveredFile` objects, or `DF_ERR_ENGINE` with `json` = `{"error_code","message"}`.
+/// `json` is valid only during the call, which runs on an engine thread.
+pub type DfSpiderCallback =
+    unsafe extern "C" fn(user_data: *mut c_void, rc: c_int, json: *const c_char);
+
+/// Starts a Site Grabber crawl on the engine runtime and returns immediately (A5.4, P8-5).
+/// `config_json` is a serialized `SpiderConfig`. The callback fires exactly once, unless the
+/// engine is destroyed first.
 ///
 /// # Safety
-/// `handle` must be a valid engine handle. `config_json` and `out_json` must not be null.
+/// `handle` must be a valid engine handle and `config_json` a NUL-terminated string.
+/// `user_data` must stay valid until the callback runs.
 #[no_mangle]
 pub unsafe extern "C" fn df_spider_crawl(
     handle: DfEngineHandle,
     config_json: *const c_char,
-    out_json: *mut *mut c_char,
+    callback: Option<DfSpiderCallback>,
+    user_data: *mut c_void,
 ) -> c_int {
-    if handle.is_null() || config_json.is_null() || out_json.is_null() {
+    if handle.is_null() || config_json.is_null() {
         return DF_ERR_NULL_PTR;
     }
+    let Some(callback) = callback else {
+        return DF_ERR_NULL_PTR;
+    };
     let ctx = &*(handle as *const EngineContext);
     let raw_cfg = match CStr::from_ptr(config_json).to_str() {
         Ok(s) => s,
@@ -6218,24 +6269,38 @@ pub unsafe extern "C" fn df_spider_crawl(
         Err(_) => return DF_ERR_ENGINE,
     };
 
-    let client = Arc::new(ctx.http_client.clone());
-    let spider = download_core::Spider::new(config, client);
-
-    let result = ctx.runtime.block_on(async { spider.crawl().await });
-
-    match result {
-        Ok(files) => match serde_json::to_string(&files) {
-            Ok(json_str) => match CString::new(json_str) {
-                Ok(c_str) => {
-                    *out_json = c_str.into_raw();
-                    DF_OK
-                }
-                Err(_) => DF_ERR_ENGINE,
-            },
-            Err(_) => DF_ERR_ENGINE,
-        },
-        Err(_) => DF_ERR_ENGINE,
-    }
+    // The engine's shared client: the user's proxy applies, and `public_only` is enforced
+    // per request, per redirect and at DNS.
+    let spider = download_core::Spider::new(config, Arc::new(ctx.http_client.clone()));
+    let user = user_data as usize;
+    ctx.runtime.spawn(async move {
+        let (rc, json) = match spider.crawl().await {
+            Ok(files) => (
+                DF_OK,
+                serde_json::to_string(&files).unwrap_or_else(|_| "[]".into()),
+            ),
+            Err(e) => {
+                let code = match &e {
+                    download_core::SpiderError::PolicyBlocked(_) => "POLICY_BLOCKED",
+                    download_core::SpiderError::Url(_) => "URL_INVALID",
+                    download_core::SpiderError::Http(h) => {
+                        if h.code() == "POLICY_BLOCKED" {
+                            "POLICY_BLOCKED"
+                        } else {
+                            "NET_IO"
+                        }
+                    }
+                };
+                (
+                    DF_ERR_ENGINE,
+                    serde_json::json!({"error_code": code, "message": e.to_string()}).to_string(),
+                )
+            }
+        };
+        let c = CString::new(json).unwrap_or_default();
+        let _ = catch_unwind(|| callback(user as *mut c_void, rc, c.as_ptr()));
+    });
+    DF_OK
 }
 
 /// Frees strings allocated inside a DfSiteCredential.

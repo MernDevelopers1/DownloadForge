@@ -275,10 +275,11 @@ int main() {
     df_string_free(exp_all_json);
 
     // P8-5: Verify df_spider_crawl null checks and export presence
-    char* crawl_out = nullptr;
-    CHECK(df_spider_crawl(nullptr, "{}", &crawl_out) == DF_ERR_NULL_PTR);
-    CHECK(df_spider_crawl(engine, nullptr, &crawl_out) == DF_ERR_NULL_PTR);
-    CHECK(df_spider_crawl(engine, "invalid-json", &crawl_out) == DF_ERR_ENGINE);
+    df_spider_callback_t no_op = [](void*, int32_t, const char*) {};
+    CHECK(df_spider_crawl(nullptr, "{}", no_op, nullptr) == DF_ERR_NULL_PTR);
+    CHECK(df_spider_crawl(engine, nullptr, no_op, nullptr) == DF_ERR_NULL_PTR);
+    CHECK(df_spider_crawl(engine, "{}", nullptr, nullptr) == DF_ERR_NULL_PTR);
+    CHECK(df_spider_crawl(engine, "invalid-json", no_op, nullptr) == DF_ERR_ENGINE);
 
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);

@@ -62,25 +62,20 @@ int main(int argc, char *argv[])
 
     parser.process(app);
 
-    const bool hasAdd = parser.isSet(addOption);
-    const QString addUrl = parser.value(addOption);
 
-    // If --add was specified on the CLI:
-    if (hasAdd && !addUrl.isEmpty()) {
-        QJsonObject cliCmd{
+    QJsonObject cliCmd;
+    if (parser.isSet(addOption) && !parser.value(addOption).trimmed().isEmpty()) {
+        cliCmd = QJsonObject{
             {"action", "cli_add"},
-            {"url", addUrl},
+            {"url", parser.value(addOption).trimmed()},
             {"dir", parser.value(dirOption)},
             {"name", parser.value(nameOption)},
             {"queue", parser.value(queueOption)},
             {"start", parser.isSet(startOption)},
             {"silent", parser.isSet(silentOption)}
         };
-
-        // Try forwarding to running instance first
-        if (sendIpcCommand(cliCmd)) {
-            return 0; // successfully handed off to background process
-        }
+        // A running instance takes the download over the authenticated IPC.
+        if (sendIpcCommand(cliCmd)) return 0;
     }
 
     // Single instance: a second launch hands over to the running one instead of stealing its socket.
@@ -96,22 +91,11 @@ int main(int argc, char *argv[])
     MainWindow window;
     window.show();
 
-    // If --add was supplied and no existing instance was running:
-    if (hasAdd && !addUrl.isEmpty()) {
-        QJsonObject cliCmd{
-            {"action", "cli_add"},
-            {"url", addUrl},
-            {"dir", parser.value(dirOption)},
-            {"name", parser.value(nameOption)},
-            {"queue", parser.value(queueOption)},
-            {"start", parser.isSet(startOption)},
-            {"silent", parser.isSet(silentOption)}
-        };
-        // Process directly through MainWindow IPC handler
-        QByteArray line = QJsonDocument(cliCmd).toJson(QJsonDocument::Compact);
-        QMetaObject::invokeMethod(&window, [&window, line]() {
-            window.handleIpcMessage(line);
-        }, Qt::QueuedConnection);
+    // This launch started the app: hand the download to the window directly (the IPC path
+    // needs the token, which only the running window knows).
+    if (!cliCmd.isEmpty()) {
+        QMetaObject::invokeMethod(&window, [&window, cliCmd]() { window.handleCliAdd(cliCmd); },
+                                  Qt::QueuedConnection);
     }
 
     return app.exec();
