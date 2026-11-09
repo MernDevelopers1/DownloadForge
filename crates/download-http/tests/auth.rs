@@ -177,3 +177,80 @@ async fn login_on_the_job_wins_over_the_site_manager() {
     let auth = RequestAuth::new(Some("job"), Some("jp"));
     c.probe_with_auth(&srv.url, Some(&auth)).await.unwrap();
 }
+
+#[tokio::test]
+async fn answer_401_after_redirect_with_new_hosts_login() {
+    let srv_dest = server(
+        RequireAuth::Basic {
+            user: "dest_user".into(),
+            pass: "dest_pass".into(),
+        },
+        fixture(2048),
+    )
+    .await;
+
+    let srv_orig = MockServer::start(
+        Vec::new(),
+        Faults {
+            redirect_to: Some(srv_dest.url.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let c = HttpClient::new().unwrap();
+    // Credential provider returns credentials matching the dest server's host/port or name
+    c.set_credential_provider(Some(Arc::new(move |host: &str| {
+        if host == "127.0.0.1" {
+            Some(("dest_user".into(), "dest_pass".into()))
+        } else {
+            None
+        }
+    })));
+
+    let probe = c
+        .probe(&srv_orig.url)
+        .await
+        .expect("probe redirected and authed");
+    assert_eq!(probe.total_bytes, Some(2048));
+    assert!(srv_dest.stats.authorized_requests.load(Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
+async fn no_basic_auth_over_plain_http_without_opt_in() {
+    let srv = server(
+        RequireAuth::Basic {
+            user: "u".into(),
+            pass: "p".into(),
+        },
+        fixture(1024),
+    )
+    .await;
+
+    let c = HttpClient::new().unwrap();
+    c.set_credential_provider(Some(Arc::new(move |_host: &str| {
+        Some(("u".into(), "p".into()))
+    })));
+
+    // A remote plain HTTP host without opt-in refuses basic auth
+    let remote_auth =
+        RequestAuth::new(Some("u"), Some("p")).with_header("Host", "remote.insecure.corp");
+    let err = c
+        .probe_with_auth(&srv.url, Some(&remote_auth))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, HttpError::HttpStatus { code: 401, .. }),
+        "refused without opt-in: {err:?}"
+    );
+
+    // With explicit opt-in header, basic auth is permitted over plain HTTP
+    let opt_in_auth = RequestAuth::new(Some("u"), Some("p"))
+        .with_header("Host", "remote.insecure.corp")
+        .with_header("X-DownloadForge-Allow-Insecure-Basic", "1");
+    let probe_opted = c
+        .probe_with_auth(&srv.url, Some(&opt_in_auth))
+        .await
+        .expect("opted-in succeeds");
+    assert_eq!(probe_opted.total_bytes, Some(1024));
+}

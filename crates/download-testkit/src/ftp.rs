@@ -53,6 +53,10 @@ pub struct FtpMockOptions {
     pub chunk_delay: Duration,
     /// Value for MDTM (`YYYYMMDDHHMMSS`), or None for "550 not supported".
     pub mdtm: Option<String>,
+    /// Limit concurrent connections per IP. Excess connections receive `421 Too many connections`.
+    pub max_connections_per_ip: usize,
+    /// Require TLS session resumption on data channels (mimics vsftpd require_ssl_reuse=YES).
+    pub require_ssl_reuse: bool,
 }
 
 impl Default for FtpMockOptions {
@@ -67,6 +71,8 @@ impl Default for FtpMockOptions {
             chunk: 64 * 1024,
             chunk_delay: Duration::ZERO,
             mdtm: Some("20261106120000".into()),
+            max_connections_per_ip: 0,
+            require_ssl_reuse: false,
         }
     }
 }
@@ -75,6 +81,7 @@ impl Default for FtpMockOptions {
 pub struct FtpStats {
     pub logins: AtomicUsize,
     pub retr: AtomicUsize,
+    pub active_control: AtomicUsize,
     pub active_data: AtomicUsize,
     pub max_active_data: AtomicUsize,
     pub rest_offsets: Mutex<Vec<u64>>,
@@ -215,6 +222,12 @@ impl Session {
             Conn::Plain(tcp)
         };
         let mut ctrl = BufReader::new(conn);
+        let active = self.stats.active_control.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.opts.max_connections_per_ip > 0 && active > self.opts.max_connections_per_ip {
+            let _ = reply(&mut ctrl, "421 Too many connections from this IP.").await;
+            self.stats.active_control.fetch_sub(1, Ordering::SeqCst);
+            return Ok(());
+        }
         reply(&mut ctrl, "220 DownloadForge test FTP").await?;
         let mut user_ok = false;
         let mut logged_in = false;
@@ -225,7 +238,7 @@ impl Session {
         loop {
             line.clear();
             if ctrl.read_line(&mut line).await? == 0 {
-                return Ok(());
+                break;
             }
             let trimmed = line.trim_end();
             let (cmd, arg) = match trimmed.split_once(' ') {
@@ -236,7 +249,7 @@ impl Session {
                 "AUTH" if self.opts.tls == FtpTls::Explicit && arg.eq_ignore_ascii_case("TLS") => {
                     reply(&mut ctrl, "234 Proceed with negotiation.").await?;
                     let Conn::Plain(tcp) = ctrl.into_inner() else {
-                        return Ok(());
+                        break;
                     };
                     ctrl = BufReader::new(Conn::Tls(Box::new(self.acceptor.accept(tcp).await?)));
                 }
@@ -261,7 +274,7 @@ impl Session {
                 }
                 "QUIT" => {
                     reply(&mut ctrl, "221 Bye.").await?;
-                    return Ok(());
+                    break;
                 }
                 _ if !logged_in => reply(&mut ctrl, "530 Please login.").await?,
                 "TYPE" => reply(&mut ctrl, "200 Type set.").await?,
@@ -342,6 +355,8 @@ impl Session {
                 _ => reply(&mut ctrl, "502 Command not implemented.").await?,
             }
         }
+        self.stats.active_control.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
     }
 
     fn file(&self, path: &str) -> Option<Vec<u8>> {
@@ -361,7 +376,17 @@ impl Session {
             self.stats
                 .tls_data_connections
                 .fetch_add(1, Ordering::SeqCst);
-            Conn::Tls(Box::new(self.acceptor.accept(tcp).await?))
+            let tls_stream = self.acceptor.accept(tcp).await?;
+            if self.opts.require_ssl_reuse {
+                let (_, conn) = tls_stream.get_ref();
+                if conn.handshake_kind() != Some(tokio_rustls::rustls::HandshakeKind::Resumed) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "522 SSL connection failed; session reuse required",
+                    ));
+                }
+            }
+            Conn::Tls(Box::new(tls_stream))
         } else {
             Conn::Plain(tcp)
         };

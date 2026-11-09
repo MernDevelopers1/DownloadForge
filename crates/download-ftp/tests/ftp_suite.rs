@@ -507,3 +507,53 @@ async fn an_endless_reply_line_is_refused() {
         r.err()
     );
 }
+
+#[tokio::test]
+async fn server_connection_limit_421_reduces_concurrency_and_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = fixture(2 * 1024 * 1024);
+    let expected_sha = sha(&bytes);
+    let mut opts = server_opts("/limit.bin", bytes);
+    // Server limits max connections per IP to 2; job asks for 4
+    opts.max_connections_per_ip = 2;
+    let server = MockFtpServer::start(opts).await;
+
+    let d = FtpDownloader::new(
+        job(
+            format!("ftp://127.0.0.1:{}/limit.bin", server.port),
+            dir.path(),
+            4,
+        ),
+        local_opts(),
+    );
+    let path = run(&d, dir.path(), CancellationToken::new())
+        .await
+        .expect("download should succeed despite 421 limit");
+    let content = std::fs::read(&path).unwrap();
+    assert_eq!(sha(&content), expected_sha);
+}
+
+#[tokio::test]
+async fn ftps_tls_session_reuse_on_data_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = fixture(512 * 1024);
+    let expected_sha = sha(&bytes);
+    let mut opts = server_opts("/secure.bin", bytes);
+    opts.tls = FtpTls::Explicit;
+    opts.require_ssl_reuse = true;
+    let server = MockFtpServer::start(opts).await;
+
+    let d = FtpDownloader::new(
+        job(
+            format!("ftpes://127.0.0.1:{}/secure.bin", server.port),
+            dir.path(),
+            1,
+        ),
+        local_opts(),
+    );
+    let path = run(&d, dir.path(), CancellationToken::new())
+        .await
+        .expect("FTPS data connection must succeed with session reuse");
+    let content = std::fs::read(&path).unwrap();
+    assert_eq!(sha(&content), expected_sha);
+}

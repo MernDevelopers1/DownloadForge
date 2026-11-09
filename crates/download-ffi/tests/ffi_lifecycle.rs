@@ -165,8 +165,8 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn abi_version_is_9() {
-    assert_eq!(df_abi_version(), 9);
+fn abi_version_is_10() {
+    assert_eq!(df_abi_version(), 10);
 }
 
 #[test]

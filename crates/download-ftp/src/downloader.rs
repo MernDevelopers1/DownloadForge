@@ -29,7 +29,7 @@ use crate::FtpError;
 
 /// Below this size one connection is used.
 const MULTI_CONNECTION_MIN: u64 = 1024 * 1024;
-const MAX_ATTEMPTS: u32 = 5;
+const MAX_ATTEMPTS: u32 = 8;
 const SAVE_EVERY: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
@@ -74,6 +74,8 @@ struct Shared {
     cancel: CancellationToken,
     /// The server accepts REST; without it a retry starts the range again from zero.
     rest: bool,
+    /// Active connection semaphore. Reduced dynamically when server returns 421 Too Many Connections.
+    concurrency_limit: Arc<tokio::sync::Semaphore>,
 }
 
 impl FtpDownloader {
@@ -125,10 +127,11 @@ impl FtpDownloader {
         let saved = std::fs::read(&state_file)
             .ok()
             .and_then(|b| serde_json::from_slice::<JobState>(&b).ok());
+        let sanitized = target.sanitized_url();
         let mut state = match saved {
             Some(s)
                 if rest
-                    && s.url == self.job.url
+                    && (s.url == self.job.url || s.url == sanitized)
                     && s.size == size
                     && s.mdtm == mdtm
                     && part.exists() =>
@@ -139,7 +142,7 @@ impl FtpDownloader {
                 // New download, a changed file, or a server that cannot resume.
                 let _ = std::fs::remove_file(&part);
                 JobState {
-                    url: self.job.url.clone(),
+                    url: sanitized,
                     size,
                     mdtm: mdtm.clone(),
                     segments: plan(size, rest, self.job.connections),
@@ -152,12 +155,14 @@ impl FtpDownloader {
         }
         save_state(&state_file, &state)?;
 
+        let concurrency = state.segments.len().max(1);
         let shared = Arc::new(Shared {
             target: target.clone(),
             opts: self.opts.clone(),
             writer,
             cancel: cancel.child_token(),
             rest,
+            concurrency_limit: Arc::new(tokio::sync::Semaphore::new(concurrency)),
         });
         let counters: Vec<Arc<AtomicU64>> = state
             .segments
@@ -331,10 +336,27 @@ async fn run_segment(shared: &Shared, seg: SegState, done: Arc<AtomicU64>) -> Re
 }
 
 async fn transfer(shared: &Shared, seg: &SegState, done: &AtomicU64) -> Result<(), FtpError> {
+    let _permit = tokio::select! {
+        _ = shared.cancel.cancelled() => return Err(FtpError::Cancelled),
+        p = shared.concurrency_limit.acquire() => match p {
+            Ok(permit) => permit,
+            Err(_) => return Err(FtpError::Cancelled),
+        },
+    };
     let cancel = &shared.cancel;
-    let mut session = tokio::select! {
+    let mut session = match tokio::select! {
         _ = cancel.cancelled() => return Err(FtpError::Cancelled),
-        s = Session::open(&shared.target, &shared.opts) => s?,
+        s = Session::open(&shared.target, &shared.opts) => s,
+    } {
+        Ok(s) => s,
+        Err(FtpError::TooManyConnections(msg)) => {
+            // Shrink semaphore capacity by forgetting one permit if we have headroom (> 1).
+            if shared.concurrency_limit.available_permits() > 0 {
+                _permit.forget();
+            }
+            return Err(FtpError::TooManyConnections(msg));
+        }
+        Err(e) => return Err(e),
     };
     let mut pos = seg.start + done.load(Ordering::SeqCst);
     let mut data = tokio::select! {

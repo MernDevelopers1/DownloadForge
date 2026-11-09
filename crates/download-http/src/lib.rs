@@ -326,16 +326,16 @@ impl HttpClient {
                 None => u.path().to_string(),
             })
             .unwrap_or_else(|| "/".into());
-        let digest_answer = |login: &(String, String)| -> Option<String> {
+        let digest_answer = |origin: &str, uri: &str, login: &(String, String)| -> Option<String> {
             let mut m = self.digests.lock().expect("digest lock");
-            let (challenge, nc) = m.get_mut(&origin)?;
+            let (challenge, nc) = m.get_mut(origin)?;
             *nc += 1;
             let cnonce = auth::random_bytes::<16>()
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
             Some(auth::digest_authorization(
-                challenge, &login.0, &login.1, method, &uri, *nc, &cnonce,
+                challenge, &login.0, &login.1, method, uri, *nc, &cnonce,
             ))
         };
 
@@ -346,7 +346,7 @@ impl HttpClient {
             .contains_key(&origin);
         let pre = if known_digest {
             self.credentials_for(&host, auth)
-                .and_then(|l| digest_answer(&l))
+                .and_then(|l| digest_answer(&origin, &uri, &l))
         } else {
             None
         };
@@ -354,10 +354,33 @@ impl HttpClient {
         if let Some(h) = &pre {
             req = req.header(AUTHORIZATION, h);
         }
-        let res = req.send().await?;
+        let res = req
+            .try_clone()
+            .unwrap_or_else(|| self.apply_auth(build(client), auth))
+            .send()
+            .await?;
         if res.status() != StatusCode::UNAUTHORIZED {
             return Ok(res);
         }
+        // If redirected, use the final URL's host and scheme to look up credentials and origin
+        let final_url = res.url();
+        let host = final_url
+            .host_str()
+            .unwrap_or("")
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let origin = format!(
+            "{}://{}:{}",
+            final_url.scheme(),
+            host,
+            final_url.port_or_known_default().unwrap_or(0)
+        );
+        let uri = match final_url.query() {
+            Some(q) => format!("{}?{}", final_url.path(), q),
+            None => final_url.path().to_string(),
+        };
+
         let Some(login) = self.credentials_for(&host, auth) else {
             return Ok(res);
         };
@@ -380,9 +403,27 @@ impl HttpClient {
                 .lock()
                 .expect("digest lock")
                 .insert(origin.clone(), (d.clone(), 0));
-            let h = digest_answer(&login).expect("just inserted");
+            let h = digest_answer(&origin, &uri, &login).expect("just inserted");
+            let req_builder = if final_url.as_str() != url {
+                let (_, r_res) = req
+                    .try_clone()
+                    .unwrap_or_else(|| build(client))
+                    .build_split();
+                let mut r = match method {
+                    "HEAD" => client.head(final_url.as_str()),
+                    _ => client.get(final_url.as_str()),
+                };
+                if let Ok(orig_req) = r_res {
+                    if let Some(range_hdr) = orig_req.headers().get(RANGE) {
+                        r = r.header(RANGE, range_hdr.clone());
+                    }
+                }
+                r
+            } else {
+                build(client)
+            };
             let res = self
-                .apply_auth(build(client), auth)
+                .apply_auth(req_builder, auth)
                 .header(AUTHORIZATION, h)
                 .send()
                 .await?;
@@ -399,8 +440,49 @@ impl HttpClient {
             return self.send_ntlm(auth, build, &login).await;
         }
         if challenges.contains(&auth::Challenge::Basic) {
+            // Basic auth transmits credentials in base64 without encryption. Refuse over plain
+            // http:// unless the destination is loopback (for local development/testing) or the
+            // request explicitly opts in via header or query/setting.
+            let host_hdr = auth
+                .and_then(|a| a.custom_headers.get("Host"))
+                .map(|s| s.as_str());
+            let effective_host = host_hdr.unwrap_or_else(|| final_url.host_str().unwrap_or(""));
+            let is_loopback = effective_host == "localhost"
+                || effective_host == "127.0.0.1"
+                || effective_host == "::1"
+                || effective_host == "[::1]"
+                || effective_host.starts_with("127.0.0.1:")
+                || effective_host.starts_with("localhost:");
+            let is_secure = final_url.scheme() == "https"
+                || (is_loopback && host_hdr.is_none())
+                || auth.is_some_and(|a| {
+                    a.custom_headers
+                        .get("X-DownloadForge-Allow-Insecure-Basic")
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                });
+            if !is_secure {
+                return Ok(res);
+            }
+            let req_builder = if final_url.as_str() != url {
+                let (_, r_res) = req
+                    .try_clone()
+                    .unwrap_or_else(|| build(client))
+                    .build_split();
+                let mut r = match method {
+                    "HEAD" => client.head(final_url.as_str()),
+                    _ => client.get(final_url.as_str()),
+                };
+                if let Ok(orig_req) = r_res {
+                    if let Some(range_hdr) = orig_req.headers().get(RANGE) {
+                        r = r.header(RANGE, range_hdr.clone());
+                    }
+                }
+                r
+            } else {
+                build(client)
+            };
             return self
-                .apply_auth(build(client), auth)
+                .apply_auth(req_builder, auth)
                 .header(AUTHORIZATION, auth::basic_authorization(&login.0, &login.1))
                 .send()
                 .await;

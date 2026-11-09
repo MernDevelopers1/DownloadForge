@@ -47,6 +47,8 @@ pub struct Faults {
     pub expire_after: Option<usize>,
     /// Redirect the first request of every path through this many 302 hops.
     pub redirect_hops: u32,
+    /// If set, redirect requests to this target URL.
+    pub redirect_to: Option<String>,
     /// Omit `Accept-Ranges` and `ETag` (server with no range support advertised).
     pub no_range_headers: bool,
     /// Omit `Content-Length` on 200 responses (length unknown; body ends when the socket closes).
@@ -267,6 +269,18 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
         }
 
         // Redirect chain: /files/x -> /r/1/files/x -> ... -> final
+        if let Some(target) = &f.redirect_to {
+            let h = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: {}\r\n\r\n",
+                target, conn_hdr
+            );
+            sock.write_all(h.as_bytes()).await?;
+            if !f.keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
         if f.redirect_hops > 0 && !req.path.starts_with("/final") {
             let hop: u32 = req
                 .path

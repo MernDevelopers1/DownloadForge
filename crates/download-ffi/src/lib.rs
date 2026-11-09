@@ -997,9 +997,16 @@ async fn resolve_step(
     let page_host = url::Url::parse(&page)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-    let r = download_ytdlp::resolve(&bin, &page, None, std::time::Duration::from_secs(120))
-        .await
-        .map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
+    let proxy_url = shared.http_client.proxy().proxy_url();
+    let r = download_ytdlp::resolve_with_proxy(
+        &bin,
+        &page,
+        None,
+        proxy_url.as_deref(),
+        std::time::Duration::from_secs(120),
+    )
+    .await
+    .map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
 
     // yt-dlp's headers plus the browser's; the job's public_only policy covers the media URLs
     // too (checked on every request, A5.15).
@@ -1717,11 +1724,26 @@ fn add_ftp(
         file_exists: download_files::FileExistsPolicy::Rename,
     };
     let job_id = Uuid::new_v4().to_string();
+    let sanitized_url = target.sanitized_url();
+    // If the URL contained user credentials, save password to site credentials if not present
+    if !target.user.is_empty() && target.user != "anonymous" && !target.pass.is_empty() {
+        if let Ok(storage) = ctx.storage.lock() {
+            if let Ok(None) = storage.find_credential_for_host(&target.host) {
+                let cred = download_storage::SiteCredential {
+                    pattern: target.host.clone(),
+                    username: target.user.clone(),
+                    password: target.pass.clone(),
+                    custom_headers_json: None,
+                };
+                let _ = storage.save_site_credential(&cred);
+            }
+        }
+    }
     let rec = download_storage::DownloadRecord {
         id: job_id.clone(),
         kind: download_storage::DownloadKind::Ftp,
         parent_id: None,
-        url: url.to_string(),
+        url: sanitized_url,
         filename: job.filename.clone(),
         directory: dest_dir.to_string(),
         category: String::new(),

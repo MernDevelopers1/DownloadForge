@@ -44,12 +44,18 @@ struct Ftp {
 }
 
 fn ftp(path: &str, content: Vec<u8>, slow: bool) -> Ftp {
+    ftp_with_login(path, content, slow, "user", "pass")
+}
+
+fn ftp_with_login(path: &str, content: Vec<u8>, slow: bool, user: &str, pass: &str) -> Ftp {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
     let mut o = FtpMockOptions {
         files: HashMap::from([(path.to_string(), content)]),
+        user: user.to_string(),
+        pass: pass.to_string(),
         ..Default::default()
     };
     if slow {
@@ -399,5 +405,54 @@ fn a_finished_ftp_job_is_not_downloaded_again_after_restart() {
         "a second copy was written"
     );
     drop(e);
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+#[test]
+fn stripped_ftp_url_passwords_in_db_and_json_state() {
+    let content = fixture(64 * 1024);
+    let f = ftp_with_login(
+        "/secure.bin",
+        content.clone(),
+        false,
+        "ftpuser",
+        "secretpwd",
+    );
+    let r = root("strip_pwd");
+    let raw_url = format!(
+        "ftp://ftpuser:secretpwd@127.0.0.1:{}/secure.bin",
+        f.srv.port
+    );
+    let id = {
+        let e = Engine::open(&r);
+        let id = e.add(&raw_url, &r.join("out"), 1, None);
+        // Verify DB record has stripped password
+        let st = download_storage::Storage::open(r.join("parts/downloads.db")).unwrap();
+        let rec = st.get_download(&id).unwrap().expect("record");
+        assert!(
+            !rec.url.contains("secretpwd"),
+            "DB record url contains password: {}",
+            rec.url
+        );
+        assert!(
+            rec.url.contains("ftpuser@"),
+            "DB record url should preserve username: {}",
+            rec.url
+        );
+
+        assert_eq!(e.call(df_download_start, &id), DF_OK);
+        e.wait(&id, |e| e.status == DF_STATUS_COMPLETE, "complete");
+        id
+    };
+
+    let state_file = r.join(format!("parts/{id}.ftp.json"));
+    if state_file.exists() {
+        let state_content = std::fs::read_to_string(&state_file).unwrap();
+        assert!(
+            !state_content.contains("secretpwd"),
+            "state file contains password: {}",
+            state_content
+        );
+    }
     let _ = std::fs::remove_dir_all(&r);
 }

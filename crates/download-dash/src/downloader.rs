@@ -343,17 +343,51 @@ impl DashDownloader {
                         .await
                         .map_err(|e| DashError::PolicyBlocked(e.to_string()))?;
                 }
-                let mut req = http.get(parsed);
-                for (k, v) in &seg_headers {
-                    req = req.header(k, v);
-                }
-                if let (Some(s), Some(e)) = (seg_clone.range_start, seg_clone.range_end) {
-                    req = req.header("Range", format!("bytes={}-{}", s, e));
-                }
+                let mut attempts = 0;
+                let bytes = loop {
+                    attempts += 1;
+                    if cancel.is_cancelled() {
+                        return Err(DashError::Cancelled);
+                    }
+                    let mut req = http.get(parsed.clone());
+                    for (k, v) in &seg_headers {
+                        req = req.header(k, v);
+                    }
+                    if let (Some(s), Some(e)) = (seg_clone.range_start, seg_clone.range_end) {
+                        req = req.header("Range", format!("bytes={}-{}", s, e));
+                    }
 
-                let resp = req.send().await?;
-                check_status(&resp, seg_clone.range_start.is_some(), "segment")?;
-                let bytes = resp.bytes().await?.to_vec();
+                    match req.send().await {
+                        Ok(resp) => {
+                            if !resp.status().is_success() {
+                                let status = resp.status();
+                                if attempts < 3
+                                    && (status.is_server_error()
+                                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                                {
+                                    continue;
+                                }
+                                check_status(&resp, seg_clone.range_start.is_some(), "segment")?;
+                            }
+                            check_status(&resp, seg_clone.range_start.is_some(), "segment")?;
+                            match resp.bytes().await {
+                                Ok(b) => break b.to_vec(),
+                                Err(e) => {
+                                    if attempts < 3 {
+                                        continue;
+                                    }
+                                    return Err(DashError::Http(e));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if attempts < 3 {
+                                continue;
+                            }
+                            return Err(DashError::Http(e));
+                        }
+                    }
+                };
 
                 let seg_path =
                     parts_dir_buf.join(format!("{}.{}.seg_{}.tmp", job_id_str, track_str, idx));

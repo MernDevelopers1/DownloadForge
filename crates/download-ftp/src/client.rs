@@ -104,6 +104,31 @@ impl Target {
     pub fn file_name(&self) -> String {
         self.path.rsplit('/').next().unwrap_or("").to_string()
     }
+
+    /// URL with any password stripped (safe to persist in database records and state files).
+    pub fn sanitized_url(&self) -> String {
+        let scheme = match self.security {
+            Security::None => "ftp",
+            Security::Explicit => "ftpes",
+            Security::Implicit => "ftps",
+        };
+        let host_port = match (self.security, self.port) {
+            (Security::None, 21) | (Security::Explicit, 21) | (Security::Implicit, 990) => {
+                self.host.clone()
+            }
+            _ => format!("{}:{}", self.host, self.port),
+        };
+        let path = if self.path.starts_with('/') {
+            self.path.clone()
+        } else {
+            format!("/{}", self.path)
+        };
+        if self.user == "anonymous" {
+            format!("{}://{}{}", scheme, host_port, path)
+        } else {
+            format!("{}://{}@{}{}", scheme, self.user, host_port, path)
+        }
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -335,6 +360,9 @@ impl Session {
             via,
         };
         let greeting = s.read_reply().await?;
+        if greeting.code == 421 {
+            return Err(FtpError::TooManyConnections(greeting.text));
+        }
         s.expect(greeting, &[2])?;
 
         if target.security == Security::Explicit {
@@ -380,6 +408,8 @@ impl Session {
     fn expect(&self, r: Reply, classes: &[u16]) -> Result<Reply, FtpError> {
         if classes.contains(&r.class()) {
             Ok(r)
+        } else if r.code == 421 {
+            Err(FtpError::TooManyConnections(r.text))
         } else if r.code == 550 {
             Err(FtpError::NotFound(r.text))
         } else {

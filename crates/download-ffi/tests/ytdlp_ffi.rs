@@ -358,3 +358,45 @@ fn a_local_browser_page_is_not_given_to_ytdlp() {
     assert_eq!(err.code.as_deref(), Some("POLICY_BLOCKED"), "{err:?}");
     assert!(!marker.exists(), "yt-dlp was asked to fetch a local page");
 }
+
+#[test]
+fn proxy_setting_is_forwarded_to_ytdlp() {
+    let e = Env::new("proxy-flag");
+    e.set("proxy.mode", "manual");
+    e.set("proxy.type", "http");
+    e.set("proxy.host", "proxy.corp.internal");
+    e.set("proxy.port", "8888");
+
+    let args_file = e.root.join("bin/args.txt");
+    let out = e.root.join("bin/out.json");
+    std::fs::write(
+        &out,
+        progressive("http://127.0.0.1:9/video.mp4", "Proxy Test"),
+    )
+    .unwrap();
+    let bin = e.root.join("bin/yt-dlp");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\ncat '{}'\n",
+            args_file.display(),
+            out.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let id = e.add("http://example.com/video", None);
+    assert_eq!(e.start(&id), DF_OK);
+    // Wait until it reaches resolving/probing
+    let start = Instant::now();
+    while !args_file.exists() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(args_file.exists(), "yt-dlp script was not invoked");
+    let args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(
+        args.contains("--proxy http://proxy.corp.internal:8888"),
+        "yt-dlp args missing --proxy: {args}"
+    );
+}

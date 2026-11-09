@@ -197,6 +197,17 @@ pub async fn resolve(
     format: Option<&str>,
     timeout: Duration,
 ) -> Result<Resolved, YtdlpError> {
+    resolve_with_proxy(bin, page_url, format, None, timeout).await
+}
+
+/// Resolves a page URL with an optional proxy URL (e.g. `http://proxy:8080`, `socks5://...`).
+pub async fn resolve_with_proxy(
+    bin: &Path,
+    page_url: &str,
+    format: Option<&str>,
+    proxy: Option<&str>,
+    timeout: Duration,
+) -> Result<Resolved, YtdlpError> {
     if !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
         return Err(YtdlpError::Failed(
             "only http(s) pages can be resolved".into(),
@@ -211,11 +222,13 @@ pub async fn resolve(
         "--no-progress",
         "-f",
         format.unwrap_or("bv*+ba/b"),
-        "--",
-        page_url,
-    ])
-    .stdin(std::process::Stdio::null())
-    .kill_on_drop(true);
+    ]);
+    if let Some(p) = proxy.filter(|p| !p.trim().is_empty()) {
+        cmd.args(["--proxy", p]);
+    }
+    cmd.args(["--", page_url])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| YtdlpError::Timeout(timeout.as_secs()))??;

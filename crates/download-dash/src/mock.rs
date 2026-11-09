@@ -31,6 +31,26 @@ impl MockDashServer {
 
     /// Same, with `segment_delay` before every media segment (restart tests); counts segment
     /// requests in `segment_requests`.
+    pub async fn start_with_retries(
+        mpd_xml: String,
+        video_init: Vec<u8>,
+        video_segments: Vec<Vec<u8>>,
+        audio_init: Option<Vec<u8>>,
+        audio_segments: Vec<Vec<u8>>,
+        fail_first_n_segments: usize,
+    ) -> Self {
+        Self::start_internal(
+            mpd_xml,
+            video_init,
+            video_segments,
+            audio_init,
+            audio_segments,
+            std::time::Duration::ZERO,
+            fail_first_n_segments,
+        )
+        .await
+    }
+
     pub async fn start_with_delay(
         mpd_xml: String,
         video_init: Vec<u8>,
@@ -38,6 +58,27 @@ impl MockDashServer {
         audio_init: Option<Vec<u8>>,
         audio_segments: Vec<Vec<u8>>,
         segment_delay: std::time::Duration,
+    ) -> Self {
+        Self::start_internal(
+            mpd_xml,
+            video_init,
+            video_segments,
+            audio_init,
+            audio_segments,
+            segment_delay,
+            0,
+        )
+        .await
+    }
+
+    async fn start_internal(
+        mpd_xml: String,
+        video_init: Vec<u8>,
+        video_segments: Vec<Vec<u8>>,
+        audio_init: Option<Vec<u8>>,
+        audio_segments: Vec<Vec<u8>>,
+        segment_delay: std::time::Duration,
+        fail_first_n_segments: usize,
     ) -> Self {
         let segment_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seg_counter = std::sync::Arc::clone(&segment_requests);
@@ -99,7 +140,11 @@ impl MockDashServer {
                                 let num_str = path.trim_start_matches("/video_seg_").trim_end_matches(".m4s");
                                 if let Ok(idx) = num_str.parse::<usize>() {
                                     if idx < v_segs.len() {
-                                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        let attempt = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        if attempt < fail_first_n_segments {
+                                            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                            return;
+                                        }
                                         tokio::time::sleep(segment_delay).await;
                                         let body = &v_segs[idx];
                                         let resp = format!(
@@ -127,7 +172,15 @@ impl MockDashServer {
                                 let num_str = path.trim_start_matches("/audio_seg_").trim_end_matches(".m4s");
                                 if let Ok(idx) = num_str.parse::<usize>() {
                                     if idx < a_segs.len() {
-                                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        let attempt = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        if attempt < fail_first_n_segments {
+                                            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable
+Content-Length: 0
+Connection: close
+
+").await;
+                                            return;
+                                        }
                                         tokio::time::sleep(segment_delay).await;
                                         let body = &a_segs[idx];
                                         let resp = format!(

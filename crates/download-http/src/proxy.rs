@@ -89,12 +89,14 @@ impl ProxyConfig {
         match mode.trim().to_ascii_lowercase().as_str() {
             "direct" => Self::Direct,
             "manual" => {
-                let host = host.trim();
-                match (ProxyKind::parse(kind), u16::try_from(port)) {
-                    (Some(kind), Ok(port)) if !host.is_empty() && port > 0 => {
+                let raw_host = host.trim();
+                let (clean_host, port_override) = sanitize_proxy_host_and_port(raw_host);
+                let final_port = port_override.or_else(|| u16::try_from(port).ok());
+                match (ProxyKind::parse(kind), final_port) {
+                    (Some(kind), Some(port)) if !clean_host.is_empty() && port > 0 => {
                         Self::Manual(ManualProxy {
                             kind,
-                            host: host.to_string(),
+                            host: clean_host,
                             port,
                             username: (!username.trim().is_empty())
                                 .then(|| username.trim().to_string()),
@@ -106,6 +108,30 @@ impl ProxyConfig {
                 }
             }
             _ => Self::System,
+        }
+    }
+
+    /// Formats the proxy as a URL string for external tools like yt-dlp (`--proxy`).
+    pub fn proxy_url(&self) -> Option<String> {
+        match self {
+            Self::Direct => None,
+            Self::System => None,
+            Self::Manual(m) => {
+                let mut url =
+                    url::Url::parse(&format!("{}://placeholder", m.kind.scheme())).ok()?;
+                let host = if m.host.contains(':') && !m.host.starts_with('[') {
+                    format!("[{}]", m.host)
+                } else {
+                    m.host.clone()
+                };
+                let _ = url.set_host(Some(&host));
+                let _ = url.set_port(Some(m.port));
+                if let Some(u) = &m.username {
+                    let _ = url.set_username(u);
+                    let _ = url.set_password(m.password.as_deref());
+                }
+                Some(url.to_string())
+            }
         }
     }
 
@@ -149,7 +175,9 @@ impl ProxyConfig {
                 } else {
                     m.host.clone()
                 };
-                let _ = url.set_host(Some(&host));
+                if url.set_host(Some(&host)).is_err() || url.host_str() == Some("placeholder") {
+                    return Ok(builder.no_proxy());
+                }
                 let _ = url.set_port(Some(m.port));
                 if m.kind == ProxyKind::Socks5 {
                     // SOCKS credentials travel in the URL (percent-encoded by `url`).
@@ -169,6 +197,48 @@ impl ProxyConfig {
             }
         }
     }
+}
+
+/// Strips schemes, trailing slashes, and paths from proxy host inputs (e.g. `http://proxy:8080/`),
+/// extracting the cleaned host and an optional port override.
+fn sanitize_proxy_host_and_port(input: &str) -> (String, Option<u16>) {
+    let s = input.trim();
+    if s.is_empty() {
+        return (String::new(), None);
+    }
+    // If user provided a URL scheme or path like http://proxy:8080 or proxy:8080/path
+    let candidate = if s.contains("://") {
+        s.to_string()
+    } else {
+        format!("http://{}", s)
+    };
+    if let Ok(parsed) = url::Url::parse(&candidate) {
+        if let Some(h) = parsed.host_str() {
+            let h = h.trim_start_matches('[').trim_end_matches(']');
+            return (h.to_string(), parsed.port());
+        }
+    }
+    // Fallback: strip leading scheme and trailing path manually
+    let stripped = s
+        .split("://")
+        .last()
+        .unwrap_or(s)
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let (h, p) = if let Some((h_str, p_str)) = stripped.rsplit_once(':') {
+        if !h_str.contains(':') || (h_str.starts_with('[') && h_str.ends_with(']')) {
+            (h_str, p_str.parse::<u16>().ok())
+        } else {
+            (stripped, None)
+        }
+    } else {
+        (stripped, None)
+    };
+    (
+        h.trim_start_matches('[').trim_end_matches(']').to_string(),
+        p,
+    )
 }
 
 /// The bypass list as the UI documents it (comma or space separated, `*.example.com`) in
@@ -267,5 +337,26 @@ mod tests {
         let np = reqwest::NoProxy::from_string(&normalize_bypass("*.corp files.lan")).unwrap();
         let _ = np; // matching itself is reqwest's; the format is what was wrong
         assert_eq!(ProxyConfig::Direct.proxy_host(), None);
+    }
+
+    #[test]
+    fn validates_and_sanitizes_proxy_host_field() {
+        // http://proxy:8080 typed into host field parses cleanly without placeholder fallback
+        let c = ProxyConfig::from_settings(
+            "manual",
+            "http",
+            "http://proxy.corp.internal:8080",
+            0,
+            "",
+            None,
+            "",
+        );
+        match c {
+            ProxyConfig::Manual(m) => {
+                assert_eq!(m.host, "proxy.corp.internal");
+                assert_eq!(m.port, 8080);
+            }
+            _ => panic!("expected Manual proxy"),
+        }
     }
 }
