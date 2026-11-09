@@ -39,7 +39,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 9;
+pub const DF_ABI_VERSION: u32 = 10;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -997,9 +997,16 @@ async fn resolve_step(
     let page_host = url::Url::parse(&page)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-    let r = download_ytdlp::resolve(&bin, &page, None, std::time::Duration::from_secs(120))
-        .await
-        .map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
+    let proxy_url = shared.http_client.proxy().proxy_url();
+    let r = download_ytdlp::resolve_with_proxy(
+        &bin,
+        &page,
+        None,
+        proxy_url.as_deref(),
+        std::time::Duration::from_secs(120),
+    )
+    .await
+    .map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
 
     // yt-dlp's headers plus the browser's; the job's public_only policy covers the media URLs
     // too (checked on every request, A5.15).
@@ -1531,13 +1538,22 @@ async fn run_sabr(
     }
     let (tx, rx) = mpsc::channel(256);
     let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
-    let res = d.execute(job_id, &shared.parts_dir, token, tx).await;
+    let res = d
+        .execute_with(&shared.http_client, job_id, &shared.parts_dir, token, tx)
+        .await;
     let last = fwd.await.unwrap_or_default();
     let outcome = match res {
-        Ok(_) => {
+        Ok(final_path) => {
+            let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
             if let Ok(storage) = shared.storage.lock() {
                 if let Ok(Some(mut r)) = storage.get_download(job_id) {
                     r.status = "complete".to_string();
+                    r.filename = final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(r.filename);
+                    r.final_path = Some(final_path.to_string_lossy().to_string());
+                    r.total_bytes = Some(size);
                     r.completed_at = Some(iso8601_now());
                     r.updated_at = iso8601_now();
                     let _ = storage.upsert_download(&r);
@@ -1708,11 +1724,32 @@ fn add_ftp(
         file_exists: download_files::FileExistsPolicy::Rename,
     };
     let job_id = Uuid::new_v4().to_string();
+    let sanitized_url = target.sanitized_url();
+    // A login typed into the URL becomes a Site Manager entry for the host (unless one exists),
+    // with the password in the OS keyring like every other saved password (P7-5): only the
+    // sanitized URL is stored. Without a keyring nothing is saved in plain text; the login then
+    // lasts for this session only.
+    if !target.user.is_empty() && target.user != "anonymous" && !target.pass.is_empty() {
+        if let Ok(storage) = ctx.storage.lock() {
+            if let Ok(None) = storage.find_credential_for_host(&target.host) {
+                let key = download_storage::secrets::site_key(&target.host);
+                if ctx.secrets.set(&key, &target.pass).is_ok() {
+                    let cred = download_storage::SiteCredential {
+                        pattern: target.host.clone(),
+                        username: target.user.clone(),
+                        password: String::new(),
+                        custom_headers_json: None,
+                    };
+                    let _ = storage.save_site_credential(&cred);
+                }
+            }
+        }
+    }
     let rec = download_storage::DownloadRecord {
         id: job_id.clone(),
         kind: download_storage::DownloadKind::Ftp,
         parent_id: None,
-        url: url.to_string(),
+        url: sanitized_url,
         filename: job.filename.clone(),
         directory: dest_dir.to_string(),
         category: String::new(),
@@ -2183,14 +2220,38 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                 DownloadKind::Dash => {
                     let headers: HashMap<String, String> =
                         serde_json::from_str(&rec.safe_headers_json).unwrap_or_default();
-                    let downloader = Arc::new(download_dash::DashDownloader::new(
-                        rec.url.clone(),
-                        PathBuf::from(&rec.directory),
-                        rec.filename.clone(),
-                        headers,
-                        rec.connections as usize,
-                        rec.public_only,
-                    ));
+                    let manifest_path = parts_path.join(format!("{}.mpd", rec.id));
+                    let downloader = if manifest_path.exists() {
+                        if let Ok(content) = std::fs::read_to_string(&manifest_path) {
+                            Arc::new(download_dash::DashDownloader::with_manifest_content(
+                                content,
+                                rec.url.clone(),
+                                PathBuf::from(&rec.directory),
+                                rec.filename.clone(),
+                                headers,
+                                rec.connections as usize,
+                                rec.public_only,
+                            ))
+                        } else {
+                            Arc::new(download_dash::DashDownloader::new(
+                                rec.url.clone(),
+                                PathBuf::from(&rec.directory),
+                                rec.filename.clone(),
+                                headers,
+                                rec.connections as usize,
+                                rec.public_only,
+                            ))
+                        }
+                    } else {
+                        Arc::new(download_dash::DashDownloader::new(
+                            rec.url.clone(),
+                            PathBuf::from(&rec.directory),
+                            rec.filename.clone(),
+                            headers,
+                            rec.connections as usize,
+                            rec.public_only,
+                        ))
+                    };
                     let phase = match rec.status.as_str() {
                         "error" => Phase::Failed,
                         _ => Phase::Ready,
@@ -3221,6 +3282,114 @@ pub unsafe extern "C" fn df_download_add_dash(
     DF_OK
 }
 
+/// Adds a native MPEG-DASH stream download job with an inline MPD manifest string.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_dash_manifest(
+    handle: DfEngineHandle,
+    manifest_xml: *const c_char,
+    base_url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    headers_json: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
+    if handle.is_null() || manifest_xml.is_null() || destination_dir.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (xml_str, base_str, fname, dest) = match (
+        req_str(manifest_xml),
+        opt_str(base_url),
+        opt_str(filename),
+        req_str(destination_dir),
+    ) {
+        (Ok(x), Ok(b), Ok(f), Ok(d)) => (x, b.unwrap_or(""), f.unwrap_or("").to_string(), d),
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => return e,
+    };
+
+    let headers_opt = opt_str(headers_json).ok().flatten();
+    let is_browser = headers_opt.is_some();
+    let (headers, safe_headers_json) = if let Some(raw) = headers_opt {
+        match serde_json::from_str::<HashMap<String, String>>(raw) {
+            Ok(h) => {
+                let filtered: HashMap<String, String> = h
+                    .into_iter()
+                    .filter(|(k, _)| !is_blocked_forward_header(k))
+                    .collect();
+                let json = serde_json::to_string(&filtered).unwrap_or_default();
+                (filtered, json)
+            }
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        }
+    } else {
+        (HashMap::new(), String::new())
+    };
+
+    let ctx = &*(handle as *const EngineContext);
+    let job_id = Uuid::new_v4().to_string();
+    let clean_fname = media_filename(&fname, base_str);
+
+    // Persist manifest XML to parts_dir/<job_id>.mpd so job survives restarts
+    let parts_dir = ctx.parts_dir.clone();
+    let _ = std::fs::create_dir_all(&parts_dir);
+    let manifest_file = parts_dir.join(format!("{}.mpd", job_id));
+    if let Err(e) = std::fs::write(&manifest_file, xml_str) {
+        eprintln!("[download-ffi] Failed to write DASH manifest: {:?}", e);
+    }
+
+    let dash_rec = download_storage::DownloadRecord {
+        id: job_id.clone(),
+        kind: download_storage::DownloadKind::Dash,
+        parent_id: None,
+        url: base_str.to_string(),
+        filename: clean_fname.clone(),
+        directory: dest.to_string(),
+        category: "Video".to_string(),
+        connections: connections.clamp(1, 16),
+        total_bytes: None,
+        status: "queued".to_string(),
+        validator: None,
+        ranges: true,
+        safe_headers_json,
+        public_only: is_browser,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    };
+    if let Ok(storage) = ctx.storage.lock() {
+        if let Err(e) = storage.upsert_download(&dash_rec) {
+            eprintln!(
+                "[download-ffi] Failed to upsert DASH manifest record: {:?}",
+                e
+            );
+        }
+    }
+
+    let downloader = Arc::new(download_dash::DashDownloader::with_manifest_content(
+        xml_str.to_string(),
+        base_str.to_string(),
+        PathBuf::from(dest),
+        clean_fname,
+        headers,
+        connections as usize,
+        is_browser,
+    ));
+
+    register(ctx, &job_id, JobKind::Dash(Some(downloader)), Phase::Ready);
+    write_job_id(&job_id, out_job_id, out_job_id_size);
+    DF_OK
+}
+
 /// Adds a native YouTube SABR streaming download job to the engine.
 ///
 /// # Safety
@@ -3260,6 +3429,28 @@ pub unsafe extern "C" fn df_download_add_sabr(
         .unwrap_or_default();
 
     let ctx = &*(handle as *const EngineContext);
+
+    // P8-0b: the browser re-sent a video whose job is not finished (its session expired, or the
+    // app restarted, which leaves a SABR job without a session). Continue that job with the
+    // fresh session instead of adding a duplicate.
+    let watch_url = format!("https://www.youtube.com/watch?v={}", session.video_id);
+    let existing = ctx.storage.lock().ok().and_then(|st| {
+        st.load_all().ok()?.into_iter().find_map(|(r, _)| {
+            (r.kind == download_storage::DownloadKind::Sabr
+                && r.url == watch_url
+                && r.status != "complete")
+                .then_some(r.id)
+        })
+    });
+    if let Some(id) = existing {
+        let rc = refresh_sabr_job(ctx, &id, session, opt_str(headers_json).ok().flatten());
+        if rc == DF_OK || rc == DF_ERR_ALREADY_RUNNING {
+            write_job_id(&id, out_job_id, out_job_id_size);
+            return DF_OK;
+        }
+        return rc;
+    }
+
     let job_id = Uuid::new_v4().to_string();
     let clean_fname = if fname.is_empty() {
         format!("{}.mp4", session.video_id)
@@ -4527,6 +4718,116 @@ pub unsafe extern "C" fn df_download_refresh_adaptive(
             rec.error_message = None;
             rec.updated_at = iso8601_now();
             let _ = storage.upsert_download(&rec);
+        }
+    }
+
+    emit_status(
+        &ctx.shared,
+        id_str,
+        &Snapshot::default(),
+        DF_STATUS_QUEUED,
+        None,
+    );
+
+    DF_OK
+}
+
+/// Refreshes an expired or failed YouTube SABR streaming download job with fresh session JSON.
+///
+/// # Safety
+/// Pointer arguments must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_refresh_sabr(
+    handle: DfEngineHandle,
+    job_id: *const c_char,
+    sabr_json: *const c_char,
+    headers_json: *const c_char,
+) -> c_int {
+    if handle.is_null() || job_id.is_null() || sabr_json.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let (id_str, sabr_str) = match (req_str(job_id), req_str(sabr_json)) {
+        (Ok(i), Ok(s)) => (i, s),
+        _ => return DF_ERR_INVALID_UTF8,
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let session = match download_sabr::NormalizedSabrSession::parse_from_json(sabr_str) {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    refresh_sabr_job(ctx, id_str, session, opt_str(headers_json).ok().flatten())
+}
+
+/// Gives an existing SABR job a fresh browser session and puts it back to Queued (P8-0b).
+/// Used by `df_download_refresh_sabr` and by `df_download_add_sabr` when the browser re-sends
+/// a video whose job failed (the production path: the user clicks the video again).
+fn refresh_sabr_job(
+    ctx: &EngineContext,
+    id_str: &str,
+    session: download_sabr::NormalizedSabrSession,
+    headers_json: Option<&str>,
+) -> c_int {
+    if ctx
+        .active_jobs
+        .lock()
+        .map(|a| a.contains_key(id_str))
+        .unwrap_or(false)
+    {
+        return DF_ERR_ALREADY_RUNNING;
+    }
+
+    let (dest_dir, filename) = {
+        let storage = match ctx.storage.lock() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        match storage.get_download(id_str) {
+            Ok(Some(rec)) => {
+                if rec.kind != download_storage::DownloadKind::Sabr {
+                    return DF_ERR_ENGINE;
+                }
+                (rec.directory.clone(), rec.filename.clone())
+            }
+            _ => return DF_ERR_NOT_FOUND,
+        }
+    };
+
+    let headers: HashMap<String, String> = headers_json
+        .and_then(|s| serde_json::from_str::<HashMap<String, String>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| !is_blocked_forward_header(k))
+        .collect();
+
+    let downloader = Arc::new(download_sabr::SabrDownloader::new(
+        session,
+        PathBuf::from(&dest_dir),
+        filename,
+        headers,
+    ));
+
+    {
+        let mut jobs = match ctx.jobs.lock() {
+            Ok(j) => j,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        if let Some(entry) = jobs.get_mut(id_str) {
+            entry.kind = JobKind::Sabr(Some(downloader));
+            entry.phase = Phase::Ready;
+        } else {
+            return DF_ERR_NOT_FOUND;
+        }
+    }
+
+    {
+        if let Ok(storage) = ctx.storage.lock() {
+            if let Ok(Some(mut rec)) = storage.get_download(id_str) {
+                rec.status = "queued".to_string();
+                rec.error_code = None;
+                rec.error_message = None;
+                rec.updated_at = iso8601_now();
+                let _ = storage.upsert_download(&rec);
+            }
         }
     }
 
@@ -5816,6 +6117,190 @@ pub unsafe extern "C" fn df_proxy_has_password(handle: DfEngineHandle) -> c_int 
         Ok(_) => 0,
         Err(_) => DF_ERR_ENGINE,
     }
+}
+
+/// Expands a wildcard URL template ([001-250], [a-z], step) into a JSON array of URLs (P8-1).
+///
+/// # Safety
+///  must be a valid NUL-terminated string.  must be a non-null pointer to *char.
+#[no_mangle]
+pub unsafe extern "C" fn df_wildcard_expand(
+    pattern: *const c_char,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    if pattern.is_null() || out_json.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let pat_str = match CStr::from_ptr(pattern).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    match download_core::expand_wildcard(pat_str) {
+        Ok(urls) => match serde_json::to_string(&urls) {
+            Ok(json) => match CString::new(json) {
+                Ok(c_str) => {
+                    *out_json = c_str.into_raw();
+                    DF_OK
+                }
+                Err(_) => DF_ERR_ENGINE,
+            },
+            Err(_) => DF_ERR_ENGINE,
+        },
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Imports URLs from text content (.txt, .lst, .csv) into a JSON array of objects (P8-2).
+///
+/// # Safety
+///  must be a valid NUL-terminated string.  must be a non-null pointer to *char.
+#[no_mangle]
+pub unsafe extern "C" fn df_urllist_import(
+    content: *const c_char,
+    format_hint: *const c_char,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    if content.is_null() || out_json.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let text = match CStr::from_ptr(content).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    let hint = if format_hint.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(format_hint).to_str().unwrap_or("")
+    };
+
+    // An explicit hint wins; the first line is sniffed only when the caller has none.
+    let sniffed_csv = hint.is_empty()
+        && text
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains(',') && l.to_ascii_lowercase().contains("url"));
+    let items = if hint.eq_ignore_ascii_case("csv") || sniffed_csv {
+        download_core::parse_csv(text)
+    } else {
+        download_core::parse_plain_or_lst(text)
+    };
+
+    match serde_json::to_string(&items) {
+        Ok(json) => match CString::new(json) {
+            Ok(c_str) => {
+                *out_json = c_str.into_raw();
+                DF_OK
+            }
+            Err(_) => DF_ERR_ENGINE,
+        },
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Exports all downloads from storage as a JSON string (P8-2).
+///
+/// # Safety
+/// `handle` must be a valid engine handle. `out_json` must be a non-null pointer to *char.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_export_all_json(
+    handle: DfEngineHandle,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    if handle.is_null() || out_json.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let storage = match ctx.storage.lock() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+    match storage.load_all() {
+        Ok(items) => {
+            let records: Vec<download_storage::DownloadRecord> =
+                items.into_iter().map(|(r, _)| r).collect();
+            match serde_json::to_string_pretty(&records) {
+                Ok(json) => match CString::new(json) {
+                    Ok(c_str) => {
+                        *out_json = c_str.into_raw();
+                        DF_OK
+                    }
+                    Err(_) => DF_ERR_ENGINE,
+                },
+                Err(_) => DF_ERR_ENGINE,
+            }
+        }
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Called once when a Site Grabber crawl ends. `rc` is `DF_OK` with `json` a JSON array of
+/// `DiscoveredFile` objects, or `DF_ERR_ENGINE` with `json` = `{"error_code","message"}`.
+/// `json` is valid only during the call, which runs on an engine thread.
+pub type DfSpiderCallback =
+    unsafe extern "C" fn(user_data: *mut c_void, rc: c_int, json: *const c_char);
+
+/// Starts a Site Grabber crawl on the engine runtime and returns immediately (A5.4, P8-5).
+/// `config_json` is a serialized `SpiderConfig`. The callback fires exactly once, unless the
+/// engine is destroyed first.
+///
+/// # Safety
+/// `handle` must be a valid engine handle and `config_json` a NUL-terminated string.
+/// `user_data` must stay valid until the callback runs.
+#[no_mangle]
+pub unsafe extern "C" fn df_spider_crawl(
+    handle: DfEngineHandle,
+    config_json: *const c_char,
+    callback: Option<DfSpiderCallback>,
+    user_data: *mut c_void,
+) -> c_int {
+    if handle.is_null() || config_json.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let Some(callback) = callback else {
+        return DF_ERR_NULL_PTR;
+    };
+    let ctx = &*(handle as *const EngineContext);
+    let raw_cfg = match CStr::from_ptr(config_json).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let config: download_core::SpiderConfig = match serde_json::from_str(raw_cfg) {
+        Ok(cfg) => cfg,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+
+    // The engine's shared client: the user's proxy applies, and `public_only` is enforced
+    // per request, per redirect and at DNS.
+    let spider = download_core::Spider::new(config, Arc::new(ctx.http_client.clone()));
+    let user = user_data as usize;
+    ctx.runtime.spawn(async move {
+        let (rc, json) = match spider.crawl().await {
+            Ok(files) => (
+                DF_OK,
+                serde_json::to_string(&files).unwrap_or_else(|_| "[]".into()),
+            ),
+            Err(e) => {
+                let code = match &e {
+                    download_core::SpiderError::PolicyBlocked(_) => "POLICY_BLOCKED",
+                    download_core::SpiderError::Url(_) => "URL_INVALID",
+                    download_core::SpiderError::Http(h) => {
+                        if h.code() == "POLICY_BLOCKED" {
+                            "POLICY_BLOCKED"
+                        } else {
+                            "NET_IO"
+                        }
+                    }
+                };
+                (
+                    DF_ERR_ENGINE,
+                    serde_json::json!({"error_code": code, "message": e.to_string()}).to_string(),
+                )
+            }
+        };
+        let c = CString::new(json).unwrap_or_default();
+        let _ = catch_unwind(|| callback(user as *mut c_void, rc, c.as_ptr()));
+    });
+    DF_OK
 }
 
 /// Frees strings allocated inside a DfSiteCredential.

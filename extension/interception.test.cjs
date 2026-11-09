@@ -19,7 +19,7 @@ function loadBackground(rulesMock = null) {
         if (payload.action === 'rules') {
           return {
             ok: true,
-            protocolVersion: 1,
+            protocolVersion: 2,
             rules: rulesMock || {
               browser_integration: true,
               monitored_extensions: 'ZIP EXE MP4',
@@ -28,7 +28,7 @@ function loadBackground(rulesMock = null) {
             }
           };
         }
-        return { ok: true, protocolVersion: 1 };
+        return { ok: true, protocolVersion: 2 };
       }
     },
     storage: { session: storage, local: storage },

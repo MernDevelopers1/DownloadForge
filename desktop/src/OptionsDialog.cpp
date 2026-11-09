@@ -105,7 +105,7 @@ void OptionsDialog::createGeneralTab()
     m_chkShowFileInfoDialog->setObjectName("chkShowFileInfoDialog");
     m_chkMonitorClipboard->setObjectName("chkMonitorClipboard");
     m_chkShowFileInfoDialog->setToolTip(tr("Browser downloads open the Download File Info dialog instead of starting at once"));
-    laterPhase(m_chkMonitorClipboard, tr("Clipboard monitoring arrives in Phase 8 (P8-3)"));
+    m_chkMonitorClipboard->setToolTip(tr("Copying a link to a file of a monitored type (Downloads tab) offers to download it"));
 
     gLayout->addWidget(m_chkBrowserIntegration);
     gLayout->addWidget(m_chkStartOnLogin);

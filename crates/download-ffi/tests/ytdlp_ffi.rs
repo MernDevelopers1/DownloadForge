@@ -358,3 +358,98 @@ fn a_local_browser_page_is_not_given_to_ytdlp() {
     assert_eq!(err.code.as_deref(), Some("POLICY_BLOCKED"), "{err:?}");
     assert!(!marker.exists(), "yt-dlp was asked to fetch a local page");
 }
+
+#[test]
+fn proxy_setting_is_forwarded_to_ytdlp() {
+    let e = Env::new("proxy-flag");
+    e.set("proxy.mode", "manual");
+    e.set("proxy.type", "http");
+    e.set("proxy.host", "proxy.corp.internal");
+    e.set("proxy.port", "8888");
+
+    let args_file = e.root.join("bin/args.txt");
+    let out = e.root.join("bin/out.json");
+    std::fs::write(
+        &out,
+        progressive("http://127.0.0.1:9/video.mp4", "Proxy Test"),
+    )
+    .unwrap();
+    let bin = e.root.join("bin/yt-dlp");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\ncat '{}'\n",
+            args_file.display(),
+            out.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let id = e.add("http://example.com/video", None);
+    assert_eq!(e.start(&id), DF_OK);
+    // Wait until it reaches resolving/probing
+    let start = Instant::now();
+    while !args_file.exists() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(args_file.exists(), "yt-dlp script was not invoked");
+    let args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(
+        args.contains("--proxy http://proxy.corp.internal:8888"),
+        "yt-dlp args missing --proxy: {args}"
+    );
+}
+
+// Review fix (P8-0c): the proxy password was passed in yt-dlp's argv, which every local user can
+// read from /proc/<pid>/cmdline. It goes in a private config file instead.
+#[test]
+fn proxy_password_is_not_on_the_ytdlp_command_line() {
+    let e = Env::new("proxy-secret");
+    e.set("proxy.mode", "manual");
+    e.set("proxy.type", "http");
+    e.set("proxy.host", "proxy.corp.internal");
+    e.set("proxy.port", "8888");
+    e.set("proxy.username", "pu");
+    let pw = CString::new("pr0xy-s3cret").unwrap();
+    assert_eq!(unsafe { df_proxy_set_password(e.h, pw.as_ptr()) }, DF_OK);
+
+    let args_file = e.root.join("bin/args.txt");
+    let cfg_file = e.root.join("bin/cfg.txt");
+    let out = e.root.join("bin/out.json");
+    std::fs::write(
+        &out,
+        progressive("http://127.0.0.1:9/video.mp4", "Proxy Secret"),
+    )
+    .unwrap();
+    let bin = e.root.join("bin/yt-dlp");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{args}.tmp'\nwhile [ $# -gt 0 ]; do if [ \"$1\" = --config-locations ]; then cat \"$2\" > '{cfg}'; ls -l \"$2\" >> '{cfg}'; fi; shift; done\nmv '{args}.tmp' '{args}'\ncat '{out}'\n",
+            args = args_file.display(),
+            cfg = cfg_file.display(),
+            out = out.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let id = e.add("http://example.com/video", None);
+    assert_eq!(e.start(&id), DF_OK);
+    let start = Instant::now();
+    while !args_file.exists() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let args = std::fs::read_to_string(&args_file).expect("yt-dlp was invoked");
+    assert!(!args.contains("pr0xy-s3cret"), "password in argv: {args}");
+    let cfg = std::fs::read_to_string(&cfg_file).expect("a --config-locations file");
+    assert!(
+        cfg.contains("--proxy http://pu:pr0xy-s3cret@proxy.corp.internal:8888"),
+        "{cfg}"
+    );
+    assert!(
+        cfg.contains("-rw-------"),
+        "config file must be private: {cfg}"
+    );
+}

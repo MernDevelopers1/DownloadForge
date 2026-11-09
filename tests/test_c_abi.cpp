@@ -45,7 +45,7 @@ int main() {
     CHECK(std::strcmp(version, "0.1.0") == 0);
     std::cout << "[Test C-ABI] Core Version: " << version << " (Verified)" << std::endl;
     CHECK(df_abi_version() == DF_ABI_VERSION);
-    CHECK(DF_ABI_VERSION == 9);
+    CHECK(DF_ABI_VERSION == 10);
 
     // 2. Verify Engine Lifecycle
     const auto parts_dir = (std::filesystem::temp_directory_path() / "df_test_parts").string();
@@ -220,6 +220,9 @@ int main() {
     // Verify Adaptive Refresh export (ABI v8)
     CHECK(df_download_refresh_adaptive(engine, "no-such-job", "http://example.com/v.mp4", "http://example.com/a.mp4", nullptr) == DF_ERR_NOT_FOUND);
 
+    // Verify SABR Refresh export (ABI v10)
+    CHECK(df_download_refresh_sabr(engine, "no-such-job", "{}", nullptr) == DF_ERR_ENGINE);
+
     // ABI v9 (P7-5): proxy password in the keyring (memory store in tests), never read back.
     CHECK(df_proxy_has_password(engine) == 0);
     CHECK(df_proxy_set_password(engine, "abi-secret") == DF_OK);
@@ -243,6 +246,40 @@ int main() {
     char tid[64] = {0};
     CHECK(df_download_add_torrent(engine, "/no/such/file.torrent", "/tmp", tid, sizeof(tid)) == DF_ERR_NOT_FOUND);
     CHECK(df_download_add_torrent(engine, "https://example.com/a.torrent", "/tmp", tid, sizeof(tid)) == DF_ERR_ENGINE);
+
+    // ABI v10 (P8-0a): inline DASH manifest
+    char dash_id[64] = {0};
+    const char* sample_mpd = "<MPD><Period><AdaptationSet><Representation id=\"1\" bandwidth=\"1000\"><BaseURL>http://example.com/seg.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>";
+    CHECK(df_download_add_dash_manifest(engine, sample_mpd, "http://example.com/video", "test.mp4", "/tmp", 2, nullptr, dash_id, sizeof(dash_id)) == DF_OK);
+    CHECK(std::strlen(dash_id) > 0);
+
+    // P8-1: Verify Wildcard Expansion export
+    char* wc_json = nullptr;
+    CHECK(df_wildcard_expand("http://example.com/ch[1-2].zip", &wc_json) == DF_OK);
+    CHECK(wc_json != nullptr);
+    CHECK(std::strstr(wc_json, "http://example.com/ch1.zip") != nullptr);
+    CHECK(std::strstr(wc_json, "http://example.com/ch2.zip") != nullptr);
+    df_string_free(wc_json);
+
+    // P8-2: Verify URL List Import & Export exports
+    char* imp_json = nullptr;
+    const char* sample_list = "http://example.com/a.iso\nhttp://example.com/b.iso\n";
+    CHECK(df_urllist_import(sample_list, "txt", &imp_json) == DF_OK);
+    CHECK(imp_json != nullptr);
+    CHECK(std::strstr(imp_json, "http://example.com/a.iso") != nullptr);
+    df_string_free(imp_json);
+
+    char* exp_all_json = nullptr;
+    CHECK(df_download_export_all_json(engine, &exp_all_json) == DF_OK);
+    CHECK(exp_all_json != nullptr);
+    df_string_free(exp_all_json);
+
+    // P8-5: Verify df_spider_crawl null checks and export presence
+    df_spider_callback_t no_op = [](void*, int32_t, const char*) {};
+    CHECK(df_spider_crawl(nullptr, "{}", no_op, nullptr) == DF_ERR_NULL_PTR);
+    CHECK(df_spider_crawl(engine, nullptr, no_op, nullptr) == DF_ERR_NULL_PTR);
+    CHECK(df_spider_crawl(engine, "{}", nullptr, nullptr) == DF_ERR_NULL_PTR);
+    CHECK(df_spider_crawl(engine, "invalid-json", no_op, nullptr) == DF_ERR_ENGINE);
 
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);

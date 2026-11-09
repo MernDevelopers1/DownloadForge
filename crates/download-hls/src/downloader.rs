@@ -424,32 +424,62 @@ impl HlsDownloader {
                         .map_err(|e| HlsError::PolicyBlocked(e.to_string()))?;
                 }
 
-                let mut req = http.get(seg_url);
-                for (k, v) in &seg_headers {
-                    req = req.header(k, v);
-                }
-                if let Some((offset, len)) = seg.byte_range {
-                    let end = offset + len - 1;
-                    req = req.header("Range", format!("bytes={}-{}", offset, end));
-                }
+                let mut attempts = 0;
+                let mut data = loop {
+                    attempts += 1;
+                    if cancel.is_cancelled() {
+                        return Err(HlsError::Cancelled);
+                    }
+                    let mut req = http.get(seg_url.clone());
+                    for (k, v) in &seg_headers {
+                        req = req.header(k, v);
+                    }
+                    if let Some((offset, len)) = seg.byte_range {
+                        let end = offset + len - 1;
+                        req = req.header("Range", format!("bytes={}-{}", offset, end));
+                    }
 
-                let resp = req.send().await?;
-                if !resp.status().is_success() {
-                    return Err(HlsError::Parse(format!(
-                        "Segment HTTP error: {}",
-                        resp.status()
-                    )));
-                }
-                // A byte range answered with the whole resource would be written as the segment.
-                if seg.byte_range.is_some() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
-                {
-                    return Err(HlsError::Parse(format!(
-                        "the server ignored the byte range (HTTP {})",
-                        resp.status()
-                    )));
-                }
-
-                let mut data = resp.bytes().await?.to_vec();
+                    match req.send().await {
+                        Ok(resp) => {
+                            if !resp.status().is_success() {
+                                let status = resp.status();
+                                if attempts < 3
+                                    && (status.is_server_error()
+                                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                                {
+                                    continue;
+                                }
+                                return Err(HlsError::Parse(format!(
+                                    "Segment HTTP error: {}",
+                                    status
+                                )));
+                            }
+                            if seg.byte_range.is_some()
+                                && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                            {
+                                return Err(HlsError::Parse(format!(
+                                    "the server ignored the byte range (HTTP {})",
+                                    resp.status()
+                                )));
+                            }
+                            match resp.bytes().await {
+                                Ok(b) => break b.to_vec(),
+                                Err(e) => {
+                                    if attempts < 3 {
+                                        continue;
+                                    }
+                                    return Err(HlsError::Reqwest(e));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if attempts < 3 {
+                                continue;
+                            }
+                            return Err(HlsError::Reqwest(e));
+                        }
+                    }
+                };
 
                 if let (Some(key), Some(iv)) = (seg_key, seg.iv) {
                     data = decrypt_aes_128_cbc(&data, &key, &iv)?;

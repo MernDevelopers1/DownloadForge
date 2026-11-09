@@ -206,7 +206,7 @@ async function discoverHls(tabId,url) {
     if(hlsSeen.get(tabId)===seen)await remember(tabId,variants.map(item=>({...item,title})));
   } catch {} finally {clearTimeout(timer);hlsActive--;}
 }
-const PROTOCOL_VERSION = 1;
+const PROTOCOL_VERSION = 2;
 
 function validateBridgeMessage(payload) {
   if (!payload || typeof payload !== 'object') {
@@ -288,10 +288,12 @@ async function enqueue(item, tabId) {
     // selected tracks, not every format advertised by YouTube's player.
     sabr={videoId:player.videoId,serverAbrStreamingUrl,videoPlaybackUstreamerConfig:player.ustreamerConfig,clientInfo:{clientName:player.clientName,clientVersion:player.clientVersion},formats:[video,audio].filter(Boolean),videoItag,audioItag,requestBody:captured.requestBody};
   }
-  const rawUrl = sabr?.serverAbrStreamingUrl || item.url;
-  const url = httpUrl(normalizeMediaUrl(rawUrl));
-  if (!url) throw new Error('Only direct HTTP and HTTPS links are supported.');
-  let requestHeaders = requestContext.get(tabId)?.get(url) || requestContext.get(tabId)?.get(rawUrl);
+  const dashManifest = item.dashManifest || undefined;
+  const baseUrl = httpUrl(item.baseUrl) || undefined;
+  const rawUrl = sabr?.serverAbrStreamingUrl || item.url || (dashManifest ? (baseUrl || '') : '');
+  const url = rawUrl ? httpUrl(normalizeMediaUrl(rawUrl)) : '';
+  if (!url && !dashManifest) throw new Error('Only direct HTTP and HTTPS links are supported.');
+  let requestHeaders = url ? (requestContext.get(tabId)?.get(url) || requestContext.get(tabId)?.get(rawUrl)) : undefined;
   if (!requestHeaders && tabId >= 0) {
     const tabContext = requestContext.get(tabId);
     if (tabContext && tabContext.size > 0) {
@@ -303,7 +305,7 @@ async function enqueue(item, tabId) {
       }
     }
   }
-  if ((!requestHeaders || !requestHeaders.cookie) && api.cookies?.getAll) {
+  if ((!requestHeaders || !requestHeaders.cookie) && api.cookies?.getAll && url) {
     try {
       const cookies = await api.cookies.getAll({ url });
       if (Array.isArray(cookies) && cookies.length > 0) {
@@ -330,7 +332,7 @@ async function enqueue(item, tabId) {
       try { requestHeaders.origin = new URL(effectiveReferer).origin; } catch {}
     }
   }
-  return nativeSend({action: 'download', url, youtubeFormat:item.youtubeFormat, sabr, startNow:item.startNow===true, audioUrl:httpUrl(item.audioUrl)||undefined, outputFormat:item.outputFormat, filename: item.filename, referer: effectiveReferer, requestHeaders});
+  return nativeSend({action: 'download', url: url || '', dashManifest, baseUrl, youtubeFormat:item.youtubeFormat, sabr, startNow:item.startNow===true, audioUrl:httpUrl(item.audioUrl)||undefined, outputFormat:item.outputFormat, filename: item.filename, referer: effectiveReferer, requestHeaders});
 }
 function updateSession(key,change) {
   const next = serial.then(async () => {

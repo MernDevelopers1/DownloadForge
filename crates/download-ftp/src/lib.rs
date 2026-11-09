@@ -27,6 +27,8 @@ pub enum FtpError {
     PolicyBlocked(String),
     #[error("The server rejected the user name or password")]
     AuthFailed,
+    #[error("Server connection limit exceeded (421): {0}")]
+    TooManyConnections(String),
     #[error("File not found on the server: {0}")]
     NotFound(String),
     #[error("FTP protocol error: {0}")]
@@ -40,7 +42,10 @@ pub enum FtpError {
 impl FtpError {
     /// Errors worth retrying on a new connection.
     pub fn is_transient(&self) -> bool {
-        matches!(self, FtpError::Io(_) | FtpError::Protocol(_))
+        matches!(
+            self,
+            FtpError::Io(_) | FtpError::Protocol(_) | FtpError::TooManyConnections(_)
+        )
     }
 
     /// Engine error code (catalogue key) for the desktop.
@@ -48,6 +53,7 @@ impl FtpError {
         match self {
             FtpError::PolicyBlocked(_) => "POLICY_BLOCKED",
             FtpError::AuthFailed => "ACCESS_DENIED",
+            FtpError::TooManyConnections(_) => "SERVER_LIMIT",
             FtpError::NotFound(_) => "REMOTE_NOT_FOUND",
             FtpError::AlreadyExists(_) => "FILE_ALREADY_EXISTS",
             FtpError::Io(_) | FtpError::Tls(_) => "NETWORK",

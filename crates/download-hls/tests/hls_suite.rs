@@ -348,3 +348,51 @@ async fn execute_with_uses_the_given_client_and_its_proxy() {
         "playlist and segments did not go through the proxy"
     );
 }
+
+#[tokio::test]
+async fn transient_segment_http_error_retries_and_succeeds() {
+    let seg1 = b"TEST_RETRY_SEGMENT_1".to_vec();
+    let expected = seg1.clone();
+
+    let server = MockHlsServer::start_opts(
+        vec![seg1],
+        None,
+        false,
+        None,
+        download_hls::MockHlsOptions {
+            segment_fail_first_n: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let downloader = HlsDownloader::new(
+        format!("{}/master.m3u8", server.base_url),
+        dir.path().to_path_buf(),
+        "retry.ts".into(),
+        HashMap::new(),
+        false,
+        1,
+    );
+
+    let (tx, mut rx) = mpsc::channel(100);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let out = downloader
+        .execute(
+            "job_retry",
+            &dir.path().join("parts"),
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+        .expect("download succeeds after retries");
+
+    assert_eq!(std::fs::read(out).unwrap(), expected);
+    assert_eq!(
+        server
+            .segment_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
+}

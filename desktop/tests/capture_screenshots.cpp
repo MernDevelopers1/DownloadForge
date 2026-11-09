@@ -20,6 +20,8 @@
 
 #include "AddDownloadDialog.h"
 #include "AppTheme.h"
+#include "BatchDownloadDialog.h"
+#include "DropTargetWindow.h"
 #include "DownloadCompleteDialog.h"
 #include "DownloadStatusDialog.h"
 #include "LinkPickerDialog.h"
@@ -27,6 +29,7 @@
 #include "OptionsDialog.h"
 #include <QSpinBox>
 #include "SchedulerDialog.h"
+#include "SiteGrabberWizard.h"
 #include "PowerActionCountdownDialog.h"
 #include "TestHttpServer.h"
 
@@ -251,6 +254,37 @@ int main(int argc, char* argv[])
         ok &= save(add, outDir, "p7_add_url_ftp.png");
         add->close();
         delete add;
+    }
+
+    // 12. Phase 8: Batch download with wildcards (P8-1).
+    {
+        auto* batch = new BatchDownloadDialog(win.engineHandle(), &win);
+        batch->patternEdit()->setText("https://cdn.example.org/archives/vol_[001-020].tar.gz");
+        batch->show();
+        pump(300);
+        ok &= save(batch, outDir, "p8_batch_wildcard_preview.png");
+        batch->close();
+        delete batch;
+    }
+
+    // 13. Phase 8: Drop Target Window (P8-4).
+    {
+        auto* drop = new DropTargetWindow(&win);
+        drop->show();
+        pump(300);
+        ok &= save(drop, outDir, "p8_drop_target_window.png");
+        drop->close();
+        delete drop;
+    }
+
+    // 14. Phase 8: Site Grabber Wizard (P8-5).
+    {
+        auto* grabber = new SiteGrabberWizard(win.engineHandle(), &win);
+        grabber->show();
+        pump(300);
+        ok &= save(grabber, outDir, "p8_site_grabber_wizard.png");
+        grabber->close();
+        delete grabber;
     }
 
     slow.setDelay(0); // let the transfers finish so the engine shuts down quickly

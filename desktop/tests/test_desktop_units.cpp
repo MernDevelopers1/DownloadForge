@@ -1,3 +1,7 @@
+#include "../src/BatchDownloadDialog.h"
+#include "../src/DropTargetWindow.h"
+#include "../src/ClipboardMonitor.h"
+#include "../src/SiteGrabberWizard.h"
 // P0-T4: unit tests for desktop logic that has no widget dependency.
 #include <QCoreApplication>
 #include <QFile>
@@ -37,6 +41,8 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QElapsedTimer>
+#include <QClipboard>
+#include <QUuid>
 #include <QLabel>
 #include <QLineEdit>
 #include <QSettings>
@@ -536,8 +542,8 @@ private slots:
         OptionsDialog again(e.h);
         QCOMPARE(again.findChild<QSpinBox*>("spinTimeoutSeconds")->value(), 45);
         QCOMPARE(again.findChild<QComboBox*>("comboDuplicatePolicy")->currentData().toString(), QString("ask"));
-        // Controls whose consumer is a later phase are visibly disabled, not silently dead.
-        QVERIFY(!again.findChild<QCheckBox*>("chkMonitorClipboard")->isEnabled());
+        // P8-3 gave the clipboard box its consumer (MainWindow::applyClipboardSettings).
+        QVERIFY(again.findChild<QCheckBox*>("chkMonitorClipboard")->isEnabled());
         // Phase 6 enabled controls:
         QVERIFY(again.findChild<QCheckBox*>("chkBrowserIntegration")->isEnabled());
         QVERIFY(again.findChild<QLineEdit*>("editMonitoredExtensions")->isEnabled());
@@ -1217,6 +1223,180 @@ private slots:
         char fmt[16] = {0};
         QCOMPARE(df_download_get_conversion(h, jobId.toUtf8().constData(), fmt, sizeof(fmt)), DF_OK);
         QCOMPARE(QString::fromUtf8(fmt), QString("srt"));
+    }
+
+    // P8-1: preview, and the queue list comes from the engine (the hard-coded names did not
+    // match any queue, so the choice was silently ignored).
+    void batchDownloadDialogExpandsWildcards() {
+        TempEngine e;
+        BatchDownloadDialog dlg(e.h);
+        auto* edit = dlg.findChild<QLineEdit*>();
+        QVERIFY(edit);
+        edit->setText("http://example.com/item_[01-03].zip");
+        QCOMPARE(dlg.expandedUrls().size(), 3);
+        QCOMPARE(dlg.expandedUrls().at(0), QString("http://example.com/item_01.zip"));
+        QCOMPARE(dlg.expandedUrls().at(2), QString("http://example.com/item_03.zip"));
+
+        auto* combo = dlg.findChild<QComboBox*>();
+        QVERIFY(combo);
+        QCOMPARE(dlg.targetQueue(), QString());
+        const int main = combo->findData(QString("Main download queue"));
+        QVERIFY2(main > 0, "the engine's queue must be offered");
+        combo->setCurrentIndex(main);
+        QCOMPARE(dlg.targetQueue(), QString("Main download queue"));
+
+        // Typing a huge range must not freeze the dialog (it expands on every keystroke).
+        QElapsedTimer t;
+        t.start();
+        edit->setText("http://example.com/[0-9223372036854775807].bin");
+        QVERIFY(t.elapsed() < 1000);
+        QVERIFY(dlg.expandedUrls().isEmpty());
+    }
+
+    void dropTargetWindowAcceptsDropsAndIsAlwaysOnTop() {
+        DropTargetWindow win;
+        QVERIFY(win.windowFlags() & Qt::WindowStaysOnTopHint);
+        QVERIFY(win.acceptDrops());
+    }
+
+    // P8-3: off until enabled; only links to a monitored file type count (a search URL with a
+    // query used to pop up the Add dialog); globs like "R0*" work.
+    void clipboardMonitorDetectsMonitoredExtensions() {
+        ClipboardMonitor mon;
+        QSignalSpy spy(&mon, &ClipboardMonitor::urlDetected);
+        QApplication::clipboard()->setText("https://example.com/off.zip");
+        QCOMPARE(spy.count(), 0);
+
+        mon.setEnabled(true);
+        mon.setMonitoredExtensions({"ZIP", "R0*"});
+        QApplication::clipboard()->setText("https://example.com/files/a.zip?sig=1");
+        QTRY_COMPARE(spy.count(), 1);
+        QApplication::clipboard()->setText("https://www.example.com/search?q=download");
+        QApplication::clipboard()->setText("https://example.com/download?id=5");
+        QApplication::clipboard()->setText("see https://example.com/b.zip");
+        QApplication::clipboard()->setText("file:///etc/c.zip");
+        QApplication::clipboard()->setText("ftp://example.com/archive.r01");
+        QTRY_COMPARE(spy.count(), 2);
+        QCOMPARE(spy.at(1).at(0).toString(), QString("ftp://example.com/archive.r01"));
+    }
+
+    // P8-3 wiring (A5.16): MainWindow follows the "general.monitor_clipboard" setting.
+    void mainWindowAppliesTheClipboardSetting() {
+        {
+            MainWindow win;
+            QCOMPARE(df_setting_set(win.engineHandle(), "general.monitor_clipboard", "true"), DF_OK);
+        }
+        {
+            MainWindow win;
+            QVERIFY(win.clipboardMonitor()->isEnabled());
+            QCOMPARE(df_setting_set(win.engineHandle(), "general.monitor_clipboard", "false"), DF_OK);
+        }
+        MainWindow win;
+        QVERIFY(!win.clipboardMonitor()->isEnabled());
+        QCOMPARE(df_setting_set(win.engineHandle(), "general.monitor_clipboard", "true"), DF_OK);
+    }
+
+    // P8-5: the wizard sends every option, the crawl does not block the UI (A5.4), and the
+    // engine refuses a loopback site because grabbed links are public-only (A5.15).
+    void siteGrabberWizardConfiguresParameters() {
+        TempEngine e;
+        ThrottledServer srv(256, 0);
+        SiteGrabberWizard wiz(e.h);
+        QCOMPARE(wiz.maxDepth(), 1);
+        QVERIFY(wiz.sameDomainOnly());
+        QVERIFY(wiz.respectRobotsTxt());
+        wiz.findChild<QLineEdit*>("startUrl")->setText(srv.url(""));
+        wiz.findChild<QSpinBox*>("crawlDelayMs")->setValue(500);
+        wiz.findChild<QSpinBox*>("maxFiles")->setValue(7);
+        wiz.findChild<QLineEdit*>("excludePatterns")->setText("/logout, ?sort=");
+        const QJsonObject cfg = QJsonDocument::fromJson(wiz.configJson()).object();
+        QCOMPARE(cfg["public_only"].toBool(), true);
+        QCOMPARE(cfg["crawl_delay"].toInt(), 500);
+        QCOMPARE(cfg["max_files"].toInt(), 7);
+        QCOMPARE(cfg["exclude_patterns"].toArray().size(), 2);
+
+        auto* start = wiz.findChild<QPushButton*>("startBtn");
+        QElapsedTimer t;
+        t.start();
+        start->click();
+        QVERIFY(t.elapsed() < 300);
+        QVERIFY(!start->isEnabled());
+        QTRY_VERIFY_WITH_TIMEOUT(wiz.statusLabel()->text().contains("Blocked"), 5000);
+        QVERIFY(start->isEnabled());
+    }
+
+    // P8-6: CLI parser command structure dispatches IPC message
+    void cliCommandDispatchesIpcMessage() {
+        MainWindow win;
+
+        const QJsonObject cmd{
+            {"action", "cli_add"},
+            {"url", "http://example.com/cli_test.iso"},
+            {"silent", true},
+            {"start", false}
+        };
+        auto socket = sendAsBridge(cmd);
+        QVERIFY(socket);
+
+        // Verify the job was recorded in MainWindow's table
+        QTRY_VERIFY_WITH_TIMEOUT([&]() {
+            auto* table = win.findChild<DownloadsTableView*>();
+            if (!table) return false;
+            auto* m = table->sourceModel();
+            for (int r = 0; r < m->rowCount(); ++r) {
+                const QModelIndex idx = m->index(r, 0);
+                const QString jobId = m->data(idx, Qt::UserRole).toString();
+                const TableDownloadEntry* e = table->findEntry(jobId);
+                if (e && e->description.contains("cli_test.iso")) return true;
+            }
+            return false;
+        }(), 5000);
+    }
+
+    // P8-6: the launch that starts the app has no IPC token; its --add used to go through
+    // handleIpcMessage and was dropped. CLI, drop and import URLs are public-only (A5.15).
+    void cliColdStartDropAndImportAddPublicOnlyJobs() {
+        MainWindow win;
+        ThrottledServer srv(4096, 0);
+        df_engine_handle_t h = win.engineHandle();
+        // Unique names: the table also shows jobs persisted by earlier runs of this suite.
+        const QString tag = QUuid::createUuid().toString(QUuid::Id128).left(8);
+        const QString cliName = "cli-" + tag + ".bin", dropName = "drop-" + tag + ".bin",
+                      listName = "list-" + tag + ".bin";
+        // What the user sees: the row of the job whose address contains `urlPart`.
+        auto* table = win.findChild<DownloadsTableView*>();
+        QVERIFY(table);
+        const auto rowOf = [table](const QString& urlPart) -> const TableDownloadEntry* {
+            auto* m = table->sourceModel();
+            for (int r = 0; r < m->rowCount(); ++r) {
+                const QString jobId = m->data(m->index(r, 0), Qt::UserRole).toString();
+                const TableDownloadEntry* e = table->findEntry(jobId);
+                if (e && e->description.contains(urlPart)) return e;
+            }
+            return nullptr;
+        };
+        const auto blocked = [&rowOf](const QString& urlPart) {
+            const TableDownloadEntry* e = rowOf(urlPart);
+            return e && e->status == DF_STATUS_ERROR && e->errorMessage.startsWith("Blocked for safety");
+        };
+
+        win.handleCliAdd({{"url", srv.url(cliName)}, {"start", true}, {"silent", true}});
+        QTRY_VERIFY_WITH_TIMEOUT(blocked(cliName), 5000);
+
+        win.addDroppedUrls({srv.url(dropName)});
+        QTRY_VERIFY_WITH_TIMEOUT(blocked(dropName), 5000);
+
+        // (The list's "directory" column is ignored by importUrlList; a public-only job blocked at
+        // its first probe is not listed by df_download_list, so its folder is not observable here.)
+        QTemporaryDir evil;
+        const QByteArray csv = QString("url,filename,directory\n%1,%2,%3\nfile:///etc/passwd,p,\n")
+                                   .arg(srv.url(listName), listName, evil.path()).toUtf8();
+        QCOMPARE(win.importUrlList(csv, "csv"), 1);
+        const TableDownloadEntry* listed = rowOf(listName);
+        QVERIFY(listed);
+        QCOMPARE(listed->status, 0); // added, not started
+        QCOMPARE(df_download_start(h, listed->jobId.toUtf8().constData()), DF_OK);
+        QTRY_VERIFY_WITH_TIMEOUT(blocked(listName), 5000);
     }
 
 };

@@ -42,6 +42,7 @@ pub struct DashProgress {
 
 pub struct DashDownloader {
     pub manifest_url: String,
+    pub manifest_content: Option<String>,
     pub output_dir: PathBuf,
     pub filename: String,
     pub headers: HashMap<String, String>,
@@ -60,6 +61,27 @@ impl DashDownloader {
     ) -> Self {
         Self {
             manifest_url,
+            manifest_content: None,
+            output_dir,
+            filename,
+            headers,
+            max_connections: max_connections.clamp(1, 16),
+            public_only,
+        }
+    }
+
+    pub fn with_manifest_content(
+        manifest_content: String,
+        base_url: String,
+        output_dir: PathBuf,
+        filename: String,
+        headers: HashMap<String, String>,
+        max_connections: usize,
+        public_only: bool,
+    ) -> Self {
+        Self {
+            manifest_url: base_url,
+            manifest_content: Some(manifest_content),
             output_dir,
             filename,
             headers,
@@ -120,13 +142,17 @@ impl DashDownloader {
         cancel_token: CancellationToken,
         progress_tx: mpsc::Sender<DashProgress>,
     ) -> Result<PathBuf, DashError> {
-        let manifest = Self::parse_manifest(
-            http_client,
-            &self.manifest_url,
-            &self.headers,
-            self.public_only,
-        )
-        .await?;
+        let manifest = if let Some(content) = &self.manifest_content {
+            parse_inline(content, &self.manifest_url)?
+        } else {
+            Self::parse_manifest(
+                http_client,
+                &self.manifest_url,
+                &self.headers,
+                self.public_only,
+            )
+            .await?
+        };
 
         let best_video = manifest
             .video_representations
@@ -317,17 +343,51 @@ impl DashDownloader {
                         .await
                         .map_err(|e| DashError::PolicyBlocked(e.to_string()))?;
                 }
-                let mut req = http.get(parsed);
-                for (k, v) in &seg_headers {
-                    req = req.header(k, v);
-                }
-                if let (Some(s), Some(e)) = (seg_clone.range_start, seg_clone.range_end) {
-                    req = req.header("Range", format!("bytes={}-{}", s, e));
-                }
+                let mut attempts = 0;
+                let bytes = loop {
+                    attempts += 1;
+                    if cancel.is_cancelled() {
+                        return Err(DashError::Cancelled);
+                    }
+                    let mut req = http.get(parsed.clone());
+                    for (k, v) in &seg_headers {
+                        req = req.header(k, v);
+                    }
+                    if let (Some(s), Some(e)) = (seg_clone.range_start, seg_clone.range_end) {
+                        req = req.header("Range", format!("bytes={}-{}", s, e));
+                    }
 
-                let resp = req.send().await?;
-                check_status(&resp, seg_clone.range_start.is_some(), "segment")?;
-                let bytes = resp.bytes().await?.to_vec();
+                    match req.send().await {
+                        Ok(resp) => {
+                            if !resp.status().is_success() {
+                                let status = resp.status();
+                                if attempts < 3
+                                    && (status.is_server_error()
+                                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                                {
+                                    continue;
+                                }
+                                check_status(&resp, seg_clone.range_start.is_some(), "segment")?;
+                            }
+                            check_status(&resp, seg_clone.range_start.is_some(), "segment")?;
+                            match resp.bytes().await {
+                                Ok(b) => break b.to_vec(),
+                                Err(e) => {
+                                    if attempts < 3 {
+                                        continue;
+                                    }
+                                    return Err(DashError::Http(e));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if attempts < 3 {
+                                continue;
+                            }
+                            return Err(DashError::Http(e));
+                        }
+                    }
+                };
 
                 let seg_path =
                     parts_dir_buf.join(format!("{}.{}.seg_{}.tmp", job_id_str, track_str, idx));
@@ -430,4 +490,28 @@ async fn move_file(from: &Path, to: &Path) -> Result<(), DashError> {
     tokio::fs::copy(from, to).await?;
     tokio::fs::remove_file(from).await?;
     Ok(())
+}
+
+/// Placeholder base for an inline manifest sent without its URL (Instagram: the extension has
+/// only the MPD text). Absolute BaseURLs resolve normally; anything that resolved against the
+/// placeholder was relative and cannot be fetched.
+const INLINE_BASE: &str = "https://inline-manifest.invalid/";
+
+fn parse_inline(content: &str, base_url: &str) -> Result<parser::DashManifest, DashError> {
+    if !base_url.trim().is_empty() {
+        return parser::parse_mpd(content, base_url).map_err(DashError::Parse);
+    }
+    let manifest = parser::parse_mpd(content, INLINE_BASE).map_err(DashError::Parse)?;
+    let relative = manifest
+        .video_representations
+        .iter()
+        .chain(manifest.audio_representations.iter())
+        .flat_map(|r| r.init_segment.iter().chain(r.segments.iter()))
+        .any(|seg| seg.url.starts_with(INLINE_BASE));
+    if relative {
+        return Err(DashError::Parse(
+            "the inline manifest has relative segment URLs and no base URL".into(),
+        ));
+    }
+    Ok(manifest)
 }

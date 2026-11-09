@@ -44,12 +44,18 @@ struct Ftp {
 }
 
 fn ftp(path: &str, content: Vec<u8>, slow: bool) -> Ftp {
+    ftp_with_login(path, content, slow, "user", "pass")
+}
+
+fn ftp_with_login(path: &str, content: Vec<u8>, slow: bool, user: &str, pass: &str) -> Ftp {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
     let mut o = FtpMockOptions {
         files: HashMap::from([(path.to_string(), content)]),
+        user: user.to_string(),
+        pass: pass.to_string(),
         ..Default::default()
     };
     if slow {
@@ -118,17 +124,26 @@ impl Engine {
             {
                 return e.clone();
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {what}: {:?}",
-                self.log
+            if Instant::now() >= deadline {
+                let err_ev = self
+                    .log
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|e| e.job == id)
-                    .map(|e| e.status)
-                    .collect::<Vec<_>>()
-            );
+                    .find(|e| e.job == id && e.status == DF_STATUS_ERROR)
+                    .cloned();
+                panic!(
+                    "timed out waiting for {what}: {:?}, err={:?}",
+                    self.log
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|e| e.job == id)
+                        .map(|e| e.status)
+                        .collect::<Vec<_>>(),
+                    err_ev
+                );
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -397,6 +412,89 @@ fn a_finished_ftp_job_is_not_downloaded_again_after_restart() {
         std::fs::read_dir(r.join("out")).unwrap().count(),
         1,
         "a second copy was written"
+    );
+    drop(e);
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+#[test]
+fn stripped_ftp_url_passwords_in_db_and_json_state() {
+    let content = fixture(64 * 1024);
+    let f = ftp_with_login(
+        "/secure.bin",
+        content.clone(),
+        false,
+        "ftpuser",
+        "secretpwd",
+    );
+    let r = root("strip_pwd");
+    let raw_url = format!(
+        "ftp://ftpuser:secretpwd@127.0.0.1:{}/secure.bin",
+        f.srv.port
+    );
+    let id = {
+        let e = Engine::open(&r);
+        let id = e.add(&raw_url, &r.join("out"), 1, None);
+        // Verify DB record has stripped password
+        let st = download_storage::Storage::open(r.join("parts/downloads.db")).unwrap();
+        let rec = st.get_download(&id).unwrap().expect("record");
+        assert!(
+            !rec.url.contains("secretpwd"),
+            "DB record url contains password: {}",
+            rec.url
+        );
+        assert!(
+            rec.url.contains("ftpuser@"),
+            "DB record url should preserve username: {}",
+            rec.url
+        );
+
+        assert_eq!(e.call(df_download_start, &id), DF_OK);
+        e.wait(&id, |e| e.status == DF_STATUS_COMPLETE, "complete");
+        id
+    };
+
+    let state_file = r.join(format!("parts/{id}.ftp.json"));
+    if state_file.exists() {
+        let state_content = std::fs::read_to_string(&state_file).unwrap();
+        assert!(
+            !state_content.contains("secretpwd"),
+            "state file contains password: {}",
+            state_content
+        );
+    }
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+// Review fix (P8-0c): a password typed into an `ftp://user:pass@` URL went to SQLite in plain
+// text (a Site Manager row written directly). It belongs in the keyring; after a restart the
+// job still logs in.
+#[test]
+fn url_password_goes_to_the_keyring_not_the_database_and_survives_a_restart() {
+    let content = fixture(32 * 1024);
+    let f = ftp_with_login("/kr.bin", content.clone(), false, "kruser", "kr-secret-pw");
+    let r = root("url_pwd_keyring");
+    // `localhost`, not 127.0.0.1: the in-memory secret store is shared by the whole test process
+    // and other tests keep a password under `site:127.0.0.1`.
+    let raw_url = format!("ftp://kruser:kr-secret-pw@localhost:{}/kr.bin", f.srv.port);
+    let id = {
+        let e = Engine::open(&r);
+        e.add(&raw_url, &r.join("out"), 1, None)
+    }; // engine dropped: restart
+
+    for name in ["parts/downloads.db", "parts/downloads.db-wal"] {
+        if let Ok(bytes) = std::fs::read(r.join(name)) {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("kr-secret-pw"), "password stored in {name}");
+        }
+    }
+
+    let e = Engine::open(&r);
+    assert_eq!(e.call(df_download_start, &id), DF_OK);
+    e.wait(
+        &id,
+        |e| e.status == DF_STATUS_COMPLETE,
+        "complete after restart",
     );
     drop(e);
     let _ = std::fs::remove_dir_all(&r);

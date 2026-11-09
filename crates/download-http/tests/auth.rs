@@ -177,3 +177,189 @@ async fn login_on_the_job_wins_over_the_site_manager() {
     let auth = RequestAuth::new(Some("job"), Some("jp"));
     c.probe_with_auth(&srv.url, Some(&auth)).await.unwrap();
 }
+
+#[tokio::test]
+async fn answer_401_after_redirect_with_new_hosts_login() {
+    let srv_dest = server(
+        RequireAuth::Basic {
+            user: "dest_user".into(),
+            pass: "dest_pass".into(),
+        },
+        fixture(2048),
+    )
+    .await;
+
+    let srv_orig = MockServer::start(
+        Vec::new(),
+        Faults {
+            redirect_to: Some(srv_dest.url.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let c = HttpClient::new().unwrap();
+    // Credential provider returns credentials matching the dest server's host/port or name
+    c.set_credential_provider(Some(Arc::new(move |host: &str| {
+        if host == "127.0.0.1" {
+            Some(("dest_user".into(), "dest_pass".into()))
+        } else {
+            None
+        }
+    })));
+
+    let probe = c
+        .probe(&srv_orig.url)
+        .await
+        .expect("probe redirected and authed");
+    assert_eq!(probe.total_bytes, Some(2048));
+    assert!(srv_dest.stats.authorized_requests.load(Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
+async fn no_basic_auth_over_plain_http_without_opt_in() {
+    let srv = server(
+        RequireAuth::Basic {
+            user: "u".into(),
+            pass: "p".into(),
+        },
+        fixture(1024),
+    )
+    .await;
+
+    let c = HttpClient::new().unwrap();
+    c.set_credential_provider(Some(Arc::new(move |_host: &str| {
+        Some(("u".into(), "p".into()))
+    })));
+
+    // A remote plain HTTP host without opt-in refuses basic auth
+    let remote_auth =
+        RequestAuth::new(Some("u"), Some("p")).with_header("Host", "remote.insecure.corp");
+    let err = c
+        .probe_with_auth(&srv.url, Some(&remote_auth))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, HttpError::HttpStatus { code: 401, .. }),
+        "refused without opt-in: {err:?}"
+    );
+
+    // With explicit opt-in header, basic auth is permitted over plain HTTP
+    let opt_in_auth = RequestAuth::new(Some("u"), Some("p"))
+        .with_header("Host", "remote.insecure.corp")
+        .with_header("X-DownloadForge-Allow-Insecure-Basic", "1");
+    let probe_opted = c
+        .probe_with_auth(&srv.url, Some(&opt_in_auth))
+        .await
+        .expect("opted-in succeeds");
+    assert_eq!(probe_opted.total_bytes, Some(1024));
+}
+
+/// Raw HTTP fixtures for the redirect-then-401 path: `localhost:A` answers 302 to
+/// `127.0.0.1:B/file` (a different host), and B demands Basic auth. B records every request head.
+mod redirect_fixture {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    pub type Heads = Arc<Mutex<Vec<String>>>;
+
+    async fn head(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = vec![0u8; 8192];
+        let n = stream.read(&mut buf).await.unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+    }
+
+    pub async fn start() -> (String, Heads) {
+        let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_url = format!(
+            "http://127.0.0.1:{}/file",
+            dest.local_addr().unwrap().port()
+        );
+        let heads: Heads = Arc::default();
+        let log = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = dest.accept().await {
+                let h = head(&mut s).await;
+                log.lock().unwrap().push(h.clone());
+                let resp = if h.contains("\r\nauthorization: basic") {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nEFGH".to_string()
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"b\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_url = format!(
+            "http://localhost:{}/file",
+            origin.local_addr().unwrap().port()
+        );
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = origin.accept().await {
+                let _ = head(&mut s).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {dest_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        (origin_url, heads)
+    }
+}
+
+fn dest_login_provider(c: &HttpClient) {
+    c.set_credential_provider(Some(Arc::new(|host: &str| {
+        (host == "127.0.0.1").then(|| ("u".to_string(), "p".to_string()))
+    })));
+}
+
+// Review fix: after a redirect the 401 was answered with a request rebuilt from scratch that
+// kept only `Range`, dropping `If-Range` and `Accept-Encoding: identity`. Without If-Range a
+// changed file answers 206 and the segment mixes bytes of two versions (A5.2).
+#[tokio::test]
+async fn reauth_after_redirect_keeps_the_range_validators() {
+    let (url, heads) = redirect_fixture::start().await;
+    let c = HttpClient::new().unwrap();
+    dest_login_provider(&c);
+    let res = c
+        .fetch_range_with_auth(&url, 4, Some(7), Some("\"v1\""), None)
+        .await
+        .expect("redirected range answered after 401");
+    assert_eq!(res.bytes().await.unwrap().as_ref(), b"EFGH");
+    let heads = heads.lock().unwrap().clone();
+    let authed = heads
+        .iter()
+        .find(|h| h.contains("\r\nauthorization: basic"))
+        .expect("an authorized request");
+    assert!(authed.contains("\r\nrange: bytes=4-7"), "{authed}");
+    assert!(authed.contains("\r\nif-range: \"v1\""), "{authed}");
+    assert!(authed.contains("\r\naccept-encoding: identity"), "{authed}");
+}
+
+// Review fix: the job's own login and its browser cookies were sent to whatever host the
+// redirect led to. A different host gets its own Site Manager login and no cookies.
+#[tokio::test]
+async fn reauth_after_a_cross_host_redirect_uses_that_hosts_login_only() {
+    let (url, heads) = redirect_fixture::start().await;
+    let c = HttpClient::new().unwrap();
+    dest_login_provider(&c);
+    let job = RequestAuth::new(Some("job"), Some("jobpw")).with_header("Cookie", "sid=secret");
+    let res = c
+        .fetch_range_with_auth(&url, 4, Some(7), None, Some(&job))
+        .await
+        .expect("answered with the destination's login");
+    assert_eq!(res.status().as_u16(), 206);
+    let heads = heads.lock().unwrap().clone();
+    // base64("u:p") = dTpw, base64("job:jobpw") = am9iOmpvYnB3
+    assert!(heads
+        .iter()
+        .any(|h| h.contains("authorization: basic dtpw")));
+    for h in &heads {
+        assert!(!h.contains("am9iompvynb3"), "job login leaked: {h}");
+        assert!(
+            !h.contains("sid=secret"),
+            "cookie leaked to another host: {h}"
+        );
+    }
+}

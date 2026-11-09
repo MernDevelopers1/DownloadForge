@@ -23,11 +23,12 @@ test('progressive post: all video versions, best first', () => {
   assert.equal(items[0].audioState, 'Video + audio');
 });
 
-test('DASH post: video and audio tracks with XML entities decoded', () => {
+test('DASH post: sends raw video_dash_manifest without regex parsing', () => {
   const [item, ...rest] = adapter.findInstagramMediaNodes(fixture, 'C0000000002');
   assert.equal(rest.length, 0);
-  assert.equal(item.url, 'https://instagram.example.fbcdn.net/v/redacted_dash_video.mp4?a=1&b=2');
-  assert.equal(item.audioUrl, 'https://instagram.example.fbcdn.net/v/redacted_dash_audio.mp4?a=1');
+  assert.equal(item.format, 'MP4');
+  assert.equal(item.outputFormat, 'mp4');
+  assert.equal(item.dashManifest, fixture.data.items[1].video_dash_manifest);
   assert.equal(item.audioState, 'Video + audio');
 });
 

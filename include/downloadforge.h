@@ -51,9 +51,9 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v9 (Phase 7): native protocols (HLS, DASH, FTP, proxy, keyring auth, subtitles).
+ * v10 (Phase 8): inline DASH manifest, SABR browser refresh, power tools.
  */
-#define DF_ABI_VERSION         9
+#define DF_ABI_VERSION         10
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -342,6 +342,32 @@ DF_API int32_t df_download_add_dash(
 );
 
 /**
+ * @brief Adds a native MPEG-DASH stream download job with an inline MPD manifest string.
+ * Stores the manifest XML text in the engine's parts directory so the job survives restarts.
+ * @param handle Engine handle.
+ * @param manifest_xml Raw MPD XML manifest text.
+ * @param base_url Base URL used to resolve relative segment URLs in the manifest.
+ * @param filename Target filename (or NULL to auto-detect/infer .mp4).
+ * @param destination_dir Destination directory on disk.
+ * @param connections Number of concurrent segment download connections (1 - 16).
+ * @param headers_json JSON string of custom HTTP headers, or NULL.
+ * @param out_job_id Buffer to receive the generated UUID job identifier.
+ * @param out_job_id_size Size of out_job_id buffer in bytes (at least 37 bytes).
+ * @return DF_OK on success.
+ */
+DF_API int32_t df_download_add_dash_manifest(
+    df_engine_handle_t handle,
+    const char* manifest_xml,
+    const char* base_url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    const char* headers_json,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
  * @brief Adds a native YouTube SABR streaming download job to the engine queue.
  * Decodes the Protobuf binary streaming session and fetches UMP media chunks natively in Rust.
  * @param handle Engine handle.
@@ -533,6 +559,22 @@ DF_API int32_t df_download_refresh_adaptive(
     const char* job_id,
     const char* new_video_url,
     const char* new_audio_url,
+    const char* headers_json
+);
+
+/**
+ * @brief Refreshes an expired or failed YouTube SABR streaming download job with a fresh session JSON.
+ * Replaces the SABR session configuration and resumes the download preserving existing partial progress.
+ * @param handle Engine handle.
+ * @param job_id UUID of the SABR job to refresh.
+ * @param sabr_json Fresh SABR session JSON from the browser.
+ * @param headers_json Optional JSON headers (Cookie, Referer, User-Agent) or NULL.
+ * @return DF_OK, DF_ERR_ALREADY_RUNNING, DF_ERR_NOT_FOUND, or DF_ERR_ENGINE.
+ */
+DF_API int32_t df_download_refresh_sabr(
+    df_engine_handle_t handle,
+    const char* job_id,
+    const char* sabr_json,
     const char* headers_json
 );
 
@@ -977,6 +1019,45 @@ DF_API int32_t df_proxy_set_password(df_engine_handle_t handle, const char* pass
  * The password itself is never returned.
  */
 DF_API int32_t df_proxy_has_password(df_engine_handle_t handle);
+
+/**
+ * @brief Expands a wildcard URL template ([001-250], [a-z], step) into a JSON array of URLs (P8-1).
+ * Returns DF_OK with allocated JSON string in *out_json (free with df_string_free), or DF_ERR_ENGINE.
+ */
+DF_API int32_t df_wildcard_expand(const char* pattern, char** out_json);
+
+/**
+ * @brief Imports URLs from text content (.txt, .lst, .csv) into a JSON array of objects (P8-2).
+ * Each object contains: {"url": "...", "filename": "...", "directory": "...", "queue": "..."}.
+ * Returns DF_OK with allocated JSON string in *out_json (free with df_string_free), or DF_ERR_ENGINE.
+ */
+DF_API int32_t df_urllist_import(const char* content, const char* format_hint, char** out_json);
+
+/**
+ * @brief Exports all downloads from storage as a JSON string (P8-2).
+ * Returns DF_OK with allocated JSON string in *out_json (free with df_string_free), or DF_ERR_ENGINE.
+ */
+DF_API int32_t df_download_export_all_json(df_engine_handle_t handle, char** out_json);
+
+/**
+ * @brief Called once when a Site Grabber crawl ends (P8-5), on an engine thread.
+ * @param rc DF_OK with @p json a JSON array of {url, file_type, depth, parent_page}, or
+ *           DF_ERR_ENGINE with @p json = {"error_code", "message"} (e.g. POLICY_BLOCKED).
+ * @param json Valid only during the call.
+ */
+typedef void (*df_spider_callback_t)(void* user_data, int32_t rc, const char* json);
+
+/**
+ * @brief Starts a Site Grabber crawl and returns immediately (A5.4).
+ * @param config_json Serialized SpiderConfig: start_url, max_depth, same_domain_only,
+ *        file_types, include_patterns, exclude_patterns, max_pages, max_files,
+ *        crawl_delay (ms), respect_robots_txt, public_only.
+ * @param callback Fires exactly once unless the engine is destroyed first.
+ * @return DF_OK when the crawl started, DF_ERR_NULL_PTR, DF_ERR_INVALID_UTF8 or
+ *         DF_ERR_ENGINE (config is not valid JSON).
+ */
+DF_API int32_t df_spider_crawl(df_engine_handle_t handle, const char* config_json,
+                               df_spider_callback_t callback, void* user_data);
 
 #ifdef __cplusplus
 }

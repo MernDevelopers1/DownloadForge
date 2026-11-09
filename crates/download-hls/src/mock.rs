@@ -16,6 +16,8 @@ pub struct MockHlsOptions {
     /// Answer byte-range requests with the whole resource (200), as a broken CDN does.
     pub ignore_range: bool,
     pub segment_delay: std::time::Duration,
+    /// Number of 500/503 errors to return on segments before succeeding
+    pub segment_fail_first_n: usize,
 }
 
 impl Default for MockHlsOptions {
@@ -26,6 +28,7 @@ impl Default for MockHlsOptions {
             relative_uris: false,
             ignore_range: false,
             segment_delay: std::time::Duration::ZERO,
+            segment_fail_first_n: 0,
         }
     }
 }
@@ -241,7 +244,15 @@ impl MockHlsServer {
                                     let _ = stream.write_all(&all_bytes).await;
                                 }
                             } else if path.starts_with("/seg_") && path.ends_with(".ts") {
-                                counter.fetch_add(1, Ordering::SeqCst);
+                                let attempt = counter.fetch_add(1, Ordering::SeqCst);
+                                if attempt < opts.segment_fail_first_n {
+                                    let resp = "HTTP/1.1 503 Service Unavailable
+Content-Length: 0
+
+";
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                    return;
+                                }
                                 let index_str = &path["/seg_".len()..path.len() - 3];
                                 if let Ok(idx) = index_str.parse::<usize>() {
                                     if idx < segs.len() {

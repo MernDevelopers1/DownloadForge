@@ -83,9 +83,9 @@ async fn test_bridge_rules_action() {
     let _ = std::fs::remove_dir_all(&home);
 
     // No database yet: built-in defaults.
-    let json = bridge_request(&home, b"{\"action\":\"rules\",\"protocolVersion\":1}").await;
+    let json = bridge_request(&home, b"{\"action\":\"rules\",\"protocolVersion\":2}").await;
     assert_eq!(json["ok"], true);
-    assert_eq!(json["protocolVersion"], 1);
+    assert_eq!(json["protocolVersion"], 2);
     assert_eq!(json["rules"]["browser_integration"], true);
     assert!(json["rules"]["monitored_extensions"]
         .as_str()
@@ -110,7 +110,7 @@ async fn test_bridge_rules_action() {
             .set_setting("file_types.excluded_sites", "*.intranet.example")
             .unwrap();
     }
-    let json = bridge_request(&home, b"{\"action\":\"rules\",\"protocolVersion\":1}").await;
+    let json = bridge_request(&home, b"{\"action\":\"rules\",\"protocolVersion\":2}").await;
     let rules = &json["rules"];
     assert_eq!(rules["browser_integration"], false);
     assert_eq!(rules["monitored_extensions"], "ISO MKV");
@@ -265,7 +265,7 @@ async fn test_bridge_forwards_the_chosen_output_format() {
         ("mp3", serde_json::json!("mp3")),
         ("exe", serde_json::Value::Null),
     ] {
-        let msg = serde_json::json!({"action": "download", "protocolVersion": 1,
+        let msg = serde_json::json!({"action": "download", "protocolVersion": 2,
             "url": "https://cdn.example/a/audio.m4a", "filename": "Song.mp3", "outputFormat": fmt})
         .to_string();
         let mut child = Command::new(env!("CARGO_BIN_EXE_downloadforge-bridge"))
@@ -299,5 +299,61 @@ async fn test_bridge_forwards_the_chosen_output_format() {
         drop(stdin);
         let _ = child.wait().await;
     }
+
+    // P8-0a: inline DASH manifest is forwarded with base_url to the desktop IPC socket
+    {
+        let manifest_xml = "<MPD><Period><AdaptationSet><Representation id=\"1\" bandwidth=\"1000\"><BaseURL>seg.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>";
+        let msg = serde_json::json!({
+            "action": "download",
+            "protocolVersion": 2,
+            "url": "",
+            "dashManifest": manifest_xml,
+            "baseUrl": "https://instagram.example.com/p/C0000000002/",
+            "filename": "post.mp4"
+        })
+        .to_string();
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_downloadforge-bridge"))
+            .arg("chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/")
+            .env("DOWNLOADFORGE_IPC_INFO", &info)
+            .env("XDG_DATA_HOME", &dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(&(msg.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        stdin.write_all(msg.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+
+        let (conn, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut line = String::new();
+        tokio::io::BufReader::new(conn)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+
+        let payload: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(payload["action"], "download");
+        assert_eq!(payload["dash_manifest"], manifest_xml);
+        assert_eq!(
+            payload["base_url"],
+            "https://instagram.example.com/p/C0000000002/"
+        );
+        assert_eq!(payload["category"], "Video");
+
+        drop(stdin);
+        let _ = child.wait().await;
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

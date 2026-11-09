@@ -8,6 +8,7 @@ use download_core::muxer::mux_video_and_audio;
 use download_core::segment::Segment;
 use download_core::state::DownloadStatus;
 use download_files::resolve_unique_path;
+use download_http::HttpClient;
 use futures_util::StreamExt;
 use prost::Message;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, USER_AGENT};
@@ -79,6 +80,21 @@ impl SabrDownloader {
         cancel_token: CancellationToken,
         progress_tx: mpsc::Sender<ProgressEvent>,
     ) -> Result<PathBuf, SabrStreamError> {
+        let client = HttpClient::new()
+            .map_err(|e| SabrStreamError::Io(std::io::Error::other(e.to_string())))?;
+        self.execute_with(&client, job_id, parts_dir, cancel_token, progress_tx)
+            .await
+    }
+
+    /// Runs the SABR job through the engine's shared `HttpClient` so configured proxy applies.
+    pub async fn execute_with(
+        &self,
+        http_client: &HttpClient,
+        job_id: &str,
+        parts_dir: &Path,
+        cancel_token: CancellationToken,
+        progress_tx: mpsc::Sender<ProgressEvent>,
+    ) -> Result<PathBuf, SabrStreamError> {
         let clean_filename = if self.filename.trim().is_empty() {
             format!("{}.mp4", self.session.video_id)
         } else {
@@ -120,9 +136,7 @@ impl SabrDownloader {
         let mut total_downloaded = 0u64;
         let total_expected = self.session.total_expected_bytes;
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let client = http_client.raw_client(false);
 
         let mut active_headers: HashMap<u32, ActiveTrackHeader> = HashMap::new();
 
@@ -504,6 +518,11 @@ impl SabrDownloader {
             final_path: None,
         };
         let _ = progress_tx.send(assembling_evt).await;
+
+        // Ensure destination parent directory exists
+        if let Some(parent) = final_dest_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
 
         if has_video {
             mux_video_and_audio(&video_part_path, &audio_part_path, &final_dest_path)?;

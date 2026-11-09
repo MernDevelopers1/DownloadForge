@@ -4,6 +4,9 @@
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QMessageBox>
+#include <QThread>
+#include <QPointer>
+#include <QCoreApplication>
 
 // MERN Stack Explanation:
 // In React, you'd manage state with `const [sites, setSites] = useState([])` and render:
@@ -119,35 +122,49 @@ void SiteManagerDialog::onSaveClicked() {
     }
 
     if (m_engineHandle) {
-        // Keep the UTF-8 bytes alive for the call (a temporary's constData() would dangle).
-        const QByteArray hdrBytes = headers.toUtf8();
-        const char *hdr = headers.isEmpty() ? nullptr : hdrBytes.constData();
-        int rc = df_site_credential_save(
-            m_engineHandle,
-            pattern.toUtf8().constData(),
-            user.toUtf8().constData(),
-            pass.toUtf8().constData(),
-            hdr
-        );
-        if (rc == DF_OK) {
-            // Update UI list
-            bool exists = false;
-            for (int i = 0; i < m_listSites->count(); ++i) {
-                if (m_listSites->item(i)->text() == pattern) {
-                    exists = true;
-                    break;
+        m_btnSave->setEnabled(false);
+        df_engine_handle_t handle = m_engineHandle;
+        QPointer<SiteManagerDialog> guard(this);
+        QThread* thread = QThread::create([handle, pattern, user, pass, headers, guard]() {
+            const QByteArray patBytes = pattern.toUtf8();
+            const QByteArray userBytes = user.toUtf8();
+            const QByteArray passBytes = pass.toUtf8();
+            const QByteArray hdrBytes = headers.toUtf8();
+            const char *hdr = headers.isEmpty() ? nullptr : hdrBytes.constData();
+
+            int rc = df_site_credential_save(
+                handle,
+                patBytes.constData(),
+                userBytes.constData(),
+                passBytes.constData(),
+                hdr
+            );
+
+            QMetaObject::invokeMethod(qApp, [guard, rc, pattern]() {
+                if (!guard) return;
+                guard->m_btnSave->setEnabled(true);
+                if (rc == DF_OK) {
+                    bool exists = false;
+                    for (int i = 0; i < guard->m_listSites->count(); ++i) {
+                        if (guard->m_listSites->item(i)->text() == pattern) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists) {
+                        guard->m_listSites->addItem(pattern);
+                    }
+                    QMessageBox::information(guard, tr("Saved"),
+                        tr("The login is saved. The password is kept in the system keyring, not in DownloadForge's files."));
+                } else {
+                    QMessageBox::critical(guard, tr("Not saved"),
+                        tr("The login could not be saved. Passwords are stored only in the system keyring "
+                           "(GNOME Keyring / KWallet); check that it is running and unlocked."));
                 }
-            }
-            if (!exists) {
-                m_listSites->addItem(pattern);
-            }
-            QMessageBox::information(this, tr("Saved"),
-                tr("The login is saved. The password is kept in the system keyring, not in DownloadForge's files."));
-        } else {
-            QMessageBox::critical(this, tr("Not saved"),
-                tr("The login could not be saved. Passwords are stored only in the system keyring "
-                   "(GNOME Keyring / KWallet); check that it is running and unlocked."));
-        }
+            }, Qt::QueuedConnection);
+        });
+        connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+        thread->start();
     }
 }
 
@@ -157,11 +174,28 @@ void SiteManagerDialog::onDeleteClicked() {
 
     QString pattern = item->text();
     if (m_engineHandle) {
-        int rc = df_site_credential_delete(m_engineHandle, pattern.toUtf8().constData());
-        if (rc == DF_OK) {
-            delete m_listSites->takeItem(m_listSites->row(item));
-            onNewClicked();
-        }
+        m_btnDelete->setEnabled(false);
+        df_engine_handle_t handle = m_engineHandle;
+        QPointer<SiteManagerDialog> guard(this);
+        QThread* thread = QThread::create([handle, pattern, guard]() {
+            const QByteArray patBytes = pattern.toUtf8();
+            int rc = df_site_credential_delete(handle, patBytes.constData());
+            QMetaObject::invokeMethod(qApp, [guard, rc, pattern]() {
+                if (!guard) return;
+                guard->m_btnDelete->setEnabled(true);
+                if (rc == DF_OK) {
+                    for (int i = 0; i < guard->m_listSites->count(); ++i) {
+                        if (guard->m_listSites->item(i)->text() == pattern) {
+                            delete guard->m_listSites->takeItem(i);
+                            break;
+                        }
+                    }
+                    guard->onNewClicked();
+                }
+            }, Qt::QueuedConnection);
+        });
+        connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+        thread->start();
     }
 }
 
@@ -171,15 +205,31 @@ void SiteManagerDialog::onSiteSelected(int currentRow) {
     if (!item || !m_engineHandle) return;
 
     QString host = item->text();
-    df_site_credential_t cred;
-    memset(&cred, 0, sizeof(cred));
+    df_engine_handle_t handle = m_engineHandle;
+    QPointer<SiteManagerDialog> guard(this);
+    QThread* thread = QThread::create([handle, host, guard]() {
+        df_site_credential_t cred;
+        memset(&cred, 0, sizeof(cred));
+        const QByteArray hostBytes = host.toUtf8();
+        int rc = df_site_credential_get(handle, hostBytes.constData(), &cred);
+        QString pattern = cred.pattern ? QString::fromUtf8(cred.pattern) : QString();
+        QString username = cred.username ? QString::fromUtf8(cred.username) : QString();
+        QString password = cred.password ? QString::fromUtf8(cred.password) : QString();
+        QString headers = cred.custom_headers_json ? QString::fromUtf8(cred.custom_headers_json) : QString();
+        if (rc == DF_OK) {
+            df_site_credential_free(&cred);
+        }
 
-    int rc = df_site_credential_get(m_engineHandle, host.toUtf8().constData(), &cred);
-    if (rc == DF_OK) {
-        m_editPattern->setText(cred.pattern ? cred.pattern : "");
-        m_editUsername->setText(cred.username ? cred.username : "");
-        m_editPassword->setText(cred.password ? cred.password : "");
-        m_editHeadersJson->setText(cred.custom_headers_json ? cred.custom_headers_json : "");
-        df_site_credential_free(&cred);
-    }
+        QMetaObject::invokeMethod(qApp, [guard, rc, pattern, username, password, headers]() {
+            if (!guard) return;
+            if (rc == DF_OK) {
+                guard->m_editPattern->setText(pattern);
+                guard->m_editUsername->setText(username);
+                guard->m_editPassword->setText(password);
+                guard->m_editHeadersJson->setText(headers);
+            }
+        }, Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
 }

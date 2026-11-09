@@ -179,6 +179,8 @@ async fn handle(request: NativeRequest) -> NativeResponse {
             request_headers,
             audio_url,
             sabr,
+            dash_manifest,
+            base_url,
             output_format,
             ..
         } => {
@@ -188,6 +190,7 @@ async fn handle(request: NativeRequest) -> NativeResponse {
                 .map(|f| f.trim().to_ascii_lowercase())
                 .filter(|f| ["mp3", "m4a", "mkv", "mp4", "srt"].contains(&f.as_str()));
             let is_sabr = sabr.is_some() || url.contains("googlevideo.com/videoplayback");
+            let is_dash_manifest = dash_manifest.is_some();
             let is_page_url =
                 url.contains("youtube.com/watch") || url.contains("youtube.com/shorts");
             if is_page_url && !is_sabr {
@@ -195,8 +198,15 @@ async fn handle(request: NativeRequest) -> NativeResponse {
                     "Please wait a moment for the video stream to load, then select a format.",
                 );
             }
-            if let Err(e) = validate_url(&url) {
-                return NativeResponse::error(e);
+            if !is_dash_manifest || !url.is_empty() {
+                if let Err(e) = validate_url(&url) {
+                    return NativeResponse::error(e);
+                }
+            }
+            if let Some(b) = &base_url {
+                if let Err(e) = validate_url(b) {
+                    return NativeResponse::error(e);
+                }
             }
             if let Some(a) = &audio_url {
                 if let Err(e) = validate_url(a) {
@@ -205,14 +215,22 @@ async fn handle(request: NativeRequest) -> NativeResponse {
             }
 
             let job_id = Uuid::new_v4().to_string();
-            let clean_name = media_filename(filename.as_deref(), &url);
+            let clean_name = media_filename(
+                filename.as_deref(),
+                if url.is_empty() {
+                    base_url.as_deref().unwrap_or("video.mp4")
+                } else {
+                    &url
+                },
+            );
             let mut headers = request_headers.unwrap_or_default();
             if let Some(r) = referer.filter(|r| !r.is_empty()) {
                 if !headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
                     headers.insert("Referer".to_string(), r);
                 }
             }
-            let is_media = is_sabr || audio_url.is_some() || url.contains(".m3u8");
+            let is_media =
+                is_sabr || is_dash_manifest || audio_url.is_some() || url.contains(".m3u8");
             // Only a filename is forwarded; the desktop app alone decides where files are saved.
             let payload = serde_json::json!({
                 "action": "download",
@@ -221,6 +239,8 @@ async fn handle(request: NativeRequest) -> NativeResponse {
                 "filename": clean_name,
                 "audio_url": audio_url,
                 "sabr": sabr,
+                "dash_manifest": dash_manifest,
+                "base_url": base_url,
                 "headers": headers,
                 "category": if is_media { "Video" } else { "" },
                 "output_format": output_format,
