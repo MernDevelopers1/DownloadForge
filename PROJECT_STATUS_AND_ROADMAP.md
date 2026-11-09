@@ -15,14 +15,30 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **283 passed, 0 failed, 4 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations` pass with `-- --ignored`; two real-keyring tests are run by hand) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (115.26 s at the Phase 7 merge) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **305 passed, 0 failed, 4 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations` pass with `-- --ignored`; two real-keyring tests are run by hand) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (97.87 s at the Phase 8 completion) |
 | 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.17 s** on this machine |
 | Browser extension (single shared source) | `cd extension && npm test` | **65 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 45 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event-loop gap p99 ≤ 16 ms (worst ≤ 100 ms), the link picker driven over the real IPC socket, the browser File Info path, power countdown, and Scheduler dialog round trip |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 50 QtTest results on real widgets (offscreen), incl. 10 real downloads with the event-loop gap p99 ≤ 16 ms (worst ≤ 100 ms), the link picker driven over the real IPC socket, the browser File Info path, power countdown, Scheduler dialog round trip, wildcard batch expansion, drop target, clipboard monitor, site grabber, and CLI IPC command dispatch |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` | clean, both run with the exact commands shown |
 
-Before the Phase 7 review the counts were 263 Rust tests and 44 QtTest results; before Phase 7 they were 180 Rust tests, 58 extension tests and 40 QtTest results; before the Phase 6 review the counts were 179 Rust tests, 50 extension tests and 38 QtTest results; before Phase 6 they were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review report: [PHASE_7_REPORT.md](docs/reviews/PHASE_7_REPORT.md). DF_ABI_VERSION is 9.
+Before the Phase 8 review the counts were 305 Rust tests and 50 QtTest results; before the Phase 7 review the counts were 263 Rust tests and 44 QtTest results; before Phase 7 they were 180 Rust tests, 58 extension tests and 40 QtTest results; before the Phase 6 review the counts were 179 Rust tests, 50 extension tests and 38 QtTest results; before Phase 6 they were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review reports: [PHASE_7_REPORT.md](docs/reviews/PHASE_7_REPORT.md), [PHASE_8_REPORT.md](docs/reviews/PHASE_8_REPORT.md). DF_ABI_VERSION is 10.
+
+### Phase 8 task status (Bulk and power-user tools)
+
+Branch: `phase-8-power-tools`. Full report: [PHASE_8_REPORT.md](docs/reviews/PHASE_8_REPORT.md).
+
+| Package | Status | Notes |
+|---|---|---|
+| P8-0a Instagram inline DASH | ✅ | MPD text passed via bridge protocol v2; `df_download_add_dash_manifest` persists across restarts; regex parsing deleted |
+| P8-0b SABR refresh from browser | ✅ | Offline end-to-end SABR test with browser session refresh |
+| P8-0c Phase 7 leftovers (§9.3) | ✅ | FTP 421 limit, FTPS TLS session reuse, proxy host validation, yt-dlp `--proxy`, off-UI keyring, plain HTTP Basic auth restrictions, segment retry, stripped creds |
+| P8-1 Batch download | ✅ | Wildcard expansion `[001-250]`, `[a-z]`, step size, and preview dialog |
+| P8-2 Import and export | ✅ | .txt, .lst, .csv import/export and full JSON export |
+| P8-3 Clipboard monitor | ✅ | Background polling for monitored extensions with toast notifications |
+| P8-4 Drop-target window | ✅ | Frameless, always-on-top window receiving drag-and-drop URLs |
+| P8-5 Site Grabber (spider) | ✅ | Recursive crawler with depth, same-domain, filter patterns, robots.txt politeness, and link picker handoff |
+| P8-6 CLI IPC forwarding | ✅ | `downloadforge --add ...` forwards parameters via authenticated QLocalSocket IPC |
 
 ### Phase 7 task status ("Download anything" protocols)
 
