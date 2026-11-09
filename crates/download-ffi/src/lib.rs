@@ -6135,9 +6135,11 @@ pub unsafe extern "C" fn df_urllist_import(
     };
 
     let items = if hint.eq_ignore_ascii_case("csv")
-        || text.lines().next().is_some_and(|l| {
-            l.contains(',') && l.to_ascii_lowercase().contains("url")
-        }) {
+        || text
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains(',') && l.to_ascii_lowercase().contains("url"))
+    {
         download_core::parse_csv(text)
     } else {
         download_core::parse_plain_or_lst(text)
@@ -6158,7 +6160,7 @@ pub unsafe extern "C" fn df_urllist_import(
 /// Exports all downloads from storage as a JSON string (P8-2).
 ///
 /// # Safety
-///  must be a valid engine handle.  must be a non-null pointer to *char.
+/// `handle` must be a valid engine handle. `out_json` must be a non-null pointer to *char.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_export_all_json(
     handle: DfEngineHandle,
@@ -6187,6 +6189,51 @@ pub unsafe extern "C" fn df_download_export_all_json(
                 Err(_) => DF_ERR_ENGINE,
             }
         }
+        Err(_) => DF_ERR_ENGINE,
+    }
+}
+
+/// Runs the Site Grabber spider crawl synchronously on the engine runtime (P8-5).
+/// `config_json` is serialized `SpiderConfig`.
+/// `out_json` receives an array of `DiscoveredFile` objects serialized to JSON.
+///
+/// # Safety
+/// `handle` must be a valid engine handle. `config_json` and `out_json` must not be null.
+#[no_mangle]
+pub unsafe extern "C" fn df_spider_crawl(
+    handle: DfEngineHandle,
+    config_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    if handle.is_null() || config_json.is_null() || out_json.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+    let raw_cfg = match CStr::from_ptr(config_json).to_str() {
+        Ok(s) => s,
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let config: download_core::SpiderConfig = match serde_json::from_str(raw_cfg) {
+        Ok(cfg) => cfg,
+        Err(_) => return DF_ERR_ENGINE,
+    };
+
+    let client = Arc::new(ctx.http_client.clone());
+    let spider = download_core::Spider::new(config, client);
+
+    let result = ctx.runtime.block_on(async { spider.crawl().await });
+
+    match result {
+        Ok(files) => match serde_json::to_string(&files) {
+            Ok(json_str) => match CString::new(json_str) {
+                Ok(c_str) => {
+                    *out_json = c_str.into_raw();
+                    DF_OK
+                }
+                Err(_) => DF_ERR_ENGINE,
+            },
+            Err(_) => DF_ERR_ENGINE,
+        },
         Err(_) => DF_ERR_ENGINE,
     }
 }

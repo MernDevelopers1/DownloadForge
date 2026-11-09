@@ -34,3 +34,7 @@ pub mod wildcard;
 pub use wildcard::{expand_wildcard, expand_wildcard_with_limit, WildcardError};
 pub mod urllist;
 pub use urllist::{export_csv, export_plain, parse_csv, parse_plain_or_lst, ImportedUrl};
+pub mod spider;
+pub use spider::{
+    extract_html_links, parse_robots_disallow, DiscoveredFile, Spider, SpiderConfig, SpiderError,
+};

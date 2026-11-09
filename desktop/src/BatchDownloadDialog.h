@@ -14,6 +14,7 @@ class BatchDownloadDialog : public QDialog {
 public:
     explicit BatchDownloadDialog(QWidget* parent = nullptr);
 
+    QLineEdit* patternEdit() const { return m_patternEdit; }
     QStringList expandedUrls() const;
     QString destinationDirectory() const;
     QString targetQueue() const;

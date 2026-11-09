@@ -624,6 +624,34 @@ impl HttpClient {
         self.probe_with_auth(url, None).await
     }
 
+    /// Fetches full response body text from  respecting proxy and public-only check.
+    pub async fn get_text(&self, url: &str) -> Result<String, HttpError> {
+        self.get_text_with_policy(url, false).await
+    }
+
+    /// Same, with explicit  SSRF check (A5.15).
+    pub async fn get_text_with_policy(
+        &self,
+        url: &str,
+        public_only: bool,
+    ) -> Result<String, HttpError> {
+        let parsed = reqwest::Url::parse(url)?;
+        if public_only {
+            self.check_public(&parsed).await?;
+        }
+        let raw = self.raw_client(public_only);
+        let resp = self
+            .send_authed(&raw, url, "GET", None, &|c| c.get(parsed.clone()))
+            .await?;
+        if !resp.status().is_success() {
+            return Err(HttpError::HttpStatus {
+                code: resp.status().as_u16(),
+                retry_after: None,
+            });
+        }
+        Ok(resp.text().await?)
+    }
+
     /// The underlying client (HLS/DASH). With `public_only`, call [`HttpClient::check_public`]
     /// on every URL before requesting it.
     pub fn raw_client(&self, public_only: bool) -> Client {

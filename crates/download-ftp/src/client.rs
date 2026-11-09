@@ -73,13 +73,20 @@ impl Target {
         if path.contains('\r') || path.contains('\n') {
             return Err(FtpError::Protocol("invalid characters in path".into()));
         }
-        let (user, pass) = if !u.username().is_empty() {
+        let (user, pass) = if !u.username().is_empty() && u.password().is_some() {
             (
                 percent_decode(u.username()),
                 percent_decode(u.password().unwrap_or("")),
             )
-        } else if let Some((user, pass)) = site_login {
-            (user, pass)
+        } else if let Some((login_user, login_pass)) = site_login {
+            let effective_user = if !u.username().is_empty() {
+                percent_decode(u.username())
+            } else {
+                login_user
+            };
+            (effective_user, login_pass)
+        } else if !u.username().is_empty() {
+            (percent_decode(u.username()), "".into())
         } else {
             ("anonymous".into(), "downloadforge@".into())
         };

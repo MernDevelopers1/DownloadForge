@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 #include "BatchDownloadDialog.h"
+#include "SiteGrabberWizard.h"
 #include "DropTargetWindow.h"
 #include "ClipboardMonitor.h"
 #include <QFileDialog>
@@ -286,6 +287,7 @@ void MainWindow::createMenus()
     auto *tasksMenu = menuBar->addMenu("&Tasks");
     tasksMenu->addAction("&Add new download...", QKeySequence::New, this, &MainWindow::onAddUrl);
     tasksMenu->addAction("Add &batch download (wildcard)...", this, &MainWindow::onAddBatch);
+    tasksMenu->addAction("&Run Site Grabber...", this, &MainWindow::onSiteGrabber);
     tasksMenu->addSeparator();
     tasksMenu->addAction("&Import from URL list (.txt, .lst, .csv)...", this, &MainWindow::onImportUrls);
     tasksMenu->addAction("&Export URL list...", this, &MainWindow::onExportUrls);
@@ -986,6 +988,58 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
 
         } else if (action == "show_window" || action == "focus" || action == "open") {
             bringToFront();
+        } else if (action == "cli_add") {
+            QString url = obj["url"].toString();
+            QString dir = obj["dir"].toString();
+            QString name = obj["name"].toString();
+            QString queue = obj["queue"].toString();
+            bool start = obj["start"].toBool(true);
+            bool silent = obj["silent"].toBool(false);
+
+            if (!url.isEmpty() && m_engineHandle) {
+                DownloadRequest req;
+                req.url = url;
+                req.filename = name;
+                req.provisionalName = name.isEmpty() ? QFileInfo(QUrl(url).path()).fileName() : name;
+                req.category = categoryForFilename(req.provisionalName);
+                req.directory = dir.isEmpty() ? EngineSettings::destinationFor(m_engineHandle, req.category) : dir;
+                req.connections = static_cast<uint32_t>(qMax(1, EngineSettings::get(m_engineHandle, "connection.max_connections_per_download", "8").toInt()));
+                req.headersJson = "{}"; // public_only preserved for CLI input (A5.15)
+                req.queueName = queue;
+
+                if (silent) {
+                    char outJobId[64] = {0};
+                    int rc = df_download_add(
+                        m_engineHandle,
+                        req.url.toUtf8().constData(),
+                        req.filename.isEmpty() ? nullptr : req.filename.toUtf8().constData(),
+                        req.directory.toUtf8().constData(),
+                        req.connections,
+                        outJobId,
+                        sizeof(outJobId)
+                    );
+                    if (rc == DF_OK) {
+                        TableDownloadEntry entry;
+                        entry.jobId = QString::fromUtf8(outJobId);
+                        entry.filename = req.filename.isEmpty() ? req.provisionalName : req.filename;
+                        entry.category = req.category;
+                        entry.status = 1; // DF_STATUS_PROBING
+                        entry.lastTryDate = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
+                        entry.description = req.url;
+                        m_downloadsTable->upsertDownload(entry);
+
+                        if (!queue.isEmpty()) {
+                            df_queue_add_job(m_engineHandle, queue.toUtf8().constData(), outJobId);
+                        }
+                        if (start) {
+                            df_download_start(m_engineHandle, outJobId);
+                        }
+                    }
+                } else {
+                    submitDownload(m_engineHandle, m_downloadsTable, req);
+                    bringToFront();
+                }
+            }
         }
     }
 }
@@ -1398,6 +1452,53 @@ void MainWindow::onAddBatch() {
             df_download_list_free(jobList, jobCount);
         }
     }
+}
+
+void MainWindow::onSiteGrabber() {
+    SiteGrabberWizard wizard(m_engineHandle, this);
+    connect(&wizard, &SiteGrabberWizard::crawlFinished, this, [this](const QString& resultsJson) {
+        QJsonParseError err;
+        QJsonDocument doc = QJsonDocument::fromJson(resultsJson.toUtf8(), &err);
+        if (err.error == QJsonParseError::NoError && doc.isArray()) {
+            QJsonArray arr = doc.array();
+            QList<PickedLink> links;
+            for (const auto& v : arr) {
+                QJsonObject obj = v.toObject();
+                QString url = obj.value("url").toString();
+                if (url.isEmpty()) continue;
+                PickedLink item;
+                item.url = url;
+                item.filename = QFileInfo(QUrl(url).path()).fileName();
+                item.title = obj.value("file_type").toString();
+                item.checked = true;
+                links.append(item);
+            }
+            if (!links.isEmpty()) {
+                auto* dlg = new LinkPickerDialog(m_engineHandle, this);
+                dlg->setAttribute(Qt::WA_DeleteOnClose);
+                dlg->setLinks(links);
+                connect(dlg, &QDialog::accepted, this, [this, dlg]() {
+                    const auto chosen = dlg->selectedLinks();
+                    for (const auto& item : chosen) {
+                        DownloadRequest req;
+                        req.url = item.url;
+                        req.filename = item.filename;
+                        req.provisionalName = item.filename.isEmpty() ? QFileInfo(QUrl(item.url).path()).fileName() : item.filename;
+                        req.category = categoryForFilename(req.provisionalName);
+                        req.directory = EngineSettings::destinationFor(m_engineHandle, req.category);
+                        req.connections = static_cast<uint32_t>(qMax(1, EngineSettings::get(m_engineHandle, "connection.max_connections_per_download", "8").toInt()));
+                        req.headersJson = "{}"; // public_only preserved for grabber links (A5.15)
+                        submitDownload(m_engineHandle, m_downloadsTable, req);
+                    }
+                });
+                bringToFront();
+                dlg->show();
+                dlg->raise();
+                dlg->activateWindow();
+            }
+        }
+    });
+    wizard.exec();
 }
 
 void MainWindow::onImportUrls() {

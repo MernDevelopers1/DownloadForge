@@ -28,6 +28,8 @@ public:
     void quitApplication();
     QLabel* storageWarningBanner() const { return m_storageWarningBanner; }
     df_engine_handle_t engineHandle() const { return m_engineHandle; }
+    void handleIpcMessage(const QByteArray& line);
+    QString ipcToken() const { return m_ipcToken; }
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -110,7 +112,6 @@ private:
     );
 
     void updateStatusBarCounts();
-    void handleIpcMessage(const QByteArray& line);
     void removeJob(const QString& jobId);
     DownloadStatusDialog* statusDialogFor(const QString& jobId, const QString& filename);
 
@@ -150,6 +151,7 @@ private:
                        const QString& outputFormat = QString());
     void onRedownload(const QString& jobId);
     void onAddBatch();
+    void onSiteGrabber();
     void onImportUrls();
     void onExportUrls();
     void onExportAllJson();

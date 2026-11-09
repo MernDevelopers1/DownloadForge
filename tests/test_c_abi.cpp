@@ -273,6 +273,13 @@ int main() {
     CHECK(df_download_export_all_json(engine, &exp_all_json) == DF_OK);
     CHECK(exp_all_json != nullptr);
     df_string_free(exp_all_json);
+
+    // P8-5: Verify df_spider_crawl null checks and export presence
+    char* crawl_out = nullptr;
+    CHECK(df_spider_crawl(nullptr, "{}", &crawl_out) == DF_ERR_NULL_PTR);
+    CHECK(df_spider_crawl(engine, nullptr, &crawl_out) == DF_ERR_NULL_PTR);
+    CHECK(df_spider_crawl(engine, "invalid-json", &crawl_out) == DF_ERR_ENGINE);
+
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;

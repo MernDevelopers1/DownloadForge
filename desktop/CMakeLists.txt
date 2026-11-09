@@ -42,6 +42,7 @@ endif()
 # Include directories
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
 )
 
@@ -86,6 +87,7 @@ set(APP_SOURCES
     src/BatchDownloadDialog.cpp
     src/DropTargetWindow.cpp
     src/ClipboardMonitor.cpp
+    src/SiteGrabberWizard.cpp
 )
 
 set(SOURCES

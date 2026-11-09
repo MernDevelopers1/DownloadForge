@@ -1,6 +1,7 @@
 #include "../src/BatchDownloadDialog.h"
 #include "../src/DropTargetWindow.h"
 #include "../src/ClipboardMonitor.h"
+#include "../src/SiteGrabberWizard.h"
 // P0-T4: unit tests for desktop logic that has no widget dependency.
 #include <QCoreApplication>
 #include <QFile>
@@ -1244,6 +1245,42 @@ private slots:
         QVERIFY(mon.monitoredExtensions().contains("zip"));
         mon.setEnabled(false);
         QVERIFY(!mon.isEnabled());
+    }
+
+    // P8-5: SiteGrabberWizard exposes crawling configuration and respects robots.txt
+    void siteGrabberWizardConfiguresParameters() {
+        SiteGrabberWizard wiz;
+        QCOMPARE(wiz.maxDepth(), 1);
+        QVERIFY(wiz.sameDomainOnly());
+        QVERIFY(wiz.respectRobotsTxt());
+    }
+
+    // P8-6: CLI parser command structure dispatches IPC message
+    void cliCommandDispatchesIpcMessage() {
+        MainWindow win;
+
+        const QJsonObject cmd{
+            {"action", "cli_add"},
+            {"url", "http://example.com/cli_test.iso"},
+            {"silent", true},
+            {"start", false}
+        };
+        auto socket = sendAsBridge(cmd);
+        QVERIFY(socket);
+
+        // Verify the job was recorded in MainWindow's table
+        QTRY_VERIFY_WITH_TIMEOUT([&]() {
+            auto* table = win.findChild<DownloadsTableView*>();
+            if (!table) return false;
+            auto* m = table->sourceModel();
+            for (int r = 0; r < m->rowCount(); ++r) {
+                const QModelIndex idx = m->index(r, 0);
+                const QString jobId = m->data(idx, Qt::UserRole).toString();
+                const TableDownloadEntry* e = table->findEntry(jobId);
+                if (e && e->description.contains("cli_test.iso")) return true;
+            }
+            return false;
+        }(), 5000);
     }
 
 };

@@ -124,17 +124,26 @@ impl Engine {
             {
                 return e.clone();
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {what}: {:?}",
-                self.log
+            if Instant::now() >= deadline {
+                let err_ev = self
+                    .log
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|e| e.job == id)
-                    .map(|e| e.status)
-                    .collect::<Vec<_>>()
-            );
+                    .find(|e| e.job == id && e.status == DF_STATUS_ERROR)
+                    .cloned();
+                panic!(
+                    "timed out waiting for {what}: {:?}, err={:?}",
+                    self.log
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|e| e.job == id)
+                        .map(|e| e.status)
+                        .collect::<Vec<_>>(),
+                    err_ev
+                );
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }

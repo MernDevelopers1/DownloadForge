@@ -1039,6 +1039,14 @@ DF_API int32_t df_urllist_import(const char* content, const char* format_hint, c
  */
 DF_API int32_t df_download_export_all_json(df_engine_handle_t handle, char** out_json);
 
+/**
+ * @brief Runs the Site Grabber spider crawl synchronously on the engine runtime (P8-5).
+ * @param handle Valid engine handle.
+ * @param config_json Serialized SpiderConfig JSON object.
+ * @param out_json Returns allocated JSON array of DiscoveredFile objects (free with df_string_free).
+ */
+DF_API int32_t df_spider_crawl(df_engine_handle_t handle, const char* config_json, char** out_json);
+
 #ifdef __cplusplus
 }
 #endif
