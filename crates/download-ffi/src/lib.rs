@@ -1529,17 +1529,29 @@ async fn run_sabr(
     d: Arc<download_sabr::SabrDownloader>,
     token: CancellationToken,
 ) -> (Outcome, Snapshot) {
-    if let Ok(storage) = shared.storage.lock() {
+    let public_only = if let Ok(storage) = shared.storage.lock() {
         if let Ok(Some(mut r)) = storage.get_download(job_id) {
             r.status = "downloading".to_string();
             r.updated_at = iso8601_now();
             let _ = storage.upsert_download(&r);
+            r.public_only
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
     let (tx, rx) = mpsc::channel(256);
     let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
     let res = d
-        .execute_with(&shared.http_client, job_id, &shared.parts_dir, token, tx)
+        .execute_with_policy(
+            &shared.http_client,
+            job_id,
+            &shared.parts_dir,
+            token,
+            tx,
+            public_only,
+        )
         .await;
     let last = fwd.await.unwrap_or_default();
     let outcome = match res {
@@ -1570,6 +1582,18 @@ async fn run_sabr(
                 }
             }
             Outcome::Cancelled
+        }
+        Err(download_sabr::SabrStreamError::Blocked) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "error".to_string();
+                    r.error_code = Some("POLICY_BLOCKED".to_string());
+                    r.error_message = Some("SABR streaming URL blocked by public_only policy".to_string());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Failed("POLICY_BLOCKED".into(), "SABR streaming URL blocked by public_only policy".into())
         }
         Err(e) => {
             if let Ok(storage) = shared.storage.lock() {
@@ -3471,7 +3495,7 @@ pub unsafe extern "C" fn df_download_add_sabr(
         validator: None,
         ranges: true,
         safe_headers_json: String::new(),
-        public_only: false,
+        public_only: !headers_json.is_null(),
         error_code: None,
         error_message: None,
         final_path: None,

@@ -76,6 +76,7 @@ struct Shared {
     rest: bool,
     /// Active connection semaphore. Reduced dynamically when server returns 421 Too Many Connections.
     concurrency_limit: Arc<tokio::sync::Semaphore>,
+    target_concurrency: std::sync::atomic::AtomicUsize,
 }
 
 impl FtpDownloader {
@@ -163,6 +164,7 @@ impl FtpDownloader {
             cancel: cancel.child_token(),
             rest,
             concurrency_limit: Arc::new(tokio::sync::Semaphore::new(concurrency)),
+            target_concurrency: std::sync::atomic::AtomicUsize::new(concurrency),
         });
         let counters: Vec<Arc<AtomicU64>> = state
             .segments
@@ -336,7 +338,7 @@ async fn run_segment(shared: &Shared, seg: SegState, done: Arc<AtomicU64>) -> Re
 }
 
 async fn transfer(shared: &Shared, seg: &SegState, done: &AtomicU64) -> Result<(), FtpError> {
-    let _permit = tokio::select! {
+    let permit = tokio::select! {
         _ = shared.cancel.cancelled() => return Err(FtpError::Cancelled),
         p = shared.concurrency_limit.acquire() => match p {
             Ok(permit) => permit,
@@ -350,9 +352,11 @@ async fn transfer(shared: &Shared, seg: &SegState, done: &AtomicU64) -> Result<(
     } {
         Ok(s) => s,
         Err(FtpError::TooManyConnections(msg)) => {
-            // Shrink semaphore capacity by forgetting one permit if we have headroom (> 1).
-            if shared.concurrency_limit.available_permits() > 0 {
-                _permit.forget();
+            // Lower target concurrency by forgetting this permit so semaphore capacity permanently shrinks.
+            let curr = shared.target_concurrency.load(Ordering::SeqCst);
+            if curr > 1 {
+                shared.target_concurrency.store(curr - 1, Ordering::SeqCst);
+                permit.forget();
             }
             return Err(FtpError::TooManyConnections(msg));
         }

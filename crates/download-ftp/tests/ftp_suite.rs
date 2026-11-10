@@ -516,6 +516,9 @@ async fn server_connection_limit_421_reduces_concurrency_and_succeeds() {
     let mut opts = server_opts("/limit.bin", bytes);
     // Server limits max connections per IP to 2; job asks for 4
     opts.max_connections_per_ip = 2;
+    // Chunk delay to simulate a slow server where connections stay open longer than backoff
+    opts.chunk_delay = Duration::from_millis(5);
+    opts.chunk = 64 * 1024;
     let server = MockFtpServer::start(opts).await;
 
     let d = FtpDownloader::new(
@@ -557,3 +560,24 @@ async fn ftps_tls_session_reuse_on_data_channel() {
     let content = std::fs::read(&path).unwrap();
     assert_eq!(sha(&content), expected_sha);
 }
+
+#[test]
+fn test_sanitized_url_roundtrips_special_characters_and_ipv6() {
+    // Round-trip %23 (#), %3F (?), IPv6 host, and colon in username
+    let url = "ftp://user%3Aname:secret@[::1]:2121/path%23dir/file%3Fname.bin";
+    let target = download_ftp::Target::parse(url, None).expect("parse valid target");
+    assert_eq!(target.user, "user:name");
+    assert_eq!(target.pass, "secret");
+    assert_eq!(target.host, "::1");
+    assert_eq!(target.port, 2121);
+    assert_eq!(target.path, "/path#dir/file?name.bin");
+
+    let sanitized = target.sanitized_url();
+    // Re-parsing the sanitized URL must preserve host, port, user, and path without corruption
+    let reparsed = download_ftp::Target::parse(&sanitized, None).expect("parse sanitized target");
+    assert_eq!(reparsed.user, target.user);
+    assert_eq!(reparsed.host, target.host);
+    assert_eq!(reparsed.port, target.port);
+    assert_eq!(reparsed.path, target.path);
+}
+

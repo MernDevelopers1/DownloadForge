@@ -117,6 +117,9 @@ impl ProxyConfig {
             Self::Direct => None,
             Self::System => None,
             Self::Manual(m) => {
+                if m.host.trim().is_empty() || m.host == "placeholder" {
+                    return None;
+                }
                 let mut url =
                     url::Url::parse(&format!("{}://placeholder", m.kind.scheme())).ok()?;
                 let host = if m.host.contains(':') && !m.host.starts_with('[') {
@@ -124,7 +127,9 @@ impl ProxyConfig {
                 } else {
                     m.host.clone()
                 };
-                let _ = url.set_host(Some(&host));
+                if url.set_host(Some(&host)).is_err() || url.host_str() == Some("placeholder") {
+                    return None;
+                }
                 let _ = url.set_port(Some(m.port));
                 if let Some(u) = &m.username {
                     let _ = url.set_username(u);
@@ -175,8 +180,11 @@ impl ProxyConfig {
                 } else {
                     m.host.clone()
                 };
-                if url.set_host(Some(&host)).is_err() || url.host_str() == Some("placeholder") {
-                    return Ok(builder.no_proxy());
+                if url.set_host(Some(&host)).is_err() || url.host_str() == Some("placeholder") || m.host.trim().is_empty() {
+                    // Fail closed: route to an unroutable address so traffic never leaks directly
+                    let blackhole = format!("{}://192.0.2.1:1", m.kind.scheme());
+                    let proxy = reqwest::Proxy::all(&blackhole)?;
+                    return Ok(builder.proxy(proxy));
                 }
                 let _ = url.set_port(Some(m.port));
                 if m.kind == ProxyKind::Socks5 {

@@ -336,7 +336,41 @@ impl TypedSettings {
                 t @ ("dark" | "light") => t.to_string(),
                 _ => return Err(invalid()),
             },
-            SettingKind::Text => value.to_string(),
+            SettingKind::Text => {
+                if *canon == "proxy.host" && !v.is_empty() {
+                    // Host must be a valid DNS hostname, IPv4 or IPv6 address.
+                    // Reject URLs with paths/queries or invalid characters.
+                    let clean = v.trim_start_matches("http://")
+                        .trim_start_matches("https://")
+                        .trim_start_matches("socks5://")
+                        .trim_start_matches("socks://");
+                    let host_part = clean.split('/').next().unwrap_or(clean);
+                    if clean.contains('/') || clean.contains('?') || clean.contains('#') {
+                        return Err(invalid());
+                    }
+                    let host_no_port = if let Some(h) = host_part.strip_prefix('[') {
+                        if let Some(end) = h.find(']') {
+                            &h[..end]
+                        } else {
+                            return Err(invalid());
+                        }
+                    } else if let Some((h, _p)) = host_part.rsplit_once(':') {
+                        if h.contains(':') {
+                            return Err(invalid());
+                        }
+                        h
+                    } else {
+                        host_part
+                    };
+                    if host_no_port.is_empty()
+                        || host_no_port.contains(' ')
+                        || host_no_port.contains(':')
+                    {
+                        return Err(invalid());
+                    }
+                }
+                value.to_string()
+            }
             SettingKind::OneOf(options) => {
                 let v = v.to_ascii_lowercase();
                 if !options.contains(&v.as_str()) {

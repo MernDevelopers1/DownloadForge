@@ -119,22 +119,33 @@ impl Target {
             Security::Explicit => "ftpes",
             Security::Implicit => "ftps",
         };
-        let host_port = match (self.security, self.port) {
-            (Security::None, 21) | (Security::Explicit, 21) | (Security::Implicit, 990) => {
-                self.host.clone()
-            }
-            _ => format!("{}:{}", self.host, self.port),
+        let mut u = match Url::parse(&format!("{scheme}://placeholder")) {
+            Ok(url) => url,
+            Err(_) => return format!("{scheme}://{}/{}", self.host, self.path.trim_start_matches('/')),
         };
-        let path = if self.path.starts_with('/') {
-            self.path.clone()
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
         } else {
-            format!("/{}", self.path)
+            self.host.clone()
         };
-        if self.user == "anonymous" {
-            format!("{}://{}{}", scheme, host_port, path)
-        } else {
-            format!("{}://{}@{}{}", scheme, self.user, host_port, path)
+        let _ = u.set_host(Some(&host));
+        let default_port = match self.security {
+            Security::None | Security::Explicit => 21,
+            Security::Implicit => 990,
+        };
+        if self.port != default_port {
+            let _ = u.set_port(Some(self.port));
         }
+        if self.user != "anonymous" && !self.user.is_empty() {
+            let _ = u.set_username(&self.user);
+        }
+        let clean_path = if self.path.starts_with('/') {
+            &self.path
+        } else {
+            &format!("/{}", self.path)
+        };
+        u.set_path(clean_path);
+        u.to_string()
     }
 }
 

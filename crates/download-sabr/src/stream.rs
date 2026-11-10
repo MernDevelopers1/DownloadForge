@@ -37,6 +37,8 @@ pub enum SabrStreamError {
     Decode(#[from] prost::DecodeError),
     #[error("Media muxer error: {0}")]
     Muxer(#[from] download_core::muxer::MuxerError),
+    #[error("Destination URL was blocked by public_only policy")]
+    Blocked,
     #[error("Download was cancelled")]
     Cancelled,
 }
@@ -95,6 +97,20 @@ impl SabrDownloader {
         cancel_token: CancellationToken,
         progress_tx: mpsc::Sender<ProgressEvent>,
     ) -> Result<PathBuf, SabrStreamError> {
+        self.execute_with_policy(http_client, job_id, parts_dir, cancel_token, progress_tx, false)
+            .await
+    }
+
+    /// Runs the SABR job through the engine's shared `HttpClient` with optional `public_only` enforcement.
+    pub async fn execute_with_policy(
+        &self,
+        http_client: &HttpClient,
+        job_id: &str,
+        parts_dir: &Path,
+        cancel_token: CancellationToken,
+        progress_tx: mpsc::Sender<ProgressEvent>,
+        public_only: bool,
+    ) -> Result<PathBuf, SabrStreamError> {
         let clean_filename = if self.filename.trim().is_empty() {
             format!("{}.mp4", self.session.video_id)
         } else {
@@ -123,6 +139,15 @@ impl SabrDownloader {
         let mut audio_file = File::create(&audio_part_path).await?;
 
         let mut current_stream_url = self.session.server_abr_streaming_url.clone();
+        if public_only {
+            if let Ok(u) = reqwest::Url::parse(&current_stream_url) {
+                if download_http::policy::check_url(&u).is_err() {
+                    return Err(SabrStreamError::Blocked);
+                }
+            } else {
+                return Err(SabrStreamError::Blocked);
+            }
+        }
         let mut playback_cookie: Option<Vec<u8>> = None;
         let mut sabr_contexts: Vec<SabrContext> = Vec::new();
         let mut player_time_ms = 0i64;
@@ -136,7 +161,7 @@ impl SabrDownloader {
         let mut total_downloaded = 0u64;
         let total_expected = self.session.total_expected_bytes;
 
-        let client = http_client.raw_client(false);
+        let client = http_client.raw_client(public_only);
 
         let mut active_headers: HashMap<u32, ActiveTrackHeader> = HashMap::new();
 
