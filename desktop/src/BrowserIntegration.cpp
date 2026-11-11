@@ -50,8 +50,29 @@ QByteArray createManifestJson(const QString& bridgePath, bool isFirefox)
     return QJsonDocument(root).toJson(QJsonDocument::Indented);
 }
 
-bool writeManifestFile(const QString& filePath, const QByteArray& data)
+// Keeps the extension IDs an existing manifest already allows (an unpacked extension's ID,
+// found by bridge/register-linux-hosts.sh, is in no fixed list): a repair must never cut off a
+// browser that works.
+QByteArray mergeAllowedIds(const QString& filePath, const QByteArray& data)
 {
+    QFile existing(filePath);
+    if (!existing.open(QIODevice::ReadOnly)) return data;
+    const QJsonObject old = QJsonDocument::fromJson(existing.readAll()).object();
+    QJsonObject fresh = QJsonDocument::fromJson(data).object();
+    for (const char* key : {"allowed_origins", "allowed_extensions"}) {
+        if (!fresh.contains(key)) continue;
+        QJsonArray merged = fresh[key].toArray();
+        for (const QJsonValue& v : old[key].toArray()) {
+            if (v.isString() && !merged.contains(v)) merged.append(v);
+        }
+        fresh[key] = merged;
+    }
+    return QJsonDocument(fresh).toJson(QJsonDocument::Indented);
+}
+
+bool writeManifestFile(const QString& filePath, const QByteArray& freshData)
+{
+    const QByteArray data = mergeAllowedIds(filePath, freshData);
     QDir().mkpath(QFileInfo(filePath).absolutePath());
     QFile f(filePath);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -101,6 +122,13 @@ QString resolveBridgePath(const QString& customPath)
 bool repair(const QString& customBridgePath)
 {
     const QString bridgePath = resolveBridgePath(customBridgePath);
+    // Never register a host that is not there: the browser would fail every request.
+    if (!customBridgePath.isEmpty() && bridgePath != QDir::cleanPath(customBridgePath)) {
+        return false;
+    }
+    if (!QFileInfo(bridgePath).isFile()) {
+        return false;
+    }
     const QByteArray crData = createManifestJson(bridgePath, false);
     const QByteArray ffData = createManifestJson(bridgePath, true);
 
@@ -135,28 +163,25 @@ bool repair(const QString& customBridgePath)
 
     return true;
 #else
+    // Only browsers that are installed (their profile folder exists) get a manifest.
     const QString home = QDir::homePath();
-    const QStringList crDirs = {
-        home + "/.config/google-chrome/NativeMessagingHosts",
-        home + "/.config/chromium/NativeMessagingHosts",
-        home + "/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-        home + "/.config/microsoft-edge/NativeMessagingHosts"
+    const QList<QPair<QString, const QByteArray*>> browsers = {
+        {home + "/.config/google-chrome", &crData},
+        {home + "/.config/chromium", &crData},
+        {home + "/.config/BraveSoftware/Brave-Browser", &crData},
+        {home + "/.config/microsoft-edge", &crData},
+        {home + "/.mozilla", &ffData},
+        {home + "/.librewolf", &ffData},
     };
 
-    for (const QString& d : crDirs) {
-        writeManifestFile(d + "/com.downloadforge.nativehost.json", crData);
+    bool ok = true;
+    for (const auto& b : browsers) {
+        if (!QDir(b.first).exists()) continue;
+        const QString hostsDir = b.first + (b.second == &ffData ? "/native-messaging-hosts"
+                                                                : "/NativeMessagingHosts");
+        ok = writeManifestFile(hostsDir + "/com.downloadforge.nativehost.json", *b.second) && ok;
     }
-
-    const QStringList ffDirs = {
-        home + "/.mozilla/native-messaging-hosts",
-        home + "/.librewolf/native-messaging-hosts"
-    };
-
-    for (const QString& d : ffDirs) {
-        writeManifestFile(d + "/com.downloadforge.nativehost.json", ffData);
-    }
-
-    return true;
+    return ok;
 #endif
 }
 
@@ -174,3 +199,4 @@ bool isRegistered()
 }
 
 } // namespace BrowserIntegration
+

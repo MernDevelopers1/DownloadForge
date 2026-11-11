@@ -146,15 +146,7 @@ impl SabrDownloader {
         let mut audio_file = File::create(&audio_part_path).await?;
 
         let mut current_stream_url = self.session.server_abr_streaming_url.clone();
-        if public_only {
-            if let Ok(u) = reqwest::Url::parse(&current_stream_url) {
-                if download_http::policy::check_url(&u).is_err() {
-                    return Err(SabrStreamError::Blocked);
-                }
-            } else {
-                return Err(SabrStreamError::Blocked);
-            }
-        }
+        check_stream_url(&current_stream_url, public_only)?;
         let mut playback_cookie: Option<Vec<u8>> = None;
         let mut sabr_contexts: Vec<SabrContext> = Vec::new();
         let mut player_time_ms = 0i64;
@@ -338,6 +330,9 @@ impl SabrDownloader {
                 req_headers.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"));
             }
 
+            // Every request, not only the first: a SabrRedirect part can point anywhere, and an
+            // IP literal never reaches the public-only DNS filter (Phase 9 review).
+            check_stream_url(&current_stream_url, public_only)?;
             let response = client
                 .post(&current_stream_url)
                 .headers(req_headers)
@@ -588,5 +583,41 @@ impl SabrDownloader {
         let _ = progress_tx.send(complete_evt).await;
 
         Ok(final_dest_path)
+    }
+}
+
+/// The public-only check for each SABR request URL: the page's `serverAbrStreamingUrl` and
+/// every `SabrRedirect` the server sends later.
+fn check_stream_url(url: &str, public_only: bool) -> Result<(), SabrStreamError> {
+    if !public_only {
+        return Ok(());
+    }
+    match reqwest::Url::parse(url) {
+        Ok(u) if download_http::policy::check_url(&u).is_ok() => Ok(()),
+        _ => Err(SabrStreamError::Blocked),
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    /// Phase 9 review: a redirect target is checked like the first URL (an IP literal never
+    /// reaches the public-only DNS filter).
+    #[test]
+    fn public_only_refuses_private_redirect_targets() {
+        for url in [
+            "http://10.0.0.1/videoplayback",
+            "http://127.0.0.1:9/videoplayback",
+            "http://[::1]/videoplayback",
+            "not a url",
+        ] {
+            assert!(
+                matches!(check_stream_url(url, true), Err(SabrStreamError::Blocked)),
+                "{url} must be blocked"
+            );
+            assert!(check_stream_url(url, false).is_ok());
+        }
+        assert!(check_stream_url("https://rr1---sn.googlevideo.com/videoplayback", true).is_ok());
     }
 }

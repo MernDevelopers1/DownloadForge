@@ -508,7 +508,8 @@ async fn an_endless_reply_line_is_refused() {
     );
 }
 
-#[tokio::test]
+// Multi-threaded like production: two segments can hit 421 at the same moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_connection_limit_421_reduces_concurrency_and_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let bytes = fixture(2 * 1024 * 1024);
@@ -517,7 +518,9 @@ async fn server_connection_limit_421_reduces_concurrency_and_succeeds() {
     // Server limits max connections per IP to 2; job asks for 4
     opts.max_connections_per_ip = 2;
     // Chunk delay to simulate a slow server where connections stay open longer than backoff
-    opts.chunk_delay = Duration::from_millis(5);
+    // Phase 9 review: each segment must outlast the 300 ms retry backoff (8 chunks x 150 ms),
+    // or the old code also passes because the first connections are already gone.
+    opts.chunk_delay = Duration::from_millis(150);
     opts.chunk = 64 * 1024;
     let server = MockFtpServer::start(opts).await;
 

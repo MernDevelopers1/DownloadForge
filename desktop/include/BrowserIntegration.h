@@ -20,3 +20,4 @@ bool isRegistered();
 } // namespace BrowserIntegration
 
 #endif // BROWSER_INTEGRATION_H
+

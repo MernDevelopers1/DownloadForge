@@ -4,7 +4,7 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
 
-function loadBackground(rulesMock = null) {
+function loadBackground(rulesMock = null, extra = {}) {
   const events = {}, specs = {}, nativeRequests = [], downloadCalls = [];
   const event = name => ({ addListener(fn, filter, spec) { events[name] = fn; specs[name] = spec; } });
   const data = {}, downloads = new Map();
@@ -50,7 +50,8 @@ function loadBackground(rulesMock = null) {
     Uint8Array,
     btoa: value => Buffer.from(value, 'binary').toString('base64'),
     youtubeMedia: require('./youtube-media.js'),
-    module: { exports: {} }
+    module: { exports: {} },
+    ...extra
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'background.js'), 'utf8'), context);
   return { context, events, browser, nativeRequests, downloadCalls, downloads };
@@ -154,4 +155,47 @@ test('a native host without protocolVersion is reported as a version mismatch', 
   const reply = await new Promise(resolve => { if (events.message({ action: 'status' }, { id: 'extension-id' }, resolve) !== true) resolve(undefined); });
   assert.equal(reply.ok, false);
   assert.match(reply.error, /protocol version mismatch/i);
+});
+
+// Phase 9 review (P9-0, P8-3): a link without an extension is probed once with HEAD, and only
+// then. The first version probed every download it did not take (each .pdf, each small file),
+// sending an extra cookie-less request to the site for each.
+test('only extension-less downloads with no usable type are probed, and the probe decides', async () => {
+  const probes = [];
+  const fetch = async (url, opts) => {
+    probes.push([url, opts && opts.method]);
+    return {
+      ok: true,
+      headers: new Map([
+        ['content-type', 'application/octet-stream'],
+        ['content-disposition', 'attachment; filename="report-2026.zip"'],
+        ['content-length', '5000']
+      ])
+    };
+  };
+  const { events, downloadCalls, nativeRequests, downloads } = loadBackground({
+    browser_integration: true,
+    monitored_extensions: 'ZIP EXE',
+    min_size_bytes: 1000,
+    excluded_sites: 'excluded.com'
+  }, { fetch });
+
+  // A named file of a type that is not monitored: no probe, stays in the browser.
+  const pdf = { id: 11, url: 'https://cdn.com/file.pdf', filename: 'file.pdf', fileSize: 5000 };
+  downloads.set(11, pdf);
+  await events.download(pdf);
+  // A known, unmonitored MIME type without an extension: no probe either.
+  const page = { id: 12, url: 'https://cdn.com/view?id=1', filename: '', mime: 'text/html', fileSize: 5000 };
+  downloads.set(12, page);
+  await events.download(page);
+  assert.deepEqual(probes, []);
+  assert.equal(downloadCalls.length, 0);
+
+  // No extension and a generic type: one HEAD; its Content-Disposition names a .zip.
+  const opaque = { id: 13, url: 'https://cdn.com/download?id=99', filename: '', mime: 'application/octet-stream', fileSize: 5000 };
+  downloads.set(13, opaque);
+  await events.download(opaque);
+  assert.deepEqual(probes, [['https://cdn.com/download?id=99', 'HEAD']]);
+  assert.ok(downloadCalls.some(([act, id]) => act === 'cancel' && id === 13));
+  assert.equal(nativeRequests.filter(r => r.action === 'download').length, 1);
 });

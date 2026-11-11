@@ -53,17 +53,21 @@ Section "MainSection" SEC01
   SetOutPath "$INSTDIR"
   SetOverwrite ifnewer
 
-  ; Core Binaries and Libraries
-  File /nonfatal "..\..\target\x86_64-pc-windows-gnu\release\downloadforge-bridge.exe"
-  File /nonfatal "..\..\target\x86_64-pc-windows-gnu\release\download_ffi.dll"
-  File /nonfatal "..\..\target\release\downloadforge-bridge.exe"
-  File /nonfatal "..\..\target\release\download_ffi.dll"
-  File /nonfatal "..\..\desktop\build\Release\downloadforge.exe"
-  File /nonfatal "..\..\desktop\build\downloadforge.exe"
-  
-  ; Fallback launcher if desktop is separate
-  File /nonfatal /oname=downloadforge.exe "..\..\target\x86_64-pc-windows-gnu\release\downloadforge-bridge.exe"
-  File /nonfatal /oname=downloadforge.exe "..\..\target\release\downloadforge-bridge.exe"
+  ; Core binaries. Phase 9 review: every one is required. With /nonfatal the installer built
+  ; even without a Windows desktop build, and its "DownloadForge" shortcut then started the
+  ; native-messaging bridge (a console host) instead of the app.
+  ; Override the folders when building, e.g.
+  ;   makensis -DRUST_OUT=..\..\target\x86_64-pc-windows-msvc\release -DDESKTOP_OUT=..\..\desktop\build\Release installer.nsi
+  !ifndef RUST_OUT
+    !define RUST_OUT "..\..\target\release"
+  !endif
+  !ifndef DESKTOP_OUT
+    !define DESKTOP_OUT "..\..\desktop\build\Release"
+  !endif
+  File "${RUST_OUT}\downloadforge-bridge.exe"
+  File "${RUST_OUT}\download_ffi.dll"
+  File "${DESKTOP_OUT}\downloadforge.exe"
+  ; Qt runtime next to the app (windeployqt output in DESKTOP_OUT): not bundled yet, see P10-0.
 
   ; Assets
   SetOutPath "$INSTDIR\assets"

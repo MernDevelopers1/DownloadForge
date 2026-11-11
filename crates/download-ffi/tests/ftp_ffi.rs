@@ -386,6 +386,64 @@ fn deleting_an_ftp_job_removes_its_partial_files() {
     let _ = std::fs::remove_dir_all(&r);
 }
 
+/// Phase 9 review: the cancelled run of a deleted job wrote "paused" through the P9-0
+/// record-creating fallback in `set_record_status`, so the deleted job came back (with an empty
+/// URL) after a restart.
+#[test]
+fn a_deleted_running_ftp_job_stays_deleted_after_restart() {
+    let f = ftp("/slow.bin", fixture(3 * 1024 * 1024), true);
+    let r = root("delete-restart");
+    let e = Engine::open(&r);
+    let id = e.add(
+        &format!("ftp://user:pass@127.0.0.1:{}/slow.bin", f.srv.port),
+        &r.join("out"),
+        2,
+        None,
+    );
+    assert_eq!(e.call(df_download_start, &id), DF_OK);
+    e.wait(
+        &id,
+        |e| e.status == DF_STATUS_DOWNLOADING && e.downloaded > 256 * 1024,
+        "progress",
+    );
+    let part = r.join(format!("parts/{id}.ftp.part"));
+    assert_eq!(e.call(df_download_remove, &id), DF_OK);
+    // The parts are discarded only after the run has ended, i.e. after its final status write.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while part.exists() {
+        assert!(Instant::now() < deadline, "partial files left after delete");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(e);
+    let st = download_storage::Storage::open(r.join("parts/downloads.db")).unwrap();
+    assert!(
+        st.get_download(&id).unwrap().is_none(),
+        "the deleted job was written back to the database"
+    );
+    drop(st);
+    let e = Engine::open(&r);
+    let mut list: *mut DfJobInfo = std::ptr::null_mut();
+    let mut count = 0u32;
+    assert_eq!(
+        unsafe { df_download_list(e.handle, &mut list, &mut count) },
+        DF_OK
+    );
+    let ids: Vec<String> = (0..count as usize)
+        .map(|i| {
+            unsafe { CStr::from_ptr((*list.add(i)).id) }
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    unsafe { df_download_list_free(list, count) };
+    assert!(
+        !ids.contains(&id),
+        "the deleted job came back after a restart"
+    );
+    drop(e);
+    let _ = std::fs::remove_dir_all(&r);
+}
+
 /// A5.13/A5.20: a finished FTP job restored after a restart is never downloaded again.
 #[test]
 fn a_finished_ftp_job_is_not_downloaded_again_after_restart() {

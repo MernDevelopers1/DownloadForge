@@ -353,9 +353,15 @@ async fn transfer(shared: &Shared, seg: &SegState, done: &AtomicU64) -> Result<(
         Ok(s) => s,
         Err(FtpError::TooManyConnections(msg)) => {
             // Lower target concurrency by forgetting this permit so semaphore capacity permanently shrinks.
-            let curr = shared.target_concurrency.load(Ordering::SeqCst);
-            if curr > 1 {
-                shared.target_concurrency.store(curr - 1, Ordering::SeqCst);
+            // One atomic step: two tasks hit by 421 at once must not both read 2 and leave 0
+            // permits, which would hang every remaining segment (Phase 9 review).
+            if shared
+                .target_concurrency
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+                    (c > 1).then(|| c - 1)
+                })
+                .is_ok()
+            {
                 permit.forget();
             }
             return Err(FtpError::TooManyConnections(msg));

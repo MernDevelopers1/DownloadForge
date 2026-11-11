@@ -92,6 +92,21 @@ const MIME_TO_EXT = {
   'audio/ogg': 'OGG',
 };
 
+const GENERIC_MIME = new Set(['', 'application/octet-stream', 'binary/octet-stream',
+  'application/force-download', 'application/download', 'application/x-download']);
+
+// P9-0 (P8-3): only a download whose name has no extension and whose type says nothing is
+// probed with HEAD (a `/download?id=` link); anything else is decided as it is, with no extra
+// request to the site.
+function needsTypeProbe(item, url) {
+  let pathname = '';
+  try { pathname = new URL(url).pathname.toLowerCase(); } catch { return false; }
+  const name = (item.filename || pathname.split('/').pop() || '').toLowerCase();
+  if (/\.[a-z0-9_]+$/i.test(name)) return false;
+  const mime = (item.mime || '').split(';')[0].trim().toLowerCase();
+  return GENERIC_MIME.has(mime);
+}
+
 function shouldIntercept(item, rules, isAltBypass = false) {
   if (!rules || !rules.browser_integration) return false;
   if (isAltBypass) return false;
@@ -531,7 +546,7 @@ api.downloads.onCreated.addListener(async item => {
     if (isAltBypass) altBypassUntil = 0;
     const rules = await getRules();
     let should = shouldIntercept(item, rules, isAltBypass);
-    if (!should && rules?.browser_integration && !isAltBypass) {
+    if (!should && rules?.browser_integration && !isAltBypass && needsTypeProbe(item, url)) {
       try {
         const urlObj = new URL(url);
         const isExcluded = rules.excluded_sites?.some(site => matchHostPattern(urlObj.hostname, site));

@@ -100,6 +100,11 @@ void OptionsDialog::createGeneralTab()
     m_btnRepairIntegration = new QPushButton(tr("Repair browser integration"), groupIntegration);
     m_btnRepairIntegration->setObjectName("btnRepairIntegration");
     m_btnRepairIntegration->setToolTip(tr("Re-registers native messaging host manifests and registry keys for Chrome, Edge, Brave, and Firefox"));
+#if !defined(Q_OS_WIN)
+    // Linux registration is bridge/register-linux-hosts.sh (it finds unpacked extension IDs and
+    // registers the native-host.sh wrapper); P9-3 repair is the Windows HKCU path.
+    m_btnRepairIntegration->setVisible(false);
+#endif
     connect(m_btnRepairIntegration, &QPushButton::clicked, this, [this]() {
         if (BrowserIntegration::repair()) {
             QMessageBox::information(this, tr("Browser Integration"),
@@ -616,9 +621,14 @@ bool OptionsDialog::saveSettings()
     // General
     const bool browserInt = m_chkBrowserIntegration->isChecked();
     if (!writeSetting("general.browser_integration", browserInt ? "true" : "false")) return false;
+#if defined(Q_OS_WIN)
+    // P9-3: Windows keeps the HKCU keys right on every save. Linux registration belongs to
+    // bridge/register-linux-hosts.sh (it also writes the compatibility host); the button above
+    // repairs it on demand.
     if (browserInt) {
         BrowserIntegration::repair();
     }
+#endif
     if (!writeSetting("general.start_on_login", m_chkStartOnLogin->isChecked() ? "true" : "false")) return false;
     if (!writeSetting("general.show_file_info_dialog", m_chkShowFileInfoDialog->isChecked() ? "true" : "false")) return false;
     if (!writeSetting("general.monitor_clipboard", m_chkMonitorClipboard->isChecked() ? "true" : "false")) return false;

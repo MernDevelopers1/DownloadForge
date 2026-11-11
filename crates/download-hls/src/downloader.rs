@@ -439,7 +439,12 @@ impl HlsDownloader {
                         req = req.header("Range", format!("bytes={}-{}", offset, end));
                     }
 
-                    match req.send().await {
+                    // The request and the body race the cancel token too, not only the sleeps.
+                    let sent = tokio::select! {
+                        _ = cancel.cancelled() => return Err(HlsError::Cancelled),
+                        r = req.send() => r,
+                    };
+                    match sent {
                         Ok(resp) => {
                             if !resp.status().is_success() {
                                 let status = resp.status();
@@ -449,12 +454,13 @@ impl HlsDownloader {
                                 {
                                     let retry_after = download_http::retry_after_of(resp.headers());
                                     let policy = download_core::retry::RetryPolicy::default();
-                                    let delay = policy
-                                        .delay(attempts, retry_after)
-                                        .unwrap_or(std::time::Duration::from_millis(250));
-                                    tokio::select! {
-                                        _ = cancel.cancelled() => return Err(HlsError::Cancelled),
-                                        _ = tokio::time::sleep(delay) => continue,
+                                    // None: the server asks for a longer wait than the
+                                    // policy allows; fail like the engine does (Phase 9 review).
+                                    if let Some(delay) = policy.delay(attempts, retry_after) {
+                                        tokio::select! {
+                                            _ = cancel.cancelled() => return Err(HlsError::Cancelled),
+                                            _ = tokio::time::sleep(delay) => continue,
+                                        }
                                     }
                                 }
                                 return Err(HlsError::Parse(format!(
@@ -470,7 +476,11 @@ impl HlsDownloader {
                                     resp.status()
                                 )));
                             }
-                            match resp.bytes().await {
+                            let body = tokio::select! {
+                                _ = cancel.cancelled() => return Err(HlsError::Cancelled),
+                                b = resp.bytes() => b,
+                            };
+                            match body {
                                 Ok(b) => break b.to_vec(),
                                 Err(e) => {
                                     if attempts <= 3 {

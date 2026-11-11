@@ -106,10 +106,17 @@ Dialog* visibleTopLevel()
 class DesktopUnits : public QObject {
     Q_OBJECT
     QTemporaryDir m_runtime;
+    QTemporaryDir m_home;
 
 private slots:
     void initTestCase()
     {
+        // Test mode does not redirect QDir::homePath(); browser native-messaging manifests
+        // (BrowserIntegration::repair) live under $HOME. Phase 9 review: without this the test
+        // suite rewrote the user's real Chrome/Firefox manifests to point at a deleted temp file.
+        QVERIFY(m_home.isValid());
+        qputenv("HOME", m_home.path().toUtf8());
+        QVERIFY(QDir::homePath() == QDir(m_home.path()).absolutePath());
         QStandardPaths::setTestModeEnabled(true); // never touch the real user's folders
         // Test mode does not redirect the runtime dir; without this a MainWindow under test would
         // replace the IPC socket of a DownloadForge the user has running.
@@ -1439,8 +1446,47 @@ private slots:
         f.write("#!/bin/sh\nexit 0\n");
         f.close();
 
+        // Never against the real home folder (see initTestCase).
+        QVERIFY(QDir::homePath() == QDir(m_home.path()).absolutePath());
+#if !defined(Q_OS_WIN)
+        // Only browsers that are installed (their config folder exists) get a manifest.
+        const QString chromeHosts = m_home.path() + "/.config/google-chrome/NativeMessagingHosts";
+        const QString edgeHosts = m_home.path() + "/.config/microsoft-edge/NativeMessagingHosts";
+        QVERIFY(QDir().mkpath(m_home.path() + "/.config/google-chrome"));
+        QDir(m_home.path() + "/.config/microsoft-edge").removeRecursively();
+#endif
+
+        // A bridge that does not exist is refused: no manifest may point at nothing.
+        const QString missing = tmpDir.filePath("no-such-bridge");
+        QVERIFY(!BrowserIntegration::repair(missing));
+#if !defined(Q_OS_WIN)
+        QVERIFY(!QFile::exists(chromeHosts + "/com.downloadforge.nativehost.json"));
+#endif
+
+#if !defined(Q_OS_WIN)
+        // An unpacked extension's ID, registered earlier by register-linux-hosts.sh, survives.
+        const QString unpacked = QStringLiteral("chrome-extension://hgncbpmganfeohiimbelhkjaagdnehhn/");
+        QVERIFY(QDir().mkpath(chromeHosts));
+        {
+            QFile pre(chromeHosts + "/com.downloadforge.nativehost.json");
+            QVERIFY(pre.open(QIODevice::WriteOnly));
+            pre.write(QJsonDocument(QJsonObject{{"name", "com.downloadforge.nativehost"},
+                                                {"allowed_origins", QJsonArray{unpacked}}})
+                          .toJson());
+        }
+#endif
         QVERIFY(BrowserIntegration::repair(fakeBridge));
         QVERIFY(BrowserIntegration::isRegistered());
+#if !defined(Q_OS_WIN)
+        QFile chromeManifest(chromeHosts + "/com.downloadforge.nativehost.json");
+        QVERIFY(chromeManifest.open(QIODevice::ReadOnly));
+        const QJsonObject chromeObj = QJsonDocument::fromJson(chromeManifest.readAll()).object();
+        QCOMPARE(chromeObj["path"].toString(), QDir::cleanPath(fakeBridge));
+        QVERIFY(chromeObj["allowed_origins"].toArray().contains(unpacked));
+        QVERIFY(chromeObj["allowed_origins"].toArray().contains(
+            QStringLiteral("chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/")));
+        QVERIFY(!QDir(edgeHosts).exists());
+#endif
 
         const QString manifestPath = AppPaths::dataDir() + "/NativeMessaging/com.downloadforge.nativehost.json";
         QVERIFY(QFile::exists(manifestPath));

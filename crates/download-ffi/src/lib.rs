@@ -246,6 +246,9 @@ struct Shared {
     secrets: Arc<dyn download_storage::secrets::SecretStore>,
     cached_proxy_password: Mutex<Option<String>>,
     cached_has_proxy_password: std::sync::atomic::AtomicI32,
+    /// Orders proxy-password keyring writes (last call wins).
+    proxy_pw_gen: std::sync::atomic::AtomicU64,
+    proxy_pw_write: Mutex<()>,
     /// The BitTorrent session (P7-10), created on first use.
     #[cfg(feature = "torrent")]
     torrent: tokio::sync::OnceCell<Arc<librqbit::Session>>,
@@ -571,89 +574,38 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             };
             std::mem::take(&mut entry.start_when_ready)
         };
+        let still_listed = shared
+            .jobs
+            .lock()
+            .map(|j| j.contains_key(&job_id))
+            .unwrap_or(false);
         if let Ok(storage) = shared.storage.lock() {
-            let mut r = match storage.get_download(&job_id) {
-                Ok(Some(record)) => record,
-                _ => {
-                    let (url, filename, dir, connections, public_only) = match &kind {
-                        JobKind::Plain(s) => (
-                            s.url.clone(),
-                            s.filename.clone(),
-                            s.dir.clone(),
-                            s.connections as u32,
-                            s.auth.as_ref().map(|a| a.public_only).unwrap_or(false),
-                        ),
-                        JobKind::Resolve(r) => (
-                            String::new(),
-                            r.filename.clone(),
-                            r.dir.clone(),
-                            r.connections as u32,
-                            r.public_only,
-                        ),
-                        JobKind::Adaptive { video, .. } => (
-                            video.url.clone(),
-                            video.filename.clone(),
-                            video.dir.clone(),
-                            video.connections as u32,
-                            video.auth.as_ref().map(|a| a.public_only).unwrap_or(false),
-                        ),
-                        JobKind::Ftp(f, pub_only) => (
-                            f.url.clone(),
-                            f.filename.clone(),
-                            f.dest_dir.clone(),
-                            f.connections as u32,
-                            *pub_only,
-                        ),
-                        #[cfg(feature = "torrent")]
-                        JobKind::Torrent { source, dir } => {
-                            (source.clone(), String::new(), dir.clone(), 1, false)
-                        }
-                        _ => (String::new(), String::new(), PathBuf::new(), 1, false),
+            let existing = match storage.get_download(&job_id) {
+                Ok(Some(record)) => Some(record),
+                // Only a failed probe needs a record made here (P9-0), and only for a job that
+                // has not been deleted meanwhile.
+                _ if res.is_err() && still_listed => fallback_record(Some(&kind), &job_id),
+                _ => None,
+            };
+            if let Some(mut r) = existing {
+                if res.is_ok() {
+                    r.status = if start {
+                        "downloading".to_string()
+                    } else {
+                        "queued".to_string()
                     };
-                    download_storage::DownloadRecord {
-                        id: job_id.clone(),
-                        kind: download_storage::DownloadKind::Plain,
-                        parent_id: None,
-                        url,
-                        filename,
-                        directory: dir.to_string_lossy().to_string(),
-                        category: "Uncategorized".to_string(),
-                        connections: connections.max(1),
-                        total_bytes: None,
-                        status: "error".to_string(),
-                        validator: None,
-                        ranges: false,
-                        safe_headers_json: String::new(),
-                        public_only,
-                        error_code: Some("PROBE_FAILED".to_string()),
-                        error_message: None,
-                        final_path: None,
-                        created_at: iso8601_now(),
-                        updated_at: iso8601_now(),
-                        completed_at: None,
-                        speed_limit: 0,
-                        file_exists_policy: None,
-                        queue_name: None,
+                } else {
+                    r.status = "error".to_string();
+                    if let Err(ref err) = res {
+                        r.error_code = Some(err.code().to_string());
+                        r.error_message = Some(err.to_string());
+                    } else {
+                        r.error_code = Some("PROBE_FAILED".to_string());
                     }
                 }
-            };
-            if res.is_ok() {
-                r.status = if start {
-                    "downloading".to_string()
-                } else {
-                    "queued".to_string()
-                };
-            } else {
-                r.status = "error".to_string();
-                if let Err(ref err) = res {
-                    r.error_code = Some(err.code().to_string());
-                    r.error_message = Some(err.to_string());
-                } else {
-                    r.error_code = Some("PROBE_FAILED".to_string());
-                }
+                r.updated_at = iso8601_now();
+                let _ = storage.upsert_download(&r);
             }
-            r.updated_at = iso8601_now();
-            let _ = storage.upsert_download(&r);
         }
         if res.is_ok() {
             persist_job_overrides(&shared, &job_id);
@@ -1067,7 +1019,16 @@ async fn resolve_step(
     let page_host = url::Url::parse(&page)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-    let proxy_url = shared.http_client.proxy().proxy_url();
+    let proxy = shared.http_client.proxy();
+    let proxy_url = proxy.proxy_url();
+    // Fail closed (P9-0): a manual proxy that cannot be expressed as `--proxy` must not turn
+    // into a direct connection.
+    if matches!(proxy, download_http::ProxyConfig::Manual(_)) && proxy_url.is_none() {
+        return Err((
+            "PROXY_INVALID".to_string(),
+            "the manual proxy setting is not usable; fix it in Options > Proxy".to_string(),
+        ));
+    }
     let r = download_ytdlp::resolve_with_proxy(
         &bin,
         &page,
@@ -1778,73 +1739,74 @@ fn discard_parts(parts_dir: &Path, job_id: &str) {
     }
 }
 
+/// P9-0: a record for a job that never got one (a public-only job blocked at its first probe),
+/// so it stays in the list and survives a restart. Only kinds that a restart can rebuild from a
+/// record are covered; anything else, and a job that is no longer in the jobs map (deleted),
+/// gets no record.
+fn fallback_record(
+    kind: Option<&JobKind>,
+    job_id: &str,
+) -> Option<download_storage::DownloadRecord> {
+    let (rec_kind, url, filename, dir, connections, public_only) = match kind? {
+        JobKind::Plain(s) => (
+            download_storage::DownloadKind::Plain,
+            s.url.clone(),
+            s.filename.clone(),
+            s.dir.clone(),
+            s.connections as u32,
+            s.auth.as_ref().map(|a| a.public_only).unwrap_or(false),
+        ),
+        JobKind::Ftp(f, p) => (
+            download_storage::DownloadKind::Ftp,
+            f.url.clone(),
+            f.filename.clone(),
+            f.dest_dir.clone(),
+            f.connections as u32,
+            *p,
+        ),
+        _ => return None,
+    };
+    Some(download_storage::DownloadRecord {
+        id: job_id.to_string(),
+        kind: rec_kind,
+        parent_id: None,
+        url,
+        filename,
+        directory: dir.to_string_lossy().to_string(),
+        category: "Uncategorized".to_string(),
+        connections: connections.max(1),
+        total_bytes: None,
+        status: "error".to_string(),
+        validator: None,
+        ranges: false,
+        safe_headers_json: String::new(),
+        public_only,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    })
+}
+
 fn set_record_status(shared: &Shared, job_id: &str, status: &str, error: Option<(&str, &str)>) {
+    // Read the job before the storage lock (never hold both).
+    let kind = shared
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|j| j.get(job_id).map(|e| e.kind.clone()));
     if let Ok(storage) = shared.storage.lock() {
         let mut r = match storage.get_download(job_id) {
             Ok(Some(rec)) => rec,
-            _ => {
-                let kind = shared
-                    .jobs
-                    .lock()
-                    .ok()
-                    .and_then(|j| j.get(job_id).map(|e| e.kind.clone()));
-                let (url, filename, dir, connections, public_only) = match kind {
-                    Some(JobKind::Plain(s)) => (
-                        s.url,
-                        s.filename,
-                        s.dir,
-                        s.connections as u32,
-                        s.auth.as_ref().map(|a| a.public_only).unwrap_or(false),
-                    ),
-                    Some(JobKind::Resolve(r)) => (
-                        String::new(),
-                        r.filename,
-                        r.dir,
-                        r.connections as u32,
-                        r.public_only,
-                    ),
-                    Some(JobKind::Adaptive { video, .. }) => (
-                        video.url,
-                        video.filename,
-                        video.dir,
-                        video.connections as u32,
-                        video.auth.as_ref().map(|a| a.public_only).unwrap_or(false),
-                    ),
-                    Some(JobKind::Ftp(f, p)) => {
-                        (f.url, f.filename, f.dest_dir, f.connections as u32, p)
-                    }
-                    #[cfg(feature = "torrent")]
-                    Some(JobKind::Torrent { source, dir }) => {
-                        (source, String::new(), dir, 1, false)
-                    }
-                    _ => (String::new(), String::new(), PathBuf::new(), 1, false),
-                };
-                download_storage::DownloadRecord {
-                    id: job_id.to_string(),
-                    kind: download_storage::DownloadKind::Plain,
-                    parent_id: None,
-                    url,
-                    filename,
-                    directory: dir.to_string_lossy().to_string(),
-                    category: "Uncategorized".to_string(),
-                    connections: connections.max(1),
-                    total_bytes: None,
-                    status: status.to_string(),
-                    validator: None,
-                    ranges: false,
-                    safe_headers_json: String::new(),
-                    public_only,
-                    error_code: error.map(|(c, _)| c.to_string()),
-                    error_message: error.map(|(_, m)| m.to_string()),
-                    final_path: None,
-                    created_at: iso8601_now(),
-                    updated_at: iso8601_now(),
-                    completed_at: None,
-                    speed_limit: 0,
-                    file_exists_policy: None,
-                    queue_name: None,
-                }
-            }
+            _ => match fallback_record(kind.as_ref(), job_id) {
+                Some(rec) => rec,
+                None => return,
+            },
         };
         r.status = status.to_string();
         r.error_code = error.map(|(c, _)| c.to_string());
@@ -2625,6 +2587,8 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             secrets: Arc::clone(&secrets),
             cached_proxy_password: Mutex::new(initial_proxy_pw),
             cached_has_proxy_password: std::sync::atomic::AtomicI32::new(initial_has_proxy_pw),
+            proxy_pw_gen: std::sync::atomic::AtomicU64::new(0),
+            proxy_pw_write: Mutex::new(()),
             conversions: Mutex::new(conversions),
             #[cfg(feature = "torrent")]
             torrent: tokio::sync::OnceCell::new(),
@@ -4106,9 +4070,12 @@ pub unsafe extern "C" fn df_download_remove(
             a.resume_requested.store(false, Ordering::SeqCst);
             a.cancel_token.cancel();
         });
+    // Leave the jobs map first: a status write from the ending run then finds neither the job
+    // nor its record and creates nothing (no deleted job comes back after a restart).
+    let entry = ctx.jobs.lock().expect("jobs lock").remove(id);
     let _ = ctx.storage.lock().unwrap().delete_download(id);
     let _ = ctx.storage.lock().unwrap().delete_children_of(id);
-    let Some(entry) = ctx.jobs.lock().expect("jobs lock").remove(id) else {
+    let Some(entry) = entry else {
         return if running.is_some() {
             DF_OK
         } else {
@@ -5972,7 +5939,8 @@ pub unsafe extern "C" fn df_site_credential_save_async(
     let storage = Arc::clone(&ctx.storage);
     let user_data_raw = user_data as usize;
 
-    ctx.runtime.spawn(async move {
+    // Keyring and SQLite calls block: the blocking pool, never an async worker.
+    ctx.runtime.spawn_blocking(move || {
         let key = download_storage::secrets::site_key(&pat_str);
         let stored = if pass_str.is_empty() {
             secrets.delete(&key)
@@ -6077,7 +6045,8 @@ pub unsafe extern "C" fn df_site_credential_get_async(
     let storage = Arc::clone(&ctx.storage);
     let user_data_raw = user_data as usize;
 
-    ctx.runtime.spawn(async move {
+    // Keyring and SQLite calls block: the blocking pool, never an async worker.
+    ctx.runtime.spawn_blocking(move || {
         let found = storage.lock().unwrap().find_credential_for_host(&host_str);
         match found {
             Ok(Some(cred)) => {
@@ -6185,7 +6154,8 @@ pub unsafe extern "C" fn df_site_credential_delete_async(
     let storage = Arc::clone(&ctx.storage);
     let user_data_raw = user_data as usize;
 
-    ctx.runtime.spawn(async move {
+    // Keyring and SQLite calls block: the blocking pool, never an async worker.
+    ctx.runtime.spawn_blocking(move || {
         let key = download_storage::secrets::site_key(&pat_str);
         let _ = secrets.delete(&key);
         let rc = match storage.lock().unwrap().delete_site_credential(&pat_str) {
@@ -6488,14 +6458,31 @@ pub unsafe extern "C" fn df_proxy_set_password(
         apply_settings(&ctx.engine, &t, pw_opt.as_deref());
     }
 
-    let secrets = Arc::clone(&ctx.secrets);
+    // The keyring write runs off the caller's thread. Writes are numbered and applied under one
+    // lock, skipping any that a newer call superseded, so the last password saved is the one
+    // kept; a failed write is reported through df_proxy_has_password (Phase 9 review).
+    let gen = ctx.proxy_pw_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let shared = Arc::clone(&ctx.shared);
     let pw_str = pw.to_string();
-    ctx.runtime.spawn(async move {
+    ctx.runtime.spawn_blocking(move || {
+        let _w = shared
+            .proxy_pw_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if shared.proxy_pw_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
         let key = download_storage::secrets::PROXY_KEY;
-        if pw_str.is_empty() {
-            let _ = secrets.delete(key);
+        let r = if pw_str.is_empty() {
+            shared.secrets.delete(key)
         } else {
-            let _ = secrets.set(key, &pw_str);
+            shared.secrets.set(key, &pw_str)
+        };
+        if let Err(e) = r {
+            eprintln!("[DownloadForge FFI] proxy password not saved to the keyring: {e}");
+            shared
+                .cached_has_proxy_password
+                .store(DF_ERR_ENGINE, Ordering::SeqCst);
         }
     });
     DF_OK

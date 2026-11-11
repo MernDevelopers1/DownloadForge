@@ -46,6 +46,8 @@ pub fn default_store() -> Arc<dyn SecretStore> {
         if v.eq_ignore_ascii_case("memory") {
             return Arc::new(MemoryStore::shared());
         }
+        // Test hook (P9-0 keyring tests); never in a release build.
+        #[cfg(debug_assertions)]
         if v.starts_with("slow:") {
             let ms: u64 = v.strip_prefix("slow:").unwrap().parse().unwrap_or(2000);
             return Arc::new(SlowMemoryStore::new(Duration::from_millis(ms)));

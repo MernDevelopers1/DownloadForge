@@ -129,23 +129,27 @@ async fn execute_linux_logind(action: PowerAction) -> Result<(), PowerError> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
-mod win32 {
-    use std::ffi::c_void;
-
+/// Win32 structures, compiled on every platform so their layout is tested on Linux CI too.
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    clippy::upper_case_acronyms,
+    dead_code
+)]
+mod win32_types {
     pub type BOOL = i32;
+    /// `BOOLEAN` is one byte (SetSuspendState), not `BOOL`.
+    pub type BOOLEAN = u8;
     pub type DWORD = u32;
-    pub type HANDLE = *mut c_void;
-    pub type LPCWSTR = *const u16;
-    pub type LUID = i64;
 
-    pub const SE_PRIVILEGE_ENABLED: DWORD = 0x00000002;
-    pub const TOKEN_ADJUST_PRIVILEGES: DWORD = 0x0020;
-    pub const TOKEN_QUERY: DWORD = 0x0008;
-    pub const SHTDN_REASON_MAJOR_APPLICATION: DWORD = 0x00040000;
-    pub const SHTDN_REASON_MINOR_OTHER: DWORD = 0x00000001;
-    pub const SHTDN_REASON_FLAG_PLANNED: DWORD = 0x40000000;
+    /// `LUID` is two 32-bit halves with 4-byte alignment. Phase 9 review: an `i64` made
+    /// `TOKEN_PRIVILEGES` 8-aligned, so Windows read the privilege from the wrong offset.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct LUID {
+        pub LowPart: u32,
+        pub HighPart: i32,
+    }
 
     #[repr(C)]
     pub struct LUID_AND_ATTRIBUTES {
@@ -158,6 +162,24 @@ mod win32 {
         pub PrivilegeCount: DWORD,
         pub Privileges: [LUID_AND_ATTRIBUTES; 1],
     }
+
+    pub const SE_PRIVILEGE_ENABLED: DWORD = 0x00000002;
+    pub const TOKEN_ADJUST_PRIVILEGES: DWORD = 0x0020;
+    pub const TOKEN_QUERY: DWORD = 0x0008;
+    pub const ERROR_NOT_ALL_ASSIGNED: DWORD = 1300;
+    pub const SHTDN_REASON_MAJOR_APPLICATION: DWORD = 0x00040000;
+    pub const SHTDN_REASON_MINOR_OTHER: DWORD = 0x00000001;
+    pub const SHTDN_REASON_FLAG_PLANNED: DWORD = 0x40000000;
+}
+
+#[cfg(target_os = "windows")]
+#[allow(non_snake_case, clippy::upper_case_acronyms)]
+mod win32 {
+    pub use super::win32_types::*;
+    use std::ffi::c_void;
+
+    pub type HANDLE = *mut c_void;
+    pub type LPCWSTR = *const u16;
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -198,8 +220,11 @@ mod win32 {
 
     #[link(name = "powrprof")]
     extern "system" {
-        pub fn SetSuspendState(bHibernate: BOOL, bForce: BOOL, bWakeupEventsDisabled: BOOL)
-            -> BOOL;
+        pub fn SetSuspendState(
+            bHibernate: BOOLEAN,
+            bForce: BOOLEAN,
+            bWakeupEventsDisabled: BOOLEAN,
+        ) -> BOOLEAN;
     }
 }
 
@@ -217,7 +242,7 @@ fn enable_shutdown_privilege() -> bool {
             return false;
         }
         let priv_name: Vec<u16> = "SeShutdownPrivilege\0".encode_utf16().collect();
-        let mut luid: LUID = 0;
+        let mut luid = LUID::default();
         if LookupPrivilegeValueW(std::ptr::null(), priv_name.as_ptr(), &mut luid) == 0 {
             CloseHandle(token);
             return false;
@@ -231,8 +256,10 @@ fn enable_shutdown_privilege() -> bool {
         };
         let ok =
             AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        // A nonzero return can still mean "not assigned"; only GetLastError tells.
+        let assigned = ok != 0 && GetLastError() != ERROR_NOT_ALL_ASSIGNED;
         CloseHandle(token);
-        ok != 0
+        assigned
     }
 }
 
@@ -242,6 +269,8 @@ fn execute_windows_power(action: PowerAction) -> Result<(), PowerError> {
     match action {
         PowerAction::None | PowerAction::ExitApp => Ok(()),
         PowerAction::Sleep => {
+            // SetSuspendState needs SeShutdownPrivilege too.
+            let _ = enable_shutdown_privilege();
             let res = unsafe { SetSuspendState(0, 0, 0) };
             if res != 0 {
                 Ok(())
@@ -253,6 +282,7 @@ fn execute_windows_power(action: PowerAction) -> Result<(), PowerError> {
             }
         }
         PowerAction::Hibernate => {
+            let _ = enable_shutdown_privilege();
             let res = unsafe { SetSuspendState(1, 0, 0) };
             if res != 0 {
                 Ok(())
@@ -264,7 +294,12 @@ fn execute_windows_power(action: PowerAction) -> Result<(), PowerError> {
             }
         }
         PowerAction::Shutdown => {
-            let _ = enable_shutdown_privilege();
+            if !enable_shutdown_privilege() {
+                let err = unsafe { GetLastError() };
+                return Err(PowerError::System(format!(
+                    "SeShutdownPrivilege could not be enabled: {err}"
+                )));
+            }
             let reason = SHTDN_REASON_MAJOR_APPLICATION
                 | SHTDN_REASON_MINOR_OTHER
                 | SHTDN_REASON_FLAG_PLANNED;
@@ -274,7 +309,7 @@ fn execute_windows_power(action: PowerAction) -> Result<(), PowerError> {
                     std::ptr::null(),
                     msg.as_ptr(),
                     0, // 0 sec timeout (dialog already counted down)
-                    1, // force close apps
+                    0, // never force-close apps: unsaved work elsewhere must not be lost
                     0, // do not reboot
                     reason,
                 )
@@ -288,5 +323,23 @@ fn execute_windows_power(action: PowerAction) -> Result<(), PowerError> {
                 )))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::win32_types::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    /// Phase 9 review: the layout Windows' AdjustTokenPrivileges reads (winnt.h): LUID is 8
+    /// bytes with 4-byte alignment, so the privilege array starts at offset 4.
+    #[test]
+    fn win32_token_privileges_match_the_windows_layout() {
+        assert_eq!(size_of::<LUID>(), 8);
+        assert_eq!(align_of::<LUID>(), 4);
+        assert_eq!(size_of::<LUID_AND_ATTRIBUTES>(), 12);
+        assert_eq!(offset_of!(TOKEN_PRIVILEGES, Privileges), 4);
+        assert_eq!(size_of::<TOKEN_PRIVILEGES>(), 16);
+        assert_eq!(size_of::<BOOLEAN>(), 1);
     }
 }
