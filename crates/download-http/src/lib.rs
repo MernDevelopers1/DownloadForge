@@ -127,7 +127,7 @@ fn validator_of(headers: &HeaderMap) -> Option<String> {
         .map(|v| v.to_string())
 }
 
-fn retry_after_of(headers: &HeaderMap) -> Option<Duration> {
+pub fn retry_after_of(headers: &HeaderMap) -> Option<Duration> {
     header_str(headers, RETRY_AFTER)
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(Duration::from_secs)
@@ -179,6 +179,8 @@ pub struct RequestAuth {
     /// The request originates from a web page (browser integration): refuse loopback, private
     /// and link-local destinations, including via redirects and DNS answers (SSRF protection).
     pub public_only: bool,
+    /// Whether Basic authentication is permitted over unencrypted HTTP (P9-0).
+    pub allow_unencrypted_basic: bool,
 }
 
 impl RequestAuth {
@@ -188,12 +190,18 @@ impl RequestAuth {
             password: password.map(|s| s.to_string()),
             custom_headers: HashMap::new(),
             public_only: false,
+            allow_unencrypted_basic: false,
         }
     }
 
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
         self.custom_headers
             .insert(name.to_string(), value.to_string());
+        self
+    }
+
+    pub fn with_allow_unencrypted_basic(mut self, allow: bool) -> Self {
+        self.allow_unencrypted_basic = allow;
         self
     }
 }
@@ -205,10 +213,18 @@ struct Clients {
     proxy: ProxyConfig,
 }
 
+/// Resolved site login information for authentication challenges.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedSiteLogin {
+    pub username: String,
+    pub password: String,
+    pub allow_unencrypted_http: bool,
+}
+
 /// Looks up a login (user, password) for a host: the Site Manager, with the password from the
 /// OS keyring (P7-5). Only asked when a server answers 401.
 pub type CredentialProvider =
-    std::sync::Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>;
+    std::sync::Arc<dyn Fn(&str) -> Option<ResolvedSiteLogin> + Send + Sync>;
 
 /// Cheap to clone; every clone sees proxy changes made with [`HttpClient::set_proxy`] and the
 /// credential provider.
@@ -282,12 +298,13 @@ impl HttpClient {
         *self.creds.write().expect("credential provider lock") = provider;
     }
 
-    fn credentials_for(&self, host: &str, auth: Option<&RequestAuth>) -> Option<(String, String)> {
+    fn credentials_for(&self, host: &str, auth: Option<&RequestAuth>) -> Option<ResolvedSiteLogin> {
         if let Some(user) = auth.and_then(|a| a.username.clone()) {
-            return Some((
-                user,
-                auth.and_then(|a| a.password.clone()).unwrap_or_default(),
-            ));
+            return Some(ResolvedSiteLogin {
+                username: user,
+                password: auth.and_then(|a| a.password.clone()).unwrap_or_default(),
+                allow_unencrypted_http: auth.is_some_and(|a| a.allow_unencrypted_basic),
+            });
         }
         let provider = self
             .creds
@@ -334,7 +351,7 @@ impl HttpClient {
                 None => u.path().to_string(),
             })
             .unwrap_or_else(|| "/".into());
-        let digest_answer = |origin: &str, uri: &str, login: &(String, String)| -> Option<String> {
+        let digest_answer = |origin: &str, uri: &str, user: &str, pass: &str| -> Option<String> {
             let mut m = self.digests.lock().expect("digest lock");
             let (challenge, nc) = m.get_mut(origin)?;
             *nc += 1;
@@ -343,7 +360,7 @@ impl HttpClient {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
             Some(auth::digest_authorization(
-                challenge, &login.0, &login.1, method, uri, *nc, &cnonce,
+                challenge, user, pass, method, uri, *nc, &cnonce,
             ))
         };
 
@@ -354,7 +371,7 @@ impl HttpClient {
             .contains_key(&origin);
         let pre = if known_digest {
             self.credentials_for(&host, auth)
-                .and_then(|l| digest_answer(&origin, &uri, &l))
+                .and_then(|l| digest_answer(&origin, &uri, &l.username, &l.password))
         } else {
             None
         };
@@ -440,13 +457,15 @@ impl HttpClient {
                 _ => None,
             })
             .max_by_key(|d| d.algorithm.to_ascii_uppercase().starts_with("SHA-256"));
+        let login_pair = (login.username.clone(), login.password.clone());
         if let Some(d) = digest {
             // A fresh challenge (new nonce, or our cached answer was refused): start at nc=1.
             self.digests
                 .lock()
                 .expect("digest lock")
                 .insert(origin.clone(), (d.clone(), 0));
-            let h = digest_answer(&origin, &uri, &login).expect("just inserted");
+            let h = digest_answer(&origin, &uri, &login.username, &login.password)
+                .expect("just inserted");
             let res = replay(h).await?;
             if res.status() == StatusCode::UNAUTHORIZED {
                 // Wrong login: forget the state so the next request asks again.
@@ -458,33 +477,25 @@ impl HttpClient {
             .iter()
             .any(|c| matches!(c, auth::Challenge::Ntlm(_)))
         {
-            return self.send_ntlm(auth, build, &login).await;
+            return self.send_ntlm(auth, build, &login_pair).await;
         }
         if challenges.contains(&auth::Challenge::Basic) {
             // Basic auth transmits credentials in base64 without encryption. Refuse over plain
             // http:// unless the destination is loopback (for local development/testing) or the
-            // request explicitly opts in via header or query/setting.
-            let host_hdr = auth
-                .and_then(|a| a.custom_headers.get("Host"))
-                .map(|s| s.as_str());
-            let effective_host = host_hdr.unwrap_or_else(|| final_url.host_str().unwrap_or(""));
+            // Site Manager login explicitly opts in (P9-0).
+            let effective_host = final_url.host_str().unwrap_or("");
             let is_loopback = effective_host == "localhost"
                 || effective_host == "127.0.0.1"
                 || effective_host == "::1"
                 || effective_host == "[::1]"
                 || effective_host.starts_with("127.0.0.1:")
                 || effective_host.starts_with("localhost:");
-            let is_secure = final_url.scheme() == "https"
-                || (is_loopback && host_hdr.is_none())
-                || auth.is_some_and(|a| {
-                    a.custom_headers
-                        .get("X-DownloadForge-Allow-Insecure-Basic")
-                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                });
+            let is_secure =
+                final_url.scheme() == "https" || is_loopback || login.allow_unencrypted_http;
             if !is_secure {
                 return Ok(res);
             }
-            return replay(auth::basic_authorization(&login.0, &login.1)).await;
+            return replay(auth::basic_authorization(&login.username, &login.password)).await;
         }
         Ok(res)
     }

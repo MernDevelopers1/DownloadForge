@@ -62,6 +62,51 @@ function matchHostPattern(hostname, pattern) {
   return host === pat;
 }
 
+const MIME_TO_EXT = {
+  'application/zip': 'ZIP',
+  'application/x-zip-compressed': 'ZIP',
+  'application/x-rar-compressed': 'RAR',
+  'application/vnd.rar': 'RAR',
+  'application/x-7z-compressed': '7Z',
+  'application/x-tar': 'TAR',
+  'application/gzip': 'GZ',
+  'application/x-gzip': 'GZ',
+  'application/x-bzip2': 'BZ2',
+  'application/x-xz': 'XZ',
+  'application/x-iso9660-image': 'ISO',
+  'application/x-msdownload': 'EXE',
+  'application/vnd.microsoft.portable-executable': 'EXE',
+  'application/x-msi': 'MSI',
+  'application/pdf': 'PDF',
+  'video/mp4': 'MP4',
+  'video/x-matroska': 'MKV',
+  'video/webm': 'WEBM',
+  'video/quicktime': 'MOV',
+  'video/x-msvideo': 'AVI',
+  'audio/mpeg': 'MP3',
+  'audio/mp3': 'MP3',
+  'audio/flac': 'FLAC',
+  'audio/wav': 'WAV',
+  'audio/x-wav': 'WAV',
+  'audio/aac': 'AAC',
+  'audio/ogg': 'OGG',
+};
+
+const GENERIC_MIME = new Set(['', 'application/octet-stream', 'binary/octet-stream',
+  'application/force-download', 'application/download', 'application/x-download']);
+
+// P9-0 (P8-3): only a download whose name has no extension and whose type says nothing is
+// probed with HEAD (a `/download?id=` link); anything else is decided as it is, with no extra
+// request to the site.
+function needsTypeProbe(item, url) {
+  let pathname = '';
+  try { pathname = new URL(url).pathname.toLowerCase(); } catch { return false; }
+  const name = (item.filename || pathname.split('/').pop() || '').toLowerCase();
+  if (/\.[a-z0-9_]+$/i.test(name)) return false;
+  const mime = (item.mime || '').split(';')[0].trim().toLowerCase();
+  return GENERIC_MIME.has(mime);
+}
+
 function shouldIntercept(item, rules, isAltBypass = false) {
   if (!rules || !rules.browser_integration) return false;
   if (isAltBypass) return false;
@@ -89,13 +134,17 @@ function shouldIntercept(item, rules, isAltBypass = false) {
     return false;
   }
 
-  // Check monitored extensions
+  // Check monitored extensions (from filename or Content-Type / MIME)
   const pathname = urlObj.pathname.toLowerCase();
   const filename = (item.filename || pathname.split('/').pop() || '').toLowerCase();
   const match = filename.match(/\.([a-z0-9_*]+)(?:[?#]|$)/i);
-  if (!match) return false;
+  let ext = match ? match[1].toUpperCase() : null;
+  if (!ext && item.mime) {
+    const mimeClean = (item.mime || '').split(';')[0].trim().toLowerCase();
+    ext = MIME_TO_EXT[mimeClean] || null;
+  }
+  if (!ext) return false;
 
-  const ext = match[1].toUpperCase();
   for (const monitored of rules.monitored_extensions) {
     if (monitored.endsWith('*')) {
       const prefix = monitored.slice(0, -1);
@@ -496,7 +545,34 @@ api.downloads.onCreated.addListener(async item => {
     const isAltBypass = Date.now() < altBypassUntil;
     if (isAltBypass) altBypassUntil = 0;
     const rules = await getRules();
-    if (!shouldIntercept(item, rules, isAltBypass)) {
+    let should = shouldIntercept(item, rules, isAltBypass);
+    if (!should && rules?.browser_integration && !isAltBypass && needsTypeProbe(item, url)) {
+      try {
+        const urlObj = new URL(url);
+        const isExcluded = rules.excluded_sites?.some(site => matchHostPattern(urlObj.hostname, site));
+        if (!isExcluded && typeof fetch === 'function') {
+          const probeRes = await fetch(url, { method: 'HEAD', credentials: 'omit' }).catch(() => null);
+          if (probeRes && probeRes.ok) {
+            const ct = probeRes.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+            const cd = probeRes.headers.get('content-disposition');
+            const cl = parseInt(probeRes.headers.get('content-length') || '0', 10);
+            let probeFilename = '';
+            if (cd) {
+              const cdMatch = cd.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
+              if (cdMatch) probeFilename = cdMatch[1];
+            }
+            const probedItem = {
+              ...item,
+              filename: probeFilename || item.filename,
+              mime: ct || item.mime,
+              fileSize: cl || item.fileSize || item.totalBytes
+            };
+            should = shouldIntercept(probedItem, rules, isAltBypass);
+          }
+        }
+      } catch {}
+    }
+    if (!should) {
       // Bypassed: keep in browser, never touch or cancel it
       return;
     }

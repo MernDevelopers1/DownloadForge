@@ -18,6 +18,8 @@ pub struct MockHlsOptions {
     pub segment_delay: std::time::Duration,
     /// Number of 500/503 errors to return on segments before succeeding
     pub segment_fail_first_n: usize,
+    /// `Retry-After` seconds sent with those errors.
+    pub segment_retry_after: Option<u64>,
 }
 
 impl Default for MockHlsOptions {
@@ -29,6 +31,7 @@ impl Default for MockHlsOptions {
             ignore_range: false,
             segment_delay: std::time::Duration::ZERO,
             segment_fail_first_n: 0,
+            segment_retry_after: None,
         }
     }
 }
@@ -246,10 +249,13 @@ impl MockHlsServer {
                             } else if path.starts_with("/seg_") && path.ends_with(".ts") {
                                 let attempt = counter.fetch_add(1, Ordering::SeqCst);
                                 if attempt < opts.segment_fail_first_n {
-                                    let resp = "HTTP/1.1 503 Service Unavailable
-Content-Length: 0
-
-";
+                                    let retry_after = opts
+                                        .segment_retry_after
+                                        .map(|s| format!("Retry-After: {s}\r\n"))
+                                        .unwrap_or_default();
+                                    let resp = format!(
+                                        "HTTP/1.1 503 Service Unavailable\r\n{retry_after}Content-Length: 0\r\n\r\n"
+                                    );
                                     let _ = stream.write_all(resp.as_bytes()).await;
                                     return;
                                 }

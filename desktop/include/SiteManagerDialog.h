@@ -12,6 +12,7 @@
 #include <QPushButton>
 #include <QLabel>
 #include <QTextEdit>
+#include <QCheckBox>
 #include "downloadforge.h"
 
 class SiteManagerDialog : public QDialog {
@@ -39,6 +40,7 @@ private:
     QLineEdit *m_editUsername{nullptr};
     QLineEdit *m_editPassword{nullptr};
     QTextEdit *m_editHeadersJson{nullptr};
+    QCheckBox *m_chkAllowInsecureBasic{nullptr};
 
     QPushButton *m_btnNew{nullptr};
     QPushButton *m_btnSave{nullptr};

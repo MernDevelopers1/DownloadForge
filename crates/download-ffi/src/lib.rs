@@ -39,7 +39,7 @@ pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 10;
+pub const DF_ABI_VERSION: u32 = 11;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -244,6 +244,11 @@ struct Shared {
     parts_dir: PathBuf,
     /// Site Manager and proxy passwords (P7-5): the OS keyring, never SQLite.
     secrets: Arc<dyn download_storage::secrets::SecretStore>,
+    cached_proxy_password: Mutex<Option<String>>,
+    cached_has_proxy_password: std::sync::atomic::AtomicI32,
+    /// Orders proxy-password keyring writes (last call wins).
+    proxy_pw_gen: std::sync::atomic::AtomicU64,
+    proxy_pw_write: Mutex<()>,
     /// The BitTorrent session (P7-10), created on first use.
     #[cfg(feature = "torrent")]
     torrent: tokio::sync::OnceCell<Arc<librqbit::Session>>,
@@ -569,8 +574,20 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             };
             std::mem::take(&mut entry.start_when_ready)
         };
+        let still_listed = shared
+            .jobs
+            .lock()
+            .map(|j| j.contains_key(&job_id))
+            .unwrap_or(false);
         if let Ok(storage) = shared.storage.lock() {
-            if let Ok(Some(mut r)) = storage.get_download(&job_id) {
+            let existing = match storage.get_download(&job_id) {
+                Ok(Some(record)) => Some(record),
+                // Only a failed probe needs a record made here (P9-0), and only for a job that
+                // has not been deleted meanwhile.
+                _ if res.is_err() && still_listed => fallback_record(Some(&kind), &job_id),
+                _ => None,
+            };
+            if let Some(mut r) = existing {
                 if res.is_ok() {
                     r.status = if start {
                         "downloading".to_string()
@@ -579,7 +596,12 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
                     };
                 } else {
                     r.status = "error".to_string();
-                    r.error_code = Some("PROBE_FAILED".to_string());
+                    if let Err(ref err) = res {
+                        r.error_code = Some(err.code().to_string());
+                        r.error_message = Some(err.to_string());
+                    } else {
+                        r.error_code = Some("PROBE_FAILED".to_string());
+                    }
                 }
                 r.updated_at = iso8601_now();
                 let _ = storage.upsert_download(&r);
@@ -997,7 +1019,16 @@ async fn resolve_step(
     let page_host = url::Url::parse(&page)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-    let proxy_url = shared.http_client.proxy().proxy_url();
+    let proxy = shared.http_client.proxy();
+    let proxy_url = proxy.proxy_url();
+    // Fail closed (P9-0): a manual proxy that cannot be expressed as `--proxy` must not turn
+    // into a direct connection.
+    if matches!(proxy, download_http::ProxyConfig::Manual(_)) && proxy_url.is_none() {
+        return Err((
+            "PROXY_INVALID".to_string(),
+            "the manual proxy setting is not usable; fix it in Options > Proxy".to_string(),
+        ));
+    }
     let r = download_ytdlp::resolve_with_proxy(
         &bin,
         &page,
@@ -1529,17 +1560,29 @@ async fn run_sabr(
     d: Arc<download_sabr::SabrDownloader>,
     token: CancellationToken,
 ) -> (Outcome, Snapshot) {
-    if let Ok(storage) = shared.storage.lock() {
+    let public_only = if let Ok(storage) = shared.storage.lock() {
         if let Ok(Some(mut r)) = storage.get_download(job_id) {
             r.status = "downloading".to_string();
             r.updated_at = iso8601_now();
             let _ = storage.upsert_download(&r);
+            r.public_only
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
     let (tx, rx) = mpsc::channel(256);
     let fwd = spawn_forwarder(Arc::clone(shared), job_id.to_string(), rx);
     let res = d
-        .execute_with(&shared.http_client, job_id, &shared.parts_dir, token, tx)
+        .execute_with_policy(
+            &shared.http_client,
+            job_id,
+            &shared.parts_dir,
+            token,
+            tx,
+            public_only,
+        )
         .await;
     let last = fwd.await.unwrap_or_default();
     let outcome = match res {
@@ -1570,6 +1613,22 @@ async fn run_sabr(
                 }
             }
             Outcome::Cancelled
+        }
+        Err(download_sabr::SabrStreamError::Blocked) => {
+            if let Ok(storage) = shared.storage.lock() {
+                if let Ok(Some(mut r)) = storage.get_download(job_id) {
+                    r.status = "error".to_string();
+                    r.error_code = Some("POLICY_BLOCKED".to_string());
+                    r.error_message =
+                        Some("SABR streaming URL blocked by public_only policy".to_string());
+                    r.updated_at = iso8601_now();
+                    let _ = storage.upsert_download(&r);
+                }
+            }
+            Outcome::Failed(
+                "POLICY_BLOCKED".into(),
+                "SABR streaming URL blocked by public_only policy".into(),
+            )
         }
         Err(e) => {
             if let Ok(storage) = shared.storage.lock() {
@@ -1680,15 +1739,80 @@ fn discard_parts(parts_dir: &Path, job_id: &str) {
     }
 }
 
+/// P9-0: a record for a job that never got one (a public-only job blocked at its first probe),
+/// so it stays in the list and survives a restart. Only kinds that a restart can rebuild from a
+/// record are covered; anything else, and a job that is no longer in the jobs map (deleted),
+/// gets no record.
+fn fallback_record(
+    kind: Option<&JobKind>,
+    job_id: &str,
+) -> Option<download_storage::DownloadRecord> {
+    let (rec_kind, url, filename, dir, connections, public_only) = match kind? {
+        JobKind::Plain(s) => (
+            download_storage::DownloadKind::Plain,
+            s.url.clone(),
+            s.filename.clone(),
+            s.dir.clone(),
+            s.connections as u32,
+            s.auth.as_ref().map(|a| a.public_only).unwrap_or(false),
+        ),
+        JobKind::Ftp(f, p) => (
+            download_storage::DownloadKind::Ftp,
+            f.url.clone(),
+            f.filename.clone(),
+            f.dest_dir.clone(),
+            f.connections as u32,
+            *p,
+        ),
+        _ => return None,
+    };
+    Some(download_storage::DownloadRecord {
+        id: job_id.to_string(),
+        kind: rec_kind,
+        parent_id: None,
+        url,
+        filename,
+        directory: dir.to_string_lossy().to_string(),
+        category: "Uncategorized".to_string(),
+        connections: connections.max(1),
+        total_bytes: None,
+        status: "error".to_string(),
+        validator: None,
+        ranges: false,
+        safe_headers_json: String::new(),
+        public_only,
+        error_code: None,
+        error_message: None,
+        final_path: None,
+        created_at: iso8601_now(),
+        updated_at: iso8601_now(),
+        completed_at: None,
+        speed_limit: 0,
+        file_exists_policy: None,
+        queue_name: None,
+    })
+}
+
 fn set_record_status(shared: &Shared, job_id: &str, status: &str, error: Option<(&str, &str)>) {
+    // Read the job before the storage lock (never hold both).
+    let kind = shared
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|j| j.get(job_id).map(|e| e.kind.clone()));
     if let Ok(storage) = shared.storage.lock() {
-        if let Ok(Some(mut r)) = storage.get_download(job_id) {
-            r.status = status.to_string();
-            r.error_code = error.map(|(c, _)| c.to_string());
-            r.error_message = error.map(|(_, m)| m.to_string());
-            r.updated_at = iso8601_now();
-            let _ = storage.upsert_download(&r);
-        }
+        let mut r = match storage.get_download(job_id) {
+            Ok(Some(rec)) => rec,
+            _ => match fallback_record(kind.as_ref(), job_id) {
+                Some(rec) => rec,
+                None => return,
+            },
+        };
+        r.status = status.to_string();
+        r.error_code = error.map(|(c, _)| c.to_string());
+        r.error_message = error.map(|(_, m)| m.to_string());
+        r.updated_at = iso8601_now();
+        let _ = storage.upsert_download(&r);
     }
 }
 
@@ -1739,6 +1863,7 @@ fn add_ftp(
                         username: target.user.clone(),
                         password: String::new(),
                         custom_headers_json: None,
+                        allow_unencrypted_http: false,
                     };
                     let _ = storage.save_site_credential(&cred);
                 }
@@ -2056,9 +2181,17 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
         if let Ok(st) = storage.lock() {
             migrate_site_passwords(&st, secrets.as_ref());
         }
+        let initial_proxy_pw = secrets
+            .get(download_storage::secrets::PROXY_KEY)
+            .unwrap_or(None);
+        let initial_has_proxy_pw = if initial_proxy_pw.as_ref().is_some_and(|p| !p.is_empty()) {
+            1
+        } else {
+            0
+        };
         // Persisted settings take effect from the first job, not only after the next change.
         match storage.lock().map(|st| st.get_typed_settings()) {
-            Ok(Ok(settings)) => apply_settings(&engine, &settings, secrets.as_ref()),
+            Ok(Ok(settings)) => apply_settings(&engine, &settings, initial_proxy_pw.as_deref()),
             Err(_) => eprintln!("[DownloadForge Storage] settings lock poisoned"),
             Ok(Err(e)) => eprintln!("[DownloadForge Storage] loading settings failed: {e}"),
         }
@@ -2312,12 +2445,22 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                     );
                 }
                 DownloadKind::Plain => {
+                    let auth = auth_of(id).or_else(|| {
+                        if rec.public_only {
+                            Some(RequestAuth {
+                                public_only: true,
+                                ..Default::default()
+                            })
+                        } else {
+                            None
+                        }
+                    });
                     let spec = PlainSpec {
                         url: rec.url.clone(),
                         filename: rec.filename.clone(),
                         dir: PathBuf::from(&rec.directory),
                         connections: rec.connections as usize,
-                        auth: auth_of(id),
+                        auth,
                     };
                     let phase = match rec.status.as_str() {
                         "error" => Phase::Failed,
@@ -2346,7 +2489,11 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             http_client.set_credential_provider(Some(Arc::new(move |host: &str| {
                 let cred = storage.lock().ok()?.find_credential_for_host(host).ok()??;
                 let cred = with_secret_password(secrets.as_ref(), cred);
-                Some((cred.username, cred.password))
+                Some(download_http::ResolvedSiteLogin {
+                    username: cred.username,
+                    password: cred.password,
+                    allow_unencrypted_http: cred.allow_unencrypted_http,
+                })
             })));
         }
 
@@ -2438,6 +2585,10 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             storage_error: Mutex::new(storage_error),
             parts_dir: parts_path.clone(),
             secrets: Arc::clone(&secrets),
+            cached_proxy_password: Mutex::new(initial_proxy_pw),
+            cached_has_proxy_password: std::sync::atomic::AtomicI32::new(initial_has_proxy_pw),
+            proxy_pw_gen: std::sync::atomic::AtomicU64::new(0),
+            proxy_pw_write: Mutex::new(()),
             conversions: Mutex::new(conversions),
             #[cfg(feature = "torrent")]
             torrent: tokio::sync::OnceCell::new(),
@@ -2737,6 +2888,7 @@ fn parse_auth_from_headers_json(url: &str, headers_json: *const c_char) -> Optio
         password: None,
         custom_headers,
         public_only: !headers_json.is_null(),
+        allow_unencrypted_basic: false,
     })
 }
 
@@ -3471,7 +3623,7 @@ pub unsafe extern "C" fn df_download_add_sabr(
         validator: None,
         ranges: true,
         safe_headers_json: String::new(),
-        public_only: false,
+        public_only: !headers_json.is_null(),
         error_code: None,
         error_message: None,
         final_path: None,
@@ -3918,9 +4070,12 @@ pub unsafe extern "C" fn df_download_remove(
             a.resume_requested.store(false, Ordering::SeqCst);
             a.cancel_token.cancel();
         });
+    // Leave the jobs map first: a status write from the ending run then finds neither the job
+    // nor its record and creates nothing (no deleted job comes back after a restart).
+    let entry = ctx.jobs.lock().expect("jobs lock").remove(id);
     let _ = ctx.storage.lock().unwrap().delete_download(id);
     let _ = ctx.storage.lock().unwrap().delete_children_of(id);
-    let Some(entry) = ctx.jobs.lock().expect("jobs lock").remove(id) else {
+    let Some(entry) = entry else {
         return if running.is_some() {
             DF_OK
         } else {
@@ -4949,7 +5104,8 @@ pub unsafe extern "C" fn df_setting_set(
             Err(_) => return DF_ERR_ENGINE,
         }
     };
-    apply_settings(&ctx.engine, &settings, ctx.secrets.as_ref());
+    let cached_proxy_pw = ctx.cached_proxy_password.lock().unwrap().clone();
+    apply_settings(&ctx.engine, &settings, cached_proxy_pw.as_deref());
 
     // Notify with the canonical key and the value as stored.
     if let (Ok(ck), Ok(cv)) = (CString::new(canon), CString::new(stored)) {
@@ -4967,7 +5123,7 @@ pub unsafe extern "C" fn df_setting_set(
 fn apply_settings(
     engine: &DownloadEngine,
     t: &download_storage::TypedSettings,
-    secrets: &dyn download_storage::secrets::SecretStore,
+    proxy_password: Option<&str>,
 ) {
     engine.set_global_speed_limit(t.global_speed_limit_kbps);
     if t.max_connections_per_server > 0 {
@@ -4991,12 +5147,7 @@ fn apply_settings(
     });
     // P7-4: every HTTP path (engine segments, probes, HLS, DASH) shares these clients.
     let password = if t.proxy_mode == "manual" && !t.proxy_username.trim().is_empty() {
-        secrets
-            .get(download_storage::secrets::PROXY_KEY)
-            .unwrap_or_else(|e| {
-                eprintln!("[DownloadForge FFI] proxy password unavailable: {e}");
-                None
-            })
+        proxy_password.map(str::to_string)
     } else {
         None
     };
@@ -5668,9 +5819,15 @@ pub struct DfSiteCredential {
     pub username: *mut c_char,
     pub password: *mut c_char,
     pub custom_headers_json: *mut c_char,
+    pub allow_unencrypted_http: c_int,
 }
 
-/// Saves or updates a site login credential in SQLite.
+pub type DfAsyncOpCallback = unsafe extern "C" fn(user_data: *mut c_void, rc: c_int);
+
+pub type DfSiteCredentialGetCallback =
+    unsafe extern "C" fn(user_data: *mut c_void, rc: c_int, cred: *const DfSiteCredential);
+
+/// Saves or updates a site login credential in SQLite (synchronous).
 ///
 /// # Safety
 /// Pointer arguments must be NULL or valid for the call (strings NUL-terminated, output
@@ -5682,6 +5839,7 @@ pub unsafe extern "C" fn df_site_credential_save(
     username: *const c_char,
     password: *const c_char,
     custom_headers_json: *const c_char,
+    allow_unencrypted_http: c_int,
 ) -> c_int {
     if handle.is_null() || pattern.is_null() || username.is_null() || password.is_null() {
         return DF_ERR_NULL_PTR;
@@ -5726,6 +5884,7 @@ pub unsafe extern "C" fn df_site_credential_save(
         username: user_str.to_string(),
         password: String::new(),
         custom_headers_json: headers_json_opt,
+        allow_unencrypted_http: allow_unencrypted_http != 0,
     };
 
     let storage = ctx.storage.lock().unwrap();
@@ -5733,6 +5892,82 @@ pub unsafe extern "C" fn df_site_credential_save(
         Ok(()) => DF_OK,
         Err(_) => DF_ERR_ENGINE,
     }
+}
+
+/// Saves or updates a site login credential asynchronously without blocking the UI thread (P9-0).
+///
+/// # Safety
+/// Pointer arguments must be valid for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn df_site_credential_save_async(
+    handle: DfEngineHandle,
+    pattern: *const c_char,
+    username: *const c_char,
+    password: *const c_char,
+    custom_headers_json: *const c_char,
+    allow_unencrypted_http: c_int,
+    cb: Option<DfAsyncOpCallback>,
+    user_data: *mut c_void,
+) -> c_int {
+    if handle.is_null() || pattern.is_null() || username.is_null() || password.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+
+    let pat_str = match CStr::from_ptr(pattern).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let user_str = match CStr::from_ptr(username).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let pass_str = match CStr::from_ptr(password).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+    let headers_json_opt = if !custom_headers_json.is_null() {
+        match CStr::from_ptr(custom_headers_json).to_str() {
+            Ok(s) => Some(s.to_string()),
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        }
+    } else {
+        None
+    };
+
+    let secrets = Arc::clone(&ctx.secrets);
+    let storage = Arc::clone(&ctx.storage);
+    let user_data_raw = user_data as usize;
+
+    // Keyring and SQLite calls block: the blocking pool, never an async worker.
+    ctx.runtime.spawn_blocking(move || {
+        let key = download_storage::secrets::site_key(&pat_str);
+        let stored = if pass_str.is_empty() {
+            secrets.delete(&key)
+        } else {
+            secrets.set(&key, &pass_str)
+        };
+        let rc = if stored.is_err() {
+            DF_ERR_ENGINE
+        } else {
+            let cred = SiteCredential {
+                pattern: pat_str,
+                username: user_str,
+                password: String::new(),
+                custom_headers_json: headers_json_opt,
+                allow_unencrypted_http: allow_unencrypted_http != 0,
+            };
+            match storage.lock().unwrap().save_site_credential(&cred) {
+                Ok(()) => DF_OK,
+                Err(_) => DF_ERR_ENGINE,
+            }
+        };
+        if let Some(cb_fn) = cb {
+            unsafe { cb_fn(user_data_raw as *mut c_void, rc) };
+        }
+    });
+
+    DF_OK
 }
 
 /// Retrieves credentials matching a specific hostname (exact or wildcard).
@@ -5776,11 +6011,91 @@ pub unsafe extern "C" fn df_site_credential_get(
             (*out_cred).username = user;
             (*out_cred).password = pass;
             (*out_cred).custom_headers_json = headers;
+            (*out_cred).allow_unencrypted_http = if cred.allow_unencrypted_http { 1 } else { 0 };
             DF_OK
         }
         Ok(None) => DF_ERR_NOT_FOUND,
         Err(_) => DF_ERR_ENGINE,
     }
+}
+
+/// Retrieves credentials matching a specific hostname asynchronously (P9-0).
+///
+/// # Safety
+/// `handle` and `host` must be valid; `cb` is called with a pointer to a temporary
+/// `DfSiteCredential` that is automatically freed once `cb` returns.
+#[no_mangle]
+pub unsafe extern "C" fn df_site_credential_get_async(
+    handle: DfEngineHandle,
+    host: *const c_char,
+    cb: Option<DfSiteCredentialGetCallback>,
+    user_data: *mut c_void,
+) -> c_int {
+    if handle.is_null() || host.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+
+    let host_str = match CStr::from_ptr(host).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let secrets = Arc::clone(&ctx.secrets);
+    let storage = Arc::clone(&ctx.storage);
+    let user_data_raw = user_data as usize;
+
+    // Keyring and SQLite calls block: the blocking pool, never an async worker.
+    ctx.runtime.spawn_blocking(move || {
+        let found = storage.lock().unwrap().find_credential_for_host(&host_str);
+        match found {
+            Ok(Some(cred)) => {
+                let cred = with_secret_password(secrets.as_ref(), cred);
+                let pat = CString::new(cred.pattern).unwrap_or_default().into_raw();
+                let user = CString::new(cred.username).unwrap_or_default().into_raw();
+                let pass = CString::new(cred.password).unwrap_or_default().into_raw();
+                let headers = cred
+                    .custom_headers_json
+                    .map(|h| CString::new(h).unwrap_or_default().into_raw())
+                    .unwrap_or(std::ptr::null_mut());
+                let mut c = DfSiteCredential {
+                    pattern: pat,
+                    username: user,
+                    password: pass,
+                    custom_headers_json: headers,
+                    allow_unencrypted_http: if cred.allow_unencrypted_http { 1 } else { 0 },
+                };
+                if let Some(cb_fn) = cb {
+                    unsafe { cb_fn(user_data_raw as *mut c_void, DF_OK, &c) };
+                }
+                unsafe { df_site_credential_free(&mut c) };
+            }
+            Ok(None) => {
+                if let Some(cb_fn) = cb {
+                    unsafe {
+                        cb_fn(
+                            user_data_raw as *mut c_void,
+                            DF_ERR_NOT_FOUND,
+                            std::ptr::null(),
+                        )
+                    };
+                }
+            }
+            Err(_) => {
+                if let Some(cb_fn) = cb {
+                    unsafe {
+                        cb_fn(
+                            user_data_raw as *mut c_void,
+                            DF_ERR_ENGINE,
+                            std::ptr::null(),
+                        )
+                    };
+                }
+            }
+        }
+    });
+
+    DF_OK
 }
 
 /// Deletes a site login credential by pattern.
@@ -5812,6 +6127,48 @@ pub unsafe extern "C" fn df_site_credential_delete(
         Ok(false) => DF_ERR_NOT_FOUND,
         Err(_) => DF_ERR_ENGINE,
     }
+}
+
+/// Deletes a site login credential by pattern asynchronously (P9-0).
+///
+/// # Safety
+/// Pointer arguments must be valid for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn df_site_credential_delete_async(
+    handle: DfEngineHandle,
+    pattern: *const c_char,
+    cb: Option<DfAsyncOpCallback>,
+    user_data: *mut c_void,
+) -> c_int {
+    if handle.is_null() || pattern.is_null() {
+        return DF_ERR_NULL_PTR;
+    }
+    let ctx = &*(handle as *const EngineContext);
+
+    let pat_str = match CStr::from_ptr(pattern).to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => return DF_ERR_INVALID_UTF8,
+    };
+
+    let secrets = Arc::clone(&ctx.secrets);
+    let storage = Arc::clone(&ctx.storage);
+    let user_data_raw = user_data as usize;
+
+    // Keyring and SQLite calls block: the blocking pool, never an async worker.
+    ctx.runtime.spawn_blocking(move || {
+        let key = download_storage::secrets::site_key(&pat_str);
+        let _ = secrets.delete(&key);
+        let rc = match storage.lock().unwrap().delete_site_credential(&pat_str) {
+            Ok(true) => DF_OK,
+            Ok(false) => DF_ERR_NOT_FOUND,
+            Err(_) => DF_ERR_ENGINE,
+        };
+        if let Some(cb_fn) = cb {
+            unsafe { cb_fn(user_data_raw as *mut c_void, rc) };
+        }
+    });
+
+    DF_OK
 }
 
 /// Converts the job's file when it completes (P7-7): `format` is "mp3" or "m4a" (`kbps`
@@ -6081,23 +6438,53 @@ pub unsafe extern "C" fn df_proxy_set_password(
         Err(e) => return e,
     };
     let ctx = &*(handle as *const EngineContext);
-    let key = download_storage::secrets::PROXY_KEY;
-    let r = if pw.is_empty() {
-        ctx.secrets.delete(key)
+    let pw_opt = if pw.is_empty() {
+        None
     } else {
-        ctx.secrets.set(key, pw)
+        Some(pw.to_string())
     };
-    if r.is_err() {
-        return DF_ERR_ENGINE;
-    }
+    *ctx.cached_proxy_password.lock().unwrap() = pw_opt.clone();
+    ctx.cached_has_proxy_password.store(
+        if pw_opt.is_some() { 1 } else { 0 },
+        std::sync::atomic::Ordering::SeqCst,
+    );
+
     let settings = ctx
         .storage
         .lock()
         .ok()
         .and_then(|s| s.get_typed_settings().ok());
     if let Some(t) = settings {
-        apply_settings(&ctx.engine, &t, ctx.secrets.as_ref());
+        apply_settings(&ctx.engine, &t, pw_opt.as_deref());
     }
+
+    // The keyring write runs off the caller's thread. Writes are numbered and applied under one
+    // lock, skipping any that a newer call superseded, so the last password saved is the one
+    // kept; a failed write is reported through df_proxy_has_password (Phase 9 review).
+    let gen = ctx.proxy_pw_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let shared = Arc::clone(&ctx.shared);
+    let pw_str = pw.to_string();
+    ctx.runtime.spawn_blocking(move || {
+        let _w = shared
+            .proxy_pw_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if shared.proxy_pw_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        let key = download_storage::secrets::PROXY_KEY;
+        let r = if pw_str.is_empty() {
+            shared.secrets.delete(key)
+        } else {
+            shared.secrets.set(key, &pw_str)
+        };
+        if let Err(e) = r {
+            eprintln!("[DownloadForge FFI] proxy password not saved to the keyring: {e}");
+            shared
+                .cached_has_proxy_password
+                .store(DF_ERR_ENGINE, Ordering::SeqCst);
+        }
+    });
     DF_OK
 }
 
@@ -6112,11 +6499,8 @@ pub unsafe extern "C" fn df_proxy_has_password(handle: DfEngineHandle) -> c_int 
         return DF_ERR_NULL_PTR;
     }
     let ctx = &*(handle as *const EngineContext);
-    match ctx.secrets.get(download_storage::secrets::PROXY_KEY) {
-        Ok(Some(p)) if !p.is_empty() => 1,
-        Ok(_) => 0,
-        Err(_) => DF_ERR_ENGINE,
-    }
+    ctx.cached_has_proxy_password
+        .load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Expands a wildcard URL template ([001-250], [a-z], step) into a JSON array of URLs (P8-1).
@@ -6448,6 +6832,7 @@ mod tests {
                 username.as_ptr(),
                 password.as_ptr(),
                 headers.as_ptr(),
+                1,
             );
             assert_eq!(rc, DF_OK);
 
@@ -6458,9 +6843,11 @@ mod tests {
                 username: std::ptr::null_mut(),
                 password: std::ptr::null_mut(),
                 custom_headers_json: std::ptr::null_mut(),
+                allow_unencrypted_http: 0,
             };
             let rc_get = df_site_credential_get(handle, host.as_ptr(), &mut out_cred);
             assert_eq!(rc_get, DF_OK);
+            assert_eq!(out_cred.allow_unencrypted_http, 1);
             assert!(!out_cred.username.is_null());
             let fetched_user = CStr::from_ptr(out_cred.username).to_str().unwrap();
             assert_eq!(fetched_user, "poweruser");

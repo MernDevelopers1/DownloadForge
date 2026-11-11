@@ -396,3 +396,47 @@ async fn transient_segment_http_error_retries_and_succeeds() {
         3
     );
 }
+
+/// Phase 9 review: a `Retry-After` longer than the policy allows made the segment retry after a
+/// fixed 250 ms instead of failing; the engine's rule is to give up and let the user retry.
+#[tokio::test]
+async fn a_retry_after_beyond_the_policy_fails_instead_of_hammering() {
+    let server = MockHlsServer::start_opts(
+        vec![b"SEGMENT".to_vec()],
+        None,
+        false,
+        None,
+        download_hls::MockHlsOptions {
+            segment_fail_first_n: 1,
+            segment_retry_after: Some(3600),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let downloader = HlsDownloader::new(
+        format!("{}/master.m3u8", server.base_url),
+        dir.path().to_path_buf(),
+        "late.ts".into(),
+        HashMap::new(),
+        false,
+        1,
+    );
+    let (tx, mut rx) = mpsc::channel(100);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let r = downloader
+        .execute(
+            "job_late",
+            &dir.path().join("parts"),
+            CancellationToken::new(),
+            tx,
+        )
+        .await;
+    assert!(r.is_err(), "retried despite Retry-After: 3600");
+    assert_eq!(
+        server
+            .segment_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}

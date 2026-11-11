@@ -472,6 +472,7 @@ impl DownloadEngine {
                     password: None,
                     custom_headers,
                     public_only: record.public_only,
+                    allow_unencrypted_basic: false,
                 })
             } else {
                 None

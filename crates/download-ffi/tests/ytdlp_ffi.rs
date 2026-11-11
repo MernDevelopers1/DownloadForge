@@ -401,6 +401,58 @@ fn proxy_setting_is_forwarded_to_ytdlp() {
     );
 }
 
+// Phase 9 review: a manual proxy whose host cannot be used (saved by an older version, before the
+// P9-0 check) made `proxy_url()` return None, and yt-dlp then ran with no `--proxy`: a direct
+// connection. It must fail closed instead.
+#[test]
+fn an_unusable_manual_proxy_never_runs_ytdlp_directly() {
+    let root = std::env::temp_dir().join(format!("df-ytdlp-{}-badproxy", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::create_dir_all(root.join("parts")).unwrap();
+    {
+        let st = download_storage::Storage::open(root.join("parts/downloads.db")).unwrap();
+        for (k, v) in [
+            ("proxy.mode", "manual"),
+            ("proxy.type", "http"),
+            ("proxy.host", "bad host!"),
+            ("proxy.port", "8888"),
+        ] {
+            st.set_setting(k, v).unwrap();
+        }
+    }
+    let e = Env::open(root);
+    let args_file = e.root.join("bin/args.txt");
+    let out = e.root.join("bin/out.json");
+    std::fs::write(
+        &out,
+        progressive("http://127.0.0.1:9/video.mp4", "Bad Proxy"),
+    )
+    .unwrap();
+    let bin = e.root.join("bin/yt-dlp");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\ncat '{}'\n",
+            args_file.display(),
+            out.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let since = e.mark();
+    let id = e.add("http://example.com/video", None);
+    assert_eq!(e.start(&id), DF_OK);
+    let ev = e.wait(&id, DF_STATUS_ERROR, since);
+    assert_eq!(ev.code.as_deref(), Some("PROXY_INVALID"));
+    assert!(
+        !args_file.exists(),
+        "yt-dlp ran without the configured proxy: {:?}",
+        std::fs::read_to_string(&args_file)
+    );
+}
+
 // Review fix (P8-0c): the proxy password was passed in yt-dlp's argv, which every local user can
 // read from /proc/<pid>/cmdline. It goes in a private config file instead.
 #[test]

@@ -53,6 +53,7 @@ fn get(h: DfEngineHandle, host: &str) -> Option<(String, String)> {
         username: std::ptr::null_mut(),
         password: std::ptr::null_mut(),
         custom_headers_json: std::ptr::null_mut(),
+        allow_unencrypted_http: 0,
     };
     if unsafe { df_site_credential_get(h, host.as_ptr(), &mut c) } != DF_OK {
         return None;
@@ -80,6 +81,7 @@ fn site_manager_password_goes_to_the_keyring_not_the_database() {
                 user.as_ptr(),
                 pass.as_ptr(),
                 std::ptr::null(),
+                0,
             )
         },
         DF_OK
@@ -130,6 +132,7 @@ fn plain_text_passwords_from_older_versions_are_moved_and_erased() {
             username: "bob".into(),
             password: "Pl41n-Old-Secret".into(),
             custom_headers_json: None,
+            allow_unencrypted_http: false,
         })
         .unwrap();
     }
@@ -190,10 +193,14 @@ fn proxy_password_from_the_keyring_logs_in_to_the_proxy() {
     let pw = CString::new("Pr0xy-Secret").unwrap();
     assert_eq!(unsafe { df_proxy_set_password(h, pw.as_ptr()) }, DF_OK);
     assert_eq!(unsafe { df_proxy_has_password(h) }, 1);
-    assert_eq!(
-        MemoryStore::shared().get(PROXY_KEY).unwrap().as_deref(),
-        Some("Pr0xy-Secret")
-    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while MemoryStore::shared().get(PROXY_KEY).unwrap().as_deref() != Some("Pr0xy-Secret") {
+        assert!(
+            Instant::now() < deadline,
+            "proxy password not written to keyring in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     let (u, d, n) = (
         CString::new(srv.url.as_str()).unwrap(),
@@ -290,6 +297,7 @@ fn site_manager_login_answers_digest_and_ntlm_downloads() {
                 user.as_ptr(),
                 pass.as_ptr(),
                 std::ptr::null(),
+                0,
             )
         },
         DF_OK

@@ -344,12 +344,7 @@ fn browser_resend_continues_the_failed_sabr_job_after_a_restart() {
     }));
 
     let f = Fixture::new("sabr_resend");
-    let id = add_sabr(
-        f.handle,
-        &sample_sabr_json(&expired.base_url),
-        &f.out,
-        Some("{}"),
-    );
+    let id = add_sabr(f.handle, &sample_sabr_json(&expired.base_url), &f.out, None);
     let c_id = CString::new(id.clone()).unwrap();
     assert_eq!(unsafe { df_download_start(f.handle, c_id.as_ptr()) }, DF_OK);
     wait_status(f.handle, &id, DF_STATUS_ERROR);
@@ -360,7 +355,7 @@ fn browser_resend_continues_the_failed_sabr_job_after_a_restart() {
     let h = unsafe { df_engine_create(parts_c.as_ptr()) };
     assert!(!h.is_null());
 
-    let again = add_sabr(h, &sample_sabr_json(&fresh.base_url), &f.out, Some("{}"));
+    let again = add_sabr(h, &sample_sabr_json(&fresh.base_url), &f.out, None);
     assert_eq!(
         again, id,
         "the re-sent video must continue the existing job"
@@ -380,4 +375,66 @@ fn browser_resend_continues_the_failed_sabr_job_after_a_restart() {
     // The Fixture destroys its (already destroyed) handle on drop: hand it the live one.
     let mut f = f;
     f.handle = h;
+}
+
+#[test]
+fn browser_sabr_job_is_public_only_and_rejects_loopback_streaming_url() {
+    let f = Fixture::new("sabr_public_only");
+    // Passing non-null headers (simulating browser context handoff) enforces public_only
+    let sabr_loopback = sample_sabr_json("http://127.0.0.1:9999/videoplayback");
+    let fname = CString::new("test_sabr.mp4").unwrap();
+    let dest = CString::new(f.out.to_str().unwrap()).unwrap();
+    let sabr_c = CString::new(sabr_loopback).unwrap();
+    let headers_c = CString::new(r#"{"Referer":"https://www.youtube.com/"}"#).unwrap();
+    let mut out_id = vec![0u8; 64];
+
+    let rc = unsafe {
+        df_download_add_sabr(
+            f.handle,
+            sabr_c.as_ptr(),
+            fname.as_ptr(),
+            dest.as_ptr(),
+            headers_c.as_ptr(),
+            out_id.as_mut_ptr() as *mut c_char,
+            out_id.len() as u32,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let job_id = unsafe { CStr::from_ptr(out_id.as_ptr() as *const c_char) }
+        .to_str()
+        .unwrap();
+    let c_id = CString::new(job_id).unwrap();
+    assert_eq!(unsafe { df_download_start(f.handle, c_id.as_ptr()) }, DF_OK);
+
+    // Wait for the job to complete or fail
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut list: *mut DfJobInfo = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        assert_eq!(
+            unsafe { df_download_list(f.handle, &mut list, &mut count) },
+            DF_OK
+        );
+        for i in 0..count as usize {
+            let info = unsafe { &*list.add(i) };
+            let id = unsafe { CStr::from_ptr(info.id) }.to_str().unwrap();
+            if id == job_id && (info.status == DF_STATUS_ERROR || info.status == DF_STATUS_COMPLETE)
+            {
+                assert_eq!(info.status, DF_STATUS_ERROR, "browser SABR job must fail");
+                let err_code = unsafe { CStr::from_ptr(info.error_code) }.to_str().unwrap();
+                assert_eq!(
+                    err_code, "POLICY_BLOCKED",
+                    "error code must be POLICY_BLOCKED"
+                );
+                unsafe { df_download_list_free(list, count) };
+                return;
+            }
+        }
+        unsafe { df_download_list_free(list, count) };
+        assert!(
+            std::time::Instant::now() < deadline,
+            "job never reached error state"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }

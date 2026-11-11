@@ -160,3 +160,22 @@ fn proxy_settings_route_http_and_ftp_downloads() {
     unsafe { df_engine_destroy(h) };
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn setting_invalid_proxy_host_is_rejected_with_df_err_engine() {
+    let root = std::env::temp_dir().join(format!("df-proxy-invalid-{}", uuid::Uuid::new_v4()));
+    let parts_c = CString::new(root.join("parts").to_str().unwrap()).unwrap();
+    let h = unsafe { df_engine_create(parts_c.as_ptr()) };
+    assert!(!h.is_null());
+
+    let k = CString::new("proxy.host").unwrap();
+    let invalid_host = CString::new("http://invalid:host:name/bad?path").unwrap();
+    let rc = unsafe { df_setting_set(h, k.as_ptr(), invalid_host.as_ptr()) };
+    assert_eq!(
+        rc, DF_ERR_ENGINE,
+        "invalid proxy host must be rejected when setting"
+    );
+
+    unsafe { df_engine_destroy(h) };
+    let _ = std::fs::remove_dir_all(&root);
+}

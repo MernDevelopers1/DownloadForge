@@ -1,7 +1,58 @@
 #include "DownloadsTableModel.h"
+#include "Categories.h"
 #include <QColor>
 #include <QBrush>
+#include <QIcon>
+#include <QFileInfo>
+#include <QHash>
 #include <algorithm>
+
+#if defined(Q_OS_WIN)
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
+namespace {
+
+QIcon iconForFile(const QString& filename)
+{
+    static QHash<QString, QIcon> s_cache;
+    const QString ext = QFileInfo(filename).suffix().toLower();
+    if (!ext.isEmpty() && s_cache.contains(ext)) {
+        return s_cache.value(ext);
+    }
+
+#if defined(Q_OS_WIN)
+    SHFILEINFOW shfi;
+    ZeroMemory(&shfi, sizeof(shfi));
+    const QString dummyPath = ext.isEmpty() ? QStringLiteral("file") : QStringLiteral("file.") + ext;
+    const std::wstring wPath = dummyPath.toStdWString();
+    if (SHGetFileInfoW(wPath.c_str(), FILE_ATTRIBUTE_NORMAL, &shfi, sizeof(shfi),
+                       SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_SMALLICON) && shfi.hIcon) {
+        QPixmap pix = QPixmap::fromImage(QImage::fromHICON(shfi.hIcon));
+        DestroyIcon(shfi.hIcon);
+        if (!pix.isNull()) {
+            QIcon ic(pix);
+            if (!ext.isEmpty()) s_cache.insert(ext, ic);
+            return ic;
+        }
+    }
+#endif
+
+    const QString cat = categoryForFilename(filename);
+    QIcon fallback;
+    if (cat == "Compressed") fallback = QIcon(":/categories/cat-compressed.png");
+    else if (cat == "Documents") fallback = QIcon(":/categories/cat-documents.png");
+    else if (cat == "Music") fallback = QIcon(":/categories/cat-music.png");
+    else if (cat == "Programs") fallback = QIcon(":/categories/cat-programs.png");
+    else if (cat == "Video") fallback = QIcon(":/categories/cat-video.png");
+    else fallback = QIcon(":/categories/cat-all.png");
+
+    if (!ext.isEmpty()) s_cache.insert(ext, fallback);
+    return fallback;
+}
+
+} // namespace
 
 DownloadsTableModel::DownloadsTableModel(QObject *parent)
     : QAbstractTableModel(parent)
@@ -76,6 +127,13 @@ QVariant DownloadsTableModel::data(const QModelIndex &index, int role) const
             default:
                 return QVariant();
         }
+    }
+
+    if (role == Qt::DecorationRole) {
+        if (index.column() == ColFileName) {
+            return iconForFile(entry.filename);
+        }
+        return QVariant();
     }
 
     if (role == Qt::ForegroundRole) {

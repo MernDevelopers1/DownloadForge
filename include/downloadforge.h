@@ -51,9 +51,9 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v10 (Phase 8): inline DASH manifest, SABR browser refresh, power tools.
+ * v11 (Phase 9): async site manager credentials, allow_unencrypted_http, non-blocking keyring.
  */
-#define DF_ABI_VERSION         10
+#define DF_ABI_VERSION         11
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -889,15 +889,36 @@ typedef struct df_site_credential {
     char* username;              /**< Account login username */
     char* password;              /**< Account login password */
     char* custom_headers_json;   /**< Optional custom Cookie/User-Agent JSON string */
+    int allow_unencrypted_http;  /**< 1 to permit Basic authentication over unencrypted HTTP */
 } df_site_credential_t;
 
 /**
- * @brief Saves or updates a site login credential.
+ * @brief Asynchronous completion callback for general operations.
+ * @param user_data Caller context pointer.
+ * @param rc Return code (DF_OK on success, or negative error code).
+ */
+typedef void (*df_async_op_callback_t)(void* user_data, int32_t rc);
+
+/**
+ * @brief Asynchronous completion callback for credential lookup.
+ * @param user_data Caller context pointer.
+ * @param rc Return code (DF_OK on success, DF_ERR_NOT_FOUND, or negative error code).
+ * @param cred Credential struct (valid only during the callback invocation; copy if needed).
+ */
+typedef void (*df_site_credential_get_callback_t)(
+    void* user_data,
+    int32_t rc,
+    const df_site_credential_t* cred
+);
+
+/**
+ * @brief Saves or updates a site login credential (synchronous).
  * @param handle Engine handle.
  * @param pattern Domain or wildcard pattern.
  * @param username Account username.
  * @param password Account password.
  * @param custom_headers_json Optional custom headers JSON or NULL.
+ * @param allow_unencrypted_http 1 to permit Basic auth over plain HTTP, 0 otherwise.
  * @return DF_OK on success.
  */
 DF_API int32_t df_site_credential_save(
@@ -905,7 +926,22 @@ DF_API int32_t df_site_credential_save(
     const char* pattern,
     const char* username,
     const char* password,
-    const char* custom_headers_json
+    const char* custom_headers_json,
+    int allow_unencrypted_http
+);
+
+/**
+ * @brief Saves or updates a site login credential asynchronously without blocking the UI thread.
+ */
+DF_API int32_t df_site_credential_save_async(
+    df_engine_handle_t handle,
+    const char* pattern,
+    const char* username,
+    const char* password,
+    const char* custom_headers_json,
+    int allow_unencrypted_http,
+    df_async_op_callback_t cb,
+    void* user_data
 );
 
 /**
@@ -922,6 +958,16 @@ DF_API int32_t df_site_credential_get(
 );
 
 /**
+ * @brief Retrieves credentials matching a specific hostname asynchronously.
+ */
+DF_API int32_t df_site_credential_get_async(
+    df_engine_handle_t handle,
+    const char* host,
+    df_site_credential_get_callback_t cb,
+    void* user_data
+);
+
+/**
  * @brief Deletes a site login credential by pattern.
  * @param handle Engine handle.
  * @param pattern Domain or pattern to remove.
@@ -930,6 +976,16 @@ DF_API int32_t df_site_credential_get(
 DF_API int32_t df_site_credential_delete(
     df_engine_handle_t handle,
     const char* pattern
+);
+
+/**
+ * @brief Deletes a site login credential by pattern asynchronously.
+ */
+DF_API int32_t df_site_credential_delete_async(
+    df_engine_handle_t handle,
+    const char* pattern,
+    df_async_op_callback_t cb,
+    void* user_data
 );
 
 /**

@@ -129,6 +129,7 @@ pub struct SiteCredential {
     pub username: String,
     pub password: String,
     pub custom_headers_json: Option<String>,
+    pub allow_unencrypted_http: bool,
 }
 
 pub struct Storage {
@@ -530,18 +531,20 @@ impl Storage {
     /// Saves or updates a site login credential.
     pub fn save_site_credential(&self, cred: &SiteCredential) -> Result<(), StorageError> {
         self.conn.execute(
-            "INSERT INTO site_credentials (pattern, username, password, custom_headers_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)
+            "INSERT INTO site_credentials (pattern, username, password, custom_headers_json, allow_unencrypted_http, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP)
              ON CONFLICT(pattern) DO UPDATE SET
                  username = excluded.username,
                  password = excluded.password,
                  custom_headers_json = excluded.custom_headers_json,
+                 allow_unencrypted_http = excluded.allow_unencrypted_http,
                  updated_at = CURRENT_TIMESTAMP;",
             params![
                 cred.pattern,
                 cred.username,
                 cred.password,
-                cred.custom_headers_json
+                cred.custom_headers_json,
+                cred.allow_unencrypted_http as i32
             ],
         )?;
         Ok(())
@@ -550,7 +553,7 @@ impl Storage {
     /// Retrieves all saved site credentials.
     pub fn list_site_credentials(&self) -> Result<Vec<SiteCredential>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT pattern, username, password, custom_headers_json FROM site_credentials ORDER BY pattern ASC",
+            "SELECT pattern, username, password, custom_headers_json, allow_unencrypted_http FROM site_credentials ORDER BY pattern ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(SiteCredential {
@@ -558,6 +561,7 @@ impl Storage {
                 username: row.get(1)?,
                 password: row.get(2)?,
                 custom_headers_json: row.get(3)?,
+                allow_unencrypted_http: row.get::<_, i32>(4).unwrap_or(0) != 0,
             })
         })?;
 
@@ -574,7 +578,7 @@ impl Storage {
         host: &str,
     ) -> Result<Option<SiteCredential>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT pattern, username, password, custom_headers_json FROM site_credentials WHERE pattern = ?1",
+            "SELECT pattern, username, password, custom_headers_json, allow_unencrypted_http FROM site_credentials WHERE pattern = ?1",
         )?;
         let exact: Option<SiteCredential> = stmt
             .query_row(params![host], |row| {
@@ -583,6 +587,7 @@ impl Storage {
                     username: row.get(1)?,
                     password: row.get(2)?,
                     custom_headers_json: row.get(3)?,
+                    allow_unencrypted_http: row.get::<_, i32>(4).unwrap_or(0) != 0,
                 })
             })
             .optional()?;
@@ -902,6 +907,7 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
                 username TEXT NOT NULL,
                 password TEXT NOT NULL,
                 custom_headers_json TEXT,
+                allow_unencrypted_http INT NOT NULL DEFAULT 0,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -1042,6 +1048,23 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
              page_url TEXT NOT NULL
          );",
     )?;
+
+    // P9-0: allow unencrypted HTTP for Basic auth on site credentials
+    let has_allow_unenc: bool = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('site_credentials') WHERE name='allow_unencrypted_http';",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+    if !has_allow_unenc {
+        let _ = conn.execute(
+            "ALTER TABLE site_credentials ADD COLUMN allow_unencrypted_http INT NOT NULL DEFAULT 0;",
+            [],
+        );
+    }
+
     Ok(())
 }
 
@@ -1058,12 +1081,14 @@ mod tests {
             username: "john_doe".to_string(),
             password: "secret_password".to_string(),
             custom_headers_json: Some(r#"{"Cookie":"session=xyz"}"#.to_string()),
+            allow_unencrypted_http: false,
         };
         let c2 = SiteCredential {
             pattern: "*.corp.internal".to_string(),
             username: "admin".to_string(),
             password: "super_token".to_string(),
             custom_headers_json: None,
+            allow_unencrypted_http: true,
         };
 
         storage.save_site_credential(&c1).unwrap();

@@ -138,7 +138,7 @@ async fn socks5_session(
     stats.targets.lock().unwrap().push(format!("{host}:{port}"));
     let upstream = match host.parse::<IpAddr>() {
         Ok(ip) => TcpStream::connect(SocketAddr::new(ip, port)).await,
-        Err(_) => TcpStream::connect((host.as_str(), port)).await,
+        Err(_) => TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).await,
     };
     let Ok(mut up) = upstream else {
         c.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -197,7 +197,12 @@ async fn http_session(c: TcpStream, stats: Arc<ProxyStats>) -> std::io::Result<(
     };
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let path = if path.is_empty() { "/" } else { path };
-    let mut up = TcpStream::connect(authority).await?;
+    let mut up = if let Ok(addr) = authority.parse::<SocketAddr>() {
+        TcpStream::connect(addr).await?
+    } else {
+        let port = authority.split(':').nth(1).unwrap_or("80");
+        TcpStream::connect(format!("127.0.0.1:{port}")).await?
+    };
     let mut out = format!("{method} {path} {version}\r\n");
     for h in headers
         .iter()

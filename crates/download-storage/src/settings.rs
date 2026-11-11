@@ -295,6 +295,32 @@ impl Default for TypedSettings {
     }
 }
 
+/// A proxy host as `proxy.rs` uses it: a DNS name, IPv4, or IPv6 (bare or in brackets). No
+/// scheme, port, path or user (they have their own settings), so what is saved is what runs.
+fn is_valid_proxy_host(v: &str) -> bool {
+    let inner = v
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(v);
+    if inner.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if v.starts_with('[') || inner.len() > 253 {
+        return false;
+    }
+    let name = inner.strip_suffix('.').unwrap_or(inner);
+    !name.is_empty()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+}
+
 impl TypedSettings {
     /// Maps a canonical key or alias to the canonical key.
     pub fn canonical_key(key: &str) -> Option<&'static str> {
@@ -336,7 +362,12 @@ impl TypedSettings {
                 t @ ("dark" | "light") => t.to_string(),
                 _ => return Err(invalid()),
             },
-            SettingKind::Text => value.to_string(),
+            SettingKind::Text => {
+                if *canon == "proxy.host" && !v.is_empty() && !is_valid_proxy_host(v) {
+                    return Err(invalid());
+                }
+                value.to_string()
+            }
             SettingKind::OneOf(options) => {
                 let v = v.to_ascii_lowercase();
                 if !options.contains(&v.as_str()) {
@@ -617,6 +648,41 @@ impl TypedSettings {
 
 #[cfg(test)]
 mod tests {
+    /// Phase 9 review: IPv6 hosts were refused and `bad host!` / `a..b` were saved, then failed
+    /// only at run time.
+    #[test]
+    fn proxy_host_accepts_names_and_ip_addresses_only() {
+        for ok in [
+            "proxy.corp.internal",
+            "10.0.0.5",
+            "::1",
+            "[2001:db8::1]",
+            "fe80::1",
+            "my_proxy",
+            "proxy.example.com.",
+        ] {
+            assert!(
+                super::TypedSettings::validate("proxy.host", ok).is_ok(),
+                "{ok} must be accepted"
+            );
+        }
+        for bad in [
+            "bad host!",
+            "a..b",
+            "-lead.example",
+            "http://proxy:8080/x",
+            "proxy:8080",
+            "user@proxy",
+            "[not-an-ip]",
+            "proxy?x",
+        ] {
+            assert!(
+                super::TypedSettings::validate("proxy.host", bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

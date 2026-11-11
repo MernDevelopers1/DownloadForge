@@ -54,7 +54,12 @@ async fn send_once(info: &IpcInfo, line: &[u8]) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let mut pipe = tokio::net::windows::named_pipe::ClientOptions::new().open(&info.socket)?;
+        let socket_name = if info.socket.starts_with(r"\\.\pipe\") {
+            info.socket.clone()
+        } else {
+            format!(r"\\.\pipe\{}", info.socket)
+        };
+        let mut pipe = tokio::net::windows::named_pipe::ClientOptions::new().open(&socket_name)?;
         pipe.write_all(line).await?;
         pipe.flush().await
     }

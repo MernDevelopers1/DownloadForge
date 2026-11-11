@@ -86,6 +86,7 @@ pub struct FtpStats {
     pub max_active_data: AtomicUsize,
     pub rest_offsets: Mutex<Vec<u64>>,
     pub tls_data_connections: AtomicUsize,
+    pub rejected_421: AtomicUsize,
 }
 
 pub struct MockFtpServer {
@@ -206,6 +207,14 @@ impl AsyncWrite for Conn {
     }
 }
 
+struct ActiveGuard(Arc<FtpStats>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active_control.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct Session {
     opts: FtpMockOptions,
     stats: Arc<FtpStats>,
@@ -223,11 +232,13 @@ impl Session {
         };
         let mut ctrl = BufReader::new(conn);
         let active = self.stats.active_control.fetch_add(1, Ordering::SeqCst) + 1;
+        let _guard = ActiveGuard(Arc::clone(&self.stats));
         if self.opts.max_connections_per_ip > 0 && active > self.opts.max_connections_per_ip {
+            self.stats.rejected_421.fetch_add(1, Ordering::SeqCst);
             let _ = reply(&mut ctrl, "421 Too many connections from this IP.").await;
-            self.stats.active_control.fetch_sub(1, Ordering::SeqCst);
             return Ok(());
         }
+
         reply(&mut ctrl, "220 DownloadForge test FTP").await?;
         let mut user_ok = false;
         let mut logged_in = false;
@@ -355,7 +366,6 @@ impl Session {
                 _ => reply(&mut ctrl, "502 Command not implemented.").await?,
             }
         }
-        self.stats.active_control.fetch_sub(1, Ordering::SeqCst);
         Ok(())
     }
 

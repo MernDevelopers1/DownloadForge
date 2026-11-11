@@ -162,6 +162,7 @@ struct Request {
     range: Option<String>,
     if_range: Option<String>,
     authorization: Option<String>,
+    connection_close: bool,
 }
 
 async fn read_request(sock: &mut TcpStream) -> std::io::Result<Option<Request>> {
@@ -178,12 +179,14 @@ async fn read_request(sock: &mut TcpStream) -> std::io::Result<Option<Request>> 
             let mut range = None;
             let mut if_range = None;
             let mut authorization = None;
+            let mut connection_close = false;
             for l in lines {
                 if let Some((k, v)) = l.split_once(':') {
                     match k.trim().to_ascii_lowercase().as_str() {
                         "range" => range = Some(v.trim().to_string()),
                         "if-range" => if_range = Some(v.trim().to_string()),
                         "authorization" => authorization = Some(v.trim().to_string()),
+                        "connection" => connection_close = v.trim().eq_ignore_ascii_case("close"),
                         _ => {}
                     }
                 }
@@ -194,6 +197,7 @@ async fn read_request(sock: &mut TcpStream) -> std::io::Result<Option<Request>> 
                 range,
                 if_range,
                 authorization,
+                connection_close,
             }));
         }
         let n = sock.read(&mut tmp).await?;
@@ -242,17 +246,29 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
                 &mut conn_auth,
             ) {
                 st.auth_challenges.fetch_add(1, Ordering::SeqCst);
+                let conn = if req.connection_close || !f.keep_alive {
+                    "close"
+                } else {
+                    "keep-alive"
+                };
                 let mut h = String::from("HTTP/1.1 401 Unauthorized\r\n");
                 for v in values {
                     h.push_str(&format!("WWW-Authenticate: {v}\r\n"));
                 }
-                h.push_str("Content-Length: 0\r\nConnection: keep-alive\r\n\r\n");
+                h.push_str(&format!("Content-Length: 0\r\nConnection: {conn}\r\n\r\n"));
                 sock.write_all(h.as_bytes()).await?;
+                if req.connection_close || !f.keep_alive {
+                    return Ok(());
+                }
                 continue;
             }
         }
         let req_no = st.requests.fetch_add(1, Ordering::SeqCst) + 1;
-        let conn_hdr = if f.keep_alive { "keep-alive" } else { "close" };
+        let conn_hdr = if f.keep_alive && !req.connection_close {
+            "keep-alive"
+        } else {
+            "close"
+        };
 
         if let Some(n) = f.expire_after {
             if req_no > n {
@@ -458,7 +474,7 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
                 }
             }
         }
-        if !f.keep_alive {
+        if !f.keep_alive || req.connection_close {
             return Ok(());
         }
     }

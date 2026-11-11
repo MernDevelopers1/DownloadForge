@@ -37,6 +37,8 @@ pub enum SabrStreamError {
     Decode(#[from] prost::DecodeError),
     #[error("Media muxer error: {0}")]
     Muxer(#[from] download_core::muxer::MuxerError),
+    #[error("Destination URL was blocked by public_only policy")]
+    Blocked,
     #[error("Download was cancelled")]
     Cancelled,
 }
@@ -95,6 +97,27 @@ impl SabrDownloader {
         cancel_token: CancellationToken,
         progress_tx: mpsc::Sender<ProgressEvent>,
     ) -> Result<PathBuf, SabrStreamError> {
+        self.execute_with_policy(
+            http_client,
+            job_id,
+            parts_dir,
+            cancel_token,
+            progress_tx,
+            false,
+        )
+        .await
+    }
+
+    /// Runs the SABR job through the engine's shared `HttpClient` with optional `public_only` enforcement.
+    pub async fn execute_with_policy(
+        &self,
+        http_client: &HttpClient,
+        job_id: &str,
+        parts_dir: &Path,
+        cancel_token: CancellationToken,
+        progress_tx: mpsc::Sender<ProgressEvent>,
+        public_only: bool,
+    ) -> Result<PathBuf, SabrStreamError> {
         let clean_filename = if self.filename.trim().is_empty() {
             format!("{}.mp4", self.session.video_id)
         } else {
@@ -123,6 +146,7 @@ impl SabrDownloader {
         let mut audio_file = File::create(&audio_part_path).await?;
 
         let mut current_stream_url = self.session.server_abr_streaming_url.clone();
+        check_stream_url(&current_stream_url, public_only)?;
         let mut playback_cookie: Option<Vec<u8>> = None;
         let mut sabr_contexts: Vec<SabrContext> = Vec::new();
         let mut player_time_ms = 0i64;
@@ -136,7 +160,7 @@ impl SabrDownloader {
         let mut total_downloaded = 0u64;
         let total_expected = self.session.total_expected_bytes;
 
-        let client = http_client.raw_client(false);
+        let client = http_client.raw_client(public_only);
 
         let mut active_headers: HashMap<u32, ActiveTrackHeader> = HashMap::new();
 
@@ -306,6 +330,9 @@ impl SabrDownloader {
                 req_headers.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"));
             }
 
+            // Every request, not only the first: a SabrRedirect part can point anywhere, and an
+            // IP literal never reaches the public-only DNS filter (Phase 9 review).
+            check_stream_url(&current_stream_url, public_only)?;
             let response = client
                 .post(&current_stream_url)
                 .headers(req_headers)
@@ -556,5 +583,41 @@ impl SabrDownloader {
         let _ = progress_tx.send(complete_evt).await;
 
         Ok(final_dest_path)
+    }
+}
+
+/// The public-only check for each SABR request URL: the page's `serverAbrStreamingUrl` and
+/// every `SabrRedirect` the server sends later.
+fn check_stream_url(url: &str, public_only: bool) -> Result<(), SabrStreamError> {
+    if !public_only {
+        return Ok(());
+    }
+    match reqwest::Url::parse(url) {
+        Ok(u) if download_http::policy::check_url(&u).is_ok() => Ok(()),
+        _ => Err(SabrStreamError::Blocked),
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    /// Phase 9 review: a redirect target is checked like the first URL (an IP literal never
+    /// reaches the public-only DNS filter).
+    #[test]
+    fn public_only_refuses_private_redirect_targets() {
+        for url in [
+            "http://10.0.0.1/videoplayback",
+            "http://127.0.0.1:9/videoplayback",
+            "http://[::1]/videoplayback",
+            "not a url",
+        ] {
+            assert!(
+                matches!(check_stream_url(url, true), Err(SabrStreamError::Blocked)),
+                "{url} must be blocked"
+            );
+            assert!(check_stream_url(url, false).is_ok());
+        }
+        assert!(check_stream_url("https://rr1---sn.googlevideo.com/videoplayback", true).is_ok());
     }
 }

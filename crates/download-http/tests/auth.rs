@@ -1,7 +1,7 @@
 //! P7-5: logins answer the server's 401 challenge: Basic, Digest (MD5, SHA-256) and NTLMv2
 //! per connection. The mock server verifies each scheme independently. Local servers only.
 
-use download_http::{CredentialProvider, HttpClient, HttpError, RequestAuth};
+use download_http::{CredentialProvider, HttpClient, HttpError, RequestAuth, ResolvedSiteLogin};
 use download_testkit::auth::RequireAuth;
 use download_testkit::{fixture, sha256_hex, Faults, MockServer};
 use std::sync::atomic::Ordering;
@@ -9,7 +9,13 @@ use std::sync::Arc;
 
 fn login(user: &str, pass: &str) -> CredentialProvider {
     let (u, p) = (user.to_string(), pass.to_string());
-    Arc::new(move |host: &str| (host == "127.0.0.1").then(|| (u.clone(), p.clone())))
+    Arc::new(move |host: &str| {
+        (host == "127.0.0.1").then(|| ResolvedSiteLogin {
+            username: u.clone(),
+            password: p.clone(),
+            allow_unencrypted_http: false,
+        })
+    })
 }
 
 async fn server(require: RequireAuth, body: Vec<u8>) -> MockServer {
@@ -202,7 +208,11 @@ async fn answer_401_after_redirect_with_new_hosts_login() {
     // Credential provider returns credentials matching the dest server's host/port or name
     c.set_credential_provider(Some(Arc::new(move |host: &str| {
         if host == "127.0.0.1" {
-            Some(("dest_user".into(), "dest_pass".into()))
+            Some(ResolvedSiteLogin {
+                username: "dest_user".into(),
+                password: "dest_pass".into(),
+                allow_unencrypted_http: false,
+            })
         } else {
             None
         }
@@ -227,31 +237,45 @@ async fn no_basic_auth_over_plain_http_without_opt_in() {
     )
     .await;
 
+    let proxy = download_testkit::proxy::MockProxy::http().await;
+    let proxy_cfg = download_http::ProxyConfig::Manual(download_http::ManualProxy {
+        kind: download_http::ProxyKind::Http,
+        host: "127.0.0.1".into(),
+        port: proxy.port,
+        username: None,
+        password: None,
+        bypass: String::new(),
+    });
     let c = HttpClient::new().unwrap();
+    c.set_proxy(proxy_cfg).unwrap();
+
+    // 1. Without allow_unencrypted_http, remote plain HTTP host refuses basic auth
     c.set_credential_provider(Some(Arc::new(move |_host: &str| {
-        Some(("u".into(), "p".into()))
+        Some(ResolvedSiteLogin {
+            username: "u".into(),
+            password: "p".into(),
+            allow_unencrypted_http: false,
+        })
     })));
 
-    // A remote plain HTTP host without opt-in refuses basic auth
-    let remote_auth =
-        RequestAuth::new(Some("u"), Some("p")).with_header("Host", "remote.insecure.corp");
-    let err = c
-        .probe_with_auth(&srv.url, Some(&remote_auth))
-        .await
-        .unwrap_err();
+    let srv_port = reqwest::Url::parse(&srv.url).unwrap().port().unwrap();
+    let remote_url = format!("http://remote.insecure.corp:{}/file", srv_port);
+    let err = c.probe(&remote_url).await.unwrap_err();
     assert!(
         matches!(err, HttpError::HttpStatus { code: 401, .. }),
-        "refused without opt-in: {err:?}"
+        "refused without allow_unencrypted_http: {err:?}"
     );
 
-    // With explicit opt-in header, basic auth is permitted over plain HTTP
-    let opt_in_auth = RequestAuth::new(Some("u"), Some("p"))
-        .with_header("Host", "remote.insecure.corp")
-        .with_header("X-DownloadForge-Allow-Insecure-Basic", "1");
-    let probe_opted = c
-        .probe_with_auth(&srv.url, Some(&opt_in_auth))
-        .await
-        .expect("opted-in succeeds");
+    // 2. With allow_unencrypted_http = true on Site Manager credential, it succeeds
+    c.set_credential_provider(Some(Arc::new(move |_host: &str| {
+        Some(ResolvedSiteLogin {
+            username: "u".into(),
+            password: "p".into(),
+            allow_unencrypted_http: true,
+        })
+    })));
+
+    let probe_opted = c.probe(&remote_url).await.expect("opted-in succeeds");
     assert_eq!(probe_opted.total_bytes, Some(1024));
 }
 
@@ -310,7 +334,11 @@ mod redirect_fixture {
 
 fn dest_login_provider(c: &HttpClient) {
     c.set_credential_provider(Some(Arc::new(|host: &str| {
-        (host == "127.0.0.1").then(|| ("u".to_string(), "p".to_string()))
+        (host == "127.0.0.1").then(|| ResolvedSiteLogin {
+            username: "u".to_string(),
+            password: "p".to_string(),
+            allow_unencrypted_http: false,
+        })
     })));
 }
 

@@ -508,7 +508,8 @@ async fn an_endless_reply_line_is_refused() {
     );
 }
 
-#[tokio::test]
+// Multi-threaded like production: two segments can hit 421 at the same moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_connection_limit_421_reduces_concurrency_and_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let bytes = fixture(2 * 1024 * 1024);
@@ -516,6 +517,11 @@ async fn server_connection_limit_421_reduces_concurrency_and_succeeds() {
     let mut opts = server_opts("/limit.bin", bytes);
     // Server limits max connections per IP to 2; job asks for 4
     opts.max_connections_per_ip = 2;
+    // Chunk delay to simulate a slow server where connections stay open longer than backoff
+    // Phase 9 review: each segment must outlast the 300 ms retry backoff (8 chunks x 150 ms),
+    // or the old code also passes because the first connections are already gone.
+    opts.chunk_delay = Duration::from_millis(150);
+    opts.chunk = 64 * 1024;
     let server = MockFtpServer::start(opts).await;
 
     let d = FtpDownloader::new(
@@ -531,6 +537,12 @@ async fn server_connection_limit_421_reduces_concurrency_and_succeeds() {
         .expect("download should succeed despite 421 limit");
     let content = std::fs::read(&path).unwrap();
     assert_eq!(sha(&content), expected_sha);
+
+    let count_421 = server.stats.rejected_421.load(Ordering::SeqCst);
+    assert!(
+        count_421 > 0 && count_421 <= 4,
+        "must encounter a small number of 421s ({count_421}) before backing off and lowering concurrency"
+    );
 }
 
 #[tokio::test]
@@ -556,4 +568,24 @@ async fn ftps_tls_session_reuse_on_data_channel() {
         .expect("FTPS data connection must succeed with session reuse");
     let content = std::fs::read(&path).unwrap();
     assert_eq!(sha(&content), expected_sha);
+}
+
+#[test]
+fn test_sanitized_url_roundtrips_special_characters_and_ipv6() {
+    // Round-trip %23 (#), %3F (?), IPv6 host, and colon in username
+    let url = "ftp://user%3Aname:secret@[::1]:2121/path%23dir/file%3Fname.bin";
+    let target = download_ftp::Target::parse(url, None).expect("parse valid target");
+    assert_eq!(target.user, "user:name");
+    assert_eq!(target.pass, "secret");
+    assert_eq!(target.host, "::1");
+    assert_eq!(target.port, 2121);
+    assert_eq!(target.path, "/path#dir/file?name.bin");
+
+    let sanitized = target.sanitized_url();
+    // Re-parsing the sanitized URL must preserve host, port, user, and path without corruption
+    let reparsed = download_ftp::Target::parse(&sanitized, None).expect("parse sanitized target");
+    assert_eq!(reparsed.user, target.user);
+    assert_eq!(reparsed.host, target.host);
+    assert_eq!(reparsed.port, target.port);
+    assert_eq!(reparsed.path, target.path);
 }
