@@ -119,7 +119,13 @@ impl Target {
             Security::Explicit => "ftpes",
             Security::Implicit => "ftps",
         };
-        let mut u = match Url::parse(&format!("{scheme}://placeholder")) {
+        let default_port = match self.security {
+            Security::None | Security::Explicit => 21,
+            Security::Implicit => 990,
+        };
+        // Always build on "ftp://placeholder" as ftp is a standard special scheme in WHATWG URL,
+        // allowing set_host, set_port, set_username and set_path to work uniformly.
+        let mut u = match Url::parse("ftp://placeholder") {
             Ok(url) => url,
             Err(_) => {
                 return format!(
@@ -134,24 +140,42 @@ impl Target {
         } else {
             self.host.clone()
         };
-        let _ = u.set_host(Some(&host));
-        let default_port = match self.security {
-            Security::None | Security::Explicit => 21,
-            Security::Implicit => 990,
-        };
+        if u.set_host(Some(&host)).is_err() {
+            // Handle set_host error (P10-0): fall back to manual formatting
+            let user_part = if self.user != "anonymous" && !self.user.is_empty() {
+                format!("{}@", self.user)
+            } else {
+                String::new()
+            };
+            let port_part = if self.port != default_port {
+                format!(":{}", self.port)
+            } else {
+                String::new()
+            };
+            return format!(
+                "{scheme}://{user_part}{host}{port_part}/{}",
+                self.path.trim_start_matches('/')
+            );
+        }
         if self.port != default_port {
             let _ = u.set_port(Some(self.port));
         }
         if self.user != "anonymous" && !self.user.is_empty() {
             let _ = u.set_username(&self.user);
         }
+        // Literal '%' in decoded path must be re-encoded as '%25' so it round-trips through re-parse.
         let clean_path = if self.path.starts_with('/') {
-            &self.path
+            self.path.replace('%', "%25")
         } else {
-            &format!("/{}", self.path)
+            format!("/{}", self.path.replace('%', "%25"))
         };
-        u.set_path(clean_path);
-        u.to_string()
+        u.set_path(&clean_path);
+        let s = u.to_string();
+        if scheme != "ftp" {
+            s.replacen("ftp://", &format!("{scheme}://"), 1)
+        } else {
+            s
+        }
     }
 }
 

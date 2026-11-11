@@ -230,6 +230,31 @@ void SiteManagerDialog::onDeleteClicked() {
     }
 }
 
+QString SiteManagerDialog::patternText() const {
+    return m_editPattern ? m_editPattern->text() : QString();
+}
+
+QString SiteManagerDialog::usernameText() const {
+    return m_editUsername ? m_editUsername->text() : QString();
+}
+
+void SiteManagerDialog::applyCredentialResult(uint64_t reqId, int32_t rc, const QString &pattern,
+                                             const QString &username, const QString &password,
+                                             const QString &headers, int allowInsecure) {
+    if (m_currentSelectionId != reqId) {
+        return; // Out-of-order response from an earlier selection: drop it
+    }
+    if (rc == DF_OK) {
+        if (m_editPattern) m_editPattern->setText(pattern);
+        if (m_editUsername) m_editUsername->setText(username);
+        if (m_editPassword) m_editPassword->setText(password);
+        if (m_editHeadersJson) m_editHeadersJson->setText(headers);
+        if (m_chkAllowInsecureBasic) {
+            m_chkAllowInsecureBasic->setChecked(allowInsecure != 0);
+        }
+    }
+}
+
 void SiteManagerDialog::onSiteSelected(int currentRow) {
     if (currentRow < 0) return;
     auto *item = m_listSites->item(currentRow);
@@ -237,11 +262,13 @@ void SiteManagerDialog::onSiteSelected(int currentRow) {
 
     QString host = item->text();
     const QByteArray hostBytes = host.toUtf8();
+    const uint64_t reqId = ++m_currentSelectionId;
 
     struct GetContext {
         QPointer<SiteManagerDialog> guard;
+        uint64_t reqId{0};
     };
-    auto *ctx = new GetContext{QPointer<SiteManagerDialog>(this)};
+    auto *ctx = new GetContext{QPointer<SiteManagerDialog>(this), reqId};
 
     int rc = df_site_credential_get_async(
         m_engineHandle,
@@ -253,18 +280,11 @@ void SiteManagerDialog::onSiteSelected(int currentRow) {
             QString password = (cred && cred->password) ? QString::fromUtf8(cred->password) : QString();
             QString headers = (cred && cred->custom_headers_json) ? QString::fromUtf8(cred->custom_headers_json) : QString();
             int allowInsecure = cred ? cred->allow_unencrypted_http : 0;
+            const uint64_t reqId = ctx->reqId;
 
-            QMetaObject::invokeMethod(qApp, [ctx, rc, pattern, username, password, headers, allowInsecure]() {
+            QMetaObject::invokeMethod(qApp, [ctx, rc, pattern, username, password, headers, allowInsecure, reqId]() {
                 if (ctx->guard) {
-                    if (rc == DF_OK) {
-                        ctx->guard->m_editPattern->setText(pattern);
-                        ctx->guard->m_editUsername->setText(username);
-                        ctx->guard->m_editPassword->setText(password);
-                        ctx->guard->m_editHeadersJson->setText(headers);
-                        if (ctx->guard->m_chkAllowInsecureBasic) {
-                            ctx->guard->m_chkAllowInsecureBasic->setChecked(allowInsecure != 0);
-                        }
-                    }
+                    ctx->guard->applyCredentialResult(reqId, rc, pattern, username, password, headers, allowInsecure);
                 }
                 delete ctx;
             }, Qt::QueuedConnection);

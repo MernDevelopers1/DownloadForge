@@ -26,5 +26,6 @@
     <file alias="toolbar/tb-stop-all.png">../assets/toolbar/tb-stop-all.png</file>
     <file alias="toolbar/tb-stop-queue.png">../assets/toolbar/tb-stop-queue.png</file>
     <file alias="toolbar/tb-stop.png">../assets/toolbar/tb-stop.png</file>
+    <file alias="extension/allowed-ids.json">../extension/allowed-ids.json</file>
 </qresource>
 </RCC>

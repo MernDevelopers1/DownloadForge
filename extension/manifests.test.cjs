@@ -71,6 +71,19 @@ test('allowed-ids.json is single source of truth and synced with bridge configs'
   assert.equal(sorted(quoted(psChromium[1])), sorted(allowed.chromium), 'register-windows-host.ps1 Chromium fallback drifted');
   assert.equal(sorted(quoted(psFirefox[1])), sorted(allowed.firefox), 'register-windows-host.ps1 Firefox fallback drifted');
   for (const id of allowed.chromium) assert.match(id, /^[a-p]{32}$/, `not a Chromium extension ID: ${id}`);
+
+  // P10-0: Windows NSIS installer allowed_ids.nsh must match allowed-ids.json exactly
+  const nsh = fs.readFileSync(path.join(__dirname, '../packaging/windows/allowed_ids.nsh'), 'utf8');
+  for (const id of allowed.chromium) {
+    assert.ok(nsh.includes(id), `allowed_ids.nsh missing chromium id ${id}`);
+  }
+  for (const id of allowed.firefox) {
+    assert.ok(nsh.includes(id), `allowed_ids.nsh missing firefox id ${id}`);
+  }
+  const nsi = fs.readFileSync(path.join(__dirname, '../packaging/windows/installer.nsi'), 'utf8');
+  assert.ok(nsi.includes('!include "allowed_ids.nsh"'), 'installer.nsi must include allowed_ids.nsh');
+  assert.ok(nsi.includes('${ALLOWED_ORIGINS_JSON}'), 'installer.nsi must use ALLOWED_ORIGINS_JSON');
+  assert.ok(nsi.includes('${ALLOWED_EXTENSIONS_JSON}'), 'installer.nsi must use ALLOWED_EXTENSIONS_JSON');
 });
 
 // P7-8: the adapter registry loads before the adapters that register with it and before

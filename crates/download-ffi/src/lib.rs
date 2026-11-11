@@ -2178,20 +2178,10 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
         // P7-5: passwords live in the OS keyring. Move any left in the database there first;
         // a password is only removed from SQLite once the keyring has it.
         let secrets = download_storage::secrets::default_store();
-        if let Ok(st) = storage.lock() {
-            migrate_site_passwords(&st, secrets.as_ref());
-        }
-        let initial_proxy_pw = secrets
-            .get(download_storage::secrets::PROXY_KEY)
-            .unwrap_or(None);
-        let initial_has_proxy_pw = if initial_proxy_pw.as_ref().is_some_and(|p| !p.is_empty()) {
-            1
-        } else {
-            0
-        };
         // Persisted settings take effect from the first job, not only after the next change.
+        // Proxy password is loaded asynchronously in the background so slow keyrings never block startup (P10-0).
         match storage.lock().map(|st| st.get_typed_settings()) {
-            Ok(Ok(settings)) => apply_settings(&engine, &settings, initial_proxy_pw.as_deref()),
+            Ok(Ok(settings)) => apply_settings(&engine, &settings, None),
             Err(_) => eprintln!("[DownloadForge Storage] settings lock poisoned"),
             Ok(Err(e)) => eprintln!("[DownloadForge Storage] loading settings failed: {e}"),
         }
@@ -2585,8 +2575,8 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             storage_error: Mutex::new(storage_error),
             parts_dir: parts_path.clone(),
             secrets: Arc::clone(&secrets),
-            cached_proxy_password: Mutex::new(initial_proxy_pw),
-            cached_has_proxy_password: std::sync::atomic::AtomicI32::new(initial_has_proxy_pw),
+            cached_proxy_password: Mutex::new(None),
+            cached_has_proxy_password: std::sync::atomic::AtomicI32::new(0),
             proxy_pw_gen: std::sync::atomic::AtomicU64::new(0),
             proxy_pw_write: Mutex::new(()),
             conversions: Mutex::new(conversions),
@@ -2599,6 +2589,35 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             queue_finished_callback: Mutex::new(None),
             mock_power: Arc::new(download_core::power::MockPowerExecutor::new()),
             use_mock_power: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        // Background load of keyring secrets (proxy password and site credential migration, P10-0)
+        let bg_shared = Arc::clone(&shared);
+        runtime.spawn_blocking(move || {
+            if let Ok(st) = bg_shared.storage.lock() {
+                migrate_site_passwords(&st, bg_shared.secrets.as_ref());
+            }
+            let loaded_pw = bg_shared
+                .secrets
+                .get(download_storage::secrets::PROXY_KEY)
+                .unwrap_or(None);
+            let _lock = bg_shared.proxy_pw_write.lock().unwrap();
+            if bg_shared.proxy_pw_gen.load(Ordering::SeqCst) == 0 {
+                let has = if loaded_pw.as_ref().is_some_and(|p| !p.is_empty()) {
+                    1
+                } else {
+                    0
+                };
+                *bg_shared.cached_proxy_password.lock().unwrap() = loaded_pw.clone();
+                bg_shared
+                    .cached_has_proxy_password
+                    .store(has, Ordering::SeqCst);
+                if let Ok(st) = bg_shared.storage.lock() {
+                    if let Ok(settings) = st.get_typed_settings() {
+                        apply_settings(&bg_shared.engine, &settings, loaded_pw.as_deref());
+                    }
+                }
+            }
         });
 
         // 1-second background queue scheduler tick task (P5-2)
@@ -4981,6 +5000,9 @@ fn refresh_sabr_job(
                 rec.error_code = None;
                 rec.error_message = None;
                 rec.updated_at = iso8601_now();
+                if headers_json.is_some() || rec.public_only {
+                    rec.public_only = true;
+                }
                 let _ = storage.upsert_download(&rec);
             }
         }

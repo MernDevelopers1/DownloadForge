@@ -77,6 +77,7 @@ struct Shared {
     /// Active connection semaphore. Reduced dynamically when server returns 421 Too Many Connections.
     concurrency_limit: Arc<tokio::sync::Semaphore>,
     target_concurrency: std::sync::atomic::AtomicUsize,
+    active_open_connections: std::sync::atomic::AtomicUsize,
 }
 
 impl FtpDownloader {
@@ -165,6 +166,7 @@ impl FtpDownloader {
             rest,
             concurrency_limit: Arc::new(tokio::sync::Semaphore::new(concurrency)),
             target_concurrency: std::sync::atomic::AtomicUsize::new(concurrency),
+            active_open_connections: std::sync::atomic::AtomicUsize::new(0),
         });
         let counters: Vec<Arc<AtomicU64>> = state
             .segments
@@ -355,10 +357,13 @@ async fn transfer(shared: &Shared, seg: &SegState, done: &AtomicU64) -> Result<(
             // Lower target concurrency by forgetting this permit so semaphore capacity permanently shrinks.
             // One atomic step: two tasks hit by 421 at once must not both read 2 and leave 0
             // permits, which would hang every remaining segment (Phase 9 review).
+            // Never shrink below the connections this job really has open (Phase 10 review / P10-0).
+            let current_open = shared.active_open_connections.load(Ordering::SeqCst);
+            let min_allowed = current_open.max(1);
             if shared
                 .target_concurrency
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
-                    (c > 1).then(|| c - 1)
+                    (c > min_allowed).then(|| c - 1)
                 })
                 .is_ok()
             {
@@ -368,6 +373,16 @@ async fn transfer(shared: &Shared, seg: &SegState, done: &AtomicU64) -> Result<(
         }
         Err(e) => return Err(e),
     };
+    shared
+        .active_open_connections
+        .fetch_add(1, Ordering::SeqCst);
+    struct OpenGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+    impl<'a> Drop for OpenGuard<'a> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _open_guard = OpenGuard(&shared.active_open_connections);
     let mut pos = seg.start + done.load(Ordering::SeqCst);
     let mut data = tokio::select! {
         _ = cancel.cancelled() => return Err(FtpError::Cancelled),

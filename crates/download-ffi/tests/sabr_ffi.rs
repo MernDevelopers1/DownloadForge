@@ -36,7 +36,10 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        unsafe { df_engine_destroy(self.handle) };
+        if !self.handle.is_null() {
+            unsafe { df_engine_destroy(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
         let _ = std::fs::remove_dir_all(self.out.parent().unwrap());
     }
 }
@@ -343,7 +346,7 @@ fn browser_resend_continues_the_failed_sabr_job_after_a_restart() {
         ..Default::default()
     }));
 
-    let f = Fixture::new("sabr_resend");
+    let mut f = Fixture::new("sabr_resend");
     let id = add_sabr(f.handle, &sample_sabr_json(&expired.base_url), &f.out, None);
     let c_id = CString::new(id.clone()).unwrap();
     assert_eq!(unsafe { df_download_start(f.handle, c_id.as_ptr()) }, DF_OK);
@@ -351,9 +354,11 @@ fn browser_resend_continues_the_failed_sabr_job_after_a_restart() {
 
     // Restart the engine on the same data.
     unsafe { df_engine_destroy(f.handle) };
+    f.handle = std::ptr::null_mut();
     let parts_c = CString::new(f.parts.to_str().unwrap()).unwrap();
     let h = unsafe { df_engine_create(parts_c.as_ptr()) };
     assert!(!h.is_null());
+    f.handle = h;
 
     let again = add_sabr(h, &sample_sabr_json(&fresh.base_url), &f.out, None);
     assert_eq!(
@@ -371,10 +376,6 @@ fn browser_resend_continues_the_failed_sabr_job_after_a_restart() {
     assert_eq!(unsafe { df_download_list(h, &mut list, &mut count) }, DF_OK);
     unsafe { df_download_list_free(list, count) };
     assert_eq!(count, 1, "no duplicate job");
-
-    // The Fixture destroys its (already destroyed) handle on drop: hand it the live one.
-    let mut f = f;
-    f.handle = h;
 }
 
 #[test]
@@ -421,7 +422,11 @@ fn browser_sabr_job_is_public_only_and_rejects_loopback_streaming_url() {
             if id == job_id && (info.status == DF_STATUS_ERROR || info.status == DF_STATUS_COMPLETE)
             {
                 assert_eq!(info.status, DF_STATUS_ERROR, "browser SABR job must fail");
-                let err_code = unsafe { CStr::from_ptr(info.error_code) }.to_str().unwrap();
+                let err_code = if info.error_code.is_null() {
+                    ""
+                } else {
+                    unsafe { CStr::from_ptr(info.error_code) }.to_str().unwrap()
+                };
                 assert_eq!(
                     err_code, "POLICY_BLOCKED",
                     "error code must be POLICY_BLOCKED"
@@ -437,4 +442,81 @@ fn browser_sabr_job_is_public_only_and_rejects_loopback_streaming_url() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+#[test]
+fn browser_resend_preserves_public_only_after_a_restart() {
+    let mut f = Fixture::new("sabr_resend_pub");
+    let sabr_first = sample_sabr_json("http://127.0.0.1:9998/videoplayback");
+    let dest = f.out.clone();
+    let headers_json = r#"{"Referer":"https://www.youtube.com/"}"#;
+
+    // 1. Initial browser add with headers -> public_only = true
+    let id = add_sabr(f.handle, &sabr_first, &dest, Some(headers_json));
+
+    // Verify storage has public_only
+    let db_path = f.parts.join("downloads.db");
+    {
+        let storage = download_storage::Storage::open(&db_path).unwrap();
+        let rec = storage.get_download(&id).unwrap().unwrap();
+        assert!(rec.public_only, "initial browser SABR must be public_only");
+    }
+
+    // 2. Restart the engine
+    unsafe { df_engine_destroy(f.handle) };
+    f.handle = std::ptr::null_mut();
+    let parts_c = CString::new(f.parts.to_str().unwrap()).unwrap();
+    let h = unsafe { df_engine_create(parts_c.as_ptr()) };
+    assert!(!h.is_null());
+    f.handle = h;
+
+    // 3. Browser re-sends (even without headers)
+    let sabr_second = sample_sabr_json("http://127.0.0.1:9997/videoplayback");
+    let again = add_sabr(h, &sabr_second, &dest, None);
+    assert_eq!(again, id, "must continue the existing job");
+
+    // Verify that storage still has public_only preserved
+    {
+        let storage = download_storage::Storage::open(&db_path).unwrap();
+        let rec2 = storage.get_download(&id).unwrap().unwrap();
+        assert!(
+            rec2.public_only,
+            "re-sent SABR job must preserve public_only across restart (A5.15)"
+        );
+    }
+
+    // 4. Starting the re-sent job against loopback streaming URL must be blocked by policy
+    let c_id = CString::new(id.clone()).unwrap();
+    assert_eq!(unsafe { df_download_start(h, c_id.as_ptr()) }, DF_OK);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut failed_with_policy = false;
+    while std::time::Instant::now() < deadline {
+        let mut list: *mut DfJobInfo = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        assert_eq!(unsafe { df_download_list(h, &mut list, &mut count) }, DF_OK);
+        for i in 0..count as usize {
+            let info = unsafe { &*list.add(i) };
+            let jid = unsafe { CStr::from_ptr(info.id) }.to_str().unwrap();
+            if jid == id && info.status == DF_STATUS_ERROR {
+                let err_code = if info.error_code.is_null() {
+                    ""
+                } else {
+                    unsafe { CStr::from_ptr(info.error_code) }.to_str().unwrap()
+                };
+                assert_eq!(err_code, "POLICY_BLOCKED");
+                failed_with_policy = true;
+                break;
+            }
+        }
+        unsafe { df_download_list_free(list, count) };
+        if failed_with_policy {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        failed_with_policy,
+        "resumed SABR job must enforce public_only"
+    );
 }

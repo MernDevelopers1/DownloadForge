@@ -2,6 +2,7 @@
 //! forward proxy. Both forward to the real target and record what they saw, so a test can prove
 //! traffic went through the proxy, with which credentials and to which address.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +19,8 @@ pub struct ProxyStats {
     pub targets: Mutex<Vec<String>>,
     /// HTTP: `Proxy-Authorization` values seen.
     pub proxy_auth: Mutex<Vec<String>>,
+    /// Custom host-to-address mapping for tests (P10-0).
+    pub host_map: Mutex<HashMap<String, SocketAddr>>,
 }
 
 pub struct MockProxy {
@@ -76,6 +79,15 @@ impl MockProxy {
     /// line and `Proxy-Authorization`.
     pub async fn http() -> Self {
         serve(http_session).await
+    }
+
+    /// Maps a hostname to a specific upstream SocketAddr for testing name resolution.
+    pub fn map_host(&self, host: &str, addr: SocketAddr) {
+        self.stats
+            .host_map
+            .lock()
+            .unwrap()
+            .insert(host.to_string(), addr);
     }
 }
 
@@ -136,9 +148,16 @@ async fn socks5_session(
     c.read_exact(&mut port).await?;
     let port = u16::from_be_bytes(port);
     stats.targets.lock().unwrap().push(format!("{host}:{port}"));
-    let upstream = match host.parse::<IpAddr>() {
-        Ok(ip) => TcpStream::connect(SocketAddr::new(ip, port)).await,
-        Err(_) => TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).await,
+    let mapped = stats.host_map.lock().unwrap().get(&host).copied();
+    let upstream = if let Some(addr) = mapped {
+        TcpStream::connect(addr).await
+    } else {
+        match host.parse::<IpAddr>() {
+            Ok(ip) => TcpStream::connect(SocketAddr::new(ip, port)).await,
+            Err(_) => {
+                TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).await
+            }
+        }
     };
     let Ok(mut up) = upstream else {
         c.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -158,6 +177,7 @@ async fn http_session(c: TcpStream, stats: Arc<ProxyStats>) -> std::io::Result<(
         return Ok(());
     }
     let line = line.trim_end().to_string();
+
     let mut headers = Vec::new();
     loop {
         let mut h = String::new();
@@ -197,10 +217,20 @@ async fn http_session(c: TcpStream, stats: Arc<ProxyStats>) -> std::io::Result<(
     };
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let path = if path.is_empty() { "/" } else { path };
-    let mut up = if let Ok(addr) = authority.parse::<SocketAddr>() {
+    let (host_part, port_str) = authority.split_once(':').unwrap_or((authority, "80"));
+    let port: u16 = port_str.parse().unwrap_or(80);
+    let mapped = {
+        let map = stats.host_map.lock().unwrap();
+        map.get(host_part)
+            .copied()
+            .or_else(|| map.get(authority).copied())
+    };
+
+    let mut up = if let Some(addr) = mapped {
+        TcpStream::connect(addr).await?
+    } else if let Ok(addr) = authority.parse::<SocketAddr>() {
         TcpStream::connect(addr).await?
     } else {
-        let port = authority.split(':').nth(1).unwrap_or("80");
         TcpStream::connect(format!("127.0.0.1:{port}")).await?
     };
     let mut out = format!("{method} {path} {version}\r\n");

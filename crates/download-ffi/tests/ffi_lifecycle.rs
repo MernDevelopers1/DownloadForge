@@ -14,6 +14,7 @@ struct Ev {
     status: i32,
     downloaded: u64,
     code: Option<String>,
+    message: Option<String>,
     name: Option<String>,
     final_path: Option<String>,
 }
@@ -25,14 +26,17 @@ unsafe extern "C" fn on_progress(d: *const DfProgressData, user: *mut c_void) {
     let log = &*(user as *const Log);
     let s =
         |p: *const c_char| (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned());
-    log.lock().unwrap().push(Ev {
-        job: s(d.job_id).unwrap_or_default(),
-        status: d.status,
-        downloaded: d.downloaded_bytes,
-        code: s(d.error_code),
-        name: s(d.filename),
-        final_path: s(d.final_path),
-    });
+    if let Ok(mut l) = log.lock() {
+        l.push(Ev {
+            job: s(d.job_id).unwrap_or_default(),
+            status: d.status,
+            downloaded: d.downloaded_bytes,
+            code: s(d.error_code),
+            message: s(d.error_message),
+            name: s(d.filename),
+            final_path: s(d.final_path),
+        });
+    }
 }
 
 /// Runs a mock server on its own runtime thread (the FFI owns a separate runtime).
@@ -124,15 +128,32 @@ impl Fixture {
     fn wait_for(&self, id: &str, status: i32, timeout: Duration) -> Ev {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(e) = self
-                .log
-                .lock()
-                .unwrap()
-                .iter()
-                .rev()
-                .find(|e| e.job == id && e.status == status)
+            let mut err_to_panic = None;
             {
-                return e.clone();
+                let log = self.log.lock().unwrap();
+                if let Some(e) = log.iter().rev().find(|e| e.job == id && e.status == status) {
+                    return e.clone();
+                }
+                if status != DF_STATUS_ERROR {
+                    let last_queued = log
+                        .iter()
+                        .rposition(|e| e.job == id && e.status == DF_STATUS_QUEUED);
+                    let last_error = log
+                        .iter()
+                        .rposition(|e| e.job == id && e.status == DF_STATUS_ERROR);
+                    if let Some(err_idx) = last_error {
+                        if last_queued.is_none() || Some(err_idx) > last_queued {
+                            let e = &log[err_idx];
+                            err_to_panic = Some((e.code.clone(), e.message.clone()));
+                        }
+                    }
+                }
+            }
+            if let Some((code, message)) = err_to_panic {
+                panic!(
+                    "job {id} failed with error (code: {:?}, message: {:?}) while waiting for status {status}",
+                    code, message
+                );
             }
             assert!(
                 Instant::now() < deadline,
@@ -1533,10 +1554,43 @@ fn redownload_keeps_the_public_only_policy() {
 
     // A job the user added by hand (no headers) may reach the loopback server, and so may its copy.
     let local = f.add(&srv.url, 2);
+    f.wait_for(&local, DF_STATUS_QUEUED, Duration::from_secs(5));
     let (rc, copy) = redownload(&f, &local);
     assert_eq!(rc, DF_OK);
     f.call(df_download_start, &copy);
     f.wait_for(&copy, DF_STATUS_COMPLETE, Duration::from_secs(20));
+}
+
+/// Phase 10 (P10-0): `wait_for` immediately surfaces error code and message when a job fails
+/// unexpectedly instead of timing out silently.
+#[test]
+#[should_panic(expected = "failed with error (code: Some(\"POLICY_BLOCKED\"), message:")]
+fn wait_for_panics_with_error_code_and_message_on_unexpected_error() {
+    let srv = server(fixture(64 * 1024), Faults::default());
+    let f = Fixture::new("wait-for-panic");
+    let url = CString::new(srv.url.as_str()).unwrap();
+    let dir = CString::new(f.out.to_str().unwrap()).unwrap();
+    let name = CString::new("blocked.bin").unwrap();
+    let headers = CString::new("{}").unwrap();
+    let mut id = [0 as c_char; 64];
+    let rc = unsafe {
+        df_download_add_with_headers(
+            f.handle,
+            url.as_ptr(),
+            name.as_ptr(),
+            dir.as_ptr(),
+            2,
+            headers.as_ptr(),
+            id.as_mut_ptr(),
+            64,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let job_id = unsafe { CStr::from_ptr(id.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    f.call(df_download_start, &job_id);
+    f.wait_for(&job_id, DF_STATUS_COMPLETE, Duration::from_secs(5));
 }
 
 /// Phase 5 (P5-6): Queues, queue membership, and per-job overrides (speed limit, file-exists policy)

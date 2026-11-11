@@ -28,6 +28,7 @@ async fn http_proxy_receives_absolute_requests_with_proxy_login() {
         .await
         .expect("probe through the HTTP proxy");
     assert_eq!(info.total_bytes, Some(4096));
+
     let lines = proxy.stats.targets.lock().unwrap().clone();
     assert!(
         lines.iter().any(|l| l.contains(&srv.url)),
@@ -161,5 +162,42 @@ async fn public_only_names_are_checked_before_going_through_a_proxy() {
         proxy.stats.connections.load(Ordering::SeqCst),
         0,
         "the proxy was asked to fetch it"
+    );
+}
+
+#[tokio::test]
+async fn mock_proxy_map_host_routes_custom_hostname_to_upstream() {
+    let srv = MockServer::start(fixture(4096), Faults::default()).await;
+    let srv_port: u16 = srv
+        .url
+        .split(':')
+        .nth(2)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let srv_addr = std::net::SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        srv_port,
+    );
+
+    let proxy = MockProxy::http().await;
+    // Map custom non-resolvable host to the mock server's port
+    proxy.map_host("downloadforge-custom-upstream.test", srv_addr);
+
+    let c = HttpClient::with_proxy(manual("http", proxy.port, None, "")).unwrap();
+    // Default port 80: if unmapped, proxy falls back to 127.0.0.1:80 where nothing is listening!
+    let url = "http://downloadforge-custom-upstream.test/files/fixture.bin";
+    let info = c.probe(url).await.expect("proxy forwards mapped host");
+    assert_eq!(info.total_bytes, Some(4096));
+
+    let targets = proxy.stats.targets.lock().unwrap().clone();
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.contains("downloadforge-custom-upstream.test")),
+        "targets did not contain custom mapped host: {targets:?}"
     );
 }

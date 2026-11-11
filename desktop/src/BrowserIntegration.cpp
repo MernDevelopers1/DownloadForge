@@ -15,15 +15,41 @@ namespace BrowserIntegration {
 
 namespace {
 
-const QStringList CHROMIUM_ALLOWED_IDS = {
-    QStringLiteral("knldjmfmopnpolahpmmgbagdohdnhkik"),
-    QStringLiteral("enfndmailbgoackchcchkpnemhakhoci")
-};
-
-const QStringList FIREFOX_ALLOWED_IDS = {
-    QStringLiteral("downloadforge@native.local"),
-    QStringLiteral("awesome-downloader@morluto.local")
-};
+QStringList loadAllowedIds(const QString& key)
+{
+    const QStringList paths = {
+        QStringLiteral(":/extension/allowed-ids.json"),
+        QCoreApplication::applicationDirPath() + QStringLiteral("/extension/allowed-ids.json"),
+        QCoreApplication::applicationDirPath() + QStringLiteral("/../extension/allowed-ids.json"),
+        QCoreApplication::applicationDirPath() + QStringLiteral("/../../extension/allowed-ids.json")
+    };
+    for (const QString& p : paths) {
+        QFile f(p);
+        if (f.open(QIODevice::ReadOnly)) {
+            const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+            if (doc.isObject()) {
+                const QJsonArray arr = doc.object()[key].toArray();
+                if (!arr.isEmpty()) {
+                    QStringList ids;
+                    for (const auto& v : arr) {
+                        if (v.isString()) ids.append(v.toString());
+                    }
+                    return ids;
+                }
+            }
+        }
+    }
+    if (key == QStringLiteral("chromium")) {
+        return {
+            QStringLiteral("knldjmfmopnpolahpmmgbagdohdnhkik"),
+            QStringLiteral("enfndmailbgoackchcchkpnemhakhoci")
+        };
+    }
+    return {
+        QStringLiteral("downloadforge@native.local"),
+        QStringLiteral("awesome-downloader@morluto.local")
+    };
+}
 
 QByteArray createManifestJson(const QString& bridgePath, bool isFirefox)
 {
@@ -35,13 +61,13 @@ QByteArray createManifestJson(const QString& bridgePath, bool isFirefox)
 
     if (isFirefox) {
         QJsonArray extArr;
-        for (const QString& id : FIREFOX_ALLOWED_IDS) {
+        for (const QString& id : allowedFirefoxIds()) {
             extArr.append(id);
         }
         root["allowed_extensions"] = extArr;
     } else {
         QJsonArray origArr;
-        for (const QString& id : CHROMIUM_ALLOWED_IDS) {
+        for (const QString& id : allowedChromiumIds()) {
             origArr.append(QString("chrome-extension://%1/").arg(id));
         }
         root["allowed_origins"] = origArr;
@@ -84,6 +110,16 @@ bool writeManifestFile(const QString& filePath, const QByteArray& freshData)
 }
 
 } // namespace
+
+QStringList allowedChromiumIds()
+{
+    return loadAllowedIds(QStringLiteral("chromium"));
+}
+
+QStringList allowedFirefoxIds()
+{
+    return loadAllowedIds(QStringLiteral("firefox"));
+}
 
 QString resolveBridgePath(const QString& customPath)
 {

@@ -34,6 +34,7 @@
 #include "PowerActionCountdownDialog.h"
 #include "SchedulerDialog.h"
 #include "BrowserIntegration.h"
+#include "SiteManagerDialog.h"
 #include "LinkPickerDialog.h"
 #include <QTimeEdit>
 #include "MainWindow.h"
@@ -1500,6 +1501,78 @@ private slots:
         QCOMPARE(root["type"].toString(), QString("stdio"));
         QVERIFY(root["allowed_origins"].toArray().size() >= 2);
     }
+
+    void browserIntegrationAllowedIdsMatchCanonicalJson()
+    {
+        const QStringList crIds = BrowserIntegration::allowedChromiumIds();
+        const QStringList ffIds = BrowserIntegration::allowedFirefoxIds();
+
+        QVERIFY(!crIds.isEmpty());
+        QVERIFY(!ffIds.isEmpty());
+
+        QVERIFY(crIds.contains(QStringLiteral("knldjmfmopnpolahpmmgbagdohdnhkik")));
+        QVERIFY(crIds.contains(QStringLiteral("enfndmailbgoackchcchkpnemhakhoci")));
+
+        QVERIFY(ffIds.contains(QStringLiteral("downloadforge@native.local")));
+        QVERIFY(ffIds.contains(QStringLiteral("awesome-downloader@morluto.local")));
+    }
+
+    // P10-0: rapid site selections ignore out-of-order responses from earlier requests.
+    void siteManagerOutOfOrderSelectionIgnored()
+    {
+        TempEngine e;
+        struct SaveWait {
+            std::atomic<bool> done{false};
+        };
+        auto saveCred = [&](const char* pat, const char* u, const char* p) {
+            SaveWait sw;
+            int rc = df_site_credential_save_async(
+                e.h, pat, u, p, nullptr, 0,
+                [](void* ud, int32_t) {
+                    static_cast<SaveWait*>(ud)->done.store(true);
+                },
+                &sw
+            );
+            QCOMPARE(rc, DF_OK);
+            while (!sw.done.load()) {
+                QCoreApplication::processEvents();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        };
+        saveCred("site-alpha.lan", "user-alpha", "pass-alpha");
+        saveCred("site-beta.lan", "user-beta", "pass-beta");
+
+        SiteManagerDialog dlg(e.h);
+        auto* list = dlg.listWidget();
+        QVERIFY(list);
+        list->clear();
+        list->addItem("site-alpha.lan");
+        list->addItem("site-beta.lan");
+
+        // Select alpha, then immediately beta via the list widget
+        list->setCurrentRow(0);
+        const uint64_t alphaReqId = dlg.currentSelectionId();
+        list->setCurrentRow(1);
+        const uint64_t betaReqId = dlg.currentSelectionId();
+        QCOMPARE(betaReqId, alphaReqId + 1);
+
+        for (int i = 0; i < 50; ++i) {
+            QCoreApplication::processEvents();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        QCOMPARE(dlg.patternText(), QString("site-beta.lan"));
+        QCOMPARE(dlg.usernameText(), QString("user-beta"));
+
+        // Direct out-of-order response simulation:
+        // A stale answer with alphaReqId arrives after beta was already selected
+        dlg.applyCredentialResult(alphaReqId, DF_OK, "site-alpha.lan", "user-alpha", "pass-alpha", "", 0);
+
+        // The form must NOT revert to alpha; it must remain beta!
+        QCOMPARE(dlg.patternText(), QString("site-beta.lan"));
+        QCOMPARE(dlg.usernameText(), QString("user-beta"));
+    }
+
 
 };
 

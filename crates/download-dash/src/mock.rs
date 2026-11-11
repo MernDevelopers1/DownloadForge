@@ -47,6 +47,30 @@ impl MockDashServer {
             audio_segments,
             std::time::Duration::ZERO,
             fail_first_n_segments,
+            None,
+        )
+        .await
+    }
+
+    /// Same, with optional `Retry-After` header on 503 errors (P10-0).
+    pub async fn start_with_retry_after(
+        mpd_xml: String,
+        video_init: Vec<u8>,
+        video_segments: Vec<Vec<u8>>,
+        audio_init: Option<Vec<u8>>,
+        audio_segments: Vec<Vec<u8>>,
+        fail_first_n_segments: usize,
+        retry_after: Option<String>,
+    ) -> Self {
+        Self::start_internal(
+            mpd_xml,
+            video_init,
+            video_segments,
+            audio_init,
+            audio_segments,
+            std::time::Duration::ZERO,
+            fail_first_n_segments,
+            retry_after,
         )
         .await
     }
@@ -67,10 +91,12 @@ impl MockDashServer {
             audio_segments,
             segment_delay,
             0,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_internal(
         mpd_xml: String,
         video_init: Vec<u8>,
@@ -79,6 +105,7 @@ impl MockDashServer {
         audio_segments: Vec<Vec<u8>>,
         segment_delay: std::time::Duration,
         fail_first_n_segments: usize,
+        retry_after: Option<String>,
     ) -> Self {
         let segment_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seg_counter = std::sync::Arc::clone(&segment_requests);
@@ -91,6 +118,7 @@ impl MockDashServer {
         let video_segments = Arc::new(video_segments);
         let audio_init = Arc::new(audio_init);
         let audio_segments = Arc::new(audio_segments);
+        let retry_after = Arc::new(retry_after);
 
         tokio::spawn(async move {
             loop {
@@ -102,6 +130,7 @@ impl MockDashServer {
                         let a_init = audio_init.clone();
                         let a_segs = audio_segments.clone();
                         let counter = std::sync::Arc::clone(&seg_counter);
+                        let ra_opt = retry_after.clone();
 
                         tokio::spawn(async move {
                             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -143,7 +172,15 @@ impl MockDashServer {
                                     if idx < v_segs.len() {
                                         let attempt = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                         if attempt < fail_first_n_segments {
-                                            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                            let ra_hdr = if let Some(ref ra) = *ra_opt {
+                                                format!("Retry-After: {ra}\r\n")
+                                            } else {
+                                                String::new()
+                                            };
+                                            let resp = format!(
+                                                "HTTP/1.1 503 Service Unavailable\r\n{ra_hdr}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                            );
+                                            let _ = stream.write_all(resp.as_bytes()).await;
                                             return;
                                         }
                                         tokio::time::sleep(segment_delay).await;
@@ -175,11 +212,15 @@ impl MockDashServer {
                                     if idx < a_segs.len() {
                                         let attempt = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                         if attempt < fail_first_n_segments {
-                                            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable
-Content-Length: 0
-Connection: close
-
-").await;
+                                            let ra_hdr = if let Some(ref ra) = *ra_opt {
+                                                format!("Retry-After: {ra}\r\n")
+                                            } else {
+                                                String::new()
+                                            };
+                                            let resp = format!(
+                                                "HTTP/1.1 503 Service Unavailable\r\n{ra_hdr}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                            );
+                                            let _ = stream.write_all(resp.as_bytes()).await;
                                             return;
                                         }
                                         tokio::time::sleep(segment_delay).await;
