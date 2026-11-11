@@ -340,7 +340,8 @@ impl TypedSettings {
                 if *canon == "proxy.host" && !v.is_empty() {
                     // Host must be a valid DNS hostname, IPv4 or IPv6 address.
                     // Reject URLs with paths/queries or invalid characters.
-                    let clean = v.trim_start_matches("http://")
+                    let clean = v
+                        .trim_start_matches("http://")
                         .trim_start_matches("https://")
                         .trim_start_matches("socks5://")
                         .trim_start_matches("socks://");

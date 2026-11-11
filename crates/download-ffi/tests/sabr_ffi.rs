@@ -344,12 +344,7 @@ fn browser_resend_continues_the_failed_sabr_job_after_a_restart() {
     }));
 
     let f = Fixture::new("sabr_resend");
-    let id = add_sabr(
-        f.handle,
-        &sample_sabr_json(&expired.base_url),
-        &f.out,
-        None,
-    );
+    let id = add_sabr(f.handle, &sample_sabr_json(&expired.base_url), &f.out, None);
     let c_id = CString::new(id.clone()).unwrap();
     assert_eq!(unsafe { df_download_start(f.handle, c_id.as_ptr()) }, DF_OK);
     wait_status(f.handle, &id, DF_STATUS_ERROR);
@@ -416,22 +411,30 @@ fn browser_sabr_job_is_public_only_and_rejects_loopback_streaming_url() {
     loop {
         let mut list: *mut DfJobInfo = std::ptr::null_mut();
         let mut count: u32 = 0;
-        assert_eq!(unsafe { df_download_list(f.handle, &mut list, &mut count) }, DF_OK);
+        assert_eq!(
+            unsafe { df_download_list(f.handle, &mut list, &mut count) },
+            DF_OK
+        );
         for i in 0..count as usize {
             let info = unsafe { &*list.add(i) };
             let id = unsafe { CStr::from_ptr(info.id) }.to_str().unwrap();
-            if id == job_id && (info.status == DF_STATUS_ERROR || info.status == DF_STATUS_COMPLETE) {
+            if id == job_id && (info.status == DF_STATUS_ERROR || info.status == DF_STATUS_COMPLETE)
+            {
                 assert_eq!(info.status, DF_STATUS_ERROR, "browser SABR job must fail");
                 let err_code = unsafe { CStr::from_ptr(info.error_code) }.to_str().unwrap();
-                assert_eq!(err_code, "POLICY_BLOCKED", "error code must be POLICY_BLOCKED");
+                assert_eq!(
+                    err_code, "POLICY_BLOCKED",
+                    "error code must be POLICY_BLOCKED"
+                );
                 unsafe { df_download_list_free(list, count) };
                 return;
             }
         }
         unsafe { df_download_list_free(list, count) };
-        assert!(std::time::Instant::now() < deadline, "job never reached error state");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "job never reached error state"
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
-
-

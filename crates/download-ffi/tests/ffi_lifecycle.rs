@@ -165,8 +165,8 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn abi_version_is_10() {
-    assert_eq!(df_abi_version(), 10);
+fn abi_version_is_11() {
+    assert_eq!(df_abi_version(), 11);
 }
 
 #[test]
@@ -1665,6 +1665,105 @@ fn test_queues_and_overrides_survive_restart() {
         assert_eq!(nightly.queued_count, 1);
 
         unsafe { df_queue_list_free(out_queues, out_count) };
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn public_only_job_blocked_at_probe_persists_and_survives_restart_as_error() {
+    let root = std::env::temp_dir().join(format!("df-probe-block-{}", uuid::Uuid::new_v4()));
+    let parts_dir = root.join("parts");
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&parts_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let parts_c = CString::new(parts_dir.to_str().unwrap()).unwrap();
+
+    let job_id_str;
+    {
+        let h = unsafe { df_engine_create(parts_c.as_ptr()) };
+        assert!(!h.is_null());
+
+        let url = CString::new("http://127.0.0.1:54321/blocked.bin").unwrap();
+        let fname = CString::new("blocked.bin").unwrap();
+        let dest = CString::new(out_dir.to_str().unwrap()).unwrap();
+        let headers = CString::new("{}").unwrap(); // non-null -> public_only = true
+        let mut id_buf = vec![0u8; 64];
+
+        let rc = unsafe {
+            df_download_add_with_headers(
+                h,
+                url.as_ptr(),
+                fname.as_ptr(),
+                dest.as_ptr(),
+                2,
+                headers.as_ptr(),
+                id_buf.as_mut_ptr() as *mut c_char,
+                id_buf.len() as u32,
+            )
+        };
+        assert_eq!(rc, DF_OK);
+        job_id_str = unsafe { CStr::from_ptr(id_buf.as_ptr() as *const c_char) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // Wait up to 3s for background probe to fail closed
+        let start = std::time::Instant::now();
+        let mut found_error = false;
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            let mut list: *mut DfJobInfo = std::ptr::null_mut();
+            let mut count = 0u32;
+            if unsafe { df_download_list(h, &mut list, &mut count) } == DF_OK && !list.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(list, count as usize) };
+                if let Some(item) = slice.iter().find(|i| {
+                    let id = unsafe { CStr::from_ptr(i.id).to_str().unwrap() };
+                    id == job_id_str
+                }) {
+                    if item.status == DF_STATUS_ERROR {
+                        found_error = true;
+                        unsafe { df_download_list_free(list, count) };
+                        break;
+                    }
+                }
+                unsafe { df_download_list_free(list, count) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            found_error,
+            "blocked job must appear as DF_STATUS_ERROR before restart"
+        );
+        unsafe { df_engine_destroy(h) };
+    }
+
+    // Now restart the engine from the same database and parts directory
+    {
+        let h2 = unsafe { df_engine_create(parts_c.as_ptr()) };
+        assert!(!h2.is_null());
+
+        let mut list: *mut DfJobInfo = std::ptr::null_mut();
+        let mut count = 0u32;
+        assert_eq!(
+            unsafe { df_download_list(h2, &mut list, &mut count) },
+            DF_OK
+        );
+        assert!(!list.is_null());
+        let slice = unsafe { std::slice::from_raw_parts(list, count as usize) };
+        let item = slice
+            .iter()
+            .find(|i| {
+                let id = unsafe { CStr::from_ptr(i.id).to_str().unwrap() };
+                id == job_id_str
+            })
+            .expect("blocked job must persist in SQLite and appear in the list after restart");
+
+        assert_eq!(
+            item.status, DF_STATUS_ERROR,
+            "persisted status must remain Error"
+        );
+        unsafe { df_download_list_free(list, count) };
+        unsafe { df_engine_destroy(h2) };
     }
 
     let _ = std::fs::remove_dir_all(&root);

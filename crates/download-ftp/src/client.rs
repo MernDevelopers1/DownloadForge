@@ -121,7 +121,13 @@ impl Target {
         };
         let mut u = match Url::parse(&format!("{scheme}://placeholder")) {
             Ok(url) => url,
-            Err(_) => return format!("{scheme}://{}/{}", self.host, self.path.trim_start_matches('/')),
+            Err(_) => {
+                return format!(
+                    "{scheme}://{}/{}",
+                    self.host,
+                    self.path.trim_start_matches('/')
+                )
+            }
         };
         let host = if self.host.contains(':') && !self.host.starts_with('[') {
             format!("[{}]", self.host)

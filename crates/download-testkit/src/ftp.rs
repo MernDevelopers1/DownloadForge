@@ -86,6 +86,7 @@ pub struct FtpStats {
     pub max_active_data: AtomicUsize,
     pub rest_offsets: Mutex<Vec<u64>>,
     pub tls_data_connections: AtomicUsize,
+    pub rejected_421: AtomicUsize,
 }
 
 pub struct MockFtpServer {
@@ -233,6 +234,7 @@ impl Session {
         let active = self.stats.active_control.fetch_add(1, Ordering::SeqCst) + 1;
         let _guard = ActiveGuard(Arc::clone(&self.stats));
         if self.opts.max_connections_per_ip > 0 && active > self.opts.max_connections_per_ip {
+            self.stats.rejected_421.fetch_add(1, Ordering::SeqCst);
             let _ = reply(&mut ctrl, "421 Too many connections from this IP.").await;
             return Ok(());
         }
@@ -366,7 +368,6 @@ impl Session {
         }
         Ok(())
     }
-
 
     fn file(&self, path: &str) -> Option<Vec<u8>> {
         let key = if path.starts_with('/') {

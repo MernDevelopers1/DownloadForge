@@ -534,6 +534,12 @@ async fn server_connection_limit_421_reduces_concurrency_and_succeeds() {
         .expect("download should succeed despite 421 limit");
     let content = std::fs::read(&path).unwrap();
     assert_eq!(sha(&content), expected_sha);
+
+    let count_421 = server.stats.rejected_421.load(Ordering::SeqCst);
+    assert!(
+        count_421 > 0 && count_421 <= 4,
+        "must encounter a small number of 421s ({count_421}) before backing off and lowering concurrency"
+    );
 }
 
 #[tokio::test]
@@ -580,4 +586,3 @@ fn test_sanitized_url_roundtrips_special_characters_and_ipv6() {
     assert_eq!(reparsed.port, target.port);
     assert_eq!(reparsed.path, target.path);
 }
-

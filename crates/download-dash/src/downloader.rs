@@ -361,11 +361,19 @@ impl DashDownloader {
                         Ok(resp) => {
                             if !resp.status().is_success() {
                                 let status = resp.status();
-                                if attempts < 3
+                                if attempts <= 3
                                     && (status.is_server_error()
                                         || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
                                 {
-                                    continue;
+                                    let retry_after = download_http::retry_after_of(resp.headers());
+                                    let policy = download_core::retry::RetryPolicy::default();
+                                    let delay = policy
+                                        .delay(attempts, retry_after)
+                                        .unwrap_or(std::time::Duration::from_millis(250));
+                                    tokio::select! {
+                                        _ = cancel.cancelled() => return Err(DashError::Cancelled),
+                                        _ = tokio::time::sleep(delay) => continue,
+                                    }
                                 }
                                 check_status(&resp, seg_clone.range_start.is_some(), "segment")?;
                             }
@@ -373,16 +381,30 @@ impl DashDownloader {
                             match resp.bytes().await {
                                 Ok(b) => break b.to_vec(),
                                 Err(e) => {
-                                    if attempts < 3 {
-                                        continue;
+                                    if attempts <= 3 {
+                                        let policy = download_core::retry::RetryPolicy::default();
+                                        let delay = policy
+                                            .delay(attempts, None)
+                                            .unwrap_or(std::time::Duration::from_millis(250));
+                                        tokio::select! {
+                                            _ = cancel.cancelled() => return Err(DashError::Cancelled),
+                                            _ = tokio::time::sleep(delay) => continue,
+                                        }
                                     }
                                     return Err(DashError::Http(e));
                                 }
                             }
                         }
                         Err(e) => {
-                            if attempts < 3 {
-                                continue;
+                            if attempts <= 3 {
+                                let policy = download_core::retry::RetryPolicy::default();
+                                let delay = policy
+                                    .delay(attempts, None)
+                                    .unwrap_or(std::time::Duration::from_millis(250));
+                                tokio::select! {
+                                    _ = cancel.cancelled() => return Err(DashError::Cancelled),
+                                    _ = tokio::time::sleep(delay) => continue,
+                                }
                             }
                             return Err(DashError::Http(e));
                         }

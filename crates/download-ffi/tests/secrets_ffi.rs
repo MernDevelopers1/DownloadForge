@@ -20,9 +20,9 @@ fn root(name: &str) -> PathBuf {
 }
 
 fn engine(root: &Path) -> DfEngineHandle {
-    assert_eq!(
-        std::env::var("DOWNLOADFORGE_SECRET_STORE").as_deref(),
-        Ok("memory"),
+    let s = std::env::var("DOWNLOADFORGE_SECRET_STORE").unwrap_or_default();
+    assert!(
+        s == "memory" || s.starts_with("slow:"),
         "tests must not use the real keyring"
     );
     let parts = CString::new(root.join("parts").to_str().unwrap()).unwrap();
@@ -53,6 +53,7 @@ fn get(h: DfEngineHandle, host: &str) -> Option<(String, String)> {
         username: std::ptr::null_mut(),
         password: std::ptr::null_mut(),
         custom_headers_json: std::ptr::null_mut(),
+        allow_unencrypted_http: 0,
     };
     if unsafe { df_site_credential_get(h, host.as_ptr(), &mut c) } != DF_OK {
         return None;
@@ -80,6 +81,7 @@ fn site_manager_password_goes_to_the_keyring_not_the_database() {
                 user.as_ptr(),
                 pass.as_ptr(),
                 std::ptr::null(),
+                0,
             )
         },
         DF_OK
@@ -130,6 +132,7 @@ fn plain_text_passwords_from_older_versions_are_moved_and_erased() {
             username: "bob".into(),
             password: "Pl41n-Old-Secret".into(),
             custom_headers_json: None,
+            allow_unencrypted_http: false,
         })
         .unwrap();
     }
@@ -190,10 +193,14 @@ fn proxy_password_from_the_keyring_logs_in_to_the_proxy() {
     let pw = CString::new("Pr0xy-Secret").unwrap();
     assert_eq!(unsafe { df_proxy_set_password(h, pw.as_ptr()) }, DF_OK);
     assert_eq!(unsafe { df_proxy_has_password(h) }, 1);
-    assert_eq!(
-        MemoryStore::shared().get(PROXY_KEY).unwrap().as_deref(),
-        Some("Pr0xy-Secret")
-    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while MemoryStore::shared().get(PROXY_KEY).unwrap().as_deref() != Some("Pr0xy-Secret") {
+        assert!(
+            Instant::now() < deadline,
+            "proxy password not written to keyring in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     let (u, d, n) = (
         CString::new(srv.url.as_str()).unwrap(),
@@ -290,6 +297,7 @@ fn site_manager_login_answers_digest_and_ntlm_downloads() {
                 user.as_ptr(),
                 pass.as_ptr(),
                 std::ptr::null(),
+                0,
             )
         },
         DF_OK
@@ -373,5 +381,200 @@ fn site_manager_login_answers_digest_and_ntlm_downloads() {
         );
     }
     unsafe { df_engine_destroy(h) };
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+#[test]
+fn keyring_delays_never_block_ui_thread() {
+    std::env::set_var("DOWNLOADFORGE_SECRET_STORE", "slow:1500");
+    let r = root("slow-ui");
+    let h = engine(&r);
+
+    // 1. df_proxy_has_password returns immediately (< 100ms)
+    let t0 = Instant::now();
+    let has_pw = unsafe { df_proxy_has_password(h) };
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "df_proxy_has_password took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(has_pw, 0);
+
+    // 2. df_proxy_set_password returns immediately (< 100ms)
+    let pw = CString::new("secret-proxy-pass").unwrap();
+    let t0 = Instant::now();
+    assert_eq!(unsafe { df_proxy_set_password(h, pw.as_ptr()) }, DF_OK);
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "df_proxy_set_password took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(unsafe { df_proxy_has_password(h) }, 1);
+
+    // 3. df_setting_set returns immediately (< 100ms)
+    let k = CString::new("connection.timeout_seconds").unwrap();
+    let v = CString::new("45").unwrap();
+    let t0 = Instant::now();
+    assert_eq!(unsafe { df_setting_set(h, k.as_ptr(), v.as_ptr()) }, DF_OK);
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "df_setting_set took {:?}",
+        t0.elapsed()
+    );
+
+    // 4. df_site_credential_save_async returns immediately (< 100ms)
+    let (pat, user, pass) = (
+        CString::new("slow.example.com").unwrap(),
+        CString::new("alice").unwrap(),
+        CString::new("hunter2").unwrap(),
+    );
+    struct AsyncState {
+        done: std::sync::atomic::AtomicBool,
+        rc: std::sync::atomic::AtomicI32,
+    }
+    unsafe extern "C" fn op_cb(user_data: *mut c_void, rc: i32) {
+        let state = &*(user_data as *const AsyncState);
+        state.rc.store(rc, std::sync::atomic::Ordering::SeqCst);
+        state.done.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let save_state = AsyncState {
+        done: std::sync::atomic::AtomicBool::new(false),
+        rc: std::sync::atomic::AtomicI32::new(-99),
+    };
+    let t0 = Instant::now();
+    assert_eq!(
+        unsafe {
+            df_site_credential_save_async(
+                h,
+                pat.as_ptr(),
+                user.as_ptr(),
+                pass.as_ptr(),
+                std::ptr::null(),
+                1,
+                Some(op_cb),
+                &save_state as *const AsyncState as *mut c_void,
+            )
+        },
+        DF_OK
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "save_async took {:?}",
+        t0.elapsed()
+    );
+
+    // Wait for save callback
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !save_state.done.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "save_async timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        save_state.rc.load(std::sync::atomic::Ordering::SeqCst),
+        DF_OK
+    );
+
+    // 5. df_site_credential_get_async returns immediately (< 100ms)
+    struct GetState {
+        done: std::sync::atomic::AtomicBool,
+        rc: std::sync::atomic::AtomicI32,
+        user: Mutex<String>,
+        allow_insecure: std::sync::atomic::AtomicI32,
+    }
+    unsafe extern "C" fn get_cb(user_data: *mut c_void, rc: i32, cred: *const DfSiteCredential) {
+        let state = &*(user_data as *const GetState);
+        state.rc.store(rc, std::sync::atomic::Ordering::SeqCst);
+        if !cred.is_null() {
+            let u = if (*cred).username.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr((*cred).username)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            *state.user.lock().unwrap() = u;
+            state.allow_insecure.store(
+                (*cred).allow_unencrypted_http,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+        state.done.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let get_state = GetState {
+        done: std::sync::atomic::AtomicBool::new(false),
+        rc: std::sync::atomic::AtomicI32::new(-99),
+        user: Mutex::new(String::new()),
+        allow_insecure: std::sync::atomic::AtomicI32::new(0),
+    };
+    let t0 = Instant::now();
+    assert_eq!(
+        unsafe {
+            df_site_credential_get_async(
+                h,
+                pat.as_ptr(),
+                Some(get_cb),
+                &get_state as *const GetState as *mut c_void,
+            )
+        },
+        DF_OK
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "get_async took {:?}",
+        t0.elapsed()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !get_state.done.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "get_async timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        get_state.rc.load(std::sync::atomic::Ordering::SeqCst),
+        DF_OK
+    );
+    assert_eq!(*get_state.user.lock().unwrap(), "alice");
+    assert_eq!(
+        get_state
+            .allow_insecure
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // 6. df_site_credential_delete_async returns immediately (< 100ms)
+    let del_state = AsyncState {
+        done: std::sync::atomic::AtomicBool::new(false),
+        rc: std::sync::atomic::AtomicI32::new(-99),
+    };
+    let t0 = Instant::now();
+    assert_eq!(
+        unsafe {
+            df_site_credential_delete_async(
+                h,
+                pat.as_ptr(),
+                Some(op_cb),
+                &del_state as *const AsyncState as *mut c_void,
+            )
+        },
+        DF_OK
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "del_async took {:?}",
+        t0.elapsed()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !del_state.done.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "del_async timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        del_state.rc.load(std::sync::atomic::Ordering::SeqCst),
+        DF_OK
+    );
+
+    unsafe { df_engine_destroy(h) };
+    std::env::set_var("DOWNLOADFORGE_SECRET_STORE", "memory");
     let _ = std::fs::remove_dir_all(&r);
 }

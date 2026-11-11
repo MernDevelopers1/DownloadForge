@@ -45,7 +45,7 @@ int main() {
     CHECK(std::strcmp(version, "0.1.0") == 0);
     std::cout << "[Test C-ABI] Core Version: " << version << " (Verified)" << std::endl;
     CHECK(df_abi_version() == DF_ABI_VERSION);
-    CHECK(DF_ABI_VERSION == 10);
+    CHECK(DF_ABI_VERSION == 11);
 
     // 2. Verify Engine Lifecycle
     const auto parts_dir = (std::filesystem::temp_directory_path() / "df_test_parts").string();
@@ -117,7 +117,7 @@ int main() {
     std::cout << "[Test C-ABI] ABI v7 Queue inspection and reordering verified." << std::endl;
 
     // 5. Verify Site Manager Credential Vault
-    rc = df_site_credential_save(engine, "files.secured-server.org", "engineer", "pass456", "{\"Cookie\":\"id=99\"}");
+    rc = df_site_credential_save(engine, "files.secured-server.org", "engineer", "pass456", "{\"Cookie\":\"id=99\"}", 1);
     CHECK(rc == DF_OK);
     std::cout << "[Test C-ABI] Saved site credential for 'files.secured-server.org'." << std::endl;
 
@@ -127,6 +127,7 @@ int main() {
     CHECK(rc == DF_OK);
     CHECK(std::strcmp(cred.username, "engineer") == 0);
     CHECK(std::strcmp(cred.password, "pass456") == 0);
+    CHECK(cred.allow_unencrypted_http == 1);
     std::cout << "[Test C-ABI] Verified credential retrieval: user=" << cred.username << std::endl;
     df_site_credential_free(&cred);
 

@@ -85,6 +85,12 @@ test('interception rules evaluate correctly: monitored ext, size, excluded sites
   // 6. Excluded site (exact or wildcard) -> false
   assert.equal(context.shouldIntercept({ url: 'https://example.org/archive.zip', fileSize: 2048 }, rules, false), false);
   assert.equal(context.shouldIntercept({ url: 'https://sub.internal.lan/archive.zip', fileSize: 2048 }, rules, false), false);
+
+  // 7. URL without extension but with monitored MIME type -> true
+  assert.equal(context.shouldIntercept({ url: 'https://cdn.com/download?id=123', mime: 'application/zip', fileSize: 2048 }, rules, false), true);
+
+  // 8. URL without extension and unmonitored MIME type -> false
+  assert.equal(context.shouldIntercept({ url: 'https://cdn.com/page?id=123', mime: 'text/html', fileSize: 2048 }, rules, false), false);
 });
 
 test('downloads.onCreated obeys interception rules and hands bypassed downloads back to browser', async () => {
@@ -109,6 +115,14 @@ test('downloads.onCreated obeys interception rules and hands bypassed downloads 
   assert.ok(downloadCalls.some(([act, id]) => act === 'pause' && id === 2));
   assert.ok(downloadCalls.some(([act, id]) => act === 'cancel' && id === 2));
   assert.equal(nativeRequests.filter(r => r.action === 'download').length, 1);
+
+  // Case C: Link without extension but with monitored MIME type (.zip) -> should be intercepted
+  const dl3 = { id: 3, url: 'https://cdn.com/download?id=456', filename: 'download', mime: 'application/zip', fileSize: 5000 };
+  downloads.set(3, dl3);
+  await events.download(dl3);
+  assert.ok(downloadCalls.some(([act, id]) => act === 'pause' && id === 3));
+  assert.ok(downloadCalls.some(([act, id]) => act === 'cancel' && id === 3));
+  assert.equal(nativeRequests.filter(r => r.action === 'download').length, 2);
 });
 
 // P6 review: the real Alt-click path. The page's content script reports a trusted Alt-click with

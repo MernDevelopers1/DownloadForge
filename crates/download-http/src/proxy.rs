@@ -180,7 +180,10 @@ impl ProxyConfig {
                 } else {
                     m.host.clone()
                 };
-                if url.set_host(Some(&host)).is_err() || url.host_str() == Some("placeholder") || m.host.trim().is_empty() {
+                if url.set_host(Some(&host)).is_err()
+                    || url.host_str() == Some("placeholder")
+                    || m.host.trim().is_empty()
+                {
                     // Fail closed: route to an unroutable address so traffic never leaks directly
                     let blackhole = format!("{}://192.0.2.1:1", m.kind.scheme());
                     let proxy = reqwest::Proxy::all(&blackhole)?;

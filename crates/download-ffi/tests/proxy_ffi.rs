@@ -171,9 +171,11 @@ fn setting_invalid_proxy_host_is_rejected_with_df_err_engine() {
     let k = CString::new("proxy.host").unwrap();
     let invalid_host = CString::new("http://invalid:host:name/bad?path").unwrap();
     let rc = unsafe { df_setting_set(h, k.as_ptr(), invalid_host.as_ptr()) };
-    assert_eq!(rc, DF_ERR_ENGINE, "invalid proxy host must be rejected when setting");
+    assert_eq!(
+        rc, DF_ERR_ENGINE,
+        "invalid proxy host must be rejected when setting"
+    );
 
     unsafe { df_engine_destroy(h) };
     let _ = std::fs::remove_dir_all(&root);
 }
-

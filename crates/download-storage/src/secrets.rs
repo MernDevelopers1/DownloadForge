@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Service name under which DownloadForge entries appear in the keyring.
 pub const SERVICE: &str = "DownloadForge";
@@ -41,10 +42,51 @@ pub trait SecretStore: Send + Sync {
 
 /// Picks the store: memory when `DOWNLOADFORGE_SECRET_STORE=memory`, else the OS keyring.
 pub fn default_store() -> Arc<dyn SecretStore> {
-    if std::env::var("DOWNLOADFORGE_SECRET_STORE").is_ok_and(|v| v.eq_ignore_ascii_case("memory")) {
-        return Arc::new(MemoryStore::shared());
+    if let Ok(v) = std::env::var("DOWNLOADFORGE_SECRET_STORE") {
+        if v.eq_ignore_ascii_case("memory") {
+            return Arc::new(MemoryStore::shared());
+        }
+        if v.starts_with("slow:") {
+            let ms: u64 = v.strip_prefix("slow:").unwrap().parse().unwrap_or(2000);
+            return Arc::new(SlowMemoryStore::new(Duration::from_millis(ms)));
+        }
     }
     Arc::new(KeyringStore::new())
+}
+
+/// A wrapper around MemoryStore that introduces an artificial latency,
+/// useful for testing that UI-facing functions never block on the keyring.
+#[derive(Clone)]
+pub struct SlowMemoryStore {
+    delay: Duration,
+    inner: MemoryStore,
+}
+
+impl SlowMemoryStore {
+    pub fn new(delay: Duration) -> Self {
+        Self {
+            delay,
+            inner: MemoryStore::shared(),
+        }
+    }
+}
+
+impl SecretStore for SlowMemoryStore {
+    fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+        std::thread::sleep(self.delay);
+        self.inner.get(key)
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
+        std::thread::sleep(self.delay);
+        self.inner.set(key, value)
+    }
+    fn delete(&self, key: &str) -> Result<(), SecretError> {
+        std::thread::sleep(self.delay);
+        self.inner.delete(key)
+    }
+    fn backend(&self) -> &'static str {
+        "slow_memory"
+    }
 }
 
 /// In-memory store; [`MemoryStore::shared`] is one map per process (survives an engine restart

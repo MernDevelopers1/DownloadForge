@@ -66,13 +66,17 @@ fn ftp_with_login(path: &str, content: Vec<u8>, slow: bool, user: &str, pass: &s
     Ftp { _rt: rt, srv }
 }
 
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 struct Engine {
     handle: DfEngineHandle,
     log: &'static Log,
+    _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Engine {
     fn open(root: &Path) -> Self {
+        let guard = TEST_LOCK.lock().unwrap();
         let parts = CString::new(root.join("parts").to_str().unwrap()).unwrap();
         let log: &'static Log = Box::leak(Box::new(Mutex::new(Vec::new())));
         let handle = unsafe { df_engine_create(parts.as_ptr()) };
@@ -80,7 +84,11 @@ impl Engine {
         unsafe {
             df_set_progress_callback(handle, Some(on_progress), log as *const Log as *mut c_void)
         };
-        Self { handle, log }
+        Self {
+            handle,
+            log,
+            _guard: guard,
+        }
     }
 
     fn add(&self, url: &str, out: &Path, conns: u32, headers: Option<&str>) -> String {
@@ -238,6 +246,7 @@ fn site_manager_login_is_used_for_the_host() {
                 user.as_ptr(),
                 pass.as_ptr(),
                 std::ptr::null(),
+                0,
             )
         },
         DF_OK

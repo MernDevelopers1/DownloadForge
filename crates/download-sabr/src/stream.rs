@@ -97,8 +97,15 @@ impl SabrDownloader {
         cancel_token: CancellationToken,
         progress_tx: mpsc::Sender<ProgressEvent>,
     ) -> Result<PathBuf, SabrStreamError> {
-        self.execute_with_policy(http_client, job_id, parts_dir, cancel_token, progress_tx, false)
-            .await
+        self.execute_with_policy(
+            http_client,
+            job_id,
+            parts_dir,
+            cancel_token,
+            progress_tx,
+            false,
+        )
+        .await
     }
 
     /// Runs the SABR job through the engine's shared `HttpClient` with optional `public_only` enforcement.
