@@ -130,8 +130,163 @@ async fn execute_linux_logind(action: PowerAction) -> Result<(), PowerError> {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub type BOOL = i32;
+    pub type DWORD = u32;
+    pub type HANDLE = *mut c_void;
+    pub type LPCWSTR = *const u16;
+    pub type LUID = i64;
+
+    pub const SE_PRIVILEGE_ENABLED: DWORD = 0x00000002;
+    pub const TOKEN_ADJUST_PRIVILEGES: DWORD = 0x0020;
+    pub const TOKEN_QUERY: DWORD = 0x0008;
+    pub const SHTDN_REASON_MAJOR_APPLICATION: DWORD = 0x00040000;
+    pub const SHTDN_REASON_MINOR_OTHER: DWORD = 0x00000001;
+    pub const SHTDN_REASON_FLAG_PLANNED: DWORD = 0x40000000;
+
+    #[repr(C)]
+    pub struct LUID_AND_ATTRIBUTES {
+        pub Luid: LUID,
+        pub Attributes: DWORD,
+    }
+
+    #[repr(C)]
+    pub struct TOKEN_PRIVILEGES {
+        pub PrivilegeCount: DWORD,
+        pub Privileges: [LUID_AND_ATTRIBUTES; 1],
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn OpenProcessToken(
+            ProcessHandle: HANDLE,
+            DesiredAccess: DWORD,
+            TokenHandle: *mut HANDLE,
+        ) -> BOOL;
+        pub fn LookupPrivilegeValueW(
+            lpSystemName: LPCWSTR,
+            lpName: LPCWSTR,
+            lpLuid: *mut LUID,
+        ) -> BOOL;
+        pub fn AdjustTokenPrivileges(
+            TokenHandle: HANDLE,
+            DisableAllPrivileges: BOOL,
+            NewState: *const TOKEN_PRIVILEGES,
+            BufferLength: DWORD,
+            PreviousState: *mut c_void,
+            ReturnLength: *mut DWORD,
+        ) -> BOOL;
+        pub fn InitiateSystemShutdownExW(
+            lpMachineName: LPCWSTR,
+            lpMessage: LPCWSTR,
+            dwTimeout: DWORD,
+            bForceAppsClosed: BOOL,
+            bRebootAfterShutdown: BOOL,
+            dwReason: DWORD,
+        ) -> BOOL;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetCurrentProcess() -> HANDLE;
+        pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+        pub fn GetLastError() -> DWORD;
+    }
+
+    #[link(name = "powrprof")]
+    extern "system" {
+        pub fn SetSuspendState(bHibernate: BOOL, bForce: BOOL, bWakeupEventsDisabled: BOOL)
+            -> BOOL;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn enable_shutdown_privilege() -> bool {
+    use win32::*;
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return false;
+        }
+        let priv_name: Vec<u16> = "SeShutdownPrivilege\0".encode_utf16().collect();
+        let mut luid: LUID = 0;
+        if LookupPrivilegeValueW(std::ptr::null(), priv_name.as_ptr(), &mut luid) == 0 {
+            CloseHandle(token);
+            return false;
+        }
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let ok =
+            AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        CloseHandle(token);
+        ok != 0
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn execute_windows_power(action: PowerAction) -> Result<(), PowerError> {
-    // InitiateSystemShutdownExW / SetSuspendState arrive with the Windows phase (Phase 9).
-    // Report it instead of pretending the machine shut down.
-    Err(PowerError::NotSupported(action))
+    use win32::*;
+    match action {
+        PowerAction::None | PowerAction::ExitApp => Ok(()),
+        PowerAction::Sleep => {
+            let res = unsafe { SetSuspendState(0, 0, 0) };
+            if res != 0 {
+                Ok(())
+            } else {
+                let err = unsafe { GetLastError() };
+                Err(PowerError::System(format!(
+                    "SetSuspendState(Sleep) failed: {err}"
+                )))
+            }
+        }
+        PowerAction::Hibernate => {
+            let res = unsafe { SetSuspendState(1, 0, 0) };
+            if res != 0 {
+                Ok(())
+            } else {
+                let err = unsafe { GetLastError() };
+                Err(PowerError::System(format!(
+                    "SetSuspendState(Hibernate) failed: {err}"
+                )))
+            }
+        }
+        PowerAction::Shutdown => {
+            let _ = enable_shutdown_privilege();
+            let reason = SHTDN_REASON_MAJOR_APPLICATION
+                | SHTDN_REASON_MINOR_OTHER
+                | SHTDN_REASON_FLAG_PLANNED;
+            let msg: Vec<u16> = "DownloadForge queue completed.\0".encode_utf16().collect();
+            let res = unsafe {
+                InitiateSystemShutdownExW(
+                    std::ptr::null(),
+                    msg.as_ptr(),
+                    0, // 0 sec timeout (dialog already counted down)
+                    1, // force close apps
+                    0, // do not reboot
+                    reason,
+                )
+            };
+            if res != 0 {
+                Ok(())
+            } else {
+                let err = unsafe { GetLastError() };
+                Err(PowerError::System(format!(
+                    "InitiateSystemShutdownExW failed: {err}"
+                )))
+            }
+        }
+    }
 }

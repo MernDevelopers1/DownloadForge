@@ -56,6 +56,7 @@ set(CORE_SOURCES
     src/SoundManager.cpp
     src/EngineSettings.cpp
     src/Autostart.cpp
+    src/BrowserIntegration.cpp
 )
 
 set(CORE_HEADERS
@@ -66,6 +67,7 @@ set(CORE_HEADERS
     include/SoundManager.h
     include/EngineSettings.h
     include/Autostart.h
+    include/BrowserIntegration.h
 )
 
 set(APP_SOURCES

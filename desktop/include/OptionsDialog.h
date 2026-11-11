@@ -54,6 +54,7 @@ private:
 
     // General
     QCheckBox* m_chkBrowserIntegration{nullptr};
+    QPushButton* m_btnRepairIntegration{nullptr};
     QCheckBox* m_chkStartOnLogin{nullptr};
     QCheckBox* m_chkShowFileInfoDialog{nullptr};
     QCheckBox* m_chkMonitorClipboard{nullptr};

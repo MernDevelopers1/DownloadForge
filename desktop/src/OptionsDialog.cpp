@@ -1,6 +1,7 @@
 #include "OptionsDialog.h"
 #include "SiteManagerDialog.h"
 #include "EngineSettings.h"
+#include "BrowserIntegration.h"
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QFormLayout>
@@ -96,6 +97,19 @@ void OptionsDialog::createGeneralTab()
     auto* gLayout = new QVBoxLayout(groupIntegration);
 
     m_chkBrowserIntegration = new QCheckBox(tr("Use advanced browser integration (capture clicks from Chrome, Firefox, Edge, Brave)"), groupIntegration);
+    m_btnRepairIntegration = new QPushButton(tr("Repair browser integration"), groupIntegration);
+    m_btnRepairIntegration->setObjectName("btnRepairIntegration");
+    m_btnRepairIntegration->setToolTip(tr("Re-registers native messaging host manifests and registry keys for Chrome, Edge, Brave, and Firefox"));
+    connect(m_btnRepairIntegration, &QPushButton::clicked, this, [this]() {
+        if (BrowserIntegration::repair()) {
+            QMessageBox::information(this, tr("Browser Integration"),
+                tr("Browser integration verified and repaired for Chrome, Edge, Brave, and Firefox."));
+        } else {
+            QMessageBox::warning(this, tr("Browser Integration"),
+                tr("Could not repair browser integration. Please check system permissions."));
+        }
+    });
+
     m_chkStartOnLogin = new QCheckBox(tr("Launch DownloadForge on system startup"), groupIntegration);
     m_chkShowFileInfoDialog = new QCheckBox(tr("Show 'Download File Info' dialog before downloading"), groupIntegration);
     m_chkMonitorClipboard = new QCheckBox(tr("Monitor clipboard for downloadable URLs"), groupIntegration);
@@ -107,7 +121,11 @@ void OptionsDialog::createGeneralTab()
     m_chkShowFileInfoDialog->setToolTip(tr("Browser downloads open the Download File Info dialog instead of starting at once"));
     m_chkMonitorClipboard->setToolTip(tr("Copying a link to a file of a monitored type (Downloads tab) offers to download it"));
 
-    gLayout->addWidget(m_chkBrowserIntegration);
+    auto* intRow = new QHBoxLayout();
+    intRow->addWidget(m_chkBrowserIntegration);
+    intRow->addWidget(m_btnRepairIntegration);
+    gLayout->addLayout(intRow);
+
     gLayout->addWidget(m_chkStartOnLogin);
     gLayout->addWidget(m_chkShowFileInfoDialog);
     gLayout->addWidget(m_chkMonitorClipboard);
@@ -596,7 +614,11 @@ void OptionsDialog::loadSettings()
 bool OptionsDialog::saveSettings()
 {
     // General
-    if (!writeSetting("general.browser_integration", m_chkBrowserIntegration->isChecked() ? "true" : "false")) return false;
+    const bool browserInt = m_chkBrowserIntegration->isChecked();
+    if (!writeSetting("general.browser_integration", browserInt ? "true" : "false")) return false;
+    if (browserInt) {
+        BrowserIntegration::repair();
+    }
     if (!writeSetting("general.start_on_login", m_chkStartOnLogin->isChecked() ? "true" : "false")) return false;
     if (!writeSetting("general.show_file_info_dialog", m_chkShowFileInfoDialog->isChecked() ? "true" : "false")) return false;
     if (!writeSetting("general.monitor_clipboard", m_chkMonitorClipboard->isChecked() ? "true" : "false")) return false;

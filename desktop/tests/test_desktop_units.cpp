@@ -33,6 +33,7 @@
 #include "DownloadCompleteDialog.h"
 #include "PowerActionCountdownDialog.h"
 #include "SchedulerDialog.h"
+#include "BrowserIntegration.h"
 #include "LinkPickerDialog.h"
 #include <QTimeEdit>
 #include "MainWindow.h"
@@ -1397,6 +1398,61 @@ private slots:
         QCOMPARE(listed->status, 0); // added, not started
         QCOMPARE(df_download_start(h, listed->jobId.toUtf8().constData()), DF_OK);
         QTRY_VERIFY_WITH_TIMEOUT(blocked(listName), 5000);
+    }
+
+    void downloadsTableModelFileIcons()
+    {
+        DownloadsTableModel model;
+        TableDownloadEntry entry;
+        entry.jobId = "test-icons";
+        entry.filename = "archive.zip";
+        entry.status = 5;
+        model.upsertDownload(entry);
+
+        QModelIndex idx = model.index(0, DownloadsTableModel::ColFileName);
+        QVariant iconVar = model.data(idx, Qt::DecorationRole);
+        QVERIFY(iconVar.isValid());
+        QVERIFY(!iconVar.value<QIcon>().isNull());
+
+        // Update with audio
+        entry.filename = "song.mp3";
+        model.upsertDownload(entry);
+        QVariant musicIcon = model.data(idx, Qt::DecorationRole);
+        QVERIFY(musicIcon.isValid());
+        QVERIFY(!musicIcon.value<QIcon>().isNull());
+
+        // Update with video
+        entry.filename = "movie.mp4";
+        model.upsertDownload(entry);
+        QVariant videoIcon = model.data(idx, Qt::DecorationRole);
+        QVERIFY(videoIcon.isValid());
+        QVERIFY(!videoIcon.value<QIcon>().isNull());
+    }
+
+    void browserIntegrationRepairAndRegistry()
+    {
+        QTemporaryDir tmpDir;
+        QVERIFY(tmpDir.isValid());
+        const QString fakeBridge = tmpDir.filePath("downloadforge-bridge");
+        QFile f(fakeBridge);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("#!/bin/sh\nexit 0\n");
+        f.close();
+
+        QVERIFY(BrowserIntegration::repair(fakeBridge));
+        QVERIFY(BrowserIntegration::isRegistered());
+
+        const QString manifestPath = AppPaths::dataDir() + "/NativeMessaging/com.downloadforge.nativehost.json";
+        QVERIFY(QFile::exists(manifestPath));
+
+        QFile mf(manifestPath);
+        QVERIFY(mf.open(QIODevice::ReadOnly));
+        QJsonDocument doc = QJsonDocument::fromJson(mf.readAll());
+        QVERIFY(doc.isObject());
+        QJsonObject root = doc.object();
+        QCOMPARE(root["name"].toString(), QString("com.downloadforge.nativehost"));
+        QCOMPARE(root["type"].toString(), QString("stdio"));
+        QVERIFY(root["allowed_origins"].toArray().size() >= 2);
     }
 
 };

@@ -54,12 +54,16 @@ Section "MainSection" SEC01
   SetOverwrite ifnewer
 
   ; Core Binaries and Libraries
-  File "..\..\target\release\downloadforge-bridge.exe"
-  File "..\..\target\release\download_ffi.dll"
+  File /nonfatal "..\..\target\x86_64-pc-windows-gnu\release\downloadforge-bridge.exe"
+  File /nonfatal "..\..\target\x86_64-pc-windows-gnu\release\download_ffi.dll"
+  File /nonfatal "..\..\target\release\downloadforge-bridge.exe"
+  File /nonfatal "..\..\target\release\download_ffi.dll"
   File /nonfatal "..\..\desktop\build\Release\downloadforge.exe"
+  File /nonfatal "..\..\desktop\build\downloadforge.exe"
   
   ; Fallback launcher if desktop is separate
-  File /oname=downloadforge.exe "..\..\target\release\downloadforge-bridge.exe"
+  File /nonfatal /oname=downloadforge.exe "..\..\target\x86_64-pc-windows-gnu\release\downloadforge-bridge.exe"
+  File /nonfatal /oname=downloadforge.exe "..\..\target\release\downloadforge-bridge.exe"
 
   ; Assets
   SetOutPath "$INSTDIR\assets"
@@ -71,20 +75,20 @@ Section "MainSection" SEC01
   CreateShortCut "$SMPROGRAMS\DownloadForge\DownloadForge.lnk" "$INSTDIR\downloadforge.exe" "" "$INSTDIR\assets\branding\app-logo.ico"
   CreateShortCut "$DESKTOP\DownloadForge.lnk" "$INSTDIR\downloadforge.exe" "" "$INSTDIR\assets\branding\app-logo.ico"
 
-  ; Register Windows Native Messaging for Chrome, Chromium, Brave, and Edge
-  ; Equivalent to Windows Registry Keys required by Chrome Native Messaging API
+  ; Register Windows Native Messaging for Chrome, Chromium, Brave, Edge, and Firefox
   WriteRegStr HKCU "Software\Google\Chrome\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
   WriteRegStr HKCU "Software\Chromium\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
   WriteRegStr HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
+  WriteRegStr HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
   WriteRegStr HKCU "Software\Mozilla\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.firefox.json"
 
   ; Generate Host Manifests with correct absolute path
   FileOpen $0 "$INSTDIR\com.downloadforge.nativehost.json" w
-  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_origins":["chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/","chrome-extension://*"]}'
+  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_origins":["chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/","chrome-extension://enfndmailbgoackchcchkpnemhakhoci/"]}'
   FileClose $0
 
   FileOpen $0 "$INSTDIR\com.downloadforge.nativehost.firefox.json" w
-  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_extensions":["downloadforge@native.idm","awesome-downloader@example.com"]}'
+  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_extensions":["downloadforge@native.local","awesome-downloader@morluto.local"]}'
   FileClose $0
 
 SectionEnd
@@ -110,6 +114,7 @@ Section Uninstall
   DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.downloadforge.nativehost"
   DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\com.downloadforge.nativehost"
   DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.downloadforge.nativehost"
+  DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.downloadforge.nativehost"
   DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.downloadforge.nativehost"
 
   Delete "$SMPROGRAMS\DownloadForge\DownloadForge.lnk"
