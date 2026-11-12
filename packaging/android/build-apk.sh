@@ -4,8 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-export JAVA_HOME="${JAVA_HOME:-/home/mern-developer/.local/lib/jdk-17}"
-export ANDROID_HOME="${ANDROID_HOME:-/home/mern-developer/.local/share/android-sdk}"
+export JAVA_HOME="${JAVA_HOME:-$HOME/.local/lib/jdk-17}"
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/.local/share/android-sdk}"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/26.1.10909125}"
 export PATH="${JAVA_HOME}/bin:${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${HOME}/.cargo/bin:${PATH}"
 
