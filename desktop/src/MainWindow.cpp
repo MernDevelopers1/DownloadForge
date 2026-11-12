@@ -606,10 +606,16 @@ void MainWindow::onProgressEvent(
                 startPowerCountdown(DF_POWER_SHUTDOWN);
             }
         }
+        if (dlgIt != m_statusDialogs.end() && dlgIt->second) dlgIt->second->setFinalPath(path);
         if (EngineSettings::getBool(m_engineHandle, "downloads.show_complete_dialog", true)) {
+            // Like IDM: the progress window hands over to the "Download complete" window.
+            const bool statusWasVisible = dlgIt != m_statusDialogs.end() && dlgIt->second && dlgIt->second->isVisible();
+            if (statusWasVisible) dlgIt->second->hide();
             auto *compDlg = new DownloadCompleteDialog(m_engineHandle, path, name, row ? row->totalBytes : totalBytes, this);
             compDlg->setAttribute(Qt::WA_DeleteOnClose);
             compDlg->show();
+            compDlg->raise();
+            compDlg->activateWindow();
         }
     }
 }
@@ -822,6 +828,13 @@ DownloadStatusDialog* MainWindow::statusDialogFor(const QString& jobId, const QS
     connect(dlg, &DownloadStatusDialog::pauseRequested, this, &MainWindow::onPauseJob);
     connect(dlg, &DownloadStatusDialog::resumeRequested, this, &MainWindow::onResumeJob);
     connect(dlg, &DownloadStatusDialog::cancelRequested, this, &MainWindow::onCancelJob);
+    connect(dlg, &DownloadStatusDialog::openFileRequested, this, [](const QString& path) {
+        if (!path.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    });
+    connect(dlg, &DownloadStatusDialog::openFolderRequested, this, [](const QString& path) {
+        if (!path.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+    });
+    if (const TableDownloadEntry* row = m_downloadsTable->findEntry(jobId)) dlg->setFinalPath(row->finalPath);
     m_statusDialogs[jobId] = dlg;
     return dlg;
 }
