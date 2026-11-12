@@ -42,6 +42,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".CookieLoginActivity"
+            android:exported="false"
+            android:label="Sign in to sites" />
+
         <service
             android:name=".service.DownloadForegroundService"
             android:exported="false"

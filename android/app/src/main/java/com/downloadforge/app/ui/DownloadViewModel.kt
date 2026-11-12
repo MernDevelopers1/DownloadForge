@@ -154,31 +154,15 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         val destDir = DownloadStorageManager.getDownloadDirectory(getApplication()).absolutePath
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                var actualUrl = url
-                var actualFilename = filename?.ifBlank { null }
-                var actualHeaders: String? = null
-
-                if (MediaExtractor.isSupportedVideoUrl(url)) {
-                    val extracted = MediaExtractor.extractMedia(url, getApplication())
-                    if (extracted == null) {
-                        _errorMessage.value = MediaExtractor.friendlyError()
-                        return@launch
-                    }
-                    actualUrl = extracted.streamUrl
-                    actualHeaders = extracted.headersJson
-                    if (actualFilename == null) {
-                        actualFilename = extracted.title
-                    }
-                }
-
-                val jobId = engine.addDownloadWithHeaders(
-                    url = actualUrl,
-                    filename = actualFilename,
-                    directory = destDir,
-                    connections = connections.toUInt(),
-                    isPublicOnly = isPublicOnly,
-                    headersJson = actualHeaders
+                val outcome = com.downloadforge.app.extractor.DownloadRouter.route(
+                    getApplication(), url, filename?.ifBlank { null }, destDir, connections.toUInt(), isPublicOnly
                 )
+                val jobId = (outcome as? com.downloadforge.app.extractor.DownloadRouter.Outcome.EngineJob)?.jobId
+                if (jobId == null) {
+                    if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.Failed) _errorMessage.value = outcome.message
+                    else _infoMessage.value = outcome.message
+                    return@launch
+                }
                 refresh()
                 if (startImmediately) {
                     startDownload(jobId)

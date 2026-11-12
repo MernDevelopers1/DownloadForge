@@ -1,0 +1,63 @@
+package com.downloadforge.app
+
+import com.downloadforge.app.extractor.RoutingRules
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RoutingRulesTest {
+    @Test
+    fun directFilesGoStraightToTheEngine() {
+        assertTrue(RoutingRules.isDirectFile("https://example.com/files/setup.zip"))
+        assertTrue(RoutingRules.isDirectFile("https://cdn.example.com/a/b/clip.MP4?token=1"))
+        assertFalse(RoutingRules.isDirectFile("https://www.tiktok.com/@a/video/123"))
+        assertFalse(RoutingRules.isDirectFile("https://vimeo.com/76979871"))
+        assertFalse(RoutingRules.isDirectFile("not a url"))
+    }
+
+    @Test
+    fun aRefusedStreamFallsBackToYtDlpButOtherErrorsDoNot() {
+        assertTrue(RoutingRules.engineRefused("v1=Engine prepare: HTTP error: Server returned HTTP status 403"))
+        assertTrue(RoutingRules.engineRefused("Server returned HTTP status 401"))
+        assertTrue(RoutingRules.engineRefused("HTTP status 429"))
+        assertFalse(RoutingRules.engineRefused("Blocked: private address"))
+        assertFalse(RoutingRules.engineRefused(null))
+    }
+
+    @Test
+    fun yt_dlp_errorsAreClassified() {
+        assertTrue(RoutingRules.needsLogin("ERROR: [Instagram] X: Requested content is not available, rate-limit reached or login required. Use --cookies"))
+        assertFalse(RoutingRules.needsLogin("ERROR: [TikTok] 1: Unable to extract webpage video data"))
+        assertTrue(RoutingRules.unsupportedSite("ERROR: Unsupported URL: https://example.com/page"))
+        assertFalse(RoutingRules.unsupportedSite("ERROR: [youtube] x: Video unavailable"))
+    }
+
+    @Test
+    fun cookiesBecomeANetscapeFileYtDlpAccepts() {
+        val text = RoutingRules.netscapeCookies(
+            mapOf("instagram.com" to "sessionid=abc; csrftoken=x=y", "tiktok.com" to "", "youtube.com" to null),
+            expiresEpochSeconds = 2000000000L
+        )
+        val lines = text.trim().lines()
+        assertEquals("# Netscape HTTP Cookie File", lines[0])
+        assertTrue(lines.contains(".instagram.com\tTRUE\t/\tTRUE\t2000000000\tsessionid\tabc"))
+        // A value may itself contain '='.
+        assertTrue(lines.contains(".instagram.com\tTRUE\t/\tTRUE\t2000000000\tcsrftoken\tx=y"))
+        assertEquals(3, lines.size)
+    }
+
+    @Test
+    fun privateHostsNeverReachYtDlpFromAShare() {
+        assertTrue(RoutingRules.isPrivateHost("http://127.0.0.1:8080/x"))
+        assertTrue(RoutingRules.isPrivateHost("http://localhost/x"))
+        assertTrue(RoutingRules.isPrivateHost("http://192.168.1.10/cam"))
+        assertTrue(RoutingRules.isPrivateHost("http://10.0.0.5/"))
+        assertTrue(RoutingRules.isPrivateHost("http://172.20.1.1/"))
+        assertTrue(RoutingRules.isPrivateHost("http://[::1]/"))
+        assertTrue(RoutingRules.isPrivateHost("http://printer.local/"))
+        assertTrue(RoutingRules.isPrivateHost("ftp://example.com/"))
+        assertFalse(RoutingRules.isPrivateHost("https://www.tiktok.com/@a/video/1"))
+        assertFalse(RoutingRules.isPrivateHost("https://172.217.1.1/"))
+    }
+}

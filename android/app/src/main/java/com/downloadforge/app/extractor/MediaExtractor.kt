@@ -40,6 +40,14 @@ object MediaExtractor {
      * yt-dlp only performs URL extraction; the DownloadForge Rust engine downloads the stream.
      */
     @Volatile var lastError: String? = null
+
+    /** cookies.txt written by the sign-in screen; passed to yt-dlp when present. */
+    @Volatile var cookiesFile: java.io.File? = null
+
+    fun cookiesOption(request: YoutubeDLRequest) {
+        val f = cookiesFile
+        if (f != null && f.exists() && f.length() > 40) request.addOption("--cookies", f.absolutePath)
+    }
     @Volatile private var updatedThisProcess = false
 
     /** Extracts; if yt-dlp says the site changed (stale extractor), updates yt-dlp once and retries. */
@@ -55,11 +63,13 @@ object MediaExtractor {
     }
 
     /** Short, user-facing reason for the last failure. */
-    fun friendlyError(): String {
-        val e = lastError.orEmpty()
+    fun friendlyError(): String = friendlyErrorFor(lastError)
+
+    fun friendlyErrorFor(error: String?): String {
+        val e = error.orEmpty()
         return when {
-            Regex("login required|locked behind the login|cookies", RegexOption.IGNORE_CASE).containsMatchIn(e) ->
-                "This link needs a logged-in session (private or login-only post)"
+            RoutingRules.needsLogin(e) ->
+                "This link needs you to be signed in: Settings → Sign in to sites"
             Regex("Unable to extract|Unsupported URL", RegexOption.IGNORE_CASE).containsMatchIn(e) ->
                 "Could not extract this video (site changed; try Update extractor in Settings)"
             Regex("ERROR:[^\n]*", RegexOption.IGNORE_CASE).find(e) != null ->
@@ -75,6 +85,7 @@ object MediaExtractor {
                 addOption("--no-playlist")
                 addOption("-f", "best[ext=mp4]/best")
                 addOption("--dump-single-json")
+                cookiesOption(this)
             }
             // Raw JSON: the typed VideoInfo drops the per-format `cookies` that TikTok's CDN needs.
             val root = org.json.JSONObject(YoutubeDL.getInstance().execute(request).out.trim())

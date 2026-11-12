@@ -45,52 +45,19 @@ class ShareReceiverActivity : Activity() {
 
         Thread {
             val message: String = try {
-                if (MediaExtractor.isSupportedVideoUrl(url)) {
-                    // Extract media URL using bundled yt-dlp (ADR-0004 parity)
+                if (MediaExtractor.isSupportedVideoUrl(url) || !com.downloadforge.app.extractor.RoutingRules.isDirectFile(url)) {
                     runOnUiThread {
-                        Toast.makeText(applicationContext, "Extracting video stream…", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(applicationContext, "Looking for the video…", Toast.LENGTH_SHORT).show()
                     }
-                    val extracted = MediaExtractor.extractMedia(url, applicationContext)
-                    if (extracted == null) {
-                        MediaExtractor.friendlyError()
-                    } else {
-                        val existing = engine.listDownloads().find { it.url == extracted.streamUrl }
-                        if (existing != null) {
-                            if (existing.isPublicOnly && existing.status != "complete" && existing.status != "downloading") {
-                                DownloadForegroundService.start(this, existing.id)
-                            }
-                            "Download already exists: ${existing.filename}"
-                        } else {
-                            val jobId = engine.addDownloadWithHeaders(
-                                url = extracted.streamUrl,
-                                filename = extracted.title,
-                                directory = destDir,
-                                connections = defaultConns,
-                                isPublicOnly = true,
-                                headersJson = extracted.headersJson
-                            )
-                            DownloadForegroundService.start(this, jobId)
-                            "DownloadForge: Downloading video: ${extracted.title}"
-                        }
+                }
+                when (val outcome = com.downloadforge.app.extractor.DownloadRouter.route(
+                    this, url, null, destDir, defaultConns, isPublicOnly = true
+                )) {
+                    is com.downloadforge.app.extractor.DownloadRouter.Outcome.EngineJob -> {
+                        DownloadForegroundService.start(this, outcome.jobId)
+                        "DownloadForge: ${outcome.message}"
                     }
-                } else {
-                    val existing = engine.listDownloads().find { it.url == url }
-                    if (existing != null) {
-                        if (existing.isPublicOnly && existing.status != "complete" && existing.status != "downloading") {
-                            DownloadForegroundService.start(this, existing.id)
-                        }
-                        "Download already exists: ${existing.filename}"
-                    } else {
-                        val jobId = engine.addDownload(
-                            url = url,
-                            filename = null,
-                            directory = destDir,
-                            connections = defaultConns,
-                            isPublicOnly = true
-                        )
-                        DownloadForegroundService.start(this, jobId)
-                        "DownloadForge: Download started"
-                    }
+                    else -> outcome.message
                 }
             } catch (e: DownloadForgeException.PolicyBlocked) {
                 "Blocked: shared links must point to public addresses (no loopback or private networks)"

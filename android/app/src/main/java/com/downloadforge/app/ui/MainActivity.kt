@@ -721,6 +721,20 @@ fun SettingsDialog(
                         Text("Update yt-dlp Extractor", fontSize = 13.sp)
                     }
                 }
+                val ctx = androidx.compose.ui.platform.LocalContext.current
+                Button(
+                    onClick = {
+                        ctx.startActivity(android.content.Intent(ctx, com.downloadforge.app.CookieLoginActivity::class.java))
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DarkSlate, contentColor = NeonCyan),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Sign in to sites (Instagram, TikTok, Facebook, YouTube)", fontSize = 13.sp)
+                }
+                Text(
+                    "Needed for login-only posts. Sessions stay on this phone and are used only by yt-dlp.",
+                    color = Color.Gray, fontSize = 11.sp
+                )
             }
         },
         confirmButton = {

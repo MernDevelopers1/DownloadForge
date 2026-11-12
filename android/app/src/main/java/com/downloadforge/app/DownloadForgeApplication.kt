@@ -7,6 +7,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import com.yausername.youtubedl_android.YoutubeDL
+import com.downloadforge.app.extractor.MediaExtractor
 import uniffi.download_jni.AndroidDownloadEngine
 import uniffi.download_jni.AndroidDownloadListener
 import uniffi.download_jni.AndroidJobProgress
@@ -26,6 +27,13 @@ class DownloadForgeApplication : Application() {
             YoutubeDL.getInstance().init(this)
         } catch (e: Exception) {
             Log.e("DownloadForge", "Failed to initialize YoutubeDL: ${e.message}")
+        }
+
+        MediaExtractor.cookiesFile = CookieLoginActivity.cookiesFile(this)
+        try {
+            com.downloadforge.app.service.YtDlpUpdateWorker.schedule(this)
+        } catch (e: Exception) {
+            Log.e("DownloadForge", "Could not schedule yt-dlp updates: ${e.message}")
         }
 
         // Storage directory for SQLite DB and temporary partial chunks
