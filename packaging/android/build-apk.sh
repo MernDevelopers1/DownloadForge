@@ -14,8 +14,8 @@ cd "${WORKSPACE_ROOT}"
 cargo ndk -t arm64-v8a -t x86_64 -o "${WORKSPACE_ROOT}/android/app/src/main/jniLibs" build --package download-jni --release
 
 echo "=== Generating UniFFI Kotlin Bindings ==="
-uniffi-bindgen generate \
-    target/x86_64-linux-android/release/libdownload_jni.so \
+cargo run --quiet -p download-jni --features cli --bin uniffi-bindgen -- generate \
+    target/aarch64-linux-android/release/libdownload_jni.so \
     --language kotlin \
     --out-dir "${WORKSPACE_ROOT}/android/app/src/main/java"
 

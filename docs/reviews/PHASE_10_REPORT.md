@@ -149,3 +149,103 @@ Phase 10 completes all Phase 9 review carry-overs (P10-0) and delivers the nativ
 ## 8. Questions for the user / reviewer
 - `DF_ABI_VERSION` remains at 11 (C ABI for desktop was unmodified; Android uses UniFFI in `download-jni` without altering the C ABI header).
 - No new crates were added to `download-core` or `download-api` (preserving ADR-0005 platform neutrality). UniFFI and cargo-ndk are confined to `crates/download-jni` and `packaging/android/`.
+
+## 9. Independent review (Claude Code, 2026-11-12)
+
+The branch was reviewed as delivered (2 commits plus 2 uncommitted trailing-newline edits). For the first time, the app was **installed and run on a real phone**: a Samsung Galaxy S21 Ultra (SM-G998U) on Android 15 (API 35), arm64, over USB. Downloads came from the testkit fixture server on this PC, reached through `adb reverse`, and every file was checked by SHA-256. The new `crates/download-testkit/examples/device_server.rs` serves that fixture.
+
+### 9.0 Report accuracy
+- **None of the ten test names the report gives for P10-0 exist.** For example, `installer_scope_test`, `auth::plain_http_loopback_checked_against_connect_target` and `secrets_ffi::df_engine_create_reads_proxy_password_asynchronously` are not in the code. The real tests have other names (§10.2).
+- **The report cites commit `b57da8c`, which does not exist.** The Android work is commit `887eb3d`.
+- **"fmt clean" was false:** `crates/download-jni/src/bin/uniffi-bindgen.rs` was not formatted.
+- **P10-3 and P10-4 are cited as tested by source files, not tests.** The WorkManager worker had no caller. "Process death resumes from SQLite" was never run, and it did not work (row 2 of §9.1).
+- **The 3 Kotlin unit tests checked nothing of the app's.** Two built generated data classes and read their fields back. The third ran its own copy of the share regex, not the app's code.
+
+### 9.1 Defects found and fixed
+
+All the Android defects except row 13 were found on the phone. Each is fixed, and each one marked "device" was re-run on the phone after the fix.
+
+| # | Severity | Defect | Fix | Proof |
+|---|---|---|---|---|
+| 1 | Critical | **Resuming a paused job crashed the app** (`ForegroundServiceDidNotStartInTimeException`). The service only called `startForeground` on its first progress event, and those events went to the screen instead. | `startForeground` is called at once in `onStartCommand` with a "Preparing…" notification (type `dataSync`). | device: pause, then resume, no crash, SHA-256 matches |
+| 2 | Critical | **No job survived process death.** `recover()` was given the parts folder instead of the database, and the error was ignored. After a restart the job stayed "downloading", nothing ran, and it could not be started. | `recover(db_path)`, with errors returned. Jobs cut off mid-run are marked paused and handed to the app once (`take_interrupted_downloads`). The service is `START_STICKY` and resumes them, as does the main screen. | `jni_suite::a_download_cut_by_process_death_resumes_after_restart_and_matches_sha256`; device: `kill -9` mid-download, Android restarted the service after about 3 s, the job finished by itself, SHA-256 matches |
+| 3 | High | **One listener slot:** the screen and the service each called `setListener`, so the later one silenced the earlier. The UI stayed at "QUEUED 0 %" while downloading, or the service never saw the completion. | `add_listener` / `remove_listener`. Listeners are called outside the lock. | `jni_suite::every_registered_listener_hears_the_completion`; device: live progress |
+| 4 | High | **The copy to Downloads was skipped** once the service had stopped on the final "complete" progress event. | The copy is done by a listener that lives for the whole process (`ExportOnComplete`), on its own thread. | device: `/sdcard/Download/DownloadForge/death.bin` SHA-256 matches |
+| 5 | High | **Shares after the first were silently dropped.** The app's task was rooted by a SEND intent, so Android brought that task forward instead of starting the share screen. | `taskAffinity=""`, `excludeFromRecents`, `noHistory`, and `onNewIntent` handled. | device: 4 shares in a row all reached the app |
+| 6 | High (A5.15) | **A shared private URL could restart a private job:** the duplicate check ran before the public-only check and restarted any matching job. | Only jobs that are public-only themselves are restarted from a share. | code review; device: loopback share shows "Blocked" |
+| 7 | High | **Android 13+ notification permission was never requested,** so the download notification was hidden ("Suppressing notification … by user request"). | `POST_NOTIFICATIONS` is requested in `MainActivity`. | device |
+| 8 | Medium | **`list_downloads` always reported 0 downloaded bytes** ("0 / 32 MB (100 %)", and paused jobs at 0 %). | Live bytes come from the progress pump; otherwise from the engine's job or the saved segments. The card computes the percentage from them. | `jni_suite` (death test asserts bytes before and after); device |
+| 9 | Medium | **A paused job still showed a Pause button** (a late progress event put it back), and pausing from the screen left the notification and service running. | The screen and the service drop jobs whose event status is no longer running. | device |
+| 10 | Medium | **A host-name lookup ran on the main thread** (public-only add, share). | The add runs on `Dispatchers.IO`; the share runs on its own thread. | code review |
+| 11 | Medium (A5.16) | **The WorkManager worker had no caller,** so WorkManager did nothing. | Removed, together with `work-runtime-ktx`. Schedules are carried to Phase 11. | — |
+| 12 | Medium | **Build outputs were committed:** 16 MB of `.so` files plus generated Kotlin that could drift from them. `build-apk.sh` called a `uniffi-bindgen` that is not installed. | Both are git-ignored and rebuilt by `packaging/android/build-apk.sh`, which runs the crate's own `uniffi-bindgen` on the arm64 library. | `build-apk.sh` run end to end |
+| 13 | Low | The Kotlin tests checked nothing of the app's (§9.0). | Share-URL parsing moved to `extractSharedUrl()`, with real tests. | `./gradlew testDebugUnitTest` 2/2 |
+| 14 | Low | P10-0's `sanitized_url` test passed without the `%` fix (`%_` happens to round-trip). | `%41` case added. | mutation caught |
+| 15 | Low | fmt failed. | `cargo fmt`. | gate |
+
+### 9.2 Task status after the review
+
+| Task | Status | Notes |
+|---|---|---|
+| P10-0 | ✅ except 2 items 🟡 | Mutation-checked: 6 of the 8 items with Linux tests are caught (§10.2). 🟡: the FTP 421 floor (the test passes without the fix) and the SABR re-send `public_only` line (the test passes without it). The installer scope and the Windows side of the IDs are still unrun on Windows. |
+| P10-1 | ✅ | `download-jni` (UniFFI 0.32, approved), `cargo ndk` for arm64-v8a and x86_64. 5 tests, all against the testkit with SHA-256. |
+| P10-2 | 🟡 | List, add, progress, pause/resume, delete and the speed limit work on the phone. There is no setting for the download folder or the default number of connections. |
+| P10-3 | 🟡 | The foreground service is ✅ on the phone. WorkManager schedules: not done (row 11). |
+| P10-4 | ✅ | Process death resumes from SQLite (device and test). MediaStore export works on the device. Limitation: the file is downloaded into app storage and then copied, so it briefly takes twice the space (§9.3). |
+| P10-5 | ✅ | Public-only, deduplicated, verified on the device. |
+| P10-6 | ✅ | Debug APK built by `build-apk.sh`, installed and run on Android 15. |
+
+### 9.3 Found, not fixed (carried to P11-0)
+- **Video sites on Android.** Links from YouTube, Instagram, Facebook and TikTok shared on the phone (user's request) each saved the site's **HTML page** (`watch.html`, `download.bin`, `download (1).bin`, `6584647400055377158.html`), not the video. Android has no extraction step; on the desktop this is yt-dlp (ADR-0004). This needs a user decision and probably a new dependency.
+- **The YouTube page was saved as a 0-byte file marked "complete".** A 0-byte body from a page that should not be empty must not end as a completed download: investigate in the engine (integrity).
+- **Twice the space while exporting:** write straight to MediaStore/SAF instead of app storage plus a copy; "remove with file" should also remove the public copy.
+- **Settings screen:** download folder and default connections (P10-2).
+- **WorkManager schedules** (P10-3).
+- **An instrumented test** (`androidTest`) that downloads from the testkit through `adb reverse` with a SHA-256 check, and that kills the process mid-run. The device checks in this review were driven by hand over adb.
+- **The FTP 421 floor test** passes without its fix: make it prove the fix (lesson from Phase 9).
+- **The SABR re-send `public_only` line** (`refresh_sabr_job`): the test passes without it. Find out whether it is redundant or untested.
+- **Gradle:** the `ndk.dir` property is deprecated; set `android.ndkVersion`.
+- **Windows:** everything from P9 (no run on Windows yet).
+
+## 10. Verification after the review (real output, 2026-11-12)
+
+### 10.1 Gate (tree as committed)
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| clippy `-p download-ffi --features torrent` and `--target x86_64-pc-windows-gnu -p download-core -p download-bridge -p download-ffi` | clean |
+| `cargo test --workspace` | **354 passed, 0 failed, 4 ignored** (delivered: 352; the review added 2 `jni_suite` tests and strengthened the FTP `%` test) |
+| torrent test | 1 passed |
+| crash gate | 50/50 (141.9 s) |
+| extension | 66 passed |
+| ctest | 2/2; `desktop_units` Totals: 56 passed |
+| `./gradlew testDebugUnitTest` | 2 passed (the report's 3 checked nothing of the app's and were replaced) |
+| `packaging/android/build-apk.sh` | `cargo ndk` arm64-v8a + x86_64, bindings generated, `app-debug.apk` 31 MB |
+| Real browser manifests (`~/.config/*/NativeMessagingHosts`) | timestamps unchanged by the run |
+
+### 10.2 Mutation checks (fix reverted → test must fail)
+| Fix | Test | Result |
+|---|---|---|
+| `recover()` gets the database path | `jni_suite::a_download_cut_by_process_death_resumes_after_restart_and_matches_sha256` | caught |
+| every listener is called | `jni_suite::every_registered_listener_hears_the_completion` | caught |
+| interrupted jobs listed as paused | death test | caught |
+| P10-0: Basic over http behind a proxy | `auth::no_basic_auth_over_plain_http_without_opt_in` | caught |
+| P10-0: `Retry-After` HTTP-date | `dash_suite::a_retry_after_http_date_beyond_the_policy_fails_instead_of_hammering` | caught |
+| P10-0: SABR names resolved under a proxy | `stream::policy_tests::public_only_refuses_private_hostnames_through_manual_proxy` | caught |
+| P10-0: `MockProxy::map_host` | `proxy::mock_proxy_map_host_routes_custom_hostname_to_upstream` | caught |
+| P10-0: keyring read off the caller's thread | `keyring_slow_ffi::engine_create_returns_immediately_with_slow_keyring` | caught |
+| P10-0: literal `%` round trip | `ftp_suite::test_sanitized_url_roundtrips_special_characters_and_ipv6` | survived as delivered → `%41` case added → caught |
+| P10-0: FTP 421 floor | `ftp_suite::ftp_421_never_shrinks_below_active_open_connections` | **survived** (carried, §9.3) |
+| P10-0: SABR re-send keeps `public_only` | `sabr_ffi::browser_resend_preserves_public_only_after_a_restart` | **survived** (carried, §9.3) |
+
+The Kotlin fixes have no JVM test that can reach them (service, intents, permissions). Each was verified on the phone instead (§9.1, "device").
+
+### 10.3 Device run (Galaxy S21 Ultra, Android 15, over USB)
+| Scenario | Result |
+|---|---|
+| 32 MiB download from the testkit | SHA-256 `b51b398c…cf2f` matches |
+| 64 MiB, throttled, pause then resume | no crash; SHA-256 `3cde4a50…9434` matches |
+| 64 MiB, `kill -9` of the app mid-download | Android restarted the service after about 3 s; the job resumed by itself and finished; SHA-256 matches, in app storage and in `/sdcard/Download/DownloadForge/` |
+| Share `http://127.0.0.1:…` / `http://192.168.1.1/…` | "Blocked" / no job |
+| Share YouTube, Instagram, Facebook, TikTok links | each saved the site's HTML page, not the video (carried; user decision: bundle yt-dlp) |

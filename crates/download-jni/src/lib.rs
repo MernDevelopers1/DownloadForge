@@ -13,7 +13,7 @@ use download_http::{HttpClient, RequestAuth};
 use download_storage::{DownloadKind, DownloadRecord, Storage};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -93,6 +93,26 @@ pub trait AndroidDownloadListener: Send + Sync {
     fn on_error(&self, job_id: String, error_code: String, error_message: String);
 }
 
+type Listeners = Arc<Mutex<Vec<(u64, Arc<dyn AndroidDownloadListener>)>>>;
+
+/// Calls every registered listener without holding the lock (a listener may add or remove one).
+fn emit(listeners: &Listeners, f: impl Fn(&dyn AndroidDownloadListener)) {
+    let current: Vec<Arc<dyn AndroidDownloadListener>> = listeners
+        .lock()
+        .map(|l| l.iter().map(|(_, l)| Arc::clone(l)).collect())
+        .unwrap_or_default();
+    for l in current {
+        f(l.as_ref());
+    }
+}
+
+/// Bytes on disk for a job the engine knows (the sum of its segments).
+async fn downloaded_of(core: &DownloadEngine, id: &str) -> Option<u64> {
+    core.get_job(id)
+        .await
+        .map(|j| j.chunker.segments.iter().map(|s| s.downloaded).sum())
+}
+
 struct ActiveJob {
     cancel_token: CancellationToken,
     stop_mode: Arc<AtomicU8>, // 0: None, 1: Pause, 2: Stop
@@ -105,7 +125,13 @@ pub struct AndroidDownloadEngine {
     storage: Arc<Mutex<Storage>>,
     http: Arc<HttpClient>,
     active_jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
-    listener: Arc<Mutex<Option<Box<dyn AndroidDownloadListener>>>>,
+    listeners: Listeners,
+    /// Latest downloaded byte count of each running job (the engine's own copy is only
+    /// updated when a run ends).
+    live_bytes: Arc<Mutex<HashMap<String, u64>>>,
+    next_listener: AtomicU64,
+    /// Jobs that were running when the process died, handed to the app once (Phase 10 review).
+    interrupted: Mutex<Vec<String>>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     handle: tokio::runtime::Handle,
     parts_dir: PathBuf,
@@ -141,6 +167,20 @@ impl AndroidDownloadEngine {
         let db_path = base_path.join("downloads.db");
         let storage = Storage::open(&db_path)
             .map_err(|e| DownloadForgeError::Storage(format!("Cannot open database: {e}")))?;
+        // Jobs still marked running were cut off by process death; recover() turns them into
+        // paused jobs, and the app resumes them (Phase 10 review).
+        let interrupted: Vec<String> = storage
+            .load_all()
+            .map(|rows| {
+                rows.into_iter()
+                    .filter(|(r, _)| {
+                        r.kind == DownloadKind::Plain
+                            && matches!(r.status.as_str(), "downloading" | "probing" | "assembling")
+                    })
+                    .map(|(r, _)| r.id)
+                    .collect()
+            })
+            .unwrap_or_default();
         let storage = Arc::new(Mutex::new(storage));
 
         let store = JobStore::spawn(&db_path)
@@ -164,22 +204,25 @@ impl AndroidDownloadEngine {
             .map_err(|e| DownloadForgeError::Engine(format!("DownloadEngine init: {e}")))?;
         core = core.with_store(store);
 
-        // Recover existing downloads from SQLite
+        // Recover existing downloads from SQLite (the database, not the parts folder: Phase 10
+        // review found every job lost after a restart).
         let core_clone = core.clone();
-        let parts_clone = parts_dir.clone();
         let rt_handle = handle.clone();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::spawn(move || {
-                rt_handle.block_on(async {
-                    let _ = core_clone.recover(&parts_clone).await;
-                });
-            })
-            .join()
-            .expect("recover thread panicked");
-        } else {
-            runtime.block_on(async {
-                let _ = core_clone.recover(&parts_clone).await;
-            });
+        let recovered = std::thread::spawn(move || {
+            rt_handle.block_on(async move { core_clone.recover(&db_path).await })
+        })
+        .join()
+        .map_err(|_| DownloadForgeError::Engine("recover thread panicked".into()))?;
+        recovered.map_err(|e| DownloadForgeError::Storage(format!("Cannot recover jobs: {e}")))?;
+        // The engine's store writes in the background; the list must already say "paused".
+        if let Ok(st) = storage.lock() {
+            for id in &interrupted {
+                if let Ok(Some(mut r)) = st.get_download(id) {
+                    r.status = "paused".to_string();
+                    r.updated_at = iso8601_now();
+                    let _ = st.upsert_download(&r);
+                }
+            }
         }
 
         Ok(Arc::new(Self {
@@ -187,7 +230,10 @@ impl AndroidDownloadEngine {
             storage,
             http,
             active_jobs: Arc::new(Mutex::new(HashMap::new())),
-            listener: Arc::new(Mutex::new(None)),
+            listeners: Arc::new(Mutex::new(Vec::new())),
+            live_bytes: Arc::new(Mutex::new(HashMap::new())),
+            next_listener: AtomicU64::new(1),
+            interrupted: Mutex::new(interrupted),
             runtime: Mutex::new(Some(runtime)),
             handle,
             parts_dir,
@@ -202,34 +248,39 @@ impl AndroidDownloadEngine {
         F::Output: Send + 'static,
     {
         if tokio::runtime::Handle::try_current().is_ok() {
+            // Blocking inside a runtime panics: wait on a plain thread instead.
             let handle = self.handle.clone();
             std::thread::spawn(move || handle.block_on(future))
                 .join()
                 .expect("block_on thread panicked")
-        } else if let Ok(rt) = self.runtime.lock() {
-            if let Some(r) = rt.as_ref() {
-                r.block_on(future)
-            } else {
-                let handle = self.handle.clone();
-                std::thread::spawn(move || handle.block_on(future))
-                    .join()
-                    .expect("block_on thread panicked")
-            }
         } else {
-            let handle = self.handle.clone();
-            std::thread::spawn(move || handle.block_on(future))
-                .join()
-                .expect("block_on thread panicked")
+            self.handle.block_on(future)
         }
     }
 }
 
 #[uniffi::export]
 impl AndroidDownloadEngine {
-    /// Registers the Android listener for progress, completion, and error events.
-    pub fn set_listener(&self, listener: Box<dyn AndroidDownloadListener>) {
-        let mut l = self.listener.lock().unwrap();
-        *l = Some(listener);
+    /// Adds a listener for progress, completion and error events; every listener hears every
+    /// event (the foreground service and the screen both listen). Returns its id.
+    pub fn add_listener(&self, listener: Box<dyn AndroidDownloadListener>) -> u64 {
+        let id = self.next_listener.fetch_add(1, Ordering::SeqCst);
+        self.listeners
+            .lock()
+            .unwrap()
+            .push((id, Arc::from(listener)));
+        id
+    }
+
+    /// Removes a listener added with [`Self::add_listener`].
+    pub fn remove_listener(&self, id: u64) {
+        self.listeners.lock().unwrap().retain(|(l, _)| *l != id);
+    }
+
+    /// Jobs that were running when the process last died. Returned once, so the app resumes
+    /// each of them a single time.
+    pub fn take_interrupted_downloads(&self) -> Vec<String> {
+        std::mem::take(&mut *self.interrupted.lock().unwrap())
     }
 
     /// Adds a new download job.
@@ -358,7 +409,8 @@ impl AndroidDownloadEngine {
 
         let core = self.core.clone();
         let storage = Arc::clone(&self.storage);
-        let listener = Arc::clone(&self.listener);
+        let listeners = Arc::clone(&self.listeners);
+        let live_bytes = Arc::clone(&self.live_bytes);
         let active_jobs = Arc::clone(&self.active_jobs);
         let jid = job_id.clone();
         let fname = rec.filename.clone();
@@ -367,7 +419,8 @@ impl AndroidDownloadEngine {
             let (progress_tx, mut progress_rx) = mpsc::channel::<ProgressEvent>(128);
 
             // Background task to pump progress events to the listener
-            let listener_pump = Arc::clone(&listener);
+            let listener_pump = Arc::clone(&listeners);
+            let live_pump = Arc::clone(&live_bytes);
             let jid_pump = jid.clone();
             let fname_pump = fname.clone();
             let pump_handle = tokio::spawn(async move {
@@ -384,6 +437,10 @@ impl AndroidDownloadEngine {
                         })
                         .collect();
 
+                    live_pump
+                        .lock()
+                        .unwrap()
+                        .insert(jid_pump.clone(), evt.downloaded_bytes);
                     let total = evt.total_bytes.unwrap_or(0);
                     let percent = if total > 0 {
                         (evt.downloaded_bytes as f64 / total as f64) * 100.0
@@ -405,9 +462,7 @@ impl AndroidDownloadEngine {
                         segments,
                     };
 
-                    if let Some(l) = listener_pump.lock().unwrap().as_ref() {
-                        l.on_progress(p);
-                    }
+                    emit(&listener_pump, |l| l.on_progress(p.clone()));
                 }
             });
 
@@ -417,6 +472,7 @@ impl AndroidDownloadEngine {
 
             // Remove from active map
             active_jobs.lock().unwrap().remove(&jid);
+            live_bytes.lock().unwrap().remove(&jid);
 
             match result {
                 Ok(final_path) => {
@@ -430,9 +486,7 @@ impl AndroidDownloadEngine {
                             let _ = st.upsert_download(&r);
                         }
                     }
-                    if let Some(l) = listener.lock().unwrap().as_ref() {
-                        l.on_complete(jid.clone(), path_str);
-                    }
+                    emit(&listeners, |l| l.on_complete(jid.clone(), path_str.clone()));
                 }
                 Err(e) => {
                     let mode = stop_mode.load(Ordering::SeqCst);
@@ -459,9 +513,9 @@ impl AndroidDownloadEngine {
                     }
 
                     if let (Some(code), Some(msg)) = (err_code, err_msg) {
-                        if let Some(l) = listener.lock().unwrap().as_ref() {
-                            l.on_error(jid.clone(), code, msg);
-                        }
+                        emit(&listeners, |l| {
+                            l.on_error(jid.clone(), code.clone(), msg.clone())
+                        });
                     }
                 }
             }
@@ -554,21 +608,44 @@ impl AndroidDownloadEngine {
 
     /// Lists all download jobs stored in the SQLite database.
     pub fn list_downloads(&self) -> Result<Vec<AndroidJobSummary>, DownloadForgeError> {
-        let storage = self.storage.lock().unwrap();
-        let records = storage
+        let records = self
+            .storage
+            .lock()
+            .unwrap()
             .load_all()
             .map_err(|e| DownloadForgeError::Storage(e.to_string()))?;
+        let ids: Vec<String> = records.iter().map(|(r, _)| r.id.clone()).collect();
+        let core = self.core.clone();
+        let live = self.live_bytes.lock().unwrap().clone();
+        let done: HashMap<String, u64> = self.block_on(async move {
+            let mut m = live;
+            for id in ids {
+                if m.contains_key(&id) {
+                    continue;
+                }
+                if let Some(d) = downloaded_of(&core, &id).await {
+                    m.insert(id, d);
+                }
+            }
+            m
+        });
 
         Ok(records
             .into_iter()
-            .map(|(r, _)| AndroidJobSummary {
+            .map(|(r, segs)| AndroidJobSummary {
+                downloaded_bytes: if r.status == "complete" {
+                    r.total_bytes.unwrap_or(0)
+                } else {
+                    done.get(&r.id)
+                        .copied()
+                        .unwrap_or_else(|| segs.iter().map(|s| s.downloaded).sum())
+                },
                 id: r.id,
                 url: r.url,
                 filename: r.filename,
                 directory: r.directory,
                 final_path: r.final_path,
                 total_bytes: r.total_bytes.unwrap_or(0),
-                downloaded_bytes: 0,
                 status: r.status,
                 category: r.category,
                 error_code: r.error_code,

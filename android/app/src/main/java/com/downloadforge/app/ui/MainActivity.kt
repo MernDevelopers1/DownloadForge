@@ -1,5 +1,8 @@
 package com.downloadforge.app.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -33,6 +36,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Android 13+: without this the foreground-service notification is silently hidden.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        // Jobs cut off when Android killed the process continue here (Phase 10 review).
+        com.downloadforge.app.DownloadForgeApplication.instance.resumeInterrupted(this)
         setContent {
             DownloadForgeTheme {
                 MainScreen(viewModel)
@@ -268,7 +279,11 @@ fun DownloadItemCard(
             Spacer(modifier = Modifier.height(8.dp))
 
             // Progress Bar
-            val percent = progress?.percent ?: if (job.status == "complete") 100.0 else 0.0
+            val percent = progress?.percent ?: when {
+                job.status == "complete" -> 100.0
+                job.totalBytes > 0uL -> job.downloadedBytes.toDouble() / job.totalBytes.toDouble() * 100.0
+                else -> 0.0
+            }
             LinearProgressIndicator(
                 progress = { (percent / 100.0).toFloat() },
                 modifier = Modifier

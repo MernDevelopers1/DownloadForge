@@ -82,8 +82,6 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // WorkManager for background scheduled queues
-    implementation("androidx.work:work-runtime-ktx:2.9.0")
 
     // JNA required by Mozilla UniFFI
     implementation("net.java.dev.jna:jna:5.14.0@aar")

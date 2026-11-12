@@ -622,6 +622,11 @@ fn test_sanitized_url_roundtrips_special_characters_and_ipv6() {
     assert_eq!(reparsed.host, target.host);
     assert_eq!(reparsed.port, target.port);
     assert_eq!(reparsed.path, target.path);
+    // A literal '%' followed by hex digits must not be decoded on the way back.
+    let hex = download_ftp::Target::parse("ftp://host.example/a%2541.bin", None).unwrap();
+    assert_eq!(hex.path, "/a%41.bin");
+    let back = download_ftp::Target::parse(&hex.sanitized_url(), None).unwrap();
+    assert_eq!(back.path, "/a%41.bin");
 
     // FTPS round-trip and password strip
     let ftps_url = "ftps://admin:p%40ss@ftp.example.com:990/secure/archive.tar.gz";
