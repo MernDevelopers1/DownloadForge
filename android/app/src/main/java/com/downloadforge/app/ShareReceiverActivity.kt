@@ -50,9 +50,9 @@ class ShareReceiverActivity : Activity() {
                     runOnUiThread {
                         Toast.makeText(applicationContext, "Extracting video stream…", Toast.LENGTH_SHORT).show()
                     }
-                    val extracted = MediaExtractor.extractMedia(url)
+                    val extracted = MediaExtractor.extractMedia(url, applicationContext)
                     if (extracted == null) {
-                        "Video extraction not supported or failed for this link"
+                        MediaExtractor.friendlyError()
                     } else {
                         val existing = engine.listDownloads().find { it.url == extracted.streamUrl }
                         if (existing != null) {
@@ -61,12 +61,13 @@ class ShareReceiverActivity : Activity() {
                             }
                             "Download already exists: ${existing.filename}"
                         } else {
-                            val jobId = engine.addDownload(
+                            val jobId = engine.addDownloadWithHeaders(
                                 url = extracted.streamUrl,
                                 filename = extracted.title,
                                 directory = destDir,
                                 connections = defaultConns,
-                                isPublicOnly = true
+                                isPublicOnly = true,
+                                headersJson = extracted.headersJson
                             )
                             DownloadForegroundService.start(this, jobId)
                             "DownloadForge: Downloading video: ${extracted.title}"

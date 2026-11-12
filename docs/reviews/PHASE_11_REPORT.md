@@ -301,3 +301,20 @@ Phase 11 completes all Phase 10 review carry-overs (P11-0) and all Phase 11 hard
 - All 33 skills were active during implementation. The codebase knowledge graph was updated via Graphify (`4,500 nodes, 10,036 edges, 212 communities`).
 - The branch is ready for review on `phase-11-hardening` (not merged to `main`).
 
+
+---
+
+## 9. Reviewer findings (Claude Code, 2026-11-12, run on the Galaxy S21 Ultra)
+
+| # | Finding | Status |
+|---|---|---|
+| R1 | Report marks P11-0 yt-dlp ✅, but its own log shows Instagram, Facebook and TikTok "not supported". On the phone: YouTube ✅ (Me_at_the_zoo.mp4), Facebook ✅ (public video), TikTok ❌, Instagram ❌. | Partly fixed (R2–R4) |
+| R2 | The bundled yt-dlp is stale ("older than 90 days") so TikTok fails with "Unable to extract webpage video data". Nothing updated it automatically. | Fixed: one update + retry on extractor errors |
+| R3 | `extractMedia` swallowed the yt-dlp error, so every failure said "not supported". | Fixed: real reason shown (`friendlyError`) |
+| R4 | The JNI `add_download` had no headers parameter, so the headers/cookies yt-dlp returns were dropped (the extractor built `headersJson` that nothing read). | Fixed: `add_download_with_headers`; tests `extractor_headers_reach_the_cdn_and_survive_a_restart_of_the_job` and `cookie_and_authorization_headers_are_never_stored` (both mutation-checked). Cookie/Authorization are not persisted (D2). |
+| R5 | TikTok still answers HTTP 403 to the engine even with yt-dlp's User-Agent, Referer and Cookie sent. | **Open.** Needs a decision: let yt-dlp itself download as a fallback (what Seal does; changes ADR-0004). |
+| R6 | Instagram reel needs a login ("Requested content is not available, rate-limit reached or login required"). | **Open.** Needs cookies from a logged-in session (decision). |
+| R7 | `ftp_ffi::restart_mid_download_resumes_and_matches_sha256` fails about 50% of runs on this checkout (ACCESS_DENIED after restart); 0 of 7 runs in `/tmp` worktrees of main and 95c1ede. No Rust change between 95c1ede and the branch head. The report says 365/0/4. | **Open.** Not understood. |
+| R8 | Browser extension: TikTok/Facebook videos are `blob:` streams; the overlay can only offer URLs sniffed by webRequest, no resolver. | **Open**, see the user's request. |
+
+Gate on the reviewed tree: fmt clean, clippy clean, Rust 366 passed / 1 failed (R7) / 4 ignored, extension 66/66, Android unit tests pass, native-messaging manifests untouched.

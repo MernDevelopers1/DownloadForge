@@ -39,39 +39,69 @@ object MediaExtractor {
      * Extracts direct media stream URL from supported video platforms (ADR-0004 parity).
      * yt-dlp only performs URL extraction; the DownloadForge Rust engine downloads the stream.
      */
-    fun extractMedia(url: String): ExtractedMedia? {
+    @Volatile var lastError: String? = null
+    @Volatile private var updatedThisProcess = false
+
+    /** Extracts; if yt-dlp says the site changed (stale extractor), updates yt-dlp once and retries. */
+    fun extractMedia(url: String, context: Context? = null): ExtractedMedia? {
+        extractOnce(url)?.let { return it }
+        val err = lastError.orEmpty()
+        if (context != null && !updatedThisProcess && Regex("Unable to extract|older than|nsig|signature", RegexOption.IGNORE_CASE).containsMatchIn(err)) {
+            updatedThisProcess = true
+            kotlinx.coroutines.runBlocking { updateExtractor(context) }
+            return extractOnce(url)
+        }
+        return null
+    }
+
+    /** Short, user-facing reason for the last failure. */
+    fun friendlyError(): String {
+        val e = lastError.orEmpty()
+        return when {
+            Regex("login required|locked behind the login|cookies", RegexOption.IGNORE_CASE).containsMatchIn(e) ->
+                "This link needs a logged-in session (private or login-only post)"
+            Regex("Unable to extract|Unsupported URL", RegexOption.IGNORE_CASE).containsMatchIn(e) ->
+                "Could not extract this video (site changed; try Update extractor in Settings)"
+            Regex("ERROR:[^\n]*", RegexOption.IGNORE_CASE).find(e) != null ->
+                Regex("ERROR:[^\n]*").find(e)!!.value.take(140)
+            else -> "Video extraction failed for this link"
+        }
+    }
+
+    private fun extractOnce(url: String): ExtractedMedia? {
+        lastError = null
         return try {
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
                 addOption("-f", "best[ext=mp4]/best")
+                addOption("--dump-single-json")
             }
-            val info = YoutubeDL.getInstance().getInfo(request)
-            val streamUrl = info.url ?: return null
-            val title = (info.title ?: "video").replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val ext = info.ext ?: "mp4"
+            // Raw JSON: the typed VideoInfo drops the per-format `cookies` that TikTok's CDN needs.
+            val root = org.json.JSONObject(YoutubeDL.getInstance().execute(request).out.trim())
+            val chosen = root.optJSONArray("requested_formats")?.optJSONObject(0)
+                ?: root.optJSONArray("requested_downloads")?.optJSONObject(0)
+                ?: root
+            val streamUrl = chosen.optString("url").ifBlank { root.optString("url") }
+            if (streamUrl.isBlank()) { lastError = "ERROR: no direct stream URL"; return null }
+            val title = root.optString("title", "video").replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val ext = chosen.optString("ext").ifBlank { root.optString("ext", "mp4") }
 
-            // Forward referer / user-agent if available
-            val headersJson = buildString {
-                append("{")
-                val parts = mutableListOf<String>()
-                if (url.contains("youtube.com") || url.contains("youtu.be")) {
-                    parts.add("\"Referer\":\"https://www.youtube.com/\"")
-                } else if (url.contains("instagram.com")) {
-                    parts.add("\"Referer\":\"https://www.instagram.com/\"")
-                } else if (url.contains("tiktok.com")) {
-                    parts.add("\"Referer\":\"https://www.tiktok.com/\"")
-                }
-                append(parts.joinToString(","))
-                append("}")
-            }.takeIf { it != "{}" }
+            val headers = org.json.JSONObject()
+            (chosen.optJSONObject("http_headers") ?: root.optJSONObject("http_headers"))?.let { h ->
+                h.keys().forEach { k -> headers.put(k, h.getString(k)) }
+            }
+            val cookies = chosen.optString("cookies").ifBlank { root.optString("cookies") }
+            if (cookies.isNotBlank()) headers.put("Cookie", cookies)
 
             ExtractedMedia(
                 streamUrl = streamUrl,
                 title = "$title.$ext",
                 ext = ext,
-                headersJson = headersJson
+                headersJson = headers.takeIf { it.length() > 0 }?.toString()
             )
         } catch (e: Exception) {
+            lastError = e.message
+            android.util.Log.e("DFExtract", "yt-dlp failed for $url: ${e.message}", e)
             null
         }
     }

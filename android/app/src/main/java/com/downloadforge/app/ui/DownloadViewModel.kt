@@ -156,25 +156,28 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             try {
                 var actualUrl = url
                 var actualFilename = filename?.ifBlank { null }
+                var actualHeaders: String? = null
 
                 if (MediaExtractor.isSupportedVideoUrl(url)) {
-                    val extracted = MediaExtractor.extractMedia(url)
+                    val extracted = MediaExtractor.extractMedia(url, getApplication())
                     if (extracted == null) {
-                        _errorMessage.value = "Video extraction not supported or failed for this link"
+                        _errorMessage.value = MediaExtractor.friendlyError()
                         return@launch
                     }
                     actualUrl = extracted.streamUrl
+                    actualHeaders = extracted.headersJson
                     if (actualFilename == null) {
                         actualFilename = extracted.title
                     }
                 }
 
-                val jobId = engine.addDownload(
+                val jobId = engine.addDownloadWithHeaders(
                     url = actualUrl,
                     filename = actualFilename,
                     directory = destDir,
                     connections = connections.toUInt(),
-                    isPublicOnly = isPublicOnly
+                    isPublicOnly = isPublicOnly,
+                    headersJson = actualHeaders
                 )
                 refresh()
                 if (startImmediately) {

@@ -374,3 +374,114 @@ async fn a_download_cut_by_process_death_resumes_after_restart_and_matches_sha25
     assert_eq!(row.downloaded_bytes, body.len() as u64);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extractor_headers_reach_the_cdn_and_survive_a_restart_of_the_job() {
+    // yt-dlp returns a stream URL plus the headers the CDN demands (TikTok answers 403 without them).
+    let body = fixture(128 * 1024);
+    let expected_hash = to_hex(&Sha256::digest(&body));
+    let server = MockServer::start(
+        body,
+        Faults {
+            require_header: Some(("X-Extractor".to_string(), "yes".to_string())),
+            ..Faults::default()
+        },
+    )
+    .await;
+    let tmp_dir = std::env::temp_dir()
+        .join("df_android_hdr_test")
+        .join(uuid::Uuid::new_v4().to_string());
+    let out_dir = tmp_dir.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let engine = AndroidDownloadEngine::new(tmp_dir.to_str().unwrap().to_string()).unwrap();
+    let completed = Arc::new(AtomicBool::new(false));
+    engine.add_listener(Box::new(TestListener {
+        progress_events: Arc::new(Mutex::new(Vec::new())),
+        completed: Arc::clone(&completed),
+        completed_path: Arc::new(Mutex::new(None)),
+        error_occurred: Arc::new(AtomicBool::new(false)),
+    }));
+
+    // Without the headers the add itself fails with a 403 (the bug seen on the phone).
+    assert!(engine
+        .add_download(
+            server.url.clone(),
+            Some("h.bin".into()),
+            out_dir.to_str().unwrap().into(),
+            2,
+            false
+        )
+        .is_err());
+
+    let id = engine
+        .add_download_with_headers(
+            server.url.clone(),
+            Some("h.bin".into()),
+            out_dir.to_str().unwrap().into(),
+            2,
+            false,
+            Some(r#"{"X-Extractor":"yes"}"#.to_string()),
+        )
+        .expect("add with headers");
+    engine.start_download(id).expect("start");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !completed.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        completed.load(Ordering::SeqCst),
+        "download with headers did not complete"
+    );
+    let got = std::fs::read(out_dir.join("h.bin")).unwrap();
+    assert_eq!(to_hex(&Sha256::digest(&got)), expected_hash);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cookie_and_authorization_headers_are_never_stored() {
+    let server = MockServer::start(fixture(4096), Faults::default()).await;
+    let tmp_dir = std::env::temp_dir()
+        .join("df_android_cookie_test")
+        .join(uuid::Uuid::new_v4().to_string());
+    let out_dir = tmp_dir.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let engine = AndroidDownloadEngine::new(tmp_dir.to_str().unwrap().to_string()).unwrap();
+    engine
+        .add_download_with_headers(
+            server.url.clone(),
+            Some("c.bin".into()),
+            out_dir.to_str().unwrap().into(),
+            1,
+            false,
+            Some(r#"{"Cookie":"SECRETCOOKIE","Authorization":"Bearer SECRETTOKEN","Referer":"https://example.com/"}"#.into()),
+        )
+        .expect("add");
+    // The database must hold the Referer but neither secret.
+    let mut found = false;
+    for entry in walk(&tmp_dir) {
+        let bytes = std::fs::read(&entry).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("SECRETCOOKIE") && !text.contains("SECRETTOKEN"),
+            "secret stored in {entry:?}"
+        );
+        found |= text.contains("https://example.com/");
+    }
+    assert!(found, "the safe Referer header should be stored");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}

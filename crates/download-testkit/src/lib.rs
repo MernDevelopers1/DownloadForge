@@ -61,6 +61,9 @@ pub struct Faults {
     pub require_auth: Option<auth::RequireAuth>,
     /// Corrupt a single byte at this absolute body offset by replacing it with this byte value.
     pub corrupt_byte_at: Option<(u64, u8)>,
+    /// Answer 403 to every request that lacks this exact header (name, value), like a CDN that
+    /// needs the extractor's headers.
+    pub require_header: Option<(String, String)>,
 }
 
 /// Observations recorded by the server, for assertions.
@@ -164,6 +167,7 @@ struct Request {
     range: Option<String>,
     if_range: Option<String>,
     authorization: Option<String>,
+    headers: Vec<(String, String)>,
     connection_close: bool,
 }
 
@@ -182,8 +186,10 @@ async fn read_request(sock: &mut TcpStream) -> std::io::Result<Option<Request>> 
             let mut if_range = None;
             let mut authorization = None;
             let mut connection_close = false;
+            let mut headers = Vec::new();
             for l in lines {
                 if let Some((k, v)) = l.split_once(':') {
+                    headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
                     match k.trim().to_ascii_lowercase().as_str() {
                         "range" => range = Some(v.trim().to_string()),
                         "if-range" => if_range = Some(v.trim().to_string()),
@@ -199,6 +205,7 @@ async fn read_request(sock: &mut TcpStream) -> std::io::Result<Option<Request>> 
                 range,
                 if_range,
                 authorization,
+                headers,
                 connection_close,
             }));
         }
@@ -263,6 +270,17 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
                     return Ok(());
                 }
                 continue;
+            }
+        }
+        if let Some((name, value)) = &f.require_header {
+            let ok = req
+                .headers
+                .iter()
+                .any(|(k, v)| k == &name.to_ascii_lowercase() && v == value);
+            if !ok {
+                let h = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                sock.write_all(h.as_bytes()).await?;
+                return Ok(());
             }
         }
         let req_no = st.requests.fetch_add(1, Ordering::SeqCst) + 1;
