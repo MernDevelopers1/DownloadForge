@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -11,6 +12,7 @@
     <application
         android:name=".DownloadForgeApplication"
         android:allowBackup="true"
+        android:extractNativeLibs="true"
         android:icon="@android:drawable/stat_sys_download"
         android:label="DownloadForge"
         android:supportsRtl="true"
@@ -40,10 +42,28 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".CookieLoginActivity"
+            android:exported="false"
+            android:label="Sign in to sites" />
+
         <service
             android:name=".service.DownloadForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
+
+        <receiver
+            android:name=".TestDownloadReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.downloadforge.app.TEST_DOWNLOAD" />
+            </intent-filter>
+        </receiver>
 
     </application>
 

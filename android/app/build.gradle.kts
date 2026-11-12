@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "com.downloadforge.app"
     compileSdk = 34
+    ndkVersion = "26.1.10909125"
 
     defaultConfig {
         applicationId = "com.downloadforge.app"
@@ -59,6 +60,9 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 
     sourceSets {
@@ -86,7 +90,18 @@ dependencies {
     // JNA required by Mozilla UniFFI
     implementation("net.java.dev.jna:jna:5.14.0@aar")
 
+    // yt-dlp extractor runtime on Android (P11-0)
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+
+    // Background scheduled downloads (WorkManager) (P11-0 / P10-3)
+    implementation("androidx.work:work-runtime-ktx:2.9.0")
+
     // Unit Testing
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.0")
+
+    // Instrumented Testing on Device
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
+    androidTestImplementation("androidx.test:runner:1.5.2")
+    androidTestImplementation("androidx.test:rules:1.5.0")
 }

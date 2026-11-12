@@ -5,10 +5,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Prefer release binary if available, otherwise use debug
-BINARY="$PROJECT_ROOT/target/release/downloadforge-bridge"
-if [[ ! -f "$BINARY" ]]; then
-    BINARY="$PROJECT_ROOT/target/debug/downloadforge-bridge"
+# Use the newest build: a stale release binary must never shadow a fresh debug one
+# (it answered protocol v1 to a v2 extension).
+REL="$PROJECT_ROOT/target/release/downloadforge-bridge"
+DBG="$PROJECT_ROOT/target/debug/downloadforge-bridge"
+BINARY="$REL"
+if [[ ! -f "$REL" ]] || [[ -f "$DBG" && "$DBG" -nt "$REL" ]]; then
+    BINARY="$DBG"
 fi
 
 if [[ ! -f "$BINARY" ]]; then

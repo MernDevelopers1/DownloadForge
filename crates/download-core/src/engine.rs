@@ -351,8 +351,10 @@ impl DownloadEngine {
         .await;
         match res {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("[DownloadForge Engine] post-download action failed: {e}"),
-            Err(e) => eprintln!("[DownloadForge Engine] post-download action panicked: {e}"),
+            Ok(Err(e)) => {
+                tracing::error!("[DownloadForge Engine] post-download action failed: {e}")
+            }
+            Err(e) => tracing::error!("[DownloadForge Engine] post-download action panicked: {e}"),
         }
     }
 
@@ -561,7 +563,7 @@ impl DownloadEngine {
     /// is an engine bug, so it is logged (and fails debug builds) instead of masking the cause.
     async fn force_status(&self, job_id: &str, to: DownloadStatus) {
         if let Err(e) = self.set_status(job_id, to).await {
-            eprintln!("[DownloadForge Engine] job {job_id}: {e}");
+            tracing::error!("[DownloadForge Engine] job {job_id}: {e}");
             debug_assert!(matches!(e, EngineError::NotFound(_)), "{e}");
         }
     }
@@ -1011,9 +1013,10 @@ impl DownloadEngine {
         job: &mut DownloadJob,
         reason: &HttpError,
     ) -> Result<(), EngineError> {
-        eprintln!(
+        tracing::warn!(
             "[DownloadForge Engine] job {} restarting from byte 0: {}",
-            job.id, reason
+            job.id,
+            reason
         );
         self.file_manager.cleanup_job_parts(&job.id).await?;
         self.file_manager.ensure_job_dir(&job.id).await?;
@@ -1092,6 +1095,11 @@ impl DownloadEngine {
                     written, total
                 )));
             }
+        } else if written == 0 {
+            let _ = tokio::fs::remove_file(&dest_path).await;
+            return Err(EngineError::Integrity(
+                "transfer ended with 0 bytes on open-ended stream".to_string(),
+            ));
         }
 
         // Verify cryptographic checksum if specified
@@ -1447,9 +1455,13 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
                 message: err.to_string(),
             }));
         };
-        eprintln!(
+        tracing::warn!(
             "[DownloadForge Engine] job {} segment {} retry {} in {:?}: {}",
-            t.job_id, idx, attempt, delay, err
+            t.job_id,
+            idx,
+            attempt,
+            delay,
+            err
         );
         let chunker_snap = {
             let ch = t.chunker.lock().await;
@@ -1524,6 +1536,12 @@ async fn stream_body(
                     return Ok(StreamEnd::Complete);
                 };
                 if seg.is_open_ended() {
+                    if seg.downloaded == 0 {
+                        return Ok(StreamEnd::Interrupted {
+                            progressed,
+                            err: HttpError::UnexpectedEof,
+                        });
+                    }
                     c.mark_segment_done(idx);
                     return Ok(StreamEnd::Complete);
                 }

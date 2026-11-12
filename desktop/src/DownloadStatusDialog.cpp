@@ -105,6 +105,10 @@ void DownloadStatusDialog::setupUi()
 
     m_btnCancel = new QPushButton(tr("Cancel"), this);
     connect(m_btnCancel, &QPushButton::clicked, this, [this]() {
+        if (m_completed) {
+            emit openFolderRequested(m_finalPath);
+            return;
+        }
         emit cancelRequested(m_jobId);
         reject();
     });
@@ -238,6 +242,10 @@ bool DownloadStatusDialog::turnOffComputerOnComplete() const
 
 void DownloadStatusDialog::onPauseResumeClicked()
 {
+    if (m_completed) {
+        emit openFileRequested(m_finalPath);
+        return;
+    }
     if (m_isPaused) {
         emit resumeRequested(m_jobId);
         m_btnPauseResume->setText(tr("Pause"));
@@ -291,6 +299,12 @@ void DownloadStatusDialog::updateProgress(
             m_lblStatus->setText(tr("Probing remote server..."));
             break;
         case 2:
+            if (m_completed) {
+                m_completed = false;
+                m_btnCancel->setText(tr("Cancel"));
+                m_btnHide->setText(tr("Hide"));
+                m_btnPauseResume->setEnabled(true);
+            }
             m_lblStatus->setText(tr("Downloading..."));
             m_btnPauseResume->setText(tr("Pause"));
             m_isPaused = false;
@@ -306,7 +320,11 @@ void DownloadStatusDialog::updateProgress(
         case 5:
             m_lblStatus->setText(tr("Complete"));
             m_lblTransferRate->setText("-");
-            m_btnPauseResume->setEnabled(false);
+            m_completed = true;
+            m_btnPauseResume->setText(tr("Open"));
+            m_btnPauseResume->setEnabled(true);
+            m_btnCancel->setText(tr("Open folder"));
+            m_btnHide->setText(tr("Close"));
             break;
         case 6:
             m_lblStatus->setText(tr("Error encountered"));

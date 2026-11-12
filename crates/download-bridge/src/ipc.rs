@@ -76,6 +76,53 @@ pub fn frame(payload: &serde_json::Value, token: &str) -> Vec<u8> {
     bytes
 }
 
+const LAUNCHED_BY_BRIDGE: &str = "DOWNLOADFORGE_LAUNCHED_BY_BRIDGE";
+
+fn desktop_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "downloadforge-desktop.exe"
+    } else {
+        "downloadforge-desktop"
+    }
+}
+
+fn desktop_gui_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("DOWNLOADFORGE_DESKTOP").map(PathBuf::from) {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let candidates = [
+        dir.join(desktop_binary_name()),
+        dir.join(if cfg!(windows) {
+            "downloadforge.exe"
+        } else {
+            "downloadforge"
+        }),
+        dir.join("../../desktop/build").join(desktop_binary_name()),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn launch_desktop() {
+    if std::env::var_os(LAUNCHED_BY_BRIDGE).is_some() {
+        return;
+    }
+    match desktop_gui_path() {
+        Some(gui) => {
+            eprintln!("[DownloadForge Bridge] starting desktop app: {:?}", gui);
+            let _ = std::process::Command::new(gui)
+                .env(LAUNCHED_BY_BRIDGE, "1")
+                .spawn();
+        }
+        None => {
+            eprintln!("[DownloadForge Bridge] desktop app not found; set DOWNLOADFORGE_DESKTOP")
+        }
+    }
+}
+
 /// Delivers a message to the desktop app, launching it once if it is not running.
 pub async fn deliver(payload: &serde_json::Value) -> bool {
     let mut launched = false;
@@ -87,7 +134,7 @@ pub async fn deliver(payload: &serde_json::Value) -> bool {
         }
         if !launched {
             launched = true;
-            crate::launch_desktop();
+            launch_desktop();
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

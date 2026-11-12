@@ -30,6 +30,8 @@
 #include <algorithm>
 #include <vector>
 #include "OptionsDialog.h"
+#include "DownloadStatusDialog.h"
+#include <QPushButton>
 #include "DownloadCompleteDialog.h"
 #include "PowerActionCountdownDialog.h"
 #include "SchedulerDialog.h"
@@ -110,6 +112,40 @@ class DesktopUnits : public QObject {
     QTemporaryDir m_home;
 
 private slots:
+    // User report 2026-11-12: the status window sat at 100% with Pause/Cancel forever, and Cancel
+    // on a finished job asked the engine to cancel it. A finished job offers Open / Open folder /
+    // Close instead, and none of them pause or cancel the job.
+    void statusDialogTurnsIntoACompletionViewWhenTheJobCompletes()
+    {
+        DownloadStatusDialog dlg(nullptr, "job-1", "clip.mp4");
+        QSignalSpy pause(&dlg, &DownloadStatusDialog::pauseRequested);
+        QSignalSpy resume(&dlg, &DownloadStatusDialog::resumeRequested);
+        QSignalSpy cancel(&dlg, &DownloadStatusDialog::cancelRequested);
+        QSignalSpy openFile(&dlg, &DownloadStatusDialog::openFileRequested);
+        QSignalSpy openFolder(&dlg, &DownloadStatusDialog::openFolderRequested);
+        dlg.updateProgress(1000, 500, 100, 50.0, 2, 1, {});
+        dlg.setFinalPath("/tmp/x/clip.mp4");
+        dlg.updateProgress(1000, 1000, 0, 100.0, 5, 0, {});
+        QPushButton *first = nullptr, *second = nullptr, *third = nullptr;
+        for (auto *b : dlg.findChildren<QPushButton*>()) {
+            if (b->text() == "Open") first = b;
+            if (b->text() == "Open folder") second = b;
+            if (b->text() == "Close") third = b;
+        }
+        QVERIFY2(first && second && third, "a finished job must offer Open / Open folder / Close");
+        QVERIFY(first->isEnabled() && second->isEnabled());
+        first->click();
+        second->click();
+        QCOMPARE(openFile.count(), 1);
+        QCOMPARE(openFile.at(0).at(0).toString(), QString("/tmp/x/clip.mp4"));
+        QCOMPARE(openFolder.count(), 1);
+        third->click();
+        QCOMPARE(pause.count(), 0);
+        QCOMPARE(resume.count(), 0);
+        QCOMPARE(cancel.count(), 0);
+        QVERIFY(!dlg.isVisible());
+    }
+
     void initTestCase()
     {
         // Test mode does not redirect QDir::homePath(); browser native-messaging manifests

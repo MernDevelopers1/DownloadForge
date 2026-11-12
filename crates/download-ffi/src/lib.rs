@@ -38,6 +38,28 @@ pub const DF_ERR_NOT_FOUND: c_int = -4;
 pub const DF_ERR_PANIC: c_int = -5;
 pub const DF_ERR_ALREADY_RUNNING: c_int = -6;
 
+/// Recovers from poisoned mutexes without panicking across FFI boundaries.
+#[inline]
+pub(crate) fn safe_lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Catches any unexpected panics and prevents unwinding into C callers.
+macro_rules! ffi_guard {
+    ($default:expr, $body:expr) => {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::error!("panic caught across FFI boundary");
+                $default
+            }
+        }
+    };
+}
+
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
 pub const DF_ABI_VERSION: u32 = 11;
 
@@ -563,7 +585,7 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             store.flush().await;
         }
         let start = {
-            let mut jobs = shared.jobs.lock().expect("jobs lock");
+            let mut jobs = safe_lock(&shared.jobs);
             let Some(entry) = jobs.get_mut(&job_id) else {
                 return;
             };
@@ -620,7 +642,7 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
                 None,
             ),
             Err(e) => {
-                eprintln!("[DownloadForge FFI] probe failed for job {}: {}", job_id, e);
+                tracing::warn!("[DownloadForge FFI] probe failed for job {}: {}", job_id, e);
                 emit_status(
                     &shared,
                     &job_id,
@@ -938,12 +960,12 @@ async fn finish_conversion(shared: &Arc<Shared>, job_id: &str) {
 }
 
 fn fail_prepare(shared: &Arc<Shared>, job_id: &str, code: &str, msg: &str) {
-    if let Some(e) = shared.jobs.lock().expect("jobs lock").get_mut(job_id) {
+    if let Some(e) = safe_lock(&shared.jobs).get_mut(job_id) {
         e.phase = Phase::Failed;
         e.start_when_ready = false;
     }
     set_record_status(shared, job_id, "error", Some((code, msg)));
-    eprintln!("[DownloadForge FFI] job {job_id}: {code}: {msg}");
+    tracing::error!("[DownloadForge FFI] job {job_id}: {code}: {msg}");
     emit_status(
         shared,
         job_id,
@@ -1125,7 +1147,7 @@ async fn resolve_step(
             }
         }
     }
-    if let Some(e) = shared.jobs.lock().expect("jobs lock").get_mut(job_id) {
+    if let Some(e) = safe_lock(&shared.jobs).get_mut(job_id) {
         e.kind = new_kind.clone();
     }
     if let Ok(storage) = shared.storage.lock() {
@@ -1181,7 +1203,7 @@ fn resolve_spec_of(
 /// Registers the job as active and runs it. Caller must hold no locks.
 fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
     let active = {
-        let mut map = shared.active_jobs.lock().expect("active lock");
+        let mut map = safe_lock(&shared.active_jobs);
         if map.contains_key(&job_id) {
             return;
         }
@@ -1201,11 +1223,7 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
     {
         Some(k) => k,
         None => {
-            shared
-                .active_jobs
-                .lock()
-                .expect("active lock")
-                .remove(&job_id);
+            safe_lock(&shared.active_jobs).remove(&job_id);
             return;
         }
     };
@@ -1296,11 +1314,7 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
             }
             Outcome::Done | Outcome::Cancelled => {}
         }
-        shared
-            .active_jobs
-            .lock()
-            .expect("active lock")
-            .remove(&job_id);
+        safe_lock(&shared.active_jobs).remove(&job_id);
         if cancelled && active.resume_requested.load(Ordering::SeqCst) {
             spawn_run(shared, &rt2, job_id);
         } else if !cancelled {
@@ -2094,14 +2108,16 @@ async fn run_dash(
 /// Returns the DownloadForge core library version.
 #[no_mangle]
 pub extern "C" fn df_version() -> *const c_char {
-    static VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
-    VERSION.as_ptr() as *const c_char
+    ffi_guard!(std::ptr::null(), {
+        static VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
+        VERSION.as_ptr() as *const c_char
+    })
 }
 
 /// Returns the C-ABI contract version (see `DF_ABI_VERSION` in downloadforge.h).
 #[no_mangle]
 pub extern "C" fn df_abi_version() -> u32 {
-    DF_ABI_VERSION
+    ffi_guard!(0, { DF_ABI_VERSION })
 }
 
 /// Frees a string previously allocated by this library.
@@ -2110,9 +2126,11 @@ pub extern "C" fn df_abi_version() -> u32 {
 /// `s` must be NULL or a pointer returned by this library that has not been freed yet.
 #[no_mangle]
 pub unsafe extern "C" fn df_string_free(s: *mut c_char) {
-    if !s.is_null() {
-        let _ = CString::from_raw(s);
-    }
+    ffi_guard!((), {
+        if !s.is_null() {
+            let _ = CString::from_raw(s);
+        }
+    })
 }
 
 /// Initializes a new DownloadForge engine instance and background async runtime.
@@ -2122,145 +2140,187 @@ pub unsafe extern "C" fn df_string_free(s: *mut c_char) {
 /// `parts_dir` must be NULL or a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineHandle {
-    let result = catch_unwind(|| {
-        if parts_dir.is_null() {
-            return std::ptr::null_mut();
-        }
-        let parts_path_str = match CStr::from_ptr(parts_dir).to_str() {
-            Ok(s) => s,
-            Err(_) => return std::ptr::null_mut(),
-        };
-        let runtime = match Runtime::new() {
-            Ok(rt) => rt,
-            Err(_) => return std::ptr::null_mut(),
-        };
-
-        let parts_path = PathBuf::from(parts_path_str);
-        let _ = std::fs::create_dir_all(&parts_path);
-        let db_path = parts_path.join("downloads.db");
-        let mut storage_error: Option<String> = None;
-        let storage = match Storage::open(&db_path) {
-            Ok(s) => Arc::new(Mutex::new(s)),
-            Err(e) => {
-                let err_msg = format!(
-                    "Database cannot open {}: {e}; persistence disabled",
-                    db_path.display()
-                );
-                eprintln!("[DownloadForge Storage] {err_msg}");
-                storage_error = Some(err_msg);
-                match Storage::open(":memory:") {
-                    Ok(s) => Arc::new(Mutex::new(s)),
-                    Err(_) => return std::ptr::null_mut(),
-                }
+    ffi_guard!(std::ptr::null_mut(), {
+        let result = catch_unwind(|| {
+            if parts_dir.is_null() {
+                return std::ptr::null_mut();
             }
-        };
-        let store = match download_core::persist::JobStore::spawn(&db_path) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                let err_msg = format!(
-                    "ENGINE_DB cannot open {}: {e}; persistence disabled",
-                    db_path.display()
-                );
-                eprintln!("[DownloadForge Storage] {err_msg}");
-                if storage_error.is_none() {
-                    storage_error = Some(err_msg);
-                }
-                None
-            }
-        };
-        let mut engine = match DownloadEngine::new(&parts_path) {
-            Ok(eng) => eng,
-            Err(_) => return std::ptr::null_mut(),
-        };
-        if let Some(s) = store {
-            engine = engine.with_store(s);
-        }
-        // P7-5: passwords live in the OS keyring. Move any left in the database there first;
-        // a password is only removed from SQLite once the keyring has it.
-        let secrets = download_storage::secrets::default_store();
-        // Persisted settings take effect from the first job, not only after the next change.
-        // Proxy password is loaded asynchronously in the background so slow keyrings never block startup (P10-0).
-        match storage.lock().map(|st| st.get_typed_settings()) {
-            Ok(Ok(settings)) => apply_settings(&engine, &settings, None),
-            Err(_) => eprintln!("[DownloadForge Storage] settings lock poisoned"),
-            Ok(Err(e)) => eprintln!("[DownloadForge Storage] loading settings failed: {e}"),
-        }
-
-        // Run recovery and populate Shared.jobs
-        let recovered = runtime
-            .block_on(async {
-                let r = engine.recover(&db_path).await;
-                // Recovery rewrites statuses (e.g. SABR -> SESSION_EXPIRED) through the store;
-                // they must be committed before the rows are read back below.
-                if let Some(store) = engine.store() {
-                    store.flush().await;
-                }
-                r
-            })
-            .unwrap_or_else(|e| {
-                eprintln!("[DownloadForge Storage] ENGINE_DB recovery failed: {e}");
-                Vec::new()
-            });
-        // Recovered request context per job: non-secret headers and, crucially, `public_only`
-        // for browser-originated jobs. A re-probe after restart must keep the SSRF policy.
-        let recovered_auth: HashMap<String, Option<RequestAuth>> = recovered
-            .into_iter()
-            .map(|r| (r.job.id, r.job.auth))
-            .collect();
-        let auth_of = |id: &str| recovered_auth.get(id).cloned().flatten();
-
-        let all_db_rows = storage
-            .lock()
-            .ok()
-            .and_then(|s| s.load_all().ok())
-            .unwrap_or_default();
-        let records_by_id: HashMap<String, (DownloadRecord, Vec<SegmentRecord>)> = all_db_rows
-            .into_iter()
-            .map(|(r, s)| (r.id.clone(), (r, s)))
-            .collect();
-
-        let mut initial_jobs = HashMap::new();
-        for (id, (rec, _)) in &records_by_id {
-            if rec.parent_id.is_some() {
-                continue;
-            }
-            let job_speed_limit = if rec.speed_limit > 0 {
-                Some(rec.speed_limit)
-            } else {
-                None
+            let parts_path_str = match CStr::from_ptr(parts_dir).to_str() {
+                Ok(s) => s,
+                Err(_) => return std::ptr::null_mut(),
             };
-            let job_file_exists_policy = rec.file_exists_policy.as_deref().and_then(|s| match s {
-                "rename" => Some(download_files::FileExistsPolicy::Rename),
-                "overwrite" => Some(download_files::FileExistsPolicy::Overwrite),
-                "ask" => Some(download_files::FileExistsPolicy::Ask),
-                _ => None,
-            });
-            match rec.kind {
-                DownloadKind::Adaptive => {
-                    let v_id = format!("{}-v", id);
-                    let a_id = format!("{}-a", id);
-                    let v_rec = records_by_id.get(&v_id).map(|(r, _)| r);
-                    let a_rec = records_by_id.get(&a_id).map(|(r, _)| r);
-                    if let (Some(vr), Some(ar)) = (v_rec, a_rec) {
-                        let kind = JobKind::Adaptive {
-                            video: PlainSpec {
-                                url: vr.url.clone(),
-                                filename: vr.filename.clone(),
-                                dir: PathBuf::from(&vr.directory),
-                                connections: vr.connections as usize,
-                                auth: auth_of(&v_id),
+            let runtime = match Runtime::new() {
+                Ok(rt) => rt,
+                Err(_) => return std::ptr::null_mut(),
+            };
+
+            let parts_path = PathBuf::from(parts_path_str);
+            let _ = std::fs::create_dir_all(&parts_path);
+            download_core::init_logging(&parts_path);
+            let db_path = parts_path.join("downloads.db");
+            let mut storage_error: Option<String> = None;
+            let storage = match Storage::open(&db_path) {
+                Ok(s) => Arc::new(Mutex::new(s)),
+                Err(e) => {
+                    let err_msg = format!(
+                        "Database cannot open {}: {e}; persistence disabled",
+                        db_path.display()
+                    );
+                    tracing::error!("[DownloadForge Storage] {err_msg}");
+                    storage_error = Some(err_msg);
+                    match Storage::open(":memory:") {
+                        Ok(s) => Arc::new(Mutex::new(s)),
+                        Err(_) => return std::ptr::null_mut(),
+                    }
+                }
+            };
+            let store = match download_core::persist::JobStore::spawn(&db_path) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    let err_msg = format!(
+                        "ENGINE_DB cannot open {}: {e}; persistence disabled",
+                        db_path.display()
+                    );
+                    tracing::error!("[DownloadForge Storage] {err_msg}");
+                    if storage_error.is_none() {
+                        storage_error = Some(err_msg);
+                    }
+                    None
+                }
+            };
+            let mut engine = match DownloadEngine::new(&parts_path) {
+                Ok(eng) => eng,
+                Err(_) => return std::ptr::null_mut(),
+            };
+            if let Some(s) = store {
+                engine = engine.with_store(s);
+            }
+            // P7-5: passwords live in the OS keyring. Move any left in the database there first;
+            // a password is only removed from SQLite once the keyring has it.
+            let secrets = download_storage::secrets::default_store();
+            // Persisted settings take effect from the first job, not only after the next change.
+            // Proxy password is loaded asynchronously in the background so slow keyrings never block startup (P10-0).
+            match storage.lock().map(|st| st.get_typed_settings()) {
+                Ok(Ok(settings)) => apply_settings(&engine, &settings, None),
+                Err(_) => tracing::error!("[DownloadForge Storage] settings lock poisoned"),
+                Ok(Err(e)) => {
+                    tracing::error!("[DownloadForge Storage] loading settings failed: {e}")
+                }
+            }
+
+            // Run recovery and populate Shared.jobs
+            let recovered = runtime
+                .block_on(async {
+                    let r = engine.recover(&db_path).await;
+                    // Recovery rewrites statuses (e.g. SABR -> SESSION_EXPIRED) through the store;
+                    // they must be committed before the rows are read back below.
+                    if let Some(store) = engine.store() {
+                        store.flush().await;
+                    }
+                    r
+                })
+                .unwrap_or_else(|e| {
+                    tracing::error!("[DownloadForge Storage] ENGINE_DB recovery failed: {e}");
+                    Vec::new()
+                });
+            // Recovered request context per job: non-secret headers and, crucially, `public_only`
+            // for browser-originated jobs. A re-probe after restart must keep the SSRF policy.
+            let recovered_auth: HashMap<String, Option<RequestAuth>> = recovered
+                .into_iter()
+                .map(|r| (r.job.id, r.job.auth))
+                .collect();
+            let auth_of = |id: &str| recovered_auth.get(id).cloned().flatten();
+
+            let all_db_rows = storage
+                .lock()
+                .ok()
+                .and_then(|s| s.load_all().ok())
+                .unwrap_or_default();
+            let records_by_id: HashMap<String, (DownloadRecord, Vec<SegmentRecord>)> = all_db_rows
+                .into_iter()
+                .map(|(r, s)| (r.id.clone(), (r, s)))
+                .collect();
+
+            let mut initial_jobs = HashMap::new();
+            for (id, (rec, _)) in &records_by_id {
+                if rec.parent_id.is_some() {
+                    continue;
+                }
+                let job_speed_limit = if rec.speed_limit > 0 {
+                    Some(rec.speed_limit)
+                } else {
+                    None
+                };
+                let job_file_exists_policy =
+                    rec.file_exists_policy.as_deref().and_then(|s| match s {
+                        "rename" => Some(download_files::FileExistsPolicy::Rename),
+                        "overwrite" => Some(download_files::FileExistsPolicy::Overwrite),
+                        "ask" => Some(download_files::FileExistsPolicy::Ask),
+                        _ => None,
+                    });
+                match rec.kind {
+                    DownloadKind::Adaptive => {
+                        let v_id = format!("{}-v", id);
+                        let a_id = format!("{}-a", id);
+                        let v_rec = records_by_id.get(&v_id).map(|(r, _)| r);
+                        let a_rec = records_by_id.get(&a_id).map(|(r, _)| r);
+                        if let (Some(vr), Some(ar)) = (v_rec, a_rec) {
+                            let kind = JobKind::Adaptive {
+                                video: PlainSpec {
+                                    url: vr.url.clone(),
+                                    filename: vr.filename.clone(),
+                                    dir: PathBuf::from(&vr.directory),
+                                    connections: vr.connections as usize,
+                                    auth: auth_of(&v_id),
+                                },
+                                audio: PlainSpec {
+                                    url: ar.url.clone(),
+                                    filename: ar.filename.clone(),
+                                    dir: PathBuf::from(&ar.directory),
+                                    connections: ar.connections as usize,
+                                    auth: auth_of(&a_id),
+                                },
+                                video_job_id: v_id,
+                                audio_job_id: a_id,
+                                output_dir: PathBuf::from(&rec.directory),
+                                output_name: rec.filename.clone(),
+                            };
+                            let phase = match rec.status.as_str() {
+                                "error" => Phase::Failed,
+                                _ => Phase::Ready,
+                            };
+                            initial_jobs.insert(
+                                id.clone(),
+                                JobEntry {
+                                    kind,
+                                    phase,
+                                    start_when_ready: false,
+                                    speed_limit: job_speed_limit,
+                                    file_exists_policy: job_file_exists_policy,
+                                },
+                            );
+                        }
+                    }
+                    DownloadKind::Sabr => {
+                        initial_jobs.insert(
+                            id.clone(),
+                            JobEntry {
+                                kind: JobKind::Sabr(None),
+                                phase: Phase::Failed,
+                                start_when_ready: false,
+                                speed_limit: job_speed_limit,
+                                file_exists_policy: job_file_exists_policy,
                             },
-                            audio: PlainSpec {
-                                url: ar.url.clone(),
-                                filename: ar.filename.clone(),
-                                dir: PathBuf::from(&ar.directory),
-                                connections: ar.connections as usize,
-                                auth: auth_of(&a_id),
-                            },
-                            video_job_id: v_id,
-                            audio_job_id: a_id,
-                            output_dir: PathBuf::from(&rec.directory),
-                            output_name: rec.filename.clone(),
+                        );
+                    }
+                    DownloadKind::Ftp => {
+                        let job = download_ftp::FtpJob {
+                            url: rec.url.clone(),
+                            dest_dir: PathBuf::from(&rec.directory),
+                            filename: rec.filename.clone(),
+                            connections: rec.connections.max(1) as usize,
+                            site_login: None,
+                            file_exists: download_files::FileExistsPolicy::Rename,
                         };
                         let phase = match rec.status.as_str() {
                             "error" => Phase::Failed,
@@ -2269,7 +2329,7 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                         initial_jobs.insert(
                             id.clone(),
                             JobEntry {
-                                kind,
+                                kind: JobKind::Ftp(job, rec.public_only),
                                 phase,
                                 start_when_ready: false,
                                 speed_limit: job_speed_limit,
@@ -2277,84 +2337,57 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                             },
                         );
                     }
-                }
-                DownloadKind::Sabr => {
-                    initial_jobs.insert(
-                        id.clone(),
-                        JobEntry {
-                            kind: JobKind::Sabr(None),
-                            phase: Phase::Failed,
-                            start_when_ready: false,
-                            speed_limit: job_speed_limit,
-                            file_exists_policy: job_file_exists_policy,
-                        },
-                    );
-                }
-                DownloadKind::Ftp => {
-                    let job = download_ftp::FtpJob {
-                        url: rec.url.clone(),
-                        dest_dir: PathBuf::from(&rec.directory),
-                        filename: rec.filename.clone(),
-                        connections: rec.connections.max(1) as usize,
-                        site_login: None,
-                        file_exists: download_files::FileExistsPolicy::Rename,
-                    };
-                    let phase = match rec.status.as_str() {
-                        "error" => Phase::Failed,
-                        _ => Phase::Ready,
-                    };
-                    initial_jobs.insert(
-                        id.clone(),
-                        JobEntry {
-                            kind: JobKind::Ftp(job, rec.public_only),
-                            phase,
-                            start_when_ready: false,
-                            speed_limit: job_speed_limit,
-                            file_exists_policy: job_file_exists_policy,
-                        },
-                    );
-                }
-                DownloadKind::Hls => {
-                    let headers: HashMap<String, String> =
-                        serde_json::from_str(&rec.safe_headers_json).unwrap_or_default();
-                    let downloader = Arc::new(download_hls::HlsDownloader::new(
-                        rec.url.clone(),
-                        PathBuf::from(&rec.directory),
-                        rec.filename.clone(),
-                        headers,
-                        rec.public_only,
-                        rec.connections as usize,
-                    ));
-                    let phase = match rec.status.as_str() {
-                        "error" => Phase::Failed,
-                        _ => Phase::Ready,
-                    };
-                    initial_jobs.insert(
-                        id.clone(),
-                        JobEntry {
-                            kind: JobKind::Hls(Some(downloader)),
-                            phase,
-                            start_when_ready: false,
-                            speed_limit: job_speed_limit,
-                            file_exists_policy: job_file_exists_policy,
-                        },
-                    );
-                }
-                DownloadKind::Dash => {
-                    let headers: HashMap<String, String> =
-                        serde_json::from_str(&rec.safe_headers_json).unwrap_or_default();
-                    let manifest_path = parts_path.join(format!("{}.mpd", rec.id));
-                    let downloader = if manifest_path.exists() {
-                        if let Ok(content) = std::fs::read_to_string(&manifest_path) {
-                            Arc::new(download_dash::DashDownloader::with_manifest_content(
-                                content,
-                                rec.url.clone(),
-                                PathBuf::from(&rec.directory),
-                                rec.filename.clone(),
-                                headers,
-                                rec.connections as usize,
-                                rec.public_only,
-                            ))
+                    DownloadKind::Hls => {
+                        let headers: HashMap<String, String> =
+                            serde_json::from_str(&rec.safe_headers_json).unwrap_or_default();
+                        let downloader = Arc::new(download_hls::HlsDownloader::new(
+                            rec.url.clone(),
+                            PathBuf::from(&rec.directory),
+                            rec.filename.clone(),
+                            headers,
+                            rec.public_only,
+                            rec.connections as usize,
+                        ));
+                        let phase = match rec.status.as_str() {
+                            "error" => Phase::Failed,
+                            _ => Phase::Ready,
+                        };
+                        initial_jobs.insert(
+                            id.clone(),
+                            JobEntry {
+                                kind: JobKind::Hls(Some(downloader)),
+                                phase,
+                                start_when_ready: false,
+                                speed_limit: job_speed_limit,
+                                file_exists_policy: job_file_exists_policy,
+                            },
+                        );
+                    }
+                    DownloadKind::Dash => {
+                        let headers: HashMap<String, String> =
+                            serde_json::from_str(&rec.safe_headers_json).unwrap_or_default();
+                        let manifest_path = parts_path.join(format!("{}.mpd", rec.id));
+                        let downloader = if manifest_path.exists() {
+                            if let Ok(content) = std::fs::read_to_string(&manifest_path) {
+                                Arc::new(download_dash::DashDownloader::with_manifest_content(
+                                    content,
+                                    rec.url.clone(),
+                                    PathBuf::from(&rec.directory),
+                                    rec.filename.clone(),
+                                    headers,
+                                    rec.connections as usize,
+                                    rec.public_only,
+                                ))
+                            } else {
+                                Arc::new(download_dash::DashDownloader::new(
+                                    rec.url.clone(),
+                                    PathBuf::from(&rec.directory),
+                                    rec.filename.clone(),
+                                    headers,
+                                    rec.connections as usize,
+                                    rec.public_only,
+                                ))
+                            }
                         } else {
                             Arc::new(download_dash::DashDownloader::new(
                                 rec.url.clone(),
@@ -2364,292 +2397,283 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                                 rec.connections as usize,
                                 rec.public_only,
                             ))
-                        }
-                    } else {
-                        Arc::new(download_dash::DashDownloader::new(
-                            rec.url.clone(),
-                            PathBuf::from(&rec.directory),
-                            rec.filename.clone(),
-                            headers,
-                            rec.connections as usize,
-                            rec.public_only,
-                        ))
-                    };
-                    let phase = match rec.status.as_str() {
-                        "error" => Phase::Failed,
-                        _ => Phase::Ready,
-                    };
-                    initial_jobs.insert(
-                        id.clone(),
-                        JobEntry {
-                            kind: JobKind::Dash(Some(downloader)),
-                            phase,
-                            start_when_ready: false,
-                            speed_limit: job_speed_limit,
-                            file_exists_policy: job_file_exists_policy,
-                        },
-                    );
-                }
-                DownloadKind::Plain if is_torrent_source(&rec.url) => {
-                    let phase = match rec.status.as_str() {
-                        "error" => Phase::Failed,
-                        _ => Phase::Ready,
-                    };
-                    initial_jobs.insert(
-                        id.clone(),
-                        JobEntry {
-                            kind: JobKind::Torrent {
-                                source: rec.url.clone(),
-                                dir: PathBuf::from(&rec.directory),
+                        };
+                        let phase = match rec.status.as_str() {
+                            "error" => Phase::Failed,
+                            _ => Phase::Ready,
+                        };
+                        initial_jobs.insert(
+                            id.clone(),
+                            JobEntry {
+                                kind: JobKind::Dash(Some(downloader)),
+                                phase,
+                                start_when_ready: false,
+                                speed_limit: job_speed_limit,
+                                file_exists_policy: job_file_exists_policy,
                             },
-                            phase,
-                            start_when_ready: false,
-                            speed_limit: job_speed_limit,
-                            file_exists_policy: job_file_exists_policy,
-                        },
-                    );
-                }
-                DownloadKind::Plain
-                    if storage
-                        .lock()
-                        .ok()
-                        .and_then(|s| s.resolved_source(id).ok().flatten())
-                        .is_some_and(|page| page == rec.url) =>
-                {
-                    // A resolver job that never got its media URLs: resolve again on start.
-                    let auth = auth_of(id);
-                    initial_jobs.insert(
-                        id.clone(),
-                        JobEntry {
-                            kind: JobKind::Resolve(resolve_spec_of(
-                                Path::new(&rec.directory),
-                                &rec.filename,
-                                rec.connections.max(1) as usize,
-                                auth.as_ref(),
-                            )),
-                            phase: Phase::Failed,
-                            start_when_ready: false,
-                            speed_limit: job_speed_limit,
-                            file_exists_policy: job_file_exists_policy,
-                        },
-                    );
-                }
-                DownloadKind::Plain => {
-                    let auth = auth_of(id).or_else(|| {
-                        if rec.public_only {
-                            Some(RequestAuth {
-                                public_only: true,
-                                ..Default::default()
-                            })
-                        } else {
-                            None
-                        }
-                    });
-                    let spec = PlainSpec {
-                        url: rec.url.clone(),
-                        filename: rec.filename.clone(),
-                        dir: PathBuf::from(&rec.directory),
-                        connections: rec.connections as usize,
-                        auth,
-                    };
-                    let phase = match rec.status.as_str() {
-                        "error" => Phase::Failed,
-                        _ => Phase::Ready,
-                    };
-                    initial_jobs.insert(
-                        id.clone(),
-                        JobEntry {
-                            kind: JobKind::Plain(spec),
-                            phase,
-                            start_when_ready: false,
-                            speed_limit: job_speed_limit,
-                            file_exists_policy: job_file_exists_policy,
-                        },
-                    );
-                }
-            }
-        }
-
-        // One set of HTTP clients for the engine and the FFI, so a proxy change reaches both.
-        let http_client = engine.http_client();
-        // P7-5: Site Manager logins answer a server's 401 (Basic, Digest, NTLM) for every HTTP
-        // download, restored ones included. The password comes from the keyring at that moment.
-        {
-            let (storage, secrets) = (Arc::clone(&storage), Arc::clone(&secrets));
-            http_client.set_credential_provider(Some(Arc::new(move |host: &str| {
-                let cred = storage.lock().ok()?.find_credential_for_host(host).ok()??;
-                let cred = with_secret_password(secrets.as_ref(), cred);
-                Some(download_http::ResolvedSiteLogin {
-                    username: cred.username,
-                    password: cred.password,
-                    allow_unencrypted_http: cred.allow_unencrypted_http,
-                })
-            })));
-        }
-
-        let scheduler = QueueScheduler::new();
-        if let Ok(st) = storage.lock() {
-            if let Ok(saved_queues) = st.load_queues() {
-                for q in saved_queues {
-                    scheduler.create_or_update_queue(&q.name, q.max_simultaneous as usize);
-                    let schedule_type = match q.schedule_type {
-                        1 => download_core::scheduler::ScheduleType::Once,
-                        2 => download_core::scheduler::ScheduleType::Daily,
-                        3 => download_core::scheduler::ScheduleType::Weekly,
-                        _ => download_core::scheduler::ScheduleType::Manual,
-                    };
-                    let power_action = PowerAction::from_u32(q.power_action as u32);
-                    let config = download_core::scheduler::QueueScheduleConfig {
-                        schedule_type,
-                        start_time_secs: q.start_time_secs,
-                        stop_time_secs: q.stop_time_secs,
-                        days_mask: q.days_mask as u8,
-                        max_simultaneous: (q.max_simultaneous as usize).max(1),
-                        retry_count_on_failure: q.retry_count,
-                        power_action,
-                        is_sync: q.is_sync,
-                        sync_interval_secs: q.sync_interval_secs,
-                    };
-                    scheduler.configure_full_schedule(&q.name, config);
-                }
-            }
-            // The built-in queues need rows too: queue_items references queues(name).
-            let saved: Vec<String> = st
-                .load_queues()
-                .map(|v| v.into_iter().map(|q| q.name).collect())
-                .unwrap_or_default();
-            for builtin in ["Main download queue", "Synchronization queue"] {
-                if !saved.iter().any(|n| n == builtin) {
-                    let _ = st.save_queue(&download_storage::QueueRecord {
-                        name: builtin.to_string(),
-                        schedule_type: 0,
-                        start_time_secs: None,
-                        stop_time_secs: None,
-                        days_mask: 127,
-                        max_simultaneous: 1,
-                        retry_count: 0,
-                        power_action: 0,
-                        is_sync: builtin == "Synchronization queue",
-                        sync_interval_secs: 300,
-                        is_running: false,
-                    });
-                }
-            }
-            // Membership: waiting jobs in their saved order; finished ones as completed (what a
-            // synchronization queue checks). A finished job is never queued to run again.
-            let records = st.load_all().unwrap_or_default();
-            let status_of = |id: &str| {
-                records
-                    .iter()
-                    .find(|(r, _)| r.id == id)
-                    .map(|(r, _)| r.status.clone())
-            };
-            for q in scheduler.list_queues() {
-                for job_id in st.load_queue_items(&q.name).unwrap_or_default() {
-                    match status_of(&job_id).as_deref() {
-                        Some("complete") => {
-                            scheduler.add_completed(&q.name, &job_id);
-                        }
-                        Some(_) => {
-                            scheduler.add_to_queue(&q.name, &job_id);
-                        }
-                        None => {}
+                        );
+                    }
+                    DownloadKind::Plain if is_torrent_source(&rec.url) => {
+                        let phase = match rec.status.as_str() {
+                            "error" => Phase::Failed,
+                            _ => Phase::Ready,
+                        };
+                        initial_jobs.insert(
+                            id.clone(),
+                            JobEntry {
+                                kind: JobKind::Torrent {
+                                    source: rec.url.clone(),
+                                    dir: PathBuf::from(&rec.directory),
+                                },
+                                phase,
+                                start_when_ready: false,
+                                speed_limit: job_speed_limit,
+                                file_exists_policy: job_file_exists_policy,
+                            },
+                        );
+                    }
+                    DownloadKind::Plain
+                        if storage
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.resolved_source(id).ok().flatten())
+                            .is_some_and(|page| page == rec.url) =>
+                    {
+                        // A resolver job that never got its media URLs: resolve again on start.
+                        let auth = auth_of(id);
+                        initial_jobs.insert(
+                            id.clone(),
+                            JobEntry {
+                                kind: JobKind::Resolve(resolve_spec_of(
+                                    Path::new(&rec.directory),
+                                    &rec.filename,
+                                    rec.connections.max(1) as usize,
+                                    auth.as_ref(),
+                                )),
+                                phase: Phase::Failed,
+                                start_when_ready: false,
+                                speed_limit: job_speed_limit,
+                                file_exists_policy: job_file_exists_policy,
+                            },
+                        );
+                    }
+                    DownloadKind::Plain => {
+                        let auth = auth_of(id).or_else(|| {
+                            if rec.public_only {
+                                Some(RequestAuth {
+                                    public_only: true,
+                                    ..Default::default()
+                                })
+                            } else {
+                                None
+                            }
+                        });
+                        let spec = PlainSpec {
+                            url: rec.url.clone(),
+                            filename: rec.filename.clone(),
+                            dir: PathBuf::from(&rec.directory),
+                            connections: rec.connections as usize,
+                            auth,
+                        };
+                        let phase = match rec.status.as_str() {
+                            "error" => Phase::Failed,
+                            _ => Phase::Ready,
+                        };
+                        initial_jobs.insert(
+                            id.clone(),
+                            JobEntry {
+                                kind: JobKind::Plain(spec),
+                                phase,
+                                start_when_ready: false,
+                                speed_limit: job_speed_limit,
+                                file_exists_policy: job_file_exists_policy,
+                            },
+                        );
                     }
                 }
             }
-            for (r, _) in &records {
-                if let Some(qn) = r.queue_name.as_deref() {
-                    if r.status == "complete" {
-                        scheduler.add_completed(qn, &r.id);
+
+            // One set of HTTP clients for the engine and the FFI, so a proxy change reaches both.
+            let http_client = engine.http_client();
+            // P7-5: Site Manager logins answer a server's 401 (Basic, Digest, NTLM) for every HTTP
+            // download, restored ones included. The password comes from the keyring at that moment.
+            {
+                let (storage, secrets) = (Arc::clone(&storage), Arc::clone(&secrets));
+                http_client.set_credential_provider(Some(Arc::new(move |host: &str| {
+                    let cred = storage.lock().ok()?.find_credential_for_host(host).ok()??;
+                    let cred = with_secret_password(secrets.as_ref(), cred);
+                    Some(download_http::ResolvedSiteLogin {
+                        username: cred.username,
+                        password: cred.password,
+                        allow_unencrypted_http: cred.allow_unencrypted_http,
+                    })
+                })));
+            }
+
+            let scheduler = QueueScheduler::new();
+            if let Ok(st) = storage.lock() {
+                if let Ok(saved_queues) = st.load_queues() {
+                    for q in saved_queues {
+                        scheduler.create_or_update_queue(&q.name, q.max_simultaneous as usize);
+                        let schedule_type = match q.schedule_type {
+                            1 => download_core::scheduler::ScheduleType::Once,
+                            2 => download_core::scheduler::ScheduleType::Daily,
+                            3 => download_core::scheduler::ScheduleType::Weekly,
+                            _ => download_core::scheduler::ScheduleType::Manual,
+                        };
+                        let power_action = PowerAction::from_u32(q.power_action as u32);
+                        let config = download_core::scheduler::QueueScheduleConfig {
+                            schedule_type,
+                            start_time_secs: q.start_time_secs,
+                            stop_time_secs: q.stop_time_secs,
+                            days_mask: q.days_mask as u8,
+                            max_simultaneous: (q.max_simultaneous as usize).max(1),
+                            retry_count_on_failure: q.retry_count,
+                            power_action,
+                            is_sync: q.is_sync,
+                            sync_interval_secs: q.sync_interval_secs,
+                        };
+                        scheduler.configure_full_schedule(&q.name, config);
                     }
                 }
-            }
-        }
-
-        let conversions = load_conversions(&storage);
-        let shared = Arc::new(Shared {
-            engine,
-            http_client,
-            scheduler,
-            storage,
-            storage_error: Mutex::new(storage_error),
-            parts_dir: parts_path.clone(),
-            secrets: Arc::clone(&secrets),
-            cached_proxy_password: Mutex::new(None),
-            cached_has_proxy_password: std::sync::atomic::AtomicI32::new(0),
-            proxy_pw_gen: std::sync::atomic::AtomicU64::new(0),
-            proxy_pw_write: Mutex::new(()),
-            conversions: Mutex::new(conversions),
-            #[cfg(feature = "torrent")]
-            torrent: tokio::sync::OnceCell::new(),
-            active_jobs: Mutex::new(HashMap::new()),
-            jobs: Mutex::new(initial_jobs),
-            callback: Mutex::new(None),
-            settings_callback: Mutex::new(None),
-            queue_finished_callback: Mutex::new(None),
-            mock_power: Arc::new(download_core::power::MockPowerExecutor::new()),
-            use_mock_power: std::sync::atomic::AtomicBool::new(false),
-        });
-
-        // Background load of keyring secrets (proxy password and site credential migration, P10-0)
-        let bg_shared = Arc::clone(&shared);
-        runtime.spawn_blocking(move || {
-            if let Ok(st) = bg_shared.storage.lock() {
-                migrate_site_passwords(&st, bg_shared.secrets.as_ref());
-            }
-            let loaded_pw = bg_shared
-                .secrets
-                .get(download_storage::secrets::PROXY_KEY)
-                .unwrap_or(None);
-            let _lock = bg_shared.proxy_pw_write.lock().unwrap();
-            if bg_shared.proxy_pw_gen.load(Ordering::SeqCst) == 0 {
-                let has = if loaded_pw.as_ref().is_some_and(|p| !p.is_empty()) {
-                    1
-                } else {
-                    0
+                // The built-in queues need rows too: queue_items references queues(name).
+                let saved: Vec<String> = st
+                    .load_queues()
+                    .map(|v| v.into_iter().map(|q| q.name).collect())
+                    .unwrap_or_default();
+                for builtin in ["Main download queue", "Synchronization queue"] {
+                    if !saved.iter().any(|n| n == builtin) {
+                        let _ = st.save_queue(&download_storage::QueueRecord {
+                            name: builtin.to_string(),
+                            schedule_type: 0,
+                            start_time_secs: None,
+                            stop_time_secs: None,
+                            days_mask: 127,
+                            max_simultaneous: 1,
+                            retry_count: 0,
+                            power_action: 0,
+                            is_sync: builtin == "Synchronization queue",
+                            sync_interval_secs: 300,
+                            is_running: false,
+                        });
+                    }
+                }
+                // Membership: waiting jobs in their saved order; finished ones as completed (what a
+                // synchronization queue checks). A finished job is never queued to run again.
+                let records = st.load_all().unwrap_or_default();
+                let status_of = |id: &str| {
+                    records
+                        .iter()
+                        .find(|(r, _)| r.id == id)
+                        .map(|(r, _)| r.status.clone())
                 };
-                *bg_shared.cached_proxy_password.lock().unwrap() = loaded_pw.clone();
-                bg_shared
-                    .cached_has_proxy_password
-                    .store(has, Ordering::SeqCst);
-                if let Ok(st) = bg_shared.storage.lock() {
-                    if let Ok(settings) = st.get_typed_settings() {
-                        apply_settings(&bg_shared.engine, &settings, loaded_pw.as_deref());
+                for q in scheduler.list_queues() {
+                    for job_id in st.load_queue_items(&q.name).unwrap_or_default() {
+                        match status_of(&job_id).as_deref() {
+                            Some("complete") => {
+                                scheduler.add_completed(&q.name, &job_id);
+                            }
+                            Some(_) => {
+                                scheduler.add_to_queue(&q.name, &job_id);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                for (r, _) in &records {
+                    if let Some(qn) = r.queue_name.as_deref() {
+                        if r.status == "complete" {
+                            scheduler.add_completed(qn, &r.id);
+                        }
                     }
                 }
             }
-        });
 
-        // 1-second background queue scheduler tick task (P5-2)
-        let tick_shared = Arc::clone(&shared);
-        let tick_rt = runtime.handle().clone();
-        runtime.spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-            interval.tick().await; // Initial tick fires immediately, consume it
-            loop {
-                interval.tick().await;
-                let events = tick_shared.scheduler.tick();
-                for ev in events {
-                    // Stop time reached: pause what was running (it waits at the queue's front).
-                    pause_jobs(&tick_shared, &ev.stopped_jobs);
-                    start_queued(&tick_shared, &tick_rt, &ev.queue_name, ev.started_jobs);
-                }
-                // P5-5: periodic synchronization checks, off the tick so a slow server never
-                // delays scheduling.
-                for queue in tick_shared.scheduler.sync_queues_due() {
-                    tokio::spawn(sync_check_queue(
-                        Arc::clone(&tick_shared),
-                        tick_rt.clone(),
-                        queue,
-                    ));
-                }
-            }
-        });
+            let conversions = load_conversions(&storage);
+            let shared = Arc::new(Shared {
+                engine,
+                http_client,
+                scheduler,
+                storage,
+                storage_error: Mutex::new(storage_error),
+                parts_dir: parts_path.clone(),
+                secrets: Arc::clone(&secrets),
+                cached_proxy_password: Mutex::new(None),
+                cached_has_proxy_password: std::sync::atomic::AtomicI32::new(0),
+                proxy_pw_gen: std::sync::atomic::AtomicU64::new(0),
+                proxy_pw_write: Mutex::new(()),
+                conversions: Mutex::new(conversions),
+                #[cfg(feature = "torrent")]
+                torrent: tokio::sync::OnceCell::new(),
+                active_jobs: Mutex::new(HashMap::new()),
+                jobs: Mutex::new(initial_jobs),
+                callback: Mutex::new(None),
+                settings_callback: Mutex::new(None),
+                queue_finished_callback: Mutex::new(None),
+                mock_power: Arc::new(download_core::power::MockPowerExecutor::new()),
+                use_mock_power: std::sync::atomic::AtomicBool::new(false),
+            });
 
-        let ctx = Box::new(EngineContext { runtime, shared });
-        Box::into_raw(ctx) as DfEngineHandle
-    });
-    result.unwrap_or(std::ptr::null_mut())
+            // Background load of keyring secrets (proxy password and site credential migration, P10-0)
+            let bg_shared = Arc::clone(&shared);
+            runtime.spawn_blocking(move || {
+                if let Ok(st) = bg_shared.storage.lock() {
+                    migrate_site_passwords(&st, bg_shared.secrets.as_ref());
+                }
+                let loaded_pw = bg_shared
+                    .secrets
+                    .get(download_storage::secrets::PROXY_KEY)
+                    .unwrap_or(None);
+                let _lock = safe_lock(&bg_shared.proxy_pw_write);
+                if bg_shared.proxy_pw_gen.load(Ordering::SeqCst) == 0 {
+                    let has = if loaded_pw.as_ref().is_some_and(|p| !p.is_empty()) {
+                        1
+                    } else {
+                        0
+                    };
+                    *safe_lock(&bg_shared.cached_proxy_password) = loaded_pw.clone();
+                    bg_shared
+                        .cached_has_proxy_password
+                        .store(has, Ordering::SeqCst);
+                    if let Ok(st) = bg_shared.storage.lock() {
+                        if let Ok(settings) = st.get_typed_settings() {
+                            apply_settings(&bg_shared.engine, &settings, loaded_pw.as_deref());
+                        }
+                    }
+                }
+            });
+
+            // 1-second background queue scheduler tick task (P5-2)
+            let tick_shared = Arc::clone(&shared);
+            let tick_rt = runtime.handle().clone();
+            runtime.spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                interval.tick().await; // Initial tick fires immediately, consume it
+                loop {
+                    interval.tick().await;
+                    let events = tick_shared.scheduler.tick();
+                    for ev in events {
+                        // Stop time reached: pause what was running (it waits at the queue's front).
+                        pause_jobs(&tick_shared, &ev.stopped_jobs);
+                        start_queued(&tick_shared, &tick_rt, &ev.queue_name, ev.started_jobs);
+                    }
+                    // P5-5: periodic synchronization checks, off the tick so a slow server never
+                    // delays scheduling.
+                    for queue in tick_shared.scheduler.sync_queues_due() {
+                        tokio::spawn(sync_check_queue(
+                            Arc::clone(&tick_shared),
+                            tick_rt.clone(),
+                            queue,
+                        ));
+                    }
+                }
+            });
+
+            let ctx = Box::new(EngineContext { runtime, shared });
+            Box::into_raw(ctx) as DfEngineHandle
+        });
+        result.unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// Destroys a DownloadForge engine instance and cancels any running downloads.
@@ -2658,30 +2682,32 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
 /// `handle` must be NULL or a handle from `df_engine_create` that has not been destroyed yet.
 #[no_mangle]
 pub unsafe extern "C" fn df_engine_destroy(handle: DfEngineHandle) {
-    if handle.is_null() {
-        return;
-    }
-    let _ = catch_unwind(|| {
-        let ctx = Box::from_raw(handle as *mut EngineContext);
-        // Silence callbacks first: the host may be tearing down the object behind user_data.
-        if let Ok(mut cb) = ctx.callback.lock() {
-            *cb = None;
+    ffi_guard!((), {
+        if handle.is_null() {
+            return;
         }
-        if let Ok(mut qcb) = ctx.queue_finished_callback.lock() {
-            *qcb = None;
-        }
-        if let Ok(jobs) = ctx.active_jobs.lock() {
-            for job in jobs.values() {
-                job.cancel_token.cancel();
+        let _ = catch_unwind(|| {
+            let ctx = Box::from_raw(handle as *mut EngineContext);
+            // Silence callbacks first: the host may be tearing down the object behind user_data.
+            if let Ok(mut cb) = ctx.callback.lock() {
+                *cb = None;
             }
-        }
-        if let Some(store) = ctx.engine.store() {
-            ctx.runtime.block_on(async { store.flush().await });
-        }
-        let EngineContext { runtime, shared } = *ctx;
-        runtime.shutdown_timeout(std::time::Duration::from_secs(2));
-        drop(shared);
-    });
+            if let Ok(mut qcb) = ctx.queue_finished_callback.lock() {
+                *qcb = None;
+            }
+            if let Ok(jobs) = ctx.active_jobs.lock() {
+                for job in jobs.values() {
+                    job.cancel_token.cancel();
+                }
+            }
+            if let Some(store) = ctx.engine.store() {
+                ctx.runtime.block_on(async { store.flush().await });
+            }
+            let EngineContext { runtime, shared } = *ctx;
+            runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+            drop(shared);
+        });
+    })
 }
 
 /// Returns whether the engine encountered a persistent storage initialization failure.
@@ -2697,26 +2723,28 @@ pub unsafe extern "C" fn df_engine_storage_error(
     out_buf: *mut c_char,
     out_size: u32,
 ) -> c_int {
-    if handle.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let guard = match ctx.storage_error.lock() {
-        Ok(g) => g,
-        Err(_) => return DF_ERR_ENGINE,
-    };
-    match guard.as_deref() {
-        Some(msg) => {
-            write_c_string(msg, out_buf, out_size);
-            1
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        None => {
-            if !out_buf.is_null() && out_size > 0 {
-                *out_buf = 0;
+        let ctx = &*(handle as *const EngineContext);
+        let guard = match ctx.storage_error.lock() {
+            Ok(g) => g,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        match guard.as_deref() {
+            Some(msg) => {
+                write_c_string(msg, out_buf, out_size);
+                1
             }
-            0
+            None => {
+                if !out_buf.is_null() && out_size > 0 {
+                    *out_buf = 0;
+                }
+                0
+            }
         }
-    }
+    })
 }
 
 /// Resolves a standardized error code string to its user-friendly catalogue message.
@@ -2725,29 +2753,31 @@ pub unsafe extern "C" fn df_engine_storage_error(
 /// `code` must be NULL or a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn df_error_catalog_message(code: *const c_char) -> *const c_char {
-    if code.is_null() {
-        return std::ptr::null();
-    }
-    let c_str = CStr::from_ptr(code);
-    let Ok(code_str) = c_str.to_str() else {
-        return std::ptr::null();
-    };
-    // One NUL-terminated copy of each download-api message, built once and kept for the
-    // process lifetime so the returned pointer stays valid (download-api is the only source).
-    static MESSAGES: std::sync::OnceLock<HashMap<download_api::ErrorCode, CString>> =
-        std::sync::OnceLock::new();
-    let table = MESSAGES.get_or_init(|| {
-        download_api::ErrorCode::ALL
-            .iter()
-            .map(|c| {
-                let m = CString::new(c.user_facing_message()).expect("no NUL in catalogue");
-                (*c, m)
-            })
-            .collect()
-    });
-    download_api::ErrorCode::from_code_str(code_str)
-        .and_then(|c| table.get(&c))
-        .map_or(std::ptr::null(), |m| m.as_ptr())
+    ffi_guard!(std::ptr::null(), {
+        if code.is_null() {
+            return std::ptr::null();
+        }
+        let c_str = CStr::from_ptr(code);
+        let Ok(code_str) = c_str.to_str() else {
+            return std::ptr::null();
+        };
+        // One NUL-terminated copy of each download-api message, built once and kept for the
+        // process lifetime so the returned pointer stays valid (download-api is the only source).
+        static MESSAGES: std::sync::OnceLock<HashMap<download_api::ErrorCode, CString>> =
+            std::sync::OnceLock::new();
+        let table = MESSAGES.get_or_init(|| {
+            download_api::ErrorCode::ALL
+                .iter()
+                .map(|c| {
+                    let m = CString::new(c.user_facing_message()).unwrap_or_default();
+                    (*c, m)
+                })
+                .collect()
+        });
+        download_api::ErrorCode::from_code_str(code_str)
+            .and_then(|c| table.get(&c))
+            .map_or(std::ptr::null(), |m| m.as_ptr())
+    })
 }
 
 /// Registers a progress callback for real-time progress events and segment visualization.
@@ -2761,16 +2791,18 @@ pub unsafe extern "C" fn df_set_progress_callback(
     callback: Option<DfProgressCallback>,
     user_data: *mut c_void,
 ) -> c_int {
-    if handle.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let mut cb_guard = match ctx.callback.lock() {
-        Ok(g) => g,
-        Err(_) => return DF_ERR_ENGINE,
-    };
-    *cb_guard = callback.map(|cb| (cb, user_data as usize));
-    DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        let mut cb_guard = match ctx.callback.lock() {
+            Ok(g) => g,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        *cb_guard = callback.map(|cb| (cb, user_data as usize));
+        DF_OK
+    })
 }
 
 /// Probes a remote URL for Range support, Content-Length, and validators.
@@ -2787,42 +2819,44 @@ pub unsafe extern "C" fn df_probe_url(
     url: *const c_char,
     out_result: *mut DfProbeResult,
 ) -> c_int {
-    if handle.is_null() || url.is_null() || out_result.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let url_str = match CStr::from_ptr(url).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let probe_res = ctx
-        .runtime
-        .block_on(async { ctx.http_client.probe(url_str).await });
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || url.is_null() || out_result.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let url_str = match CStr::from_ptr(url).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        let probe_res = ctx
+            .runtime
+            .block_on(async { ctx.http_client.probe(url_str).await });
 
-    match probe_res {
-        Ok(info) => {
-            (*out_result).success = 1;
-            (*out_result).total_bytes = info.total_bytes.unwrap_or(0);
-            (*out_result).ranges_supported = info.ranges as c_int;
-            (*out_result).validator = match info.validator {
-                Some(v) => CString::new(v)
+        match probe_res {
+            Ok(info) => {
+                (*out_result).success = 1;
+                (*out_result).total_bytes = info.total_bytes.unwrap_or(0);
+                (*out_result).ranges_supported = info.ranges as c_int;
+                (*out_result).validator = match info.validator {
+                    Some(v) => CString::new(v)
+                        .map(|cs| cs.into_raw())
+                        .unwrap_or(std::ptr::null_mut()),
+                    None => std::ptr::null_mut(),
+                };
+                (*out_result).error_message = std::ptr::null_mut();
+            }
+            Err(e) => {
+                (*out_result).success = 0;
+                (*out_result).total_bytes = 0;
+                (*out_result).ranges_supported = 0;
+                (*out_result).validator = std::ptr::null_mut();
+                (*out_result).error_message = CString::new(e.to_string())
                     .map(|cs| cs.into_raw())
-                    .unwrap_or(std::ptr::null_mut()),
-                None => std::ptr::null_mut(),
-            };
-            (*out_result).error_message = std::ptr::null_mut();
+                    .unwrap_or(std::ptr::null_mut());
+            }
         }
-        Err(e) => {
-            (*out_result).success = 0;
-            (*out_result).total_bytes = 0;
-            (*out_result).ranges_supported = 0;
-            (*out_result).validator = std::ptr::null_mut();
-            (*out_result).error_message = CString::new(e.to_string())
-                .map(|cs| cs.into_raw())
-                .unwrap_or(std::ptr::null_mut());
-        }
-    }
-    DF_OK
+        DF_OK
+    })
 }
 
 /// Frees memory allocated within a DfProbeResult.
@@ -2831,16 +2865,18 @@ pub unsafe extern "C" fn df_probe_url(
 /// `result` must be NULL or point to a `DfProbeResult` filled by `df_probe_url`.
 #[no_mangle]
 pub unsafe extern "C" fn df_probe_result_free(result: *mut DfProbeResult) {
-    if !result.is_null() {
-        if !(*result).validator.is_null() {
-            let _ = CString::from_raw((*result).validator);
-            (*result).validator = std::ptr::null_mut();
+    ffi_guard!((), {
+        if !result.is_null() {
+            if !(*result).validator.is_null() {
+                let _ = CString::from_raw((*result).validator);
+                (*result).validator = std::ptr::null_mut();
+            }
+            if !(*result).error_message.is_null() {
+                let _ = CString::from_raw((*result).error_message);
+                (*result).error_message = std::ptr::null_mut();
+            }
         }
-        if !(*result).error_message.is_null() {
-            let _ = CString::from_raw((*result).error_message);
-            (*result).error_message = std::ptr::null_mut();
-        }
-    }
+    })
 }
 
 fn parse_auth_from_headers_json(url: &str, headers_json: *const c_char) -> Option<RequestAuth> {
@@ -2965,7 +3001,7 @@ fn media_filename(name: &str, url: &str) -> String {
 }
 
 fn register(ctx: &EngineContext, id: &str, kind: JobKind, phase: Phase) {
-    ctx.jobs.lock().expect("jobs lock").insert(
+    safe_lock(&ctx.jobs).insert(
         id.to_string(),
         JobEntry {
             kind,
@@ -2995,91 +3031,93 @@ pub unsafe extern "C" fn df_download_add_with_headers(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
-    if handle.is_null() || url.is_null() || destination_dir.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (url_str, filename_str, dest_dir_str) =
-        match (req_str(url), opt_str(filename), req_str(destination_dir)) {
-            (Ok(u), Ok(f), Ok(d)) => (u, f.unwrap_or(""), d),
-            _ => return DF_ERR_INVALID_UTF8,
-        };
-    let ctx = &*(handle as *const EngineContext);
-
-    // P7-10: magnet links are torrents, added by the user only (never from a web page).
-    if url_str.trim_start().starts_with("magnet:") {
-        if !headers_json.is_null() {
-            return DF_ERR_ENGINE;
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || url.is_null() || destination_dir.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        return match add_torrent(ctx, url_str.trim(), dest_dir_str) {
-            Ok(id) => {
-                write_job_id(&id, out_job_id, out_job_id_size);
-                DF_OK
-            }
-            Err(rc) => rc,
-        };
-    }
+        let (url_str, filename_str, dest_dir_str) =
+            match (req_str(url), opt_str(filename), req_str(destination_dir)) {
+                (Ok(u), Ok(f), Ok(d)) => (u, f.unwrap_or(""), d),
+                _ => return DF_ERR_INVALID_UTF8,
+            };
+        let ctx = &*(handle as *const EngineContext);
 
-    // P7-3: FTP/FTPS URLs go to the FTP downloader; a browser origin (headers given) keeps
-    // public_only as for HTTP (A5.15).
-    if is_ftp_url(url_str) {
-        return match add_ftp(
-            ctx,
-            url_str,
-            filename_str,
-            dest_dir_str,
-            connections,
-            !headers_json.is_null(),
-        ) {
-            Ok(id) => {
-                write_job_id(&id, out_job_id, out_job_id_size);
-                DF_OK
+        // P7-10: magnet links are torrents, added by the user only (never from a web page).
+        if url_str.trim_start().starts_with("magnet:") {
+            if !headers_json.is_null() {
+                return DF_ERR_ENGINE;
             }
-            Err(rc) => rc,
-        };
-    }
+            return match add_torrent(ctx, url_str.trim(), dest_dir_str) {
+                Ok(id) => {
+                    write_job_id(&id, out_job_id, out_job_id_size);
+                    DF_OK
+                }
+                Err(rc) => rc,
+            };
+        }
 
-    // P3-4 & P4-2: If same URL is already actively downloading or preparing, return its existing ID
-    {
-        let active = ctx.active_jobs.lock().unwrap();
-        let jobs = ctx.jobs.lock().unwrap();
-        for (id, entry) in jobs.iter() {
-            let is_active = active.contains_key(id) || entry.start_when_ready;
-            if is_active {
-                let matches_url = match &entry.kind {
-                    JobKind::Plain(s) => s.url == url_str,
-                    JobKind::Adaptive { video, .. } => video.url == url_str,
-                    _ => false,
-                };
-                if matches_url {
-                    write_job_id(id, out_job_id, out_job_id_size);
-                    return DF_OK;
+        // P7-3: FTP/FTPS URLs go to the FTP downloader; a browser origin (headers given) keeps
+        // public_only as for HTTP (A5.15).
+        if is_ftp_url(url_str) {
+            return match add_ftp(
+                ctx,
+                url_str,
+                filename_str,
+                dest_dir_str,
+                connections,
+                !headers_json.is_null(),
+            ) {
+                Ok(id) => {
+                    write_job_id(&id, out_job_id, out_job_id_size);
+                    DF_OK
+                }
+                Err(rc) => rc,
+            };
+        }
+
+        // P3-4 & P4-2: If same URL is already actively downloading or preparing, return its existing ID
+        {
+            let active = safe_lock(&ctx.active_jobs);
+            let jobs = safe_lock(&ctx.jobs);
+            for (id, entry) in jobs.iter() {
+                let is_active = active.contains_key(id) || entry.start_when_ready;
+                if is_active {
+                    let matches_url = match &entry.kind {
+                        JobKind::Plain(s) => s.url == url_str,
+                        JobKind::Adaptive { video, .. } => video.url == url_str,
+                        _ => false,
+                    };
+                    if matches_url {
+                        write_job_id(id, out_job_id, out_job_id_size);
+                        return DF_OK;
+                    }
                 }
             }
         }
-    }
 
-    let job_id = Uuid::new_v4().to_string();
-    let spec = PlainSpec {
-        url: url_str.to_string(),
-        // No name given: leave it empty so the engine resolves it from Content-Disposition,
-        // the final URL or the MIME type (P3-3). HLS playlists keep their `.mp4` naming.
-        filename: if filename_str.trim().is_empty() && !is_hls_url(url_str) {
-            String::new()
-        } else {
-            media_filename(filename_str, url_str)
-        },
-        dir: PathBuf::from(dest_dir_str),
-        connections: connections.max(1) as usize,
-        auth: parse_auth_from_headers_json(url_str, headers_json),
-    };
-    register(ctx, &job_id, JobKind::Plain(spec), Phase::Preparing);
-    spawn_prepare(
-        Arc::clone(&ctx.shared),
-        ctx.runtime.handle(),
-        job_id.clone(),
-    );
-    write_job_id(&job_id, out_job_id, out_job_id_size);
-    DF_OK
+        let job_id = Uuid::new_v4().to_string();
+        let spec = PlainSpec {
+            url: url_str.to_string(),
+            // No name given: leave it empty so the engine resolves it from Content-Disposition,
+            // the final URL or the MIME type (P3-3). HLS playlists keep their `.mp4` naming.
+            filename: if filename_str.trim().is_empty() && !is_hls_url(url_str) {
+                String::new()
+            } else {
+                media_filename(filename_str, url_str)
+            },
+            dir: PathBuf::from(dest_dir_str),
+            connections: connections.max(1) as usize,
+            auth: parse_auth_from_headers_json(url_str, headers_json),
+        };
+        register(ctx, &job_id, JobKind::Plain(spec), Phase::Preparing);
+        spawn_prepare(
+            Arc::clone(&ctx.shared),
+            ctx.runtime.handle(),
+            job_id.clone(),
+        );
+        write_job_id(&job_id, out_job_id, out_job_id_size);
+        DF_OK
+    })
 }
 
 /// Adds a fresh copy of an existing plain job (same URL, folder, requested name, connections and
@@ -3096,31 +3134,33 @@ pub unsafe extern "C" fn df_download_redownload(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() || out_job_id.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let id_str = match req_str(job_id) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let spec = match ctx.jobs.lock() {
-        Ok(jobs) => match jobs.get(id_str).map(|e| &e.kind) {
-            Some(JobKind::Plain(s)) => s.clone(),
-            Some(_) => return DF_ERR_ENGINE,
-            None => return DF_ERR_NOT_FOUND,
-        },
-        Err(_) => return DF_ERR_ENGINE,
-    };
-    let new_id = Uuid::new_v4().to_string();
-    register(ctx, &new_id, JobKind::Plain(spec), Phase::Preparing);
-    spawn_prepare(
-        Arc::clone(&ctx.shared),
-        ctx.runtime.handle(),
-        new_id.clone(),
-    );
-    write_job_id(&new_id, out_job_id, out_job_id_size);
-    DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() || out_job_id.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let id_str = match req_str(job_id) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        let spec = match ctx.jobs.lock() {
+            Ok(jobs) => match jobs.get(id_str).map(|e| &e.kind) {
+                Some(JobKind::Plain(s)) => s.clone(),
+                Some(_) => return DF_ERR_ENGINE,
+                None => return DF_ERR_NOT_FOUND,
+            },
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        let new_id = Uuid::new_v4().to_string();
+        register(ctx, &new_id, JobKind::Plain(spec), Phase::Preparing);
+        spawn_prepare(
+            Arc::clone(&ctx.shared),
+            ctx.runtime.handle(),
+            new_id.clone(),
+        );
+        write_job_id(&new_id, out_job_id, out_job_id_size);
+        DF_OK
+    })
 }
 
 /// Adds a new download job to the engine. See `df_download_add_with_headers`.
@@ -3137,16 +3177,18 @@ pub unsafe extern "C" fn df_download_add(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
-    df_download_add_with_headers(
-        handle,
-        url,
-        filename,
-        destination_dir,
-        connections,
-        std::ptr::null(),
-        out_job_id,
-        out_job_id_size,
-    )
+    ffi_guard!(DF_ERR_PANIC, {
+        df_download_add_with_headers(
+            handle,
+            url,
+            filename,
+            destination_dir,
+            connections,
+            std::ptr::null(),
+            out_job_id,
+            out_job_id_size,
+        )
+    })
 }
 
 /// Adds an adaptive video + audio job (two tracks downloaded in parallel, then muxed losslessly).
@@ -3166,75 +3208,81 @@ pub unsafe extern "C" fn df_download_add_adaptive_with_headers(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
-    if handle.is_null() || video_url.is_null() || audio_url.is_null() || destination_dir.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (v_url, a_url, fname, dest) = match (
-        req_str(video_url),
-        req_str(audio_url),
-        opt_str(filename),
-        req_str(destination_dir),
-    ) {
-        (Ok(v), Ok(a), Ok(f), Ok(d)) => (v, a, f.unwrap_or("video.mp4"), d),
-        _ => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let job_id = Uuid::new_v4().to_string();
-    let clean_name = media_filename(fname, v_url);
-    let dir = PathBuf::from(dest);
-    let conns = connections.max(1) as usize;
-    let track = |url: &str, suffix: &str| PlainSpec {
-        url: url.to_string(),
-        filename: format!("{}.{}.part", clean_name, suffix),
-        dir: dir.clone(),
-        connections: conns,
-        auth: parse_auth_from_headers_json(url, headers_json),
-    };
-    let kind = JobKind::Adaptive {
-        video: track(v_url, "video"),
-        audio: track(a_url, "audio"),
-        video_job_id: format!("{}-v", job_id),
-        audio_job_id: format!("{}-a", job_id),
-        output_dir: dir.clone(),
-        output_name: clean_name.clone(),
-    };
-    let parent_rec = download_storage::DownloadRecord {
-        id: job_id.clone(),
-        kind: download_storage::DownloadKind::Adaptive,
-        parent_id: None,
-        url: format!("{} | {}", v_url, a_url),
-        filename: clean_name.clone(),
-        directory: dir.to_string_lossy().to_string(),
-        category: "Video".to_string(),
-        connections: conns as u32,
-        total_bytes: None,
-        status: "probing".to_string(),
-        validator: None,
-        ranges: true,
-        safe_headers_json: String::new(),
-        // Browser jobs (headers given) are public_only like their tracks; refresh reads this (A5.15).
-        public_only: !headers_json.is_null(),
-        error_code: None,
-        error_message: None,
-        final_path: None,
-        created_at: iso8601_now(),
-        updated_at: iso8601_now(),
-        completed_at: None,
-        speed_limit: 0,
-        file_exists_policy: None,
-        queue_name: None,
-    };
-    if let Ok(storage) = ctx.storage.lock() {
-        let _ = storage.upsert_download(&parent_rec);
-    }
-    register(ctx, &job_id, kind, Phase::Preparing);
-    spawn_prepare(
-        Arc::clone(&ctx.shared),
-        ctx.runtime.handle(),
-        job_id.clone(),
-    );
-    write_job_id(&job_id, out_job_id, out_job_id_size);
-    DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null()
+            || video_url.is_null()
+            || audio_url.is_null()
+            || destination_dir.is_null()
+        {
+            return DF_ERR_NULL_PTR;
+        }
+        let (v_url, a_url, fname, dest) = match (
+            req_str(video_url),
+            req_str(audio_url),
+            opt_str(filename),
+            req_str(destination_dir),
+        ) {
+            (Ok(v), Ok(a), Ok(f), Ok(d)) => (v, a, f.unwrap_or("video.mp4"), d),
+            _ => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        let job_id = Uuid::new_v4().to_string();
+        let clean_name = media_filename(fname, v_url);
+        let dir = PathBuf::from(dest);
+        let conns = connections.max(1) as usize;
+        let track = |url: &str, suffix: &str| PlainSpec {
+            url: url.to_string(),
+            filename: format!("{}.{}.part", clean_name, suffix),
+            dir: dir.clone(),
+            connections: conns,
+            auth: parse_auth_from_headers_json(url, headers_json),
+        };
+        let kind = JobKind::Adaptive {
+            video: track(v_url, "video"),
+            audio: track(a_url, "audio"),
+            video_job_id: format!("{}-v", job_id),
+            audio_job_id: format!("{}-a", job_id),
+            output_dir: dir.clone(),
+            output_name: clean_name.clone(),
+        };
+        let parent_rec = download_storage::DownloadRecord {
+            id: job_id.clone(),
+            kind: download_storage::DownloadKind::Adaptive,
+            parent_id: None,
+            url: format!("{} | {}", v_url, a_url),
+            filename: clean_name.clone(),
+            directory: dir.to_string_lossy().to_string(),
+            category: "Video".to_string(),
+            connections: conns as u32,
+            total_bytes: None,
+            status: "probing".to_string(),
+            validator: None,
+            ranges: true,
+            safe_headers_json: String::new(),
+            // Browser jobs (headers given) are public_only like their tracks; refresh reads this (A5.15).
+            public_only: !headers_json.is_null(),
+            error_code: None,
+            error_message: None,
+            final_path: None,
+            created_at: iso8601_now(),
+            updated_at: iso8601_now(),
+            completed_at: None,
+            speed_limit: 0,
+            file_exists_policy: None,
+            queue_name: None,
+        };
+        if let Ok(storage) = ctx.storage.lock() {
+            let _ = storage.upsert_download(&parent_rec);
+        }
+        register(ctx, &job_id, kind, Phase::Preparing);
+        spawn_prepare(
+            Arc::clone(&ctx.shared),
+            ctx.runtime.handle(),
+            job_id.clone(),
+        );
+        write_job_id(&job_id, out_job_id, out_job_id_size);
+        DF_OK
+    })
 }
 
 /// Adds an adaptive video + audio download job to the engine.
@@ -3252,17 +3300,19 @@ pub unsafe extern "C" fn df_download_add_adaptive(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
-    df_download_add_adaptive_with_headers(
-        handle,
-        video_url,
-        audio_url,
-        filename,
-        destination_dir,
-        connections,
-        std::ptr::null(),
-        out_job_id,
-        out_job_id_size,
-    )
+    ffi_guard!(DF_ERR_PANIC, {
+        df_download_add_adaptive_with_headers(
+            handle,
+            video_url,
+            audio_url,
+            filename,
+            destination_dir,
+            connections,
+            std::ptr::null(),
+            out_job_id,
+            out_job_id_size,
+        )
+    })
 }
 
 /// Adds a native HLS streaming download job to the engine.
@@ -3280,83 +3330,85 @@ pub unsafe extern "C" fn df_download_add_hls(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
-    if handle.is_null() || playlist_url.is_null() || destination_dir.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (url_str, fname, dest) = match (
-        req_str(playlist_url),
-        opt_str(filename),
-        req_str(destination_dir),
-    ) {
-        (Ok(u), Ok(f), Ok(d)) => (u, f.unwrap_or("").to_string(), d),
-        _ => return DF_ERR_INVALID_UTF8,
-    };
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || playlist_url.is_null() || destination_dir.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let (url_str, fname, dest) = match (
+            req_str(playlist_url),
+            opt_str(filename),
+            req_str(destination_dir),
+        ) {
+            (Ok(u), Ok(f), Ok(d)) => (u, f.unwrap_or("").to_string(), d),
+            _ => return DF_ERR_INVALID_UTF8,
+        };
 
-    let headers_opt = opt_str(headers_json).ok().flatten();
-    let is_browser = headers_opt.is_some();
-    let (headers, safe_headers_json) = if let Some(raw) = headers_opt {
-        match serde_json::from_str::<HashMap<String, String>>(raw) {
-            Ok(h) => {
-                let filtered: HashMap<String, String> = h
-                    .into_iter()
-                    .filter(|(k, _)| !is_blocked_forward_header(k))
-                    .collect();
-                let json = serde_json::to_string(&filtered).unwrap_or_default();
-                (filtered, json)
+        let headers_opt = opt_str(headers_json).ok().flatten();
+        let is_browser = headers_opt.is_some();
+        let (headers, safe_headers_json) = if let Some(raw) = headers_opt {
+            match serde_json::from_str::<HashMap<String, String>>(raw) {
+                Ok(h) => {
+                    let filtered: HashMap<String, String> = h
+                        .into_iter()
+                        .filter(|(k, _)| !is_blocked_forward_header(k))
+                        .collect();
+                    let json = serde_json::to_string(&filtered).unwrap_or_default();
+                    (filtered, json)
+                }
+                Err(_) => return DF_ERR_INVALID_UTF8,
             }
-            Err(_) => return DF_ERR_INVALID_UTF8,
+        } else {
+            (HashMap::new(), String::new())
+        };
+
+        let ctx = &*(handle as *const EngineContext);
+        let job_id = Uuid::new_v4().to_string();
+        let clean_fname = media_filename(&fname, url_str);
+
+        let hls_rec = download_storage::DownloadRecord {
+            id: job_id.clone(),
+            kind: download_storage::DownloadKind::Hls,
+            parent_id: None,
+            url: url_str.to_string(),
+            filename: clean_fname.clone(),
+            directory: dest.to_string(),
+            category: "Video".to_string(),
+            connections: connections.clamp(1, 16),
+            total_bytes: None,
+            status: "queued".to_string(),
+            validator: None,
+            ranges: true,
+            safe_headers_json,
+            public_only: is_browser,
+            error_code: None,
+            error_message: None,
+            final_path: None,
+            created_at: iso8601_now(),
+            updated_at: iso8601_now(),
+            completed_at: None,
+            speed_limit: 0,
+            file_exists_policy: None,
+            queue_name: None,
+        };
+        if let Ok(storage) = ctx.storage.lock() {
+            if let Err(e) = storage.upsert_download(&hls_rec) {
+                tracing::warn!("[download-ffi] Failed to upsert HLS record: {:?}", e);
+            }
         }
-    } else {
-        (HashMap::new(), String::new())
-    };
 
-    let ctx = &*(handle as *const EngineContext);
-    let job_id = Uuid::new_v4().to_string();
-    let clean_fname = media_filename(&fname, url_str);
+        let downloader = Arc::new(download_hls::HlsDownloader::new(
+            url_str.to_string(),
+            PathBuf::from(dest),
+            clean_fname,
+            headers,
+            is_browser,
+            connections as usize,
+        ));
 
-    let hls_rec = download_storage::DownloadRecord {
-        id: job_id.clone(),
-        kind: download_storage::DownloadKind::Hls,
-        parent_id: None,
-        url: url_str.to_string(),
-        filename: clean_fname.clone(),
-        directory: dest.to_string(),
-        category: "Video".to_string(),
-        connections: connections.clamp(1, 16),
-        total_bytes: None,
-        status: "queued".to_string(),
-        validator: None,
-        ranges: true,
-        safe_headers_json,
-        public_only: is_browser,
-        error_code: None,
-        error_message: None,
-        final_path: None,
-        created_at: iso8601_now(),
-        updated_at: iso8601_now(),
-        completed_at: None,
-        speed_limit: 0,
-        file_exists_policy: None,
-        queue_name: None,
-    };
-    if let Ok(storage) = ctx.storage.lock() {
-        if let Err(e) = storage.upsert_download(&hls_rec) {
-            eprintln!("[download-ffi] Failed to upsert HLS record: {:?}", e);
-        }
-    }
-
-    let downloader = Arc::new(download_hls::HlsDownloader::new(
-        url_str.to_string(),
-        PathBuf::from(dest),
-        clean_fname,
-        headers,
-        is_browser,
-        connections as usize,
-    ));
-
-    register(ctx, &job_id, JobKind::Hls(Some(downloader)), Phase::Ready);
-    write_job_id(&job_id, out_job_id, out_job_id_size);
-    DF_OK
+        register(ctx, &job_id, JobKind::Hls(Some(downloader)), Phase::Ready);
+        write_job_id(&job_id, out_job_id, out_job_id_size);
+        DF_OK
+    })
 }
 
 /// Adds a native MPEG-DASH stream download job to the engine queue.
@@ -3374,83 +3426,85 @@ pub unsafe extern "C" fn df_download_add_dash(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
-    if handle.is_null() || mpd_url.is_null() || destination_dir.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (url_str, fname, dest) = match (
-        req_str(mpd_url),
-        opt_str(filename),
-        req_str(destination_dir),
-    ) {
-        (Ok(u), Ok(f), Ok(d)) => (u, f.unwrap_or("").to_string(), d),
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
-    };
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || mpd_url.is_null() || destination_dir.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let (url_str, fname, dest) = match (
+            req_str(mpd_url),
+            opt_str(filename),
+            req_str(destination_dir),
+        ) {
+            (Ok(u), Ok(f), Ok(d)) => (u, f.unwrap_or("").to_string(), d),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+        };
 
-    let headers_opt = opt_str(headers_json).ok().flatten();
-    let is_browser = headers_opt.is_some();
-    let (headers, safe_headers_json) = if let Some(raw) = headers_opt {
-        match serde_json::from_str::<HashMap<String, String>>(raw) {
-            Ok(h) => {
-                let filtered: HashMap<String, String> = h
-                    .into_iter()
-                    .filter(|(k, _)| !is_blocked_forward_header(k))
-                    .collect();
-                let json = serde_json::to_string(&filtered).unwrap_or_default();
-                (filtered, json)
+        let headers_opt = opt_str(headers_json).ok().flatten();
+        let is_browser = headers_opt.is_some();
+        let (headers, safe_headers_json) = if let Some(raw) = headers_opt {
+            match serde_json::from_str::<HashMap<String, String>>(raw) {
+                Ok(h) => {
+                    let filtered: HashMap<String, String> = h
+                        .into_iter()
+                        .filter(|(k, _)| !is_blocked_forward_header(k))
+                        .collect();
+                    let json = serde_json::to_string(&filtered).unwrap_or_default();
+                    (filtered, json)
+                }
+                Err(_) => return DF_ERR_INVALID_UTF8,
             }
-            Err(_) => return DF_ERR_INVALID_UTF8,
+        } else {
+            (HashMap::new(), String::new())
+        };
+
+        let ctx = &*(handle as *const EngineContext);
+        let job_id = Uuid::new_v4().to_string();
+        let clean_fname = media_filename(&fname, url_str);
+
+        let dash_rec = download_storage::DownloadRecord {
+            id: job_id.clone(),
+            kind: download_storage::DownloadKind::Dash,
+            parent_id: None,
+            url: url_str.to_string(),
+            filename: clean_fname.clone(),
+            directory: dest.to_string(),
+            category: "Video".to_string(),
+            connections: connections.clamp(1, 16),
+            total_bytes: None,
+            status: "queued".to_string(),
+            validator: None,
+            ranges: true,
+            safe_headers_json,
+            public_only: is_browser,
+            error_code: None,
+            error_message: None,
+            final_path: None,
+            created_at: iso8601_now(),
+            updated_at: iso8601_now(),
+            completed_at: None,
+            speed_limit: 0,
+            file_exists_policy: None,
+            queue_name: None,
+        };
+        if let Ok(storage) = ctx.storage.lock() {
+            if let Err(e) = storage.upsert_download(&dash_rec) {
+                tracing::warn!("[download-ffi] Failed to upsert DASH record: {:?}", e);
+            }
         }
-    } else {
-        (HashMap::new(), String::new())
-    };
 
-    let ctx = &*(handle as *const EngineContext);
-    let job_id = Uuid::new_v4().to_string();
-    let clean_fname = media_filename(&fname, url_str);
+        let downloader = Arc::new(download_dash::DashDownloader::new(
+            url_str.to_string(),
+            PathBuf::from(dest),
+            clean_fname,
+            headers,
+            connections as usize,
+            is_browser,
+        ));
 
-    let dash_rec = download_storage::DownloadRecord {
-        id: job_id.clone(),
-        kind: download_storage::DownloadKind::Dash,
-        parent_id: None,
-        url: url_str.to_string(),
-        filename: clean_fname.clone(),
-        directory: dest.to_string(),
-        category: "Video".to_string(),
-        connections: connections.clamp(1, 16),
-        total_bytes: None,
-        status: "queued".to_string(),
-        validator: None,
-        ranges: true,
-        safe_headers_json,
-        public_only: is_browser,
-        error_code: None,
-        error_message: None,
-        final_path: None,
-        created_at: iso8601_now(),
-        updated_at: iso8601_now(),
-        completed_at: None,
-        speed_limit: 0,
-        file_exists_policy: None,
-        queue_name: None,
-    };
-    if let Ok(storage) = ctx.storage.lock() {
-        if let Err(e) = storage.upsert_download(&dash_rec) {
-            eprintln!("[download-ffi] Failed to upsert DASH record: {:?}", e);
-        }
-    }
-
-    let downloader = Arc::new(download_dash::DashDownloader::new(
-        url_str.to_string(),
-        PathBuf::from(dest),
-        clean_fname,
-        headers,
-        connections as usize,
-        is_browser,
-    ));
-
-    register(ctx, &job_id, JobKind::Dash(Some(downloader)), Phase::Ready);
-    write_job_id(&job_id, out_job_id, out_job_id_size);
-    DF_OK
+        register(ctx, &job_id, JobKind::Dash(Some(downloader)), Phase::Ready);
+        write_job_id(&job_id, out_job_id, out_job_id_size);
+        DF_OK
+    })
 }
 
 /// Adds a native MPEG-DASH stream download job with an inline MPD manifest string.
@@ -3469,96 +3523,100 @@ pub unsafe extern "C" fn df_download_add_dash_manifest(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
-    if handle.is_null() || manifest_xml.is_null() || destination_dir.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (xml_str, base_str, fname, dest) = match (
-        req_str(manifest_xml),
-        opt_str(base_url),
-        opt_str(filename),
-        req_str(destination_dir),
-    ) {
-        (Ok(x), Ok(b), Ok(f), Ok(d)) => (x, b.unwrap_or(""), f.unwrap_or("").to_string(), d),
-        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => return e,
-    };
-
-    let headers_opt = opt_str(headers_json).ok().flatten();
-    let is_browser = headers_opt.is_some();
-    let (headers, safe_headers_json) = if let Some(raw) = headers_opt {
-        match serde_json::from_str::<HashMap<String, String>>(raw) {
-            Ok(h) => {
-                let filtered: HashMap<String, String> = h
-                    .into_iter()
-                    .filter(|(k, _)| !is_blocked_forward_header(k))
-                    .collect();
-                let json = serde_json::to_string(&filtered).unwrap_or_default();
-                (filtered, json)
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || manifest_xml.is_null() || destination_dir.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let (xml_str, base_str, fname, dest) = match (
+            req_str(manifest_xml),
+            opt_str(base_url),
+            opt_str(filename),
+            req_str(destination_dir),
+        ) {
+            (Ok(x), Ok(b), Ok(f), Ok(d)) => (x, b.unwrap_or(""), f.unwrap_or("").to_string(), d),
+            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+                return e
             }
-            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+
+        let headers_opt = opt_str(headers_json).ok().flatten();
+        let is_browser = headers_opt.is_some();
+        let (headers, safe_headers_json) = if let Some(raw) = headers_opt {
+            match serde_json::from_str::<HashMap<String, String>>(raw) {
+                Ok(h) => {
+                    let filtered: HashMap<String, String> = h
+                        .into_iter()
+                        .filter(|(k, _)| !is_blocked_forward_header(k))
+                        .collect();
+                    let json = serde_json::to_string(&filtered).unwrap_or_default();
+                    (filtered, json)
+                }
+                Err(_) => return DF_ERR_INVALID_UTF8,
+            }
+        } else {
+            (HashMap::new(), String::new())
+        };
+
+        let ctx = &*(handle as *const EngineContext);
+        let job_id = Uuid::new_v4().to_string();
+        let clean_fname = media_filename(&fname, base_str);
+
+        // Persist manifest XML to parts_dir/<job_id>.mpd so job survives restarts
+        let parts_dir = ctx.parts_dir.clone();
+        let _ = std::fs::create_dir_all(&parts_dir);
+        let manifest_file = parts_dir.join(format!("{}.mpd", job_id));
+        if let Err(e) = std::fs::write(&manifest_file, xml_str) {
+            tracing::warn!("[download-ffi] Failed to write DASH manifest: {:?}", e);
         }
-    } else {
-        (HashMap::new(), String::new())
-    };
 
-    let ctx = &*(handle as *const EngineContext);
-    let job_id = Uuid::new_v4().to_string();
-    let clean_fname = media_filename(&fname, base_str);
-
-    // Persist manifest XML to parts_dir/<job_id>.mpd so job survives restarts
-    let parts_dir = ctx.parts_dir.clone();
-    let _ = std::fs::create_dir_all(&parts_dir);
-    let manifest_file = parts_dir.join(format!("{}.mpd", job_id));
-    if let Err(e) = std::fs::write(&manifest_file, xml_str) {
-        eprintln!("[download-ffi] Failed to write DASH manifest: {:?}", e);
-    }
-
-    let dash_rec = download_storage::DownloadRecord {
-        id: job_id.clone(),
-        kind: download_storage::DownloadKind::Dash,
-        parent_id: None,
-        url: base_str.to_string(),
-        filename: clean_fname.clone(),
-        directory: dest.to_string(),
-        category: "Video".to_string(),
-        connections: connections.clamp(1, 16),
-        total_bytes: None,
-        status: "queued".to_string(),
-        validator: None,
-        ranges: true,
-        safe_headers_json,
-        public_only: is_browser,
-        error_code: None,
-        error_message: None,
-        final_path: None,
-        created_at: iso8601_now(),
-        updated_at: iso8601_now(),
-        completed_at: None,
-        speed_limit: 0,
-        file_exists_policy: None,
-        queue_name: None,
-    };
-    if let Ok(storage) = ctx.storage.lock() {
-        if let Err(e) = storage.upsert_download(&dash_rec) {
-            eprintln!(
-                "[download-ffi] Failed to upsert DASH manifest record: {:?}",
-                e
-            );
+        let dash_rec = download_storage::DownloadRecord {
+            id: job_id.clone(),
+            kind: download_storage::DownloadKind::Dash,
+            parent_id: None,
+            url: base_str.to_string(),
+            filename: clean_fname.clone(),
+            directory: dest.to_string(),
+            category: "Video".to_string(),
+            connections: connections.clamp(1, 16),
+            total_bytes: None,
+            status: "queued".to_string(),
+            validator: None,
+            ranges: true,
+            safe_headers_json,
+            public_only: is_browser,
+            error_code: None,
+            error_message: None,
+            final_path: None,
+            created_at: iso8601_now(),
+            updated_at: iso8601_now(),
+            completed_at: None,
+            speed_limit: 0,
+            file_exists_policy: None,
+            queue_name: None,
+        };
+        if let Ok(storage) = ctx.storage.lock() {
+            if let Err(e) = storage.upsert_download(&dash_rec) {
+                tracing::warn!(
+                    "[download-ffi] Failed to upsert DASH manifest record: {:?}",
+                    e
+                );
+            }
         }
-    }
 
-    let downloader = Arc::new(download_dash::DashDownloader::with_manifest_content(
-        xml_str.to_string(),
-        base_str.to_string(),
-        PathBuf::from(dest),
-        clean_fname,
-        headers,
-        connections as usize,
-        is_browser,
-    ));
+        let downloader = Arc::new(download_dash::DashDownloader::with_manifest_content(
+            xml_str.to_string(),
+            base_str.to_string(),
+            PathBuf::from(dest),
+            clean_fname,
+            headers,
+            connections as usize,
+            is_browser,
+        ));
 
-    register(ctx, &job_id, JobKind::Dash(Some(downloader)), Phase::Ready);
-    write_job_id(&job_id, out_job_id, out_job_id_size);
-    DF_OK
+        register(ctx, &job_id, JobKind::Dash(Some(downloader)), Phase::Ready);
+        write_job_id(&job_id, out_job_id, out_job_id_size);
+        DF_OK
+    })
 }
 
 /// Adds a native YouTube SABR streaming download job to the engine.
@@ -3575,101 +3633,103 @@ pub unsafe extern "C" fn df_download_add_sabr(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
-    if handle.is_null() || sabr_json.is_null() || destination_dir.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (sabr_str, fname, dest) = match (
-        req_str(sabr_json),
-        opt_str(filename),
-        req_str(destination_dir),
-    ) {
-        (Ok(s), Ok(f), Ok(d)) => (s, f.unwrap_or("").to_string(), d),
-        _ => return DF_ERR_INVALID_UTF8,
-    };
-    let session = match download_sabr::NormalizedSabrSession::parse_from_json(sabr_str) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[download-ffi] Failed to parse SABR session JSON: {:?}", e);
-            return DF_ERR_ENGINE;
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || sabr_json.is_null() || destination_dir.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-    };
-    let headers: HashMap<String, String> = opt_str(headers_json)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+        let (sabr_str, fname, dest) = match (
+            req_str(sabr_json),
+            opt_str(filename),
+            req_str(destination_dir),
+        ) {
+            (Ok(s), Ok(f), Ok(d)) => (s, f.unwrap_or("").to_string(), d),
+            _ => return DF_ERR_INVALID_UTF8,
+        };
+        let session = match download_sabr::NormalizedSabrSession::parse_from_json(sabr_str) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("[download-ffi] Failed to parse SABR session JSON: {:?}", e);
+                return DF_ERR_ENGINE;
+            }
+        };
+        let headers: HashMap<String, String> = opt_str(headers_json)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
 
-    let ctx = &*(handle as *const EngineContext);
+        let ctx = &*(handle as *const EngineContext);
 
-    // P8-0b: the browser re-sent a video whose job is not finished (its session expired, or the
-    // app restarted, which leaves a SABR job without a session). Continue that job with the
-    // fresh session instead of adding a duplicate.
-    let watch_url = format!("https://www.youtube.com/watch?v={}", session.video_id);
-    let existing = ctx.storage.lock().ok().and_then(|st| {
-        st.load_all().ok()?.into_iter().find_map(|(r, _)| {
-            (r.kind == download_storage::DownloadKind::Sabr
-                && r.url == watch_url
-                && r.status != "complete")
-                .then_some(r.id)
-        })
-    });
-    if let Some(id) = existing {
-        let rc = refresh_sabr_job(ctx, &id, session, opt_str(headers_json).ok().flatten());
-        if rc == DF_OK || rc == DF_ERR_ALREADY_RUNNING {
-            write_job_id(&id, out_job_id, out_job_id_size);
-            return DF_OK;
+        // P8-0b: the browser re-sent a video whose job is not finished (its session expired, or the
+        // app restarted, which leaves a SABR job without a session). Continue that job with the
+        // fresh session instead of adding a duplicate.
+        let watch_url = format!("https://www.youtube.com/watch?v={}", session.video_id);
+        let existing = ctx.storage.lock().ok().and_then(|st| {
+            st.load_all().ok()?.into_iter().find_map(|(r, _)| {
+                (r.kind == download_storage::DownloadKind::Sabr
+                    && r.url == watch_url
+                    && r.status != "complete")
+                    .then_some(r.id)
+            })
+        });
+        if let Some(id) = existing {
+            let rc = refresh_sabr_job(ctx, &id, session, opt_str(headers_json).ok().flatten());
+            if rc == DF_OK || rc == DF_ERR_ALREADY_RUNNING {
+                write_job_id(&id, out_job_id, out_job_id_size);
+                return DF_OK;
+            }
+            return rc;
         }
-        return rc;
-    }
 
-    let job_id = Uuid::new_v4().to_string();
-    let clean_fname = if fname.is_empty() {
-        format!("{}.mp4", session.video_id)
-    } else {
-        fname.clone()
-    };
-    let sabr_rec = download_storage::DownloadRecord {
-        id: job_id.clone(),
-        kind: download_storage::DownloadKind::Sabr,
-        parent_id: None,
-        url: format!("https://www.youtube.com/watch?v={}", session.video_id),
-        filename: clean_fname,
-        directory: dest.to_string(),
-        category: "Video".to_string(),
-        connections: 1,
-        total_bytes: None,
-        status: "queued".to_string(),
-        validator: None,
-        ranges: true,
-        safe_headers_json: String::new(),
-        public_only: !headers_json.is_null(),
-        error_code: None,
-        error_message: None,
-        final_path: None,
-        created_at: iso8601_now(),
-        updated_at: iso8601_now(),
-        completed_at: None,
-        speed_limit: 0,
-        file_exists_policy: None,
-        queue_name: None,
-    };
-    if let Ok(storage) = ctx.storage.lock() {
-        let _ = storage.upsert_download(&sabr_rec);
-    }
-    let downloader = Arc::new(download_sabr::SabrDownloader::new(
-        session,
-        PathBuf::from(dest),
-        fname,
-        headers,
-    ));
-    register(ctx, &job_id, JobKind::Sabr(Some(downloader)), Phase::Ready);
-    write_job_id(&job_id, out_job_id, out_job_id_size);
-    DF_OK
+        let job_id = Uuid::new_v4().to_string();
+        let clean_fname = if fname.is_empty() {
+            format!("{}.mp4", session.video_id)
+        } else {
+            fname.clone()
+        };
+        let sabr_rec = download_storage::DownloadRecord {
+            id: job_id.clone(),
+            kind: download_storage::DownloadKind::Sabr,
+            parent_id: None,
+            url: format!("https://www.youtube.com/watch?v={}", session.video_id),
+            filename: clean_fname,
+            directory: dest.to_string(),
+            category: "Video".to_string(),
+            connections: 1,
+            total_bytes: None,
+            status: "queued".to_string(),
+            validator: None,
+            ranges: true,
+            safe_headers_json: String::new(),
+            public_only: !headers_json.is_null(),
+            error_code: None,
+            error_message: None,
+            final_path: None,
+            created_at: iso8601_now(),
+            updated_at: iso8601_now(),
+            completed_at: None,
+            speed_limit: 0,
+            file_exists_policy: None,
+            queue_name: None,
+        };
+        if let Ok(storage) = ctx.storage.lock() {
+            let _ = storage.upsert_download(&sabr_rec);
+        }
+        let downloader = Arc::new(download_sabr::SabrDownloader::new(
+            session,
+            PathBuf::from(dest),
+            fname,
+            headers,
+        ));
+        register(ctx, &job_id, JobKind::Sabr(Some(downloader)), Phase::Ready);
+        write_job_id(&job_id, out_job_id, out_job_id_size);
+        DF_OK
+    })
 }
 
 fn start_job_internal(shared: &Arc<Shared>, rt: &tokio::runtime::Handle, id: String) -> c_int {
     {
-        let active = shared.active_jobs.lock().expect("active lock");
+        let active = safe_lock(&shared.active_jobs);
         if let Some(a) = active.get(&id) {
             if a.cancel_token.is_cancelled() {
                 a.resume_requested.store(true, Ordering::SeqCst);
@@ -3688,10 +3748,7 @@ fn start_job_internal(shared: &Arc<Shared>, rt: &tokio::runtime::Handle, id: Str
         .and_then(|s| s.get_download(&id).ok().flatten())
         .is_some_and(|r| r.status == "complete");
     if finished {
-        let engine_tracked = shared
-            .jobs
-            .lock()
-            .expect("jobs lock")
+        let engine_tracked = safe_lock(&shared.jobs)
             .get(&id)
             .is_some_and(|e| matches!(e.kind, JobKind::Plain(_) | JobKind::Adaptive { .. }));
         if !engine_tracked {
@@ -3713,7 +3770,7 @@ fn start_job_internal(shared: &Arc<Shared>, rt: &tokio::runtime::Handle, id: Str
         Wait,
     }
     let action = {
-        let mut jobs = shared.jobs.lock().expect("jobs lock");
+        let mut jobs = safe_lock(&shared.jobs);
         let Some(entry) = jobs.get_mut(&id) else {
             return DF_ERR_NOT_FOUND;
         };
@@ -3947,27 +4004,29 @@ async fn sync_check_queue(
 /// `handle` must be a live engine handle and `job_id` a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_start(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
-    if handle.is_null() || job_id.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let id = match req_str(job_id) {
-        Ok(s) => s.to_string(),
-        Err(e) => return e,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    start_job_internal(&ctx.shared, ctx.runtime.handle(), id)
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let id = match req_str(job_id) {
+            Ok(s) => s.to_string(),
+            Err(e) => return e,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        start_job_internal(&ctx.shared, ctx.runtime.handle(), id)
+    })
 }
 
 fn signal_stop(ctx: &Shared, id: &str, mode: c_int) -> bool {
     let mut found = false;
-    if let Some(a) = ctx.active_jobs.lock().expect("active lock").get(id) {
+    if let Some(a) = safe_lock(&ctx.active_jobs).get(id) {
         a.stop_mode.store(mode as u8, Ordering::SeqCst);
         a.resume_requested.store(false, Ordering::SeqCst);
         a.cancel_token.cancel();
         found = true;
     }
     let was_waiting = {
-        let mut jobs = ctx.jobs.lock().expect("jobs lock");
+        let mut jobs = safe_lock(&ctx.jobs);
         match jobs.get_mut(id) {
             Some(e) => {
                 std::mem::take(&mut e.start_when_ready) || (!found && e.phase != Phase::Failed)
@@ -3988,18 +4047,20 @@ fn signal_stop(ctx: &Shared, id: &str, mode: c_int) -> bool {
 /// `handle` must be a live engine handle and `job_id` a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_pause(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
-    if handle.is_null() || job_id.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let Ok(id) = req_str(job_id) else {
-        return DF_ERR_INVALID_UTF8;
-    };
-    let ctx = &*(handle as *const EngineContext);
-    if signal_stop(ctx, id, DF_STATUS_PAUSED) {
-        DF_OK
-    } else {
-        DF_ERR_NOT_FOUND
-    }
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let Ok(id) = req_str(job_id) else {
+            return DF_ERR_INVALID_UTF8;
+        };
+        let ctx = &*(handle as *const EngineContext);
+        if signal_stop(ctx, id, DF_STATUS_PAUSED) {
+            DF_OK
+        } else {
+            DF_ERR_NOT_FOUND
+        }
+    })
 }
 
 /// Stops an active download job (reported as CANCELLED/stopped; progress is kept for resume).
@@ -4008,18 +4069,20 @@ pub unsafe extern "C" fn df_download_pause(handle: DfEngineHandle, job_id: *cons
 /// `handle` must be a live engine handle and `job_id` a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_stop(handle: DfEngineHandle, job_id: *const c_char) -> c_int {
-    if handle.is_null() || job_id.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let Ok(id) = req_str(job_id) else {
-        return DF_ERR_INVALID_UTF8;
-    };
-    let ctx = &*(handle as *const EngineContext);
-    if signal_stop(ctx, id, DF_STATUS_CANCELLED) {
-        DF_OK
-    } else {
-        DF_ERR_NOT_FOUND
-    }
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let Ok(id) = req_str(job_id) else {
+            return DF_ERR_INVALID_UTF8;
+        };
+        let ctx = &*(handle as *const EngineContext);
+        if signal_stop(ctx, id, DF_STATUS_CANCELLED) {
+            DF_OK
+        } else {
+            DF_ERR_NOT_FOUND
+        }
+    })
 }
 
 /// Stops every running or pending job. Returns the number of jobs signalled.
@@ -4028,30 +4091,24 @@ pub unsafe extern "C" fn df_download_stop(handle: DfEngineHandle, job_id: *const
 /// `handle` must be a live engine handle.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_stop_all(handle: DfEngineHandle) -> c_int {
-    if handle.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let mut ids: Vec<String> = ctx
-        .active_jobs
-        .lock()
-        .expect("active lock")
-        .keys()
-        .cloned()
-        .collect();
-    ids.extend(
-        ctx.jobs
-            .lock()
-            .expect("jobs lock")
-            .iter()
-            .filter(|(_, e)| e.start_when_ready)
-            .map(|(k, _)| k.clone()),
-    );
-    ids.sort();
-    ids.dedup();
-    ids.iter()
-        .filter(|id| signal_stop(ctx, id, DF_STATUS_CANCELLED))
-        .count() as c_int
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        let mut ids: Vec<String> = safe_lock(&ctx.active_jobs).keys().cloned().collect();
+        ids.extend(
+            safe_lock(&ctx.jobs)
+                .iter()
+                .filter(|(_, e)| e.start_when_ready)
+                .map(|(k, _)| k.clone()),
+        );
+        ids.sort();
+        ids.dedup();
+        ids.iter()
+            .filter(|id| signal_stop(ctx, id, DF_STATUS_CANCELLED))
+            .count() as c_int
+    })
 }
 
 /// Removes a job: stops it if running, forgets it and deletes its partial data (`.part` files).
@@ -4064,87 +4121,79 @@ pub unsafe extern "C" fn df_download_remove(
     handle: DfEngineHandle,
     job_id: *const c_char,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let Ok(id) = req_str(job_id) else {
-        return DF_ERR_INVALID_UTF8;
-    };
-    let ctx = &*(handle as *const EngineContext);
-    // A deleted job leaves its queue, so it never holds a slot or blocks the queue from draining.
-    if let Some((queue, next, drained)) = ctx.scheduler.forget_job(id) {
-        start_queued(&ctx.shared, ctx.runtime.handle(), &queue, next);
-        if let Some(action) = drained {
-            notify_queue_finished(ctx, &queue, action);
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-    }
-    let running = ctx
-        .active_jobs
-        .lock()
-        .expect("active lock")
-        .get(id)
-        .map(|a| {
+        let Ok(id) = req_str(job_id) else {
+            return DF_ERR_INVALID_UTF8;
+        };
+        let ctx = &*(handle as *const EngineContext);
+        // A deleted job leaves its queue, so it never holds a slot or blocks the queue from draining.
+        if let Some((queue, next, drained)) = ctx.scheduler.forget_job(id) {
+            start_queued(&ctx.shared, ctx.runtime.handle(), &queue, next);
+            if let Some(action) = drained {
+                notify_queue_finished(ctx, &queue, action);
+            }
+        }
+        let running = safe_lock(&ctx.active_jobs).get(id).map(|a| {
             a.stop_mode
                 .store(DF_STATUS_CANCELLED as u8, Ordering::SeqCst);
             a.resume_requested.store(false, Ordering::SeqCst);
             a.cancel_token.cancel();
         });
-    // Leave the jobs map first: a status write from the ending run then finds neither the job
-    // nor its record and creates nothing (no deleted job comes back after a restart).
-    let entry = ctx.jobs.lock().expect("jobs lock").remove(id);
-    let _ = ctx.storage.lock().unwrap().delete_download(id);
-    let _ = ctx.storage.lock().unwrap().delete_children_of(id);
-    let Some(entry) = entry else {
-        return if running.is_some() {
-            DF_OK
-        } else {
-            DF_ERR_NOT_FOUND
+        // Leave the jobs map first: a status write from the ending run then finds neither the job
+        // nor its record and creates nothing (no deleted job comes back after a restart).
+        let entry = safe_lock(&ctx.jobs).remove(id);
+        let _ = safe_lock(&ctx.storage).delete_download(id);
+        let _ = safe_lock(&ctx.storage).delete_children_of(id);
+        let Some(entry) = entry else {
+            return if running.is_some() {
+                DF_OK
+            } else {
+                DF_ERR_NOT_FOUND
+            };
         };
-    };
-    // Stream and FTP jobs keep their partial state as `<id>.*` files in the parts directory.
-    let own_parts = matches!(
-        entry.kind,
-        JobKind::Ftp(..) | JobKind::Hls(_) | JobKind::Dash(_) | JobKind::Sabr(_)
-    );
-    let engine_ids = match entry.kind {
-        JobKind::Plain(_) => vec![id.to_string()],
-        JobKind::Adaptive {
-            video_job_id,
-            audio_job_id,
-            ..
-        } => vec![video_job_id, audio_job_id],
-        JobKind::Sabr(_) => vec![],
-        JobKind::Hls(_) => vec![],
-        JobKind::Dash(_) => vec![],
-        JobKind::Ftp(..) => vec![],
-        JobKind::Resolve(_) => vec![],
-        JobKind::Torrent { .. } => vec![],
-    };
-    let shared = Arc::clone(&ctx.shared);
-    let id = id.to_string();
-    ctx.runtime.spawn(async move {
-        // Wait (bounded) for the run to release its part files before deleting them.
-        for _ in 0..100 {
-            if !shared
-                .active_jobs
-                .lock()
-                .expect("active lock")
-                .contains_key(&id)
-            {
-                break;
+        // Stream and FTP jobs keep their partial state as `<id>.*` files in the parts directory.
+        let own_parts = matches!(
+            entry.kind,
+            JobKind::Ftp(..) | JobKind::Hls(_) | JobKind::Dash(_) | JobKind::Sabr(_)
+        );
+        let engine_ids = match entry.kind {
+            JobKind::Plain(_) => vec![id.to_string()],
+            JobKind::Adaptive {
+                video_job_id,
+                audio_job_id,
+                ..
+            } => vec![video_job_id, audio_job_id],
+            JobKind::Sabr(_) => vec![],
+            JobKind::Hls(_) => vec![],
+            JobKind::Dash(_) => vec![],
+            JobKind::Ftp(..) => vec![],
+            JobKind::Resolve(_) => vec![],
+            JobKind::Torrent { .. } => vec![],
+        };
+        let shared = Arc::clone(&ctx.shared);
+        let id = id.to_string();
+        ctx.runtime.spawn(async move {
+            // Wait (bounded) for the run to release its part files before deleting them.
+            for _ in 0..100 {
+                if !safe_lock(&shared.active_jobs).contains_key(&id) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        if own_parts {
-            discard_parts(&shared.parts_dir, &id);
-        }
-        for eid in engine_ids {
-            if let Err(e) = shared.engine.remove_job(&eid).await {
-                eprintln!("[DownloadForge FFI] cleanup of job {} failed: {}", eid, e);
+            if own_parts {
+                discard_parts(&shared.parts_dir, &id);
             }
-        }
-    });
-    DF_OK
+            for eid in engine_ids {
+                if let Err(e) = shared.engine.remove_job(&eid).await {
+                    tracing::warn!("[DownloadForge FFI] cleanup of job {} failed: {}", eid, e);
+                }
+            }
+        });
+        DF_OK
+    })
 }
 
 /// Returns an array of snapshots for all downloads (both active and persisted).
@@ -4157,130 +4206,132 @@ pub unsafe extern "C" fn df_download_list(
     out_list: *mut *mut DfJobInfo,
     out_count: *mut u32,
 ) -> c_int {
-    if handle.is_null() || out_list.is_null() || out_count.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let storage = ctx.storage.lock().unwrap();
-    let rows = match storage.load_all() {
-        Ok(r) => r,
-        Err(_) => return DF_ERR_ENGINE,
-    };
-
-    let children: HashMap<String, Vec<(DownloadRecord, Vec<SegmentRecord>)>> = {
-        let mut map: HashMap<String, Vec<_>> = HashMap::new();
-        for (r, s) in &rows {
-            if let Some(pid) = &r.parent_id {
-                map.entry(pid.clone())
-                    .or_default()
-                    .push((r.clone(), s.clone()));
-            }
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || out_list.is_null() || out_count.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        map
-    };
+        let ctx = &*(handle as *const EngineContext);
+        let storage = safe_lock(&ctx.storage);
+        let rows = match storage.load_all() {
+            Ok(r) => r,
+            Err(_) => return DF_ERR_ENGINE,
+        };
 
-    let mut list = Vec::with_capacity(rows.len());
-    for (rec, segs) in rows {
-        if rec.parent_id.is_some() {
-            continue;
-        }
-
-        let (total, downloaded) = if rec.kind == DownloadKind::Adaptive {
-            if let Some(child_list) = children.get(&rec.id) {
-                let mut sum_tot = 0u64;
-                let mut sum_dl = 0u64;
-                let mut has_tot = true;
-                for (cr, csegs) in child_list {
-                    if let Some(tb) = cr.total_bytes {
-                        sum_tot += tb;
-                    } else {
-                        has_tot = false;
-                    }
-                    sum_dl += csegs.iter().map(|s| s.downloaded).sum::<u64>();
+        let children: HashMap<String, Vec<(DownloadRecord, Vec<SegmentRecord>)>> = {
+            let mut map: HashMap<String, Vec<_>> = HashMap::new();
+            for (r, s) in &rows {
+                if let Some(pid) = &r.parent_id {
+                    map.entry(pid.clone())
+                        .or_default()
+                        .push((r.clone(), s.clone()));
                 }
-                let tot = if let Some(tb) = rec.total_bytes {
-                    tb
-                } else if has_tot && sum_tot > 0 {
-                    sum_tot
+            }
+            map
+        };
+
+        let mut list = Vec::with_capacity(rows.len());
+        for (rec, segs) in rows {
+            if rec.parent_id.is_some() {
+                continue;
+            }
+
+            let (total, downloaded) = if rec.kind == DownloadKind::Adaptive {
+                if let Some(child_list) = children.get(&rec.id) {
+                    let mut sum_tot = 0u64;
+                    let mut sum_dl = 0u64;
+                    let mut has_tot = true;
+                    for (cr, csegs) in child_list {
+                        if let Some(tb) = cr.total_bytes {
+                            sum_tot += tb;
+                        } else {
+                            has_tot = false;
+                        }
+                        sum_dl += csegs.iter().map(|s| s.downloaded).sum::<u64>();
+                    }
+                    let tot = if let Some(tb) = rec.total_bytes {
+                        tb
+                    } else if has_tot && sum_tot > 0 {
+                        sum_tot
+                    } else {
+                        0
+                    };
+                    let dl = if rec.status == "complete" && tot > 0 {
+                        tot
+                    } else {
+                        sum_dl
+                    };
+                    (tot, dl)
                 } else {
-                    0
-                };
+                    (
+                        rec.total_bytes.unwrap_or(0),
+                        if rec.status == "complete" {
+                            rec.total_bytes.unwrap_or(0)
+                        } else {
+                            0
+                        },
+                    )
+                }
+            } else {
+                // A finished job is fully downloaded whatever its kind (DASH, FTP and torrent
+                // jobs keep no engine segments: they listed 0 bytes after a restart).
+                let tot = rec.total_bytes.unwrap_or(0);
                 let dl = if rec.status == "complete" && tot > 0 {
                     tot
                 } else {
-                    sum_dl
+                    segs.iter().map(|s| s.downloaded).sum()
                 };
                 (tot, dl)
-            } else {
-                (
-                    rec.total_bytes.unwrap_or(0),
-                    if rec.status == "complete" {
-                        rec.total_bytes.unwrap_or(0)
-                    } else {
-                        0
-                    },
-                )
-            }
-        } else {
-            // A finished job is fully downloaded whatever its kind (DASH, FTP and torrent
-            // jobs keep no engine segments: they listed 0 bytes after a restart).
-            let tot = rec.total_bytes.unwrap_or(0);
-            let dl = if rec.status == "complete" && tot > 0 {
-                tot
-            } else {
-                segs.iter().map(|s| s.downloaded).sum()
             };
-            (tot, dl)
-        };
 
-        let status = status_code(
-            DownloadStatus::from_str_opt(&rec.status).unwrap_or(DownloadStatus::Paused),
-        );
+            let status = status_code(
+                DownloadStatus::from_str_opt(&rec.status).unwrap_or(DownloadStatus::Paused),
+            );
 
-        let id = CString::new(rec.id).unwrap_or_default().into_raw();
-        let url = CString::new(rec.url).unwrap_or_default().into_raw();
-        let filename = CString::new(rec.filename).unwrap_or_default().into_raw();
-        let directory = CString::new(rec.directory).unwrap_or_default().into_raw();
-        let final_path = rec
-            .final_path
-            .map(|p| CString::new(p).unwrap_or_default().into_raw())
-            .unwrap_or(std::ptr::null_mut());
-        let error_code = rec
-            .error_code
-            .map(|c| CString::new(c).unwrap_or_default().into_raw())
-            .unwrap_or(std::ptr::null_mut());
-        let error_message = rec
-            .error_message
-            .map(|m| CString::new(m).unwrap_or_default().into_raw())
-            .unwrap_or(std::ptr::null_mut());
-        let category = CString::new(rec.category).unwrap_or_default().into_raw();
+            let id = CString::new(rec.id).unwrap_or_default().into_raw();
+            let url = CString::new(rec.url).unwrap_or_default().into_raw();
+            let filename = CString::new(rec.filename).unwrap_or_default().into_raw();
+            let directory = CString::new(rec.directory).unwrap_or_default().into_raw();
+            let final_path = rec
+                .final_path
+                .map(|p| CString::new(p).unwrap_or_default().into_raw())
+                .unwrap_or(std::ptr::null_mut());
+            let error_code = rec
+                .error_code
+                .map(|c| CString::new(c).unwrap_or_default().into_raw())
+                .unwrap_or(std::ptr::null_mut());
+            let error_message = rec
+                .error_message
+                .map(|m| CString::new(m).unwrap_or_default().into_raw())
+                .unwrap_or(std::ptr::null_mut());
+            let category = CString::new(rec.category).unwrap_or_default().into_raw();
 
-        list.push(DfJobInfo {
-            id,
-            url,
-            filename,
-            directory,
-            final_path,
-            total_bytes: total,
-            downloaded_bytes: downloaded,
-            status,
-            error_code,
-            error_message,
-            category,
-        });
-    }
+            list.push(DfJobInfo {
+                id,
+                url,
+                filename,
+                directory,
+                final_path,
+                total_bytes: total,
+                downloaded_bytes: downloaded,
+                status,
+                error_code,
+                error_message,
+                category,
+            });
+        }
 
-    if list.is_empty() {
-        *out_list = std::ptr::null_mut();
-        *out_count = 0;
-        return DF_OK;
-    }
+        if list.is_empty() {
+            *out_list = std::ptr::null_mut();
+            *out_count = 0;
+            return DF_OK;
+        }
 
-    *out_count = list.len() as u32;
-    let mut boxed_slice = list.into_boxed_slice();
-    *out_list = boxed_slice.as_mut_ptr();
-    std::mem::forget(boxed_slice);
-    DF_OK
+        *out_count = list.len() as u32;
+        let mut boxed_slice = list.into_boxed_slice();
+        *out_list = boxed_slice.as_mut_ptr();
+        std::mem::forget(boxed_slice);
+        DF_OK
+    })
 }
 
 /// Frees a download list allocated by `df_download_list`.
@@ -4289,39 +4340,41 @@ pub unsafe extern "C" fn df_download_list(
 /// `list` must be a pointer returned by `df_download_list` with corresponding `count`.
 #[no_mangle]
 pub unsafe extern "C" fn df_download_list_free(list: *mut DfJobInfo, count: u32) {
-    if list.is_null() || count == 0 {
-        return;
-    }
-    let len = count as usize;
-    let slice = std::slice::from_raw_parts_mut(list, len);
-    for item in slice.iter_mut() {
-        if !item.id.is_null() {
-            let _ = CString::from_raw(item.id as *mut c_char);
+    ffi_guard!((), {
+        if list.is_null() || count == 0 {
+            return;
         }
-        if !item.url.is_null() {
-            let _ = CString::from_raw(item.url as *mut c_char);
+        let len = count as usize;
+        let slice = std::slice::from_raw_parts_mut(list, len);
+        for item in slice.iter_mut() {
+            if !item.id.is_null() {
+                let _ = CString::from_raw(item.id as *mut c_char);
+            }
+            if !item.url.is_null() {
+                let _ = CString::from_raw(item.url as *mut c_char);
+            }
+            if !item.filename.is_null() {
+                let _ = CString::from_raw(item.filename as *mut c_char);
+            }
+            if !item.directory.is_null() {
+                let _ = CString::from_raw(item.directory as *mut c_char);
+            }
+            if !item.final_path.is_null() {
+                let _ = CString::from_raw(item.final_path as *mut c_char);
+            }
+            if !item.error_code.is_null() {
+                let _ = CString::from_raw(item.error_code as *mut c_char);
+            }
+            if !item.error_message.is_null() {
+                let _ = CString::from_raw(item.error_message as *mut c_char);
+            }
+            if !item.category.is_null() {
+                let _ = CString::from_raw(item.category as *mut c_char);
+            }
         }
-        if !item.filename.is_null() {
-            let _ = CString::from_raw(item.filename as *mut c_char);
-        }
-        if !item.directory.is_null() {
-            let _ = CString::from_raw(item.directory as *mut c_char);
-        }
-        if !item.final_path.is_null() {
-            let _ = CString::from_raw(item.final_path as *mut c_char);
-        }
-        if !item.error_code.is_null() {
-            let _ = CString::from_raw(item.error_code as *mut c_char);
-        }
-        if !item.error_message.is_null() {
-            let _ = CString::from_raw(item.error_message as *mut c_char);
-        }
-        if !item.category.is_null() {
-            let _ = CString::from_raw(item.category as *mut c_char);
-        }
-    }
-    let ptr = std::ptr::slice_from_raw_parts_mut(list, len);
-    let _ = Box::from_raw(ptr);
+        let ptr = std::ptr::slice_from_raw_parts_mut(list, len);
+        let _ = Box::from_raw(ptr);
+    })
 }
 
 /// Updates the category of a download job in database storage.
@@ -4334,20 +4387,22 @@ pub unsafe extern "C" fn df_download_set_category(
     job_id: *const c_char,
     category: *const c_char,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() || category.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (id_str, cat_str) = match (req_str(job_id), req_str(category)) {
-        (Ok(i), Ok(c)) => (i, c),
-        _ => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let storage = ctx.storage.lock().unwrap();
-    match storage.set_category(id_str, cat_str) {
-        Ok(true) => DF_OK,
-        Ok(false) => DF_ERR_NOT_FOUND,
-        Err(_) => DF_ERR_ENGINE,
-    }
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() || category.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let (id_str, cat_str) = match (req_str(job_id), req_str(category)) {
+            (Ok(i), Ok(c)) => (i, c),
+            _ => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        let storage = safe_lock(&ctx.storage);
+        match storage.set_category(id_str, cat_str) {
+            Ok(true) => DF_OK,
+            Ok(false) => DF_ERR_NOT_FOUND,
+            Err(_) => DF_ERR_ENGINE,
+        }
+    })
 }
 
 /// Sets the global download speed limit across all active downloads in KB/s.
@@ -4357,12 +4412,14 @@ pub unsafe extern "C" fn df_download_set_category(
 /// Pointer arguments must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn df_set_global_speed_limit(handle: DfEngineHandle, kbps: u64) -> c_int {
-    if handle.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    ctx.engine.set_global_speed_limit(kbps);
-    DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        ctx.engine.set_global_speed_limit(kbps);
+        DF_OK
+    })
 }
 
 /// Sets the speed limit for a specific download job in KB/s.
@@ -4376,34 +4433,36 @@ pub unsafe extern "C" fn df_set_job_speed_limit(
     job_id: *const c_char,
     kbps: u64,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let id_str = match req_str(job_id) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    // Remember it for the next run first (the engine job may not exist yet while probing),
-    // then apply it to a transfer that is already running.
-    let known = match ctx.jobs.lock() {
-        Ok(mut jobs) => jobs
-            .get_mut(id_str)
-            .map(|entry| entry.speed_limit = Some(kbps))
-            .is_some(),
-        Err(_) => return DF_ERR_ENGINE,
-    };
-    let found = ctx
-        .runtime
-        .block_on(ctx.engine.set_job_speed_limit(id_str, kbps));
-    if known || found {
-        if let Ok(st) = ctx.storage.lock() {
-            let _ = st.set_job_overrides(id_str, Some(kbps), None, None);
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        DF_OK
-    } else {
-        DF_ERR_NOT_FOUND
-    }
+        let id_str = match req_str(job_id) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        // Remember it for the next run first (the engine job may not exist yet while probing),
+        // then apply it to a transfer that is already running.
+        let known = match ctx.jobs.lock() {
+            Ok(mut jobs) => jobs
+                .get_mut(id_str)
+                .map(|entry| entry.speed_limit = Some(kbps))
+                .is_some(),
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        let found = ctx
+            .runtime
+            .block_on(ctx.engine.set_job_speed_limit(id_str, kbps));
+        if known || found {
+            if let Ok(st) = ctx.storage.lock() {
+                let _ = st.set_job_overrides(id_str, Some(kbps), None, None);
+            }
+            DF_OK
+        } else {
+            DF_ERR_NOT_FOUND
+        }
+    })
 }
 
 /// Overrides the file-exists policy for one job: `"rename"`, `"overwrite"` or `"ask"`, or an
@@ -4418,46 +4477,48 @@ pub unsafe extern "C" fn df_download_set_file_exists_policy(
     job_id: *const c_char,
     policy: *const c_char,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() || policy.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let id_str = match req_str(job_id) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let policy = match req_str(policy).map(|p| p.trim().to_ascii_lowercase()) {
-        Ok(p) if p.is_empty() => None,
-        Ok(p) if p == "rename" => Some(download_files::FileExistsPolicy::Rename),
-        Ok(p) if p == "overwrite" => Some(download_files::FileExistsPolicy::Overwrite),
-        Ok(p) if p == "ask" => Some(download_files::FileExistsPolicy::Ask),
-        Ok(_) => return DF_ERR_ENGINE,
-        Err(e) => return e,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let known = match ctx.jobs.lock() {
-        Ok(mut jobs) => jobs
-            .get_mut(id_str)
-            .map(|entry| entry.file_exists_policy = policy)
-            .is_some(),
-        Err(_) => return DF_ERR_ENGINE,
-    };
-    let found = ctx
-        .runtime
-        .block_on(ctx.engine.set_job_file_exists_policy(id_str, policy));
-    if known || found {
-        if let Ok(st) = ctx.storage.lock() {
-            let pol_str = match policy {
-                Some(download_files::FileExistsPolicy::Rename) => "rename",
-                Some(download_files::FileExistsPolicy::Overwrite) => "overwrite",
-                Some(download_files::FileExistsPolicy::Ask) => "ask",
-                None => "",
-            };
-            let _ = st.set_job_overrides(id_str, None, Some(pol_str), None);
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() || policy.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        DF_OK
-    } else {
-        DF_ERR_NOT_FOUND
-    }
+        let id_str = match req_str(job_id) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let policy = match req_str(policy).map(|p| p.trim().to_ascii_lowercase()) {
+            Ok(p) if p.is_empty() => None,
+            Ok(p) if p == "rename" => Some(download_files::FileExistsPolicy::Rename),
+            Ok(p) if p == "overwrite" => Some(download_files::FileExistsPolicy::Overwrite),
+            Ok(p) if p == "ask" => Some(download_files::FileExistsPolicy::Ask),
+            Ok(_) => return DF_ERR_ENGINE,
+            Err(e) => return e,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        let known = match ctx.jobs.lock() {
+            Ok(mut jobs) => jobs
+                .get_mut(id_str)
+                .map(|entry| entry.file_exists_policy = policy)
+                .is_some(),
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        let found = ctx
+            .runtime
+            .block_on(ctx.engine.set_job_file_exists_policy(id_str, policy));
+        if known || found {
+            if let Ok(st) = ctx.storage.lock() {
+                let pol_str = match policy {
+                    Some(download_files::FileExistsPolicy::Rename) => "rename",
+                    Some(download_files::FileExistsPolicy::Overwrite) => "overwrite",
+                    Some(download_files::FileExistsPolicy::Ask) => "ask",
+                    None => "",
+                };
+                let _ = st.set_job_overrides(id_str, None, Some(pol_str), None);
+            }
+            DF_OK
+        } else {
+            DF_ERR_NOT_FOUND
+        }
+    })
 }
 
 /// Retrieves the speed limit for a job in KB/s (0 = unlimited).
@@ -4470,27 +4531,29 @@ pub unsafe extern "C" fn df_download_get_speed_limit(
     job_id: *const c_char,
     out_kbps: *mut u64,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() || out_kbps.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let id_str = match req_str(job_id) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    if let Ok(jobs) = ctx.jobs.lock() {
-        if let Some(entry) = jobs.get(id_str) {
-            *out_kbps = entry.speed_limit.unwrap_or(0);
-            return DF_OK;
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() || out_kbps.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-    }
-    if let Ok(st) = ctx.storage.lock() {
-        if let Ok(Some(rec)) = st.get_download(id_str) {
-            *out_kbps = rec.speed_limit;
-            return DF_OK;
+        let id_str = match req_str(job_id) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        if let Ok(jobs) = ctx.jobs.lock() {
+            if let Some(entry) = jobs.get(id_str) {
+                *out_kbps = entry.speed_limit.unwrap_or(0);
+                return DF_OK;
+            }
         }
-    }
-    DF_ERR_NOT_FOUND
+        if let Ok(st) = ctx.storage.lock() {
+            if let Ok(Some(rec)) = st.get_download(id_str) {
+                *out_kbps = rec.speed_limit;
+                return DF_OK;
+            }
+        }
+        DF_ERR_NOT_FOUND
+    })
 }
 
 /// Retrieves the file-exists policy override for a job ("rename", "overwrite", "ask", or "" if unset).
@@ -4504,52 +4567,54 @@ pub unsafe extern "C" fn df_download_get_file_exists_policy(
     out_buf: *mut c_char,
     out_size: u32,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() || out_buf.is_null() || out_size == 0 {
-        return DF_ERR_NULL_PTR;
-    }
-    let id_str = match req_str(job_id) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let mut policy_str = String::new();
-    let mut found = false;
-
-    if let Ok(jobs) = ctx.jobs.lock() {
-        if let Some(entry) = jobs.get(id_str) {
-            found = true;
-            if let Some(p) = entry.file_exists_policy {
-                policy_str = match p {
-                    download_files::FileExistsPolicy::Rename => "rename".to_string(),
-                    download_files::FileExistsPolicy::Overwrite => "overwrite".to_string(),
-                    download_files::FileExistsPolicy::Ask => "ask".to_string(),
-                };
-            }
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() || out_buf.is_null() || out_size == 0 {
+            return DF_ERR_NULL_PTR;
         }
-    }
-    if !found {
-        if let Ok(st) = ctx.storage.lock() {
-            if let Ok(Some(rec)) = st.get_download(id_str) {
+        let id_str = match req_str(job_id) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        let mut policy_str = String::new();
+        let mut found = false;
+
+        if let Ok(jobs) = ctx.jobs.lock() {
+            if let Some(entry) = jobs.get(id_str) {
                 found = true;
-                if let Some(p) = rec.file_exists_policy {
-                    policy_str = p;
+                if let Some(p) = entry.file_exists_policy {
+                    policy_str = match p {
+                        download_files::FileExistsPolicy::Rename => "rename".to_string(),
+                        download_files::FileExistsPolicy::Overwrite => "overwrite".to_string(),
+                        download_files::FileExistsPolicy::Ask => "ask".to_string(),
+                    };
                 }
             }
         }
-    }
-    if !found {
-        return DF_ERR_NOT_FOUND;
-    }
-    let c_str = match CString::new(policy_str) {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let bytes = c_str.as_bytes_with_nul();
-    if bytes.len() > out_size as usize {
-        return DF_ERR_ENGINE;
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
-    DF_OK
+        if !found {
+            if let Ok(st) = ctx.storage.lock() {
+                if let Ok(Some(rec)) = st.get_download(id_str) {
+                    found = true;
+                    if let Some(p) = rec.file_exists_policy {
+                        policy_str = p;
+                    }
+                }
+            }
+        }
+        if !found {
+            return DF_ERR_NOT_FOUND;
+        }
+        let c_str = match CString::new(policy_str) {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let bytes = c_str.as_bytes_with_nul();
+        if bytes.len() > out_size as usize {
+            return DF_ERR_ENGINE;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
+        DF_OK
+    })
 }
 
 /// Retrieves the queue name assigned to a job (or "" if not in a queue).
@@ -4563,44 +4628,46 @@ pub unsafe extern "C" fn df_download_get_queue_name(
     out_buf: *mut c_char,
     out_size: u32,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() || out_buf.is_null() || out_size == 0 {
-        return DF_ERR_NULL_PTR;
-    }
-    let id_str = match req_str(job_id) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let in_jobs = ctx
-        .jobs
-        .lock()
-        .map(|j| j.contains_key(id_str))
-        .unwrap_or(false);
-    let mut in_storage = false;
-    let mut q_name = ctx.scheduler.find_queue_for_job(id_str).unwrap_or_default();
-    if let Ok(st) = ctx.storage.lock() {
-        if let Ok(Some(rec)) = st.get_download(id_str) {
-            in_storage = true;
-            if q_name.is_empty() {
-                if let Some(qn) = rec.queue_name {
-                    q_name = qn;
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() || out_buf.is_null() || out_size == 0 {
+            return DF_ERR_NULL_PTR;
+        }
+        let id_str = match req_str(job_id) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        let in_jobs = ctx
+            .jobs
+            .lock()
+            .map(|j| j.contains_key(id_str))
+            .unwrap_or(false);
+        let mut in_storage = false;
+        let mut q_name = ctx.scheduler.find_queue_for_job(id_str).unwrap_or_default();
+        if let Ok(st) = ctx.storage.lock() {
+            if let Ok(Some(rec)) = st.get_download(id_str) {
+                in_storage = true;
+                if q_name.is_empty() {
+                    if let Some(qn) = rec.queue_name {
+                        q_name = qn;
+                    }
                 }
             }
         }
-    }
-    if !in_jobs && !in_storage && q_name.is_empty() {
-        return DF_ERR_NOT_FOUND;
-    }
-    let c_str = match CString::new(q_name) {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let bytes = c_str.as_bytes_with_nul();
-    if bytes.len() > out_size as usize {
-        return DF_ERR_ENGINE;
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
-    DF_OK
+        if !in_jobs && !in_storage && q_name.is_empty() {
+            return DF_ERR_NOT_FOUND;
+        }
+        let c_str = match CString::new(q_name) {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let bytes = c_str.as_bytes_with_nul();
+        if bytes.len() > out_size as usize {
+            return DF_ERR_ENGINE;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
+        DF_OK
+    })
 }
 
 /// Updates the URL and authentication headers for an existing download job (e.g. after expiry).
@@ -4615,157 +4682,160 @@ pub unsafe extern "C" fn df_download_refresh_url(
     new_url: *const c_char,
     headers_json: *const c_char,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() || new_url.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (id_str, new_url_str) = match (req_str(job_id), req_str(new_url)) {
-        (Ok(i), Ok(u)) => (i, u),
-        _ => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-
-    // Only an idle plain job can change address. A running transfer still uses the old URL;
-    // adaptive/SABR tracks are re-picked from the browser instead (Phase 6).
-    if ctx
-        .active_jobs
-        .lock()
-        .map(|a| a.contains_key(id_str))
-        .unwrap_or(false)
-    {
-        return DF_ERR_ALREADY_RUNNING;
-    }
-    match ctx
-        .jobs
-        .lock()
-        .ok()
-        .and_then(|m| m.get(id_str).map(|e| e.kind.clone()))
-    {
-        Some(JobKind::Plain(_)) | None => {}
-        Some(_) => return DF_ERR_ENGINE,
-    }
-
-    // Retrieve existing job context and its public_only policy
-    let (existing_public_only, existing_total, existing_validator) = {
-        let storage = match ctx.storage.lock() {
-            Ok(s) => s,
-            Err(_) => return DF_ERR_ENGINE,
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() || new_url.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let (id_str, new_url_str) = match (req_str(job_id), req_str(new_url)) {
+            (Ok(i), Ok(u)) => (i, u),
+            _ => return DF_ERR_INVALID_UTF8,
         };
-        match storage.get_download(id_str) {
-            Ok(Some(rec)) => (
-                rec.public_only,
-                rec.total_bytes.filter(|&t| t > 0),
-                rec.validator,
-            ),
-            _ => return DF_ERR_NOT_FOUND,
-        }
-    };
+        let ctx = &*(handle as *const EngineContext);
 
-    // Parse new auth, preserving public_only (Contract A5.15)
-    let mut new_auth = parse_auth_from_headers_json(new_url_str, headers_json);
-    if existing_public_only {
-        if let Some(ref mut a) = new_auth {
-            a.public_only = true;
-        } else {
-            new_auth = Some(RequestAuth {
-                public_only: true,
-                ..Default::default()
-            });
+        // Only an idle plain job can change address. A running transfer still uses the old URL;
+        // adaptive/SABR tracks are re-picked from the browser instead (Phase 6).
+        if ctx
+            .active_jobs
+            .lock()
+            .map(|a| a.contains_key(id_str))
+            .unwrap_or(false)
+        {
+            return DF_ERR_ALREADY_RUNNING;
         }
-    }
+        match ctx
+            .jobs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(id_str).map(|e| e.kind.clone()))
+        {
+            Some(JobKind::Plain(_)) | None => {}
+            Some(_) => return DF_ERR_ENGINE,
+        }
 
-    // Probe the new URL
-    let probe = match ctx.runtime.block_on(
-        ctx.http_client
-            .probe_with_auth(new_url_str, new_auth.as_ref()),
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            let code = e.code();
-            let msg = e.to_string();
+        // Retrieve existing job context and its public_only policy
+        let (existing_public_only, existing_total, existing_validator) = {
+            let storage = match ctx.storage.lock() {
+                Ok(s) => s,
+                Err(_) => return DF_ERR_ENGINE,
+            };
+            match storage.get_download(id_str) {
+                Ok(Some(rec)) => (
+                    rec.public_only,
+                    rec.total_bytes.filter(|&t| t > 0),
+                    rec.validator,
+                ),
+                _ => return DF_ERR_NOT_FOUND,
+            }
+        };
+
+        // Parse new auth, preserving public_only (Contract A5.15)
+        let mut new_auth = parse_auth_from_headers_json(new_url_str, headers_json);
+        if existing_public_only {
+            if let Some(ref mut a) = new_auth {
+                a.public_only = true;
+            } else {
+                new_auth = Some(RequestAuth {
+                    public_only: true,
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Probe the new URL
+        let probe = match ctx.runtime.block_on(
+            ctx.http_client
+                .probe_with_auth(new_url_str, new_auth.as_ref()),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                let code = e.code();
+                let msg = e.to_string();
+                emit_status(
+                    &ctx.shared,
+                    id_str,
+                    &Snapshot::default(),
+                    DF_STATUS_ERROR,
+                    Some((&code, &msg)),
+                );
+                return DF_ERR_ENGINE;
+            }
+        };
+
+        // The kept bytes are only valid for the same file: the size must be known and equal, and
+        // when both sides send a validator it must match too.
+        let size_mismatch = match (existing_total, probe.total_bytes) {
+            (Some(e), Some(p)) => e != p,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let validator_mismatch = match (&existing_validator, &probe.validator) {
+            (Some(e), Some(p)) if !e.is_empty() && !p.is_empty() => e != p,
+            _ => false,
+        };
+
+        if size_mismatch || validator_mismatch {
             emit_status(
                 &ctx.shared,
                 id_str,
                 &Snapshot::default(),
                 DF_STATUS_ERROR,
-                Some((&code, &msg)),
+                Some((
+                    "REFRESH_MISMATCH",
+                    "The refreshed link points to a different file or size and cannot be used.",
+                )),
             );
             return DF_ERR_ENGINE;
         }
-    };
 
-    // The kept bytes are only valid for the same file: the size must be known and equal, and
-    // when both sides send a validator it must match too.
-    let size_mismatch = match (existing_total, probe.total_bytes) {
-        (Some(e), Some(p)) => e != p,
-        (Some(_), None) => true,
-        _ => false,
-    };
-    let validator_mismatch = match (&existing_validator, &probe.validator) {
-        (Some(e), Some(p)) if !e.is_empty() && !p.is_empty() => e != p,
-        _ => false,
-    };
+        // Engine first: it refuses a job that is not idle, and then nothing else has changed.
+        match ctx.runtime.block_on(ctx.engine.refresh_job_url(
+            id_str,
+            new_url_str,
+            new_auth.clone(),
+        )) {
+            Ok(()) => {}
+            Err(EngineError::NotFound(_)) => return DF_ERR_NOT_FOUND,
+            Err(_) => return DF_ERR_ENGINE,
+        }
 
-    if size_mismatch || validator_mismatch {
+        // Update shared jobs spec
+        {
+            let mut jobs = safe_lock(&ctx.jobs);
+            if let Some(entry) = jobs.get_mut(id_str) {
+                if let JobKind::Plain(ref mut s) = entry.kind {
+                    s.url = new_url_str.to_string();
+                    s.auth = new_auth.clone();
+                }
+                entry.phase = Phase::Ready;
+            }
+        }
+
+        // Update storage
+        {
+            let storage = safe_lock(&ctx.storage);
+            if let Ok(Some(mut rec)) = storage.get_download(id_str) {
+                rec.url = new_url_str.to_string();
+                let (safe_json, pub_only) = extract_safe_headers_and_public_only(new_auth.as_ref());
+                rec.safe_headers_json = safe_json;
+                rec.public_only = pub_only;
+                rec.status = "queued".to_string();
+                rec.error_code = None;
+                rec.error_message = None;
+                rec.updated_at = iso8601_now();
+                let _ = storage.upsert_download(&rec);
+            }
+        }
+
         emit_status(
             &ctx.shared,
             id_str,
             &Snapshot::default(),
-            DF_STATUS_ERROR,
-            Some((
-                "REFRESH_MISMATCH",
-                "The refreshed link points to a different file or size and cannot be used.",
-            )),
+            DF_STATUS_QUEUED,
+            None,
         );
-        return DF_ERR_ENGINE;
-    }
 
-    // Engine first: it refuses a job that is not idle, and then nothing else has changed.
-    match ctx.runtime.block_on(
-        ctx.engine
-            .refresh_job_url(id_str, new_url_str, new_auth.clone()),
-    ) {
-        Ok(()) => {}
-        Err(EngineError::NotFound(_)) => return DF_ERR_NOT_FOUND,
-        Err(_) => return DF_ERR_ENGINE,
-    }
-
-    // Update shared jobs spec
-    {
-        let mut jobs = ctx.jobs.lock().expect("jobs lock");
-        if let Some(entry) = jobs.get_mut(id_str) {
-            if let JobKind::Plain(ref mut s) = entry.kind {
-                s.url = new_url_str.to_string();
-                s.auth = new_auth.clone();
-            }
-            entry.phase = Phase::Ready;
-        }
-    }
-
-    // Update storage
-    {
-        let storage = ctx.storage.lock().unwrap();
-        if let Ok(Some(mut rec)) = storage.get_download(id_str) {
-            rec.url = new_url_str.to_string();
-            let (safe_json, pub_only) = extract_safe_headers_and_public_only(new_auth.as_ref());
-            rec.safe_headers_json = safe_json;
-            rec.public_only = pub_only;
-            rec.status = "queued".to_string();
-            rec.error_code = None;
-            rec.error_message = None;
-            rec.updated_at = iso8601_now();
-            let _ = storage.upsert_download(&rec);
-        }
-    }
-
-    emit_status(
-        &ctx.shared,
-        id_str,
-        &Snapshot::default(),
-        DF_STATUS_QUEUED,
-        None,
-    );
-
-    DF_OK
+        DF_OK
+    })
 }
 
 /// Refreshes the streaming links for an adaptive video+audio job while preserving downloaded bytes.
@@ -4780,130 +4850,136 @@ pub unsafe extern "C" fn df_download_refresh_adaptive(
     new_audio_url: *const c_char,
     headers_json: *const c_char,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() || new_video_url.is_null() || new_audio_url.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (id_str, video_url, audio_url) = match (
-        req_str(job_id),
-        req_str(new_video_url),
-        req_str(new_audio_url),
-    ) {
-        (Ok(i), Ok(v), Ok(a)) => (i, v, a),
-        _ => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-
-    if ctx
-        .active_jobs
-        .lock()
-        .map(|a| a.contains_key(id_str))
-        .unwrap_or(false)
-    {
-        return DF_ERR_ALREADY_RUNNING;
-    }
-
-    let (v_id, a_id) = match ctx
-        .jobs
-        .lock()
-        .ok()
-        .and_then(|m| m.get(id_str).map(|e| e.kind.clone()))
-    {
-        Some(JobKind::Adaptive {
-            video_job_id,
-            audio_job_id,
-            ..
-        }) => (video_job_id, audio_job_id),
-        Some(_) => return DF_ERR_ENGINE,
-        None => return DF_ERR_NOT_FOUND,
-    };
-
-    let existing_public_only = {
-        let storage = match ctx.storage.lock() {
-            Ok(s) => s,
-            Err(_) => return DF_ERR_ENGINE,
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null()
+            || job_id.is_null()
+            || new_video_url.is_null()
+            || new_audio_url.is_null()
+        {
+            return DF_ERR_NULL_PTR;
+        }
+        let (id_str, video_url, audio_url) = match (
+            req_str(job_id),
+            req_str(new_video_url),
+            req_str(new_audio_url),
+        ) {
+            (Ok(i), Ok(v), Ok(a)) => (i, v, a),
+            _ => return DF_ERR_INVALID_UTF8,
         };
-        match storage.get_download(id_str) {
-            Ok(Some(rec)) => rec.public_only,
-            _ => return DF_ERR_NOT_FOUND,
-        }
-    };
+        let ctx = &*(handle as *const EngineContext);
 
-    let mut v_auth = parse_auth_from_headers_json(video_url, headers_json);
-    let mut a_auth = parse_auth_from_headers_json(audio_url, headers_json);
-    if existing_public_only {
-        if let Some(ref mut a) = v_auth {
-            a.public_only = true;
-        } else {
-            v_auth = Some(RequestAuth {
-                public_only: true,
-                ..Default::default()
-            });
+        if ctx
+            .active_jobs
+            .lock()
+            .map(|a| a.contains_key(id_str))
+            .unwrap_or(false)
+        {
+            return DF_ERR_ALREADY_RUNNING;
         }
-        if let Some(ref mut a) = a_auth {
-            a.public_only = true;
-        } else {
-            a_auth = Some(RequestAuth {
-                public_only: true,
-                ..Default::default()
-            });
-        }
-    }
 
-    if let Err(_e) =
-        ctx.runtime
-            .block_on(ctx.engine.refresh_job_url(&v_id, video_url, v_auth.clone()))
-    {
-        return DF_ERR_ENGINE;
-    }
-    if let Err(_e) =
-        ctx.runtime
-            .block_on(ctx.engine.refresh_job_url(&a_id, audio_url, a_auth.clone()))
-    {
-        return DF_ERR_ENGINE;
-    }
-
-    {
-        let mut jobs = ctx.jobs.lock().expect("jobs lock");
-        if let Some(entry) = jobs.get_mut(id_str) {
-            if let JobKind::Adaptive {
-                ref mut video,
-                ref mut audio,
+        let (v_id, a_id) = match ctx
+            .jobs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(id_str).map(|e| e.kind.clone()))
+        {
+            Some(JobKind::Adaptive {
+                video_job_id,
+                audio_job_id,
                 ..
-            } = entry.kind
-            {
-                video.url = video_url.to_string();
-                video.auth = v_auth.clone();
-                audio.url = audio_url.to_string();
-                audio.auth = a_auth.clone();
+            }) => (video_job_id, audio_job_id),
+            Some(_) => return DF_ERR_ENGINE,
+            None => return DF_ERR_NOT_FOUND,
+        };
+
+        let existing_public_only = {
+            let storage = match ctx.storage.lock() {
+                Ok(s) => s,
+                Err(_) => return DF_ERR_ENGINE,
+            };
+            match storage.get_download(id_str) {
+                Ok(Some(rec)) => rec.public_only,
+                _ => return DF_ERR_NOT_FOUND,
             }
-            entry.phase = Phase::Ready;
+        };
+
+        let mut v_auth = parse_auth_from_headers_json(video_url, headers_json);
+        let mut a_auth = parse_auth_from_headers_json(audio_url, headers_json);
+        if existing_public_only {
+            if let Some(ref mut a) = v_auth {
+                a.public_only = true;
+            } else {
+                v_auth = Some(RequestAuth {
+                    public_only: true,
+                    ..Default::default()
+                });
+            }
+            if let Some(ref mut a) = a_auth {
+                a.public_only = true;
+            } else {
+                a_auth = Some(RequestAuth {
+                    public_only: true,
+                    ..Default::default()
+                });
+            }
         }
-    }
 
-    {
-        let storage = ctx.storage.lock().unwrap();
-        if let Ok(Some(mut rec)) = storage.get_download(id_str) {
-            rec.url = video_url.to_string();
-            let (safe_json, pub_only) = extract_safe_headers_and_public_only(v_auth.as_ref());
-            rec.safe_headers_json = safe_json;
-            rec.public_only = pub_only;
-            rec.status = "queued".to_string();
-            rec.error_code = None;
-            rec.error_message = None;
-            rec.updated_at = iso8601_now();
-            let _ = storage.upsert_download(&rec);
+        if let Err(_e) =
+            ctx.runtime
+                .block_on(ctx.engine.refresh_job_url(&v_id, video_url, v_auth.clone()))
+        {
+            return DF_ERR_ENGINE;
         }
-    }
+        if let Err(_e) =
+            ctx.runtime
+                .block_on(ctx.engine.refresh_job_url(&a_id, audio_url, a_auth.clone()))
+        {
+            return DF_ERR_ENGINE;
+        }
 
-    emit_status(
-        &ctx.shared,
-        id_str,
-        &Snapshot::default(),
-        DF_STATUS_QUEUED,
-        None,
-    );
+        {
+            let mut jobs = safe_lock(&ctx.jobs);
+            if let Some(entry) = jobs.get_mut(id_str) {
+                if let JobKind::Adaptive {
+                    ref mut video,
+                    ref mut audio,
+                    ..
+                } = entry.kind
+                {
+                    video.url = video_url.to_string();
+                    video.auth = v_auth.clone();
+                    audio.url = audio_url.to_string();
+                    audio.auth = a_auth.clone();
+                }
+                entry.phase = Phase::Ready;
+            }
+        }
 
-    DF_OK
+        {
+            let storage = safe_lock(&ctx.storage);
+            if let Ok(Some(mut rec)) = storage.get_download(id_str) {
+                rec.url = video_url.to_string();
+                let (safe_json, pub_only) = extract_safe_headers_and_public_only(v_auth.as_ref());
+                rec.safe_headers_json = safe_json;
+                rec.public_only = pub_only;
+                rec.status = "queued".to_string();
+                rec.error_code = None;
+                rec.error_message = None;
+                rec.updated_at = iso8601_now();
+                let _ = storage.upsert_download(&rec);
+            }
+        }
+
+        emit_status(
+            &ctx.shared,
+            id_str,
+            &Snapshot::default(),
+            DF_STATUS_QUEUED,
+            None,
+        );
+
+        DF_OK
+    })
 }
 
 /// Refreshes an expired or failed YouTube SABR streaming download job with fresh session JSON.
@@ -4917,19 +4993,21 @@ pub unsafe extern "C" fn df_download_refresh_sabr(
     sabr_json: *const c_char,
     headers_json: *const c_char,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() || sabr_json.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (id_str, sabr_str) = match (req_str(job_id), req_str(sabr_json)) {
-        (Ok(i), Ok(s)) => (i, s),
-        _ => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let session = match download_sabr::NormalizedSabrSession::parse_from_json(sabr_str) {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_ENGINE,
-    };
-    refresh_sabr_job(ctx, id_str, session, opt_str(headers_json).ok().flatten())
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() || sabr_json.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let (id_str, sabr_str) = match (req_str(job_id), req_str(sabr_json)) {
+            (Ok(i), Ok(s)) => (i, s),
+            _ => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        let session = match download_sabr::NormalizedSabrSession::parse_from_json(sabr_str) {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        refresh_sabr_job(ctx, id_str, session, opt_str(headers_json).ok().flatten())
+    })
 }
 
 /// Gives an existing SABR job a fresh browser session and puts it back to Queued (P8-0b).
@@ -5029,13 +5107,15 @@ pub unsafe extern "C" fn df_settings_set_change_callback(
     callback: Option<DfSettingsChangeCallback>,
     user_data: *mut c_void,
 ) {
-    if handle.is_null() {
-        return;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    if let Ok(mut guard) = ctx.settings_callback.lock() {
-        *guard = callback.map(|cb| (cb, user_data as usize));
-    }
+    ffi_guard!((), {
+        if handle.is_null() {
+            return;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        if let Ok(mut guard) = ctx.settings_callback.lock() {
+            *guard = callback.map(|cb| (cb, user_data as usize));
+        }
+    })
 }
 
 /// Retrieves a setting value from SQLite storage by key.
@@ -5049,35 +5129,37 @@ pub unsafe extern "C" fn df_setting_get(
     out_buf: *mut c_char,
     out_size: u32,
 ) -> c_int {
-    if handle.is_null() || key.is_null() || out_buf.is_null() || out_size == 0 {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let key_str = match CStr::from_ptr(key).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || key.is_null() || out_buf.is_null() || out_size == 0 {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        let key_str = match CStr::from_ptr(key).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
 
-    let storage = match ctx.storage.lock() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_ENGINE,
-    };
+        let storage = match ctx.storage.lock() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
 
-    let val = match storage.get_setting_or_default(key_str) {
-        Ok(v) => v,
-        Err(_) => return DF_ERR_NOT_FOUND,
-    };
+        let val = match storage.get_setting_or_default(key_str) {
+            Ok(v) => v,
+            Err(_) => return DF_ERR_NOT_FOUND,
+        };
 
-    let c_val = match CString::new(val) {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_ENGINE,
-    };
-    let bytes = c_val.as_bytes_with_nul();
-    if bytes.len() > out_size as usize {
-        return DF_ERR_ENGINE;
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
-    DF_OK
+        let c_val = match CString::new(val) {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        let bytes = c_val.as_bytes_with_nul();
+        if bytes.len() > out_size as usize {
+            return DF_ERR_ENGINE;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
+        DF_OK
+    })
 }
 
 /// Sets a setting value in SQLite storage and notifies listeners.
@@ -5090,55 +5172,57 @@ pub unsafe extern "C" fn df_setting_set(
     key: *const c_char,
     value: *const c_char,
 ) -> c_int {
-    if handle.is_null() || key.is_null() || value.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let key_str = match CStr::from_ptr(key).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let val_str = match CStr::from_ptr(value).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-
-    // Validate, normalise to the canonical key, persist, then apply the whole typed view.
-    let (canon, stored, settings) = {
-        let storage = match ctx.storage.lock() {
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || key.is_null() || value.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        let key_str = match CStr::from_ptr(key).to_str() {
             Ok(s) => s,
-            Err(_) => return DF_ERR_ENGINE,
+            Err(_) => return DF_ERR_INVALID_UTF8,
         };
-        let (canon, stored) = match storage.set_typed_setting(key_str, val_str) {
-            Ok(Ok(kv)) => kv,
-            Ok(Err(download_storage::SettingError::UnknownKey(_))) => return DF_ERR_NOT_FOUND,
-            Ok(Err(e)) => {
-                eprintln!("[DownloadForge Settings] {e}");
-                return DF_ERR_ENGINE;
-            }
-            Err(e) => {
-                eprintln!("[DownloadForge Settings] persisting failed: {e}");
-                return DF_ERR_ENGINE;
+        let val_str = match CStr::from_ptr(value).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+
+        // Validate, normalise to the canonical key, persist, then apply the whole typed view.
+        let (canon, stored, settings) = {
+            let storage = match ctx.storage.lock() {
+                Ok(s) => s,
+                Err(_) => return DF_ERR_ENGINE,
+            };
+            let (canon, stored) = match storage.set_typed_setting(key_str, val_str) {
+                Ok(Ok(kv)) => kv,
+                Ok(Err(download_storage::SettingError::UnknownKey(_))) => return DF_ERR_NOT_FOUND,
+                Ok(Err(e)) => {
+                    tracing::error!("[DownloadForge Settings] {e}");
+                    return DF_ERR_ENGINE;
+                }
+                Err(e) => {
+                    tracing::error!("[DownloadForge Settings] persisting failed: {e}");
+                    return DF_ERR_ENGINE;
+                }
+            };
+            match storage.get_typed_settings() {
+                Ok(t) => (canon, stored, t),
+                Err(_) => return DF_ERR_ENGINE,
             }
         };
-        match storage.get_typed_settings() {
-            Ok(t) => (canon, stored, t),
-            Err(_) => return DF_ERR_ENGINE,
-        }
-    };
-    let cached_proxy_pw = ctx.cached_proxy_password.lock().unwrap().clone();
-    apply_settings(&ctx.engine, &settings, cached_proxy_pw.as_deref());
+        let cached_proxy_pw = safe_lock(&ctx.cached_proxy_password).clone();
+        apply_settings(&ctx.engine, &settings, cached_proxy_pw.as_deref());
 
-    // Notify with the canonical key and the value as stored.
-    if let (Ok(ck), Ok(cv)) = (CString::new(canon), CString::new(stored)) {
-        if let Ok(guard) = ctx.settings_callback.lock() {
-            if let Some((cb, user_data_raw)) = *guard {
-                cb(ck.as_ptr(), cv.as_ptr(), user_data_raw as *mut c_void);
+        // Notify with the canonical key and the value as stored.
+        if let (Ok(ck), Ok(cv)) = (CString::new(canon), CString::new(stored)) {
+            if let Ok(guard) = ctx.settings_callback.lock() {
+                if let Some((cb, user_data_raw)) = *guard {
+                    cb(ck.as_ptr(), cv.as_ptr(), user_data_raw as *mut c_void);
+                }
             }
         }
-    }
 
-    DF_OK
+        DF_OK
+    })
 }
 
 /// Pushes the engine-relevant settings into the engine (at start-up and after every change).
@@ -5175,7 +5259,7 @@ fn apply_settings(
     };
     let proxy = proxy_from_settings(t, password);
     if let Err(e) = engine.http_client().set_proxy(proxy) {
-        eprintln!("[DownloadForge FFI] proxy settings not applied: {e}");
+        tracing::error!("[DownloadForge FFI] proxy settings not applied: {e}");
     }
 }
 
@@ -5194,7 +5278,9 @@ fn migrate_site_passwords(storage: &Storage, secrets: &dyn download_storage::sec
             Err(e) => {
                 // No keyring (e.g. a headless session): keep the password where it is rather
                 // than lose it; it moves on the next start with a keyring.
-                eprintln!("[DownloadForge FFI] Site Manager passwords stay in the database: {e}");
+                tracing::warn!(
+                    "[DownloadForge FFI] Site Manager passwords stay in the database: {e}"
+                );
                 return;
             }
         }
@@ -5240,37 +5326,39 @@ pub unsafe extern "C" fn df_download_set_expected_checksum(
     algorithm: *const c_char,
     expected_hex: *const c_char,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() || algorithm.is_null() || expected_hex.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let id_str = match CStr::from_ptr(job_id).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let algo_str = match CStr::from_ptr(algorithm).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let hex_str = match CStr::from_ptr(expected_hex).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() || algorithm.is_null() || expected_hex.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        let id_str = match CStr::from_ptr(job_id).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let algo_str = match CStr::from_ptr(algorithm).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let hex_str = match CStr::from_ptr(expected_hex).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
 
-    let algo = match download_files::ChecksumAlgorithm::from_str_opt(algo_str) {
-        Some(a) => a,
-        None => return DF_ERR_ENGINE,
-    };
+        let algo = match download_files::ChecksumAlgorithm::from_str_opt(algo_str) {
+            Some(a) => a,
+            None => return DF_ERR_ENGINE,
+        };
 
-    let expected = download_files::ExpectedChecksum::new(algo, hex_str);
-    match ctx
-        .runtime
-        .block_on(ctx.engine.set_job_checksum(id_str, expected))
-    {
-        Ok(()) => DF_OK,
-        Err(download_core::engine::EngineError::NotFound(_)) => DF_ERR_NOT_FOUND,
-        Err(_) => DF_ERR_ENGINE,
-    }
+        let expected = download_files::ExpectedChecksum::new(algo, hex_str);
+        match ctx
+            .runtime
+            .block_on(ctx.engine.set_job_checksum(id_str, expected))
+        {
+            Ok(()) => DF_OK,
+            Err(download_core::engine::EngineError::NotFound(_)) => DF_ERR_NOT_FOUND,
+            Err(_) => DF_ERR_ENGINE,
+        }
+    })
 }
 
 /// Creates or updates a named queue with a concurrency limit.
@@ -5284,18 +5372,20 @@ pub unsafe extern "C" fn df_queue_create(
     name: *const c_char,
     max_simultaneous: u32,
 ) -> c_int {
-    if handle.is_null() || name.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let name_str = match CStr::from_ptr(name).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    ctx.scheduler
-        .create_or_update_queue(name_str, max_simultaneous as usize);
-    persist_queue_config(ctx, name_str);
-    DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || name.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let name_str = match CStr::from_ptr(name).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        ctx.scheduler
+            .create_or_update_queue(name_str, max_simultaneous as usize);
+        persist_queue_config(ctx, name_str);
+        DF_OK
+    })
 }
 
 /// Assigns a download job to a specific named queue.
@@ -5309,45 +5399,47 @@ pub unsafe extern "C" fn df_queue_add_job(
     queue_name: *const c_char,
     job_id: *const c_char,
 ) -> c_int {
-    if handle.is_null() || queue_name.is_null() || job_id.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let job_id_str = match CStr::from_ptr(job_id).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    if !ctx
-        .jobs
-        .lock()
-        .map(|j| j.contains_key(job_id_str))
-        .unwrap_or(false)
-    {
-        return DF_ERR_NOT_FOUND;
-    }
-    // "Move to queue": the job leaves any other queue. A finished job is listed as completed
-    // (a synchronization queue checks those); it is never queued to download again.
-    let complete = record_status(ctx, job_id_str).as_deref() == Some("complete");
-    match ctx
-        .scheduler
-        .assign_job(queue_name_str, job_id_str, complete)
-    {
-        Some((left, next)) => {
-            for old in left {
-                persist_queue_items(ctx, &old);
-            }
-            if let Ok(st) = ctx.storage.lock() {
-                let _ = st.set_job_overrides(job_id_str, None, None, Some(queue_name_str));
-            }
-            start_queued(&ctx.shared, ctx.runtime.handle(), queue_name_str, next);
-            DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || queue_name.is_null() || job_id.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        None => DF_ERR_NOT_FOUND,
-    }
+        let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let job_id_str = match CStr::from_ptr(job_id).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        if !ctx
+            .jobs
+            .lock()
+            .map(|j| j.contains_key(job_id_str))
+            .unwrap_or(false)
+        {
+            return DF_ERR_NOT_FOUND;
+        }
+        // "Move to queue": the job leaves any other queue. A finished job is listed as completed
+        // (a synchronization queue checks those); it is never queued to download again.
+        let complete = record_status(ctx, job_id_str).as_deref() == Some("complete");
+        match ctx
+            .scheduler
+            .assign_job(queue_name_str, job_id_str, complete)
+        {
+            Some((left, next)) => {
+                for old in left {
+                    persist_queue_items(ctx, &old);
+                }
+                if let Ok(st) = ctx.storage.lock() {
+                    let _ = st.set_job_overrides(job_id_str, None, None, Some(queue_name_str));
+                }
+                start_queued(&ctx.shared, ctx.runtime.handle(), queue_name_str, next);
+                DF_OK
+            }
+            None => DF_ERR_NOT_FOUND,
+        }
+    })
 }
 
 /// Starts processing downloads in a named queue.
@@ -5360,22 +5452,24 @@ pub unsafe extern "C" fn df_queue_start(
     handle: DfEngineHandle,
     queue_name: *const c_char,
 ) -> c_int {
-    if handle.is_null() || queue_name.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let jobs_to_start = ctx.scheduler.start_queue(queue_name_str);
-    start_queued(
-        &ctx.shared,
-        ctx.runtime.handle(),
-        queue_name_str,
-        jobs_to_start,
-    );
-    DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || queue_name.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        let jobs_to_start = ctx.scheduler.start_queue(queue_name_str);
+        start_queued(
+            &ctx.shared,
+            ctx.runtime.handle(),
+            queue_name_str,
+            jobs_to_start,
+        );
+        DF_OK
+    })
 }
 
 /// Pauses a named download queue.
@@ -5385,19 +5479,21 @@ pub unsafe extern "C" fn df_queue_start(
 /// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_queue_stop(handle: DfEngineHandle, queue_name: *const c_char) -> c_int {
-    if handle.is_null() || queue_name.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    // Running jobs are paused and wait at the front of the queue for the next start.
-    let running = ctx.scheduler.stop_queue(queue_name_str);
-    pause_jobs(ctx, &running);
-    persist_queue_items(ctx, queue_name_str);
-    DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || queue_name.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        // Running jobs are paused and wait at the front of the queue for the next start.
+        let running = ctx.scheduler.stop_queue(queue_name_str);
+        pause_jobs(ctx, &running);
+        persist_queue_items(ctx, queue_name_str);
+        DF_OK
+    })
 }
 
 /// Registers a callback invoked when a queue drains all jobs.
@@ -5410,13 +5506,15 @@ pub unsafe extern "C" fn df_set_queue_finished_callback(
     callback: Option<DfQueueFinishedCallback>,
     user_data: *mut c_void,
 ) -> c_int {
-    if handle.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let mut cb = ctx.queue_finished_callback.lock().expect("callback lock");
-    *cb = callback.map(|f| (f, user_data as usize));
-    DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        let mut cb = safe_lock(&ctx.queue_finished_callback);
+        *cb = callback.map(|f| (f, user_data as usize));
+        DF_OK
+    })
 }
 
 /// Removes a download job from a queue.
@@ -5429,29 +5527,31 @@ pub unsafe extern "C" fn df_queue_remove_job(
     queue_name: *const c_char,
     job_id: *const c_char,
 ) -> c_int {
-    if handle.is_null() || queue_name.is_null() || job_id.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let q_str = match CStr::from_ptr(queue_name).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let job_str = match CStr::from_ptr(job_id).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    if ctx.scheduler.remove_from_queue(q_str, job_str) {
-        if let Ok(st) = ctx.storage.lock() {
-            if let Some(items) = ctx.scheduler.get_all_jobs(q_str) {
-                let _ = st.save_queue_items(q_str, &items);
-            }
-            let _ = st.set_job_overrides(job_str, None, None, Some(""));
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || queue_name.is_null() || job_id.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        DF_OK
-    } else {
-        DF_ERR_NOT_FOUND
-    }
+        let q_str = match CStr::from_ptr(queue_name).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let job_str = match CStr::from_ptr(job_id).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        if ctx.scheduler.remove_from_queue(q_str, job_str) {
+            if let Ok(st) = ctx.storage.lock() {
+                if let Some(items) = ctx.scheduler.get_all_jobs(q_str) {
+                    let _ = st.save_queue_items(q_str, &items);
+                }
+                let _ = st.set_job_overrides(job_str, None, None, Some(""));
+            }
+            DF_OK
+        } else {
+            DF_ERR_NOT_FOUND
+        }
+    })
 }
 
 /// Reorders a pending download job within a queue.
@@ -5465,31 +5565,33 @@ pub unsafe extern "C" fn df_queue_reorder_job(
     job_id: *const c_char,
     new_position: u32,
 ) -> c_int {
-    if handle.is_null() || queue_name.is_null() || job_id.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let q_str = match CStr::from_ptr(queue_name).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let job_str = match CStr::from_ptr(job_id).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    if ctx
-        .scheduler
-        .reorder_queue_item(q_str, job_str, new_position as usize)
-    {
-        if let Ok(st) = ctx.storage.lock() {
-            if let Some(items) = ctx.scheduler.get_all_jobs(q_str) {
-                let _ = st.save_queue_items(q_str, &items);
-            }
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || queue_name.is_null() || job_id.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        DF_OK
-    } else {
-        DF_ERR_NOT_FOUND
-    }
+        let q_str = match CStr::from_ptr(queue_name).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let job_str = match CStr::from_ptr(job_id).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        if ctx
+            .scheduler
+            .reorder_queue_item(q_str, job_str, new_position as usize)
+        {
+            if let Ok(st) = ctx.storage.lock() {
+                if let Some(items) = ctx.scheduler.get_all_jobs(q_str) {
+                    let _ = st.save_queue_items(q_str, &items);
+                }
+            }
+            DF_OK
+        } else {
+            DF_ERR_NOT_FOUND
+        }
+    })
 }
 
 /// Configures schedule triggers and post-completion power actions for a queue.
@@ -5505,34 +5607,36 @@ pub unsafe extern "C" fn df_queue_configure_schedule(
     stop_at_sec: u64,
     power_action: c_int,
 ) -> c_int {
-    if handle.is_null() || queue_name.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let action = PowerAction::from_u32(power_action as u32);
-    let start_opt = if start_at_sec > 0 {
-        Some(start_at_sec)
-    } else {
-        None
-    };
-    let stop_opt = if stop_at_sec > 0 {
-        Some(stop_at_sec)
-    } else {
-        None
-    };
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || queue_name.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let queue_name_str = match CStr::from_ptr(queue_name).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let action = PowerAction::from_u32(power_action as u32);
+        let start_opt = if start_at_sec > 0 {
+            Some(start_at_sec)
+        } else {
+            None
+        };
+        let stop_opt = if stop_at_sec > 0 {
+            Some(stop_at_sec)
+        } else {
+            None
+        };
 
-    let ctx = &*(handle as *const EngineContext);
-    if ctx
-        .scheduler
-        .configure_schedule(queue_name_str, start_opt, stop_opt, action)
-    {
-        DF_OK
-    } else {
-        DF_ERR_NOT_FOUND
-    }
+        let ctx = &*(handle as *const EngineContext);
+        if ctx
+            .scheduler
+            .configure_schedule(queue_name_str, start_opt, stop_opt, action)
+        {
+            DF_OK
+        } else {
+            DF_ERR_NOT_FOUND
+        }
+    })
 }
 
 /// Configures full schedule parameters for a queue.
@@ -5551,47 +5655,49 @@ pub unsafe extern "C" fn df_queue_configure_full(
     retry_count: u32,
     power_action: c_int,
 ) -> c_int {
-    if handle.is_null() || queue_name.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let q_str = match CStr::from_ptr(queue_name).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let stype = match schedule_type {
-        1 => download_core::scheduler::ScheduleType::Once,
-        2 => download_core::scheduler::ScheduleType::Daily,
-        3 => download_core::scheduler::ScheduleType::Weekly,
-        _ => download_core::scheduler::ScheduleType::Manual,
-    };
-    let action = PowerAction::from_u32(power_action as u32);
-    // DF_TIME_NONE (all bits set) means "not set"; 0 is midnight.
-    let start_opt = (start_time_secs != u64::MAX).then_some(start_time_secs);
-    let stop_opt = (stop_time_secs != u32::MAX).then_some(stop_time_secs);
-    if start_opt
-        .is_some_and(|s| stype != download_core::scheduler::ScheduleType::Once && s >= 86400)
-        || stop_opt.is_some_and(|s| s >= 86400)
-    {
-        return DF_ERR_ENGINE;
-    }
-    let config = download_core::scheduler::QueueScheduleConfig {
-        schedule_type: stype,
-        start_time_secs: start_opt,
-        stop_time_secs: stop_opt,
-        days_mask: days_mask as u8,
-        max_simultaneous: (max_simultaneous as usize).max(1),
-        retry_count_on_failure: retry_count,
-        power_action: action,
-        is_sync: q_str == "Synchronization queue",
-        sync_interval_secs: 300,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    if ctx.scheduler.configure_full_schedule(q_str, config) {
-        persist_queue_config(ctx, q_str);
-        DF_OK
-    } else {
-        DF_ERR_NOT_FOUND
-    }
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || queue_name.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let q_str = match CStr::from_ptr(queue_name).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let stype = match schedule_type {
+            1 => download_core::scheduler::ScheduleType::Once,
+            2 => download_core::scheduler::ScheduleType::Daily,
+            3 => download_core::scheduler::ScheduleType::Weekly,
+            _ => download_core::scheduler::ScheduleType::Manual,
+        };
+        let action = PowerAction::from_u32(power_action as u32);
+        // DF_TIME_NONE (all bits set) means "not set"; 0 is midnight.
+        let start_opt = (start_time_secs != u64::MAX).then_some(start_time_secs);
+        let stop_opt = (stop_time_secs != u32::MAX).then_some(stop_time_secs);
+        if start_opt
+            .is_some_and(|s| stype != download_core::scheduler::ScheduleType::Once && s >= 86400)
+            || stop_opt.is_some_and(|s| s >= 86400)
+        {
+            return DF_ERR_ENGINE;
+        }
+        let config = download_core::scheduler::QueueScheduleConfig {
+            schedule_type: stype,
+            start_time_secs: start_opt,
+            stop_time_secs: stop_opt,
+            days_mask: days_mask as u8,
+            max_simultaneous: (max_simultaneous as usize).max(1),
+            retry_count_on_failure: retry_count,
+            power_action: action,
+            is_sync: q_str == "Synchronization queue",
+            sync_interval_secs: 300,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        if ctx.scheduler.configure_full_schedule(q_str, config) {
+            persist_queue_config(ctx, q_str);
+            DF_OK
+        } else {
+            DF_ERR_NOT_FOUND
+        }
+    })
 }
 
 /// Lists all queues and their configurations from the engine.
@@ -5604,48 +5710,50 @@ pub unsafe extern "C" fn df_queue_list(
     out_queues: *mut *mut DfQueueInfo,
     out_count: *mut u32,
 ) -> c_int {
-    if handle.is_null() || out_queues.is_null() || out_count.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let queues = ctx.scheduler.list_queues();
-    *out_count = queues.len() as u32;
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || out_queues.is_null() || out_count.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        let queues = ctx.scheduler.list_queues();
+        *out_count = queues.len() as u32;
 
-    if queues.is_empty() {
-        *out_queues = std::ptr::null_mut();
-        return DF_OK;
-    }
+        if queues.is_empty() {
+            *out_queues = std::ptr::null_mut();
+            return DF_OK;
+        }
 
-    let mut list = Vec::with_capacity(queues.len());
-    for q in queues {
-        let name_c = CString::new(q.name).unwrap_or_default().into_raw();
-        let stype = match q.config.schedule_type {
-            download_core::scheduler::ScheduleType::Manual => 0,
-            download_core::scheduler::ScheduleType::Once => 1,
-            download_core::scheduler::ScheduleType::Daily => 2,
-            download_core::scheduler::ScheduleType::Weekly => 3,
-        };
-        let paction = q.config.power_action.to_u32() as i32;
-        list.push(DfQueueInfo {
-            name: name_c,
-            schedule_type: stype,
-            start_time_secs: q.config.start_time_secs.unwrap_or(u64::MAX),
-            stop_time_secs: q.config.stop_time_secs.unwrap_or(u32::MAX),
-            days_mask: q.config.days_mask as u32,
-            max_simultaneous: q.config.max_simultaneous as u32,
-            retry_count: q.config.retry_count_on_failure,
-            power_action: paction,
-            is_running: if q.is_running { 1 } else { 0 },
-            queued_count: q.job_queue.len() as u32,
-            active_count: q.active_jobs.len() as u32,
-            completed_count: q.completed_jobs.len() as u32,
-        });
-    }
+        let mut list = Vec::with_capacity(queues.len());
+        for q in queues {
+            let name_c = CString::new(q.name).unwrap_or_default().into_raw();
+            let stype = match q.config.schedule_type {
+                download_core::scheduler::ScheduleType::Manual => 0,
+                download_core::scheduler::ScheduleType::Once => 1,
+                download_core::scheduler::ScheduleType::Daily => 2,
+                download_core::scheduler::ScheduleType::Weekly => 3,
+            };
+            let paction = q.config.power_action.to_u32() as i32;
+            list.push(DfQueueInfo {
+                name: name_c,
+                schedule_type: stype,
+                start_time_secs: q.config.start_time_secs.unwrap_or(u64::MAX),
+                stop_time_secs: q.config.stop_time_secs.unwrap_or(u32::MAX),
+                days_mask: q.config.days_mask as u32,
+                max_simultaneous: q.config.max_simultaneous as u32,
+                retry_count: q.config.retry_count_on_failure,
+                power_action: paction,
+                is_running: if q.is_running { 1 } else { 0 },
+                queued_count: q.job_queue.len() as u32,
+                active_count: q.active_jobs.len() as u32,
+                completed_count: q.completed_jobs.len() as u32,
+            });
+        }
 
-    let mut boxed = list.into_boxed_slice();
-    *out_queues = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-    DF_OK
+        let mut boxed = list.into_boxed_slice();
+        *out_queues = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        DF_OK
+    })
 }
 
 /// Frees memory allocated by df_queue_list.
@@ -5654,17 +5762,19 @@ pub unsafe extern "C" fn df_queue_list(
 /// `queues` must be a pointer returned from `df_queue_list`, or NULL.
 #[no_mangle]
 pub unsafe extern "C" fn df_queue_list_free(queues: *mut DfQueueInfo, count: u32) {
-    if queues.is_null() || count == 0 {
-        return;
-    }
-    let slice = std::slice::from_raw_parts_mut(queues, count as usize);
-    for item in slice.iter_mut() {
-        if !item.name.is_null() {
-            let _ = CString::from_raw(item.name);
-            item.name = std::ptr::null_mut();
+    ffi_guard!((), {
+        if queues.is_null() || count == 0 {
+            return;
         }
-    }
-    let _ = Box::from_raw(slice as *mut [DfQueueInfo]);
+        let slice = std::slice::from_raw_parts_mut(queues, count as usize);
+        for item in slice.iter_mut() {
+            if !item.name.is_null() {
+                let _ = CString::from_raw(item.name);
+                item.name = std::ptr::null_mut();
+            }
+        }
+        let _ = Box::from_raw(slice as *mut [DfQueueInfo]);
+    })
 }
 
 /// Starts a synchronization check of a queue's finished downloads in the background and returns
@@ -5678,21 +5788,23 @@ pub unsafe extern "C" fn df_queue_sync_check(
     handle: DfEngineHandle,
     queue_name: *const c_char,
 ) -> c_int {
-    if handle.is_null() || queue_name.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let q_str = match CStr::from_ptr(queue_name).to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    if ctx.scheduler.get_queue(&q_str).is_none() {
-        return DF_ERR_NOT_FOUND;
-    }
-    let rt = ctx.runtime.handle().clone();
-    ctx.runtime
-        .spawn(sync_check_queue(Arc::clone(&ctx.shared), rt, q_str));
-    DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || queue_name.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let q_str = match CStr::from_ptr(queue_name).to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        if ctx.scheduler.get_queue(&q_str).is_none() {
+            return DF_ERR_NOT_FOUND;
+        }
+        let rt = ctx.runtime.handle().clone();
+        ctx.runtime
+            .spawn(sync_check_queue(Arc::clone(&ctx.shared), rt, q_str));
+        DF_OK
+    })
 }
 
 /// Tells the scheduler the local time zone's current offset from UTC in seconds (DST included).
@@ -5706,15 +5818,17 @@ pub unsafe extern "C" fn df_scheduler_set_utc_offset(
     handle: DfEngineHandle,
     offset_secs: i32,
 ) -> c_int {
-    if handle.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    if !(-14 * 3600..=14 * 3600).contains(&offset_secs) {
-        return DF_ERR_ENGINE;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    ctx.scheduler.set_utc_offset_secs(offset_secs);
-    DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        if !(-14 * 3600..=14 * 3600).contains(&offset_secs) {
+            return DF_ERR_ENGINE;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        ctx.scheduler.set_utc_offset_secs(offset_secs);
+        DF_OK
+    })
 }
 
 /// Executes a system power action (Shutdown, Sleep, Hibernate, Exit).
@@ -5723,22 +5837,24 @@ pub unsafe extern "C" fn df_scheduler_set_utc_offset(
 /// `handle` must be a valid live engine handle.
 #[no_mangle]
 pub unsafe extern "C" fn df_power_execute(handle: DfEngineHandle, power_action: c_int) -> c_int {
-    if handle.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let action = PowerAction::from_u32(power_action as u32);
-    if ctx.use_mock_power.load(std::sync::atomic::Ordering::SeqCst) {
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        let action = PowerAction::from_u32(power_action as u32);
+        if ctx.use_mock_power.load(std::sync::atomic::Ordering::SeqCst) {
+            use download_core::power::PowerExecutor;
+            let _ = ctx.runtime.block_on(ctx.mock_power.execute(action));
+            return DF_OK;
+        }
         use download_core::power::PowerExecutor;
-        let _ = ctx.runtime.block_on(ctx.mock_power.execute(action));
-        return DF_OK;
-    }
-    use download_core::power::PowerExecutor;
-    let executor = download_core::power::SystemPowerExecutor;
-    match ctx.runtime.block_on(executor.execute(action)) {
-        Ok(()) => DF_OK,
-        Err(_) => DF_ERR_ENGINE,
-    }
+        let executor = download_core::power::SystemPowerExecutor;
+        match ctx.runtime.block_on(executor.execute(action)) {
+            Ok(()) => DF_OK,
+            Err(_) => DF_ERR_ENGINE,
+        }
+    })
 }
 
 /// Sets whether power actions run in safe test mock mode.
@@ -5747,13 +5863,15 @@ pub unsafe extern "C" fn df_power_execute(handle: DfEngineHandle, power_action: 
 /// `handle` must be a valid live engine handle.
 #[no_mangle]
 pub unsafe extern "C" fn df_power_set_test_mode(handle: DfEngineHandle, enabled: c_int) -> c_int {
-    if handle.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    ctx.use_mock_power
-        .store(enabled != 0, std::sync::atomic::Ordering::SeqCst);
-    DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        ctx.use_mock_power
+            .store(enabled != 0, std::sync::atomic::Ordering::SeqCst);
+        DF_OK
+    })
 }
 
 /// Returns the last intercepted power action in test mode.
@@ -5762,14 +5880,16 @@ pub unsafe extern "C" fn df_power_set_test_mode(handle: DfEngineHandle, enabled:
 /// `handle` must be a valid live engine handle.
 #[no_mangle]
 pub unsafe extern "C" fn df_power_get_last_test_action(handle: DfEngineHandle) -> c_int {
-    if handle.is_null() {
-        return 0;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    ctx.mock_power
-        .last_action()
-        .map(|a| a.to_u32() as c_int)
-        .unwrap_or(0)
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() {
+            return 0;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        ctx.mock_power
+            .last_action()
+            .map(|a| a.to_u32() as c_int)
+            .unwrap_or(0)
+    })
 }
 
 /// Losslessly muxes separate video and audio streams using system FFmpeg.
@@ -5783,26 +5903,28 @@ pub unsafe extern "C" fn df_media_mux(
     audio_path: *const c_char,
     output_path: *const c_char,
 ) -> c_int {
-    if video_path.is_null() || audio_path.is_null() || output_path.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let v_str = match CStr::from_ptr(video_path).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let a_str = match CStr::from_ptr(audio_path).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let o_str = match CStr::from_ptr(output_path).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
+    ffi_guard!(DF_ERR_PANIC, {
+        if video_path.is_null() || audio_path.is_null() || output_path.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let v_str = match CStr::from_ptr(video_path).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let a_str = match CStr::from_ptr(audio_path).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let o_str = match CStr::from_ptr(output_path).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
 
-    match mux_video_and_audio(Path::new(v_str), Path::new(a_str), Path::new(o_str)) {
-        Ok(()) => DF_OK,
-        Err(_) => DF_ERR_ENGINE,
-    }
+        match mux_video_and_audio(Path::new(v_str), Path::new(a_str), Path::new(o_str)) {
+            Ok(()) => DF_OK,
+            Err(_) => DF_ERR_ENGINE,
+        }
+    })
 }
 
 /// Extracts audio track from video and encodes to high-quality MP3.
@@ -5815,22 +5937,24 @@ pub unsafe extern "C" fn df_media_extract_audio(
     input_path: *const c_char,
     output_path: *const c_char,
 ) -> c_int {
-    if input_path.is_null() || output_path.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let in_str = match CStr::from_ptr(input_path).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let out_str = match CStr::from_ptr(output_path).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
+    ffi_guard!(DF_ERR_PANIC, {
+        if input_path.is_null() || output_path.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let in_str = match CStr::from_ptr(input_path).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let out_str = match CStr::from_ptr(output_path).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
 
-    match extract_audio_to_mp3(Path::new(in_str), Path::new(out_str)) {
-        Ok(()) => DF_OK,
-        Err(_) => DF_ERR_ENGINE,
-    }
+        match extract_audio_to_mp3(Path::new(in_str), Path::new(out_str)) {
+            Ok(()) => DF_OK,
+            Err(_) => DF_ERR_ENGINE,
+        }
+    })
 }
 
 // --- Site Credential C-ABI Types & Functions ---
@@ -5863,57 +5987,59 @@ pub unsafe extern "C" fn df_site_credential_save(
     custom_headers_json: *const c_char,
     allow_unencrypted_http: c_int,
 ) -> c_int {
-    if handle.is_null() || pattern.is_null() || username.is_null() || password.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-
-    let pat_str = match CStr::from_ptr(pattern).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let user_str = match CStr::from_ptr(username).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let pass_str = match CStr::from_ptr(password).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let headers_json_opt = if !custom_headers_json.is_null() {
-        match CStr::from_ptr(custom_headers_json).to_str() {
-            Ok(s) => Some(s.to_string()),
-            Err(_) => return DF_ERR_INVALID_UTF8,
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || pattern.is_null() || username.is_null() || password.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-    } else {
-        None
-    };
+        let ctx = &*(handle as *const EngineContext);
 
-    // P7-5: the password goes to the OS keyring; the database row keeps everything else.
-    // Without a keyring the save is refused rather than written in plain text.
-    let key = download_storage::secrets::site_key(pat_str);
-    let stored = if pass_str.is_empty() {
-        ctx.secrets.delete(&key)
-    } else {
-        ctx.secrets.set(&key, pass_str)
-    };
-    if let Err(e) = stored {
-        eprintln!("[DownloadForge FFI] Site Manager password not saved: {e}");
-        return DF_ERR_ENGINE;
-    }
-    let cred = SiteCredential {
-        pattern: pat_str.to_string(),
-        username: user_str.to_string(),
-        password: String::new(),
-        custom_headers_json: headers_json_opt,
-        allow_unencrypted_http: allow_unencrypted_http != 0,
-    };
+        let pat_str = match CStr::from_ptr(pattern).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let user_str = match CStr::from_ptr(username).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let pass_str = match CStr::from_ptr(password).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let headers_json_opt = if !custom_headers_json.is_null() {
+            match CStr::from_ptr(custom_headers_json).to_str() {
+                Ok(s) => Some(s.to_string()),
+                Err(_) => return DF_ERR_INVALID_UTF8,
+            }
+        } else {
+            None
+        };
 
-    let storage = ctx.storage.lock().unwrap();
-    match storage.save_site_credential(&cred) {
-        Ok(()) => DF_OK,
-        Err(_) => DF_ERR_ENGINE,
-    }
+        // P7-5: the password goes to the OS keyring; the database row keeps everything else.
+        // Without a keyring the save is refused rather than written in plain text.
+        let key = download_storage::secrets::site_key(pat_str);
+        let stored = if pass_str.is_empty() {
+            ctx.secrets.delete(&key)
+        } else {
+            ctx.secrets.set(&key, pass_str)
+        };
+        if let Err(e) = stored {
+            tracing::error!("[DownloadForge FFI] Site Manager password not saved: {e}");
+            return DF_ERR_ENGINE;
+        }
+        let cred = SiteCredential {
+            pattern: pat_str.to_string(),
+            username: user_str.to_string(),
+            password: String::new(),
+            custom_headers_json: headers_json_opt,
+            allow_unencrypted_http: allow_unencrypted_http != 0,
+        };
+
+        let storage = safe_lock(&ctx.storage);
+        match storage.save_site_credential(&cred) {
+            Ok(()) => DF_OK,
+            Err(_) => DF_ERR_ENGINE,
+        }
+    })
 }
 
 /// Saves or updates a site login credential asynchronously without blocking the UI thread (P9-0).
@@ -5931,65 +6057,67 @@ pub unsafe extern "C" fn df_site_credential_save_async(
     cb: Option<DfAsyncOpCallback>,
     user_data: *mut c_void,
 ) -> c_int {
-    if handle.is_null() || pattern.is_null() || username.is_null() || password.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || pattern.is_null() || username.is_null() || password.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
 
-    let pat_str = match CStr::from_ptr(pattern).to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let user_str = match CStr::from_ptr(username).to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let pass_str = match CStr::from_ptr(password).to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let headers_json_opt = if !custom_headers_json.is_null() {
-        match CStr::from_ptr(custom_headers_json).to_str() {
-            Ok(s) => Some(s.to_string()),
+        let pat_str = match CStr::from_ptr(pattern).to_str() {
+            Ok(s) => s.to_string(),
             Err(_) => return DF_ERR_INVALID_UTF8,
-        }
-    } else {
-        None
-    };
-
-    let secrets = Arc::clone(&ctx.secrets);
-    let storage = Arc::clone(&ctx.storage);
-    let user_data_raw = user_data as usize;
-
-    // Keyring and SQLite calls block: the blocking pool, never an async worker.
-    ctx.runtime.spawn_blocking(move || {
-        let key = download_storage::secrets::site_key(&pat_str);
-        let stored = if pass_str.is_empty() {
-            secrets.delete(&key)
-        } else {
-            secrets.set(&key, &pass_str)
         };
-        let rc = if stored.is_err() {
-            DF_ERR_ENGINE
-        } else {
-            let cred = SiteCredential {
-                pattern: pat_str,
-                username: user_str,
-                password: String::new(),
-                custom_headers_json: headers_json_opt,
-                allow_unencrypted_http: allow_unencrypted_http != 0,
-            };
-            match storage.lock().unwrap().save_site_credential(&cred) {
-                Ok(()) => DF_OK,
-                Err(_) => DF_ERR_ENGINE,
+        let user_str = match CStr::from_ptr(username).to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let pass_str = match CStr::from_ptr(password).to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let headers_json_opt = if !custom_headers_json.is_null() {
+            match CStr::from_ptr(custom_headers_json).to_str() {
+                Ok(s) => Some(s.to_string()),
+                Err(_) => return DF_ERR_INVALID_UTF8,
             }
+        } else {
+            None
         };
-        if let Some(cb_fn) = cb {
-            unsafe { cb_fn(user_data_raw as *mut c_void, rc) };
-        }
-    });
 
-    DF_OK
+        let secrets = Arc::clone(&ctx.secrets);
+        let storage = Arc::clone(&ctx.storage);
+        let user_data_raw = user_data as usize;
+
+        // Keyring and SQLite calls block: the blocking pool, never an async worker.
+        ctx.runtime.spawn_blocking(move || {
+            let key = download_storage::secrets::site_key(&pat_str);
+            let stored = if pass_str.is_empty() {
+                secrets.delete(&key)
+            } else {
+                secrets.set(&key, &pass_str)
+            };
+            let rc = if stored.is_err() {
+                DF_ERR_ENGINE
+            } else {
+                let cred = SiteCredential {
+                    pattern: pat_str,
+                    username: user_str,
+                    password: String::new(),
+                    custom_headers_json: headers_json_opt,
+                    allow_unencrypted_http: allow_unencrypted_http != 0,
+                };
+                match safe_lock(&storage).save_site_credential(&cred) {
+                    Ok(()) => DF_OK,
+                    Err(_) => DF_ERR_ENGINE,
+                }
+            };
+            if let Some(cb_fn) = cb {
+                unsafe { cb_fn(user_data_raw as *mut c_void, rc) };
+            }
+        });
+
+        DF_OK
+    })
 }
 
 /// Retrieves credentials matching a specific hostname (exact or wildcard).
@@ -6003,42 +6131,41 @@ pub unsafe extern "C" fn df_site_credential_get(
     host: *const c_char,
     out_cred: *mut DfSiteCredential,
 ) -> c_int {
-    if handle.is_null() || host.is_null() || out_cred.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-
-    let host_str = match CStr::from_ptr(host).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-
-    let found = ctx
-        .storage
-        .lock()
-        .unwrap()
-        .find_credential_for_host(host_str);
-    match found {
-        Ok(Some(cred)) => {
-            let cred = with_secret_password(ctx.secrets.as_ref(), cred);
-            let pat = CString::new(cred.pattern).unwrap_or_default().into_raw();
-            let user = CString::new(cred.username).unwrap_or_default().into_raw();
-            let pass = CString::new(cred.password).unwrap_or_default().into_raw();
-            let headers = cred
-                .custom_headers_json
-                .map(|h| CString::new(h).unwrap_or_default().into_raw())
-                .unwrap_or(std::ptr::null_mut());
-
-            (*out_cred).pattern = pat;
-            (*out_cred).username = user;
-            (*out_cred).password = pass;
-            (*out_cred).custom_headers_json = headers;
-            (*out_cred).allow_unencrypted_http = if cred.allow_unencrypted_http { 1 } else { 0 };
-            DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || host.is_null() || out_cred.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        Ok(None) => DF_ERR_NOT_FOUND,
-        Err(_) => DF_ERR_ENGINE,
-    }
+        let ctx = &*(handle as *const EngineContext);
+
+        let host_str = match CStr::from_ptr(host).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+
+        let found = safe_lock(&ctx.storage).find_credential_for_host(host_str);
+        match found {
+            Ok(Some(cred)) => {
+                let cred = with_secret_password(ctx.secrets.as_ref(), cred);
+                let pat = CString::new(cred.pattern).unwrap_or_default().into_raw();
+                let user = CString::new(cred.username).unwrap_or_default().into_raw();
+                let pass = CString::new(cred.password).unwrap_or_default().into_raw();
+                let headers = cred
+                    .custom_headers_json
+                    .map(|h| CString::new(h).unwrap_or_default().into_raw())
+                    .unwrap_or(std::ptr::null_mut());
+
+                (*out_cred).pattern = pat;
+                (*out_cred).username = user;
+                (*out_cred).password = pass;
+                (*out_cred).custom_headers_json = headers;
+                (*out_cred).allow_unencrypted_http =
+                    if cred.allow_unencrypted_http { 1 } else { 0 };
+                DF_OK
+            }
+            Ok(None) => DF_ERR_NOT_FOUND,
+            Err(_) => DF_ERR_ENGINE,
+        }
+    })
 }
 
 /// Retrieves credentials matching a specific hostname asynchronously (P9-0).
@@ -6053,71 +6180,73 @@ pub unsafe extern "C" fn df_site_credential_get_async(
     cb: Option<DfSiteCredentialGetCallback>,
     user_data: *mut c_void,
 ) -> c_int {
-    if handle.is_null() || host.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-
-    let host_str = match CStr::from_ptr(host).to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-
-    let secrets = Arc::clone(&ctx.secrets);
-    let storage = Arc::clone(&ctx.storage);
-    let user_data_raw = user_data as usize;
-
-    // Keyring and SQLite calls block: the blocking pool, never an async worker.
-    ctx.runtime.spawn_blocking(move || {
-        let found = storage.lock().unwrap().find_credential_for_host(&host_str);
-        match found {
-            Ok(Some(cred)) => {
-                let cred = with_secret_password(secrets.as_ref(), cred);
-                let pat = CString::new(cred.pattern).unwrap_or_default().into_raw();
-                let user = CString::new(cred.username).unwrap_or_default().into_raw();
-                let pass = CString::new(cred.password).unwrap_or_default().into_raw();
-                let headers = cred
-                    .custom_headers_json
-                    .map(|h| CString::new(h).unwrap_or_default().into_raw())
-                    .unwrap_or(std::ptr::null_mut());
-                let mut c = DfSiteCredential {
-                    pattern: pat,
-                    username: user,
-                    password: pass,
-                    custom_headers_json: headers,
-                    allow_unencrypted_http: if cred.allow_unencrypted_http { 1 } else { 0 },
-                };
-                if let Some(cb_fn) = cb {
-                    unsafe { cb_fn(user_data_raw as *mut c_void, DF_OK, &c) };
-                }
-                unsafe { df_site_credential_free(&mut c) };
-            }
-            Ok(None) => {
-                if let Some(cb_fn) = cb {
-                    unsafe {
-                        cb_fn(
-                            user_data_raw as *mut c_void,
-                            DF_ERR_NOT_FOUND,
-                            std::ptr::null(),
-                        )
-                    };
-                }
-            }
-            Err(_) => {
-                if let Some(cb_fn) = cb {
-                    unsafe {
-                        cb_fn(
-                            user_data_raw as *mut c_void,
-                            DF_ERR_ENGINE,
-                            std::ptr::null(),
-                        )
-                    };
-                }
-            }
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || host.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-    });
+        let ctx = &*(handle as *const EngineContext);
 
-    DF_OK
+        let host_str = match CStr::from_ptr(host).to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+
+        let secrets = Arc::clone(&ctx.secrets);
+        let storage = Arc::clone(&ctx.storage);
+        let user_data_raw = user_data as usize;
+
+        // Keyring and SQLite calls block: the blocking pool, never an async worker.
+        ctx.runtime.spawn_blocking(move || {
+            let found = safe_lock(&storage).find_credential_for_host(&host_str);
+            match found {
+                Ok(Some(cred)) => {
+                    let cred = with_secret_password(secrets.as_ref(), cred);
+                    let pat = CString::new(cred.pattern).unwrap_or_default().into_raw();
+                    let user = CString::new(cred.username).unwrap_or_default().into_raw();
+                    let pass = CString::new(cred.password).unwrap_or_default().into_raw();
+                    let headers = cred
+                        .custom_headers_json
+                        .map(|h| CString::new(h).unwrap_or_default().into_raw())
+                        .unwrap_or(std::ptr::null_mut());
+                    let mut c = DfSiteCredential {
+                        pattern: pat,
+                        username: user,
+                        password: pass,
+                        custom_headers_json: headers,
+                        allow_unencrypted_http: if cred.allow_unencrypted_http { 1 } else { 0 },
+                    };
+                    if let Some(cb_fn) = cb {
+                        unsafe { cb_fn(user_data_raw as *mut c_void, DF_OK, &c) };
+                    }
+                    unsafe { df_site_credential_free(&mut c) };
+                }
+                Ok(None) => {
+                    if let Some(cb_fn) = cb {
+                        unsafe {
+                            cb_fn(
+                                user_data_raw as *mut c_void,
+                                DF_ERR_NOT_FOUND,
+                                std::ptr::null(),
+                            )
+                        };
+                    }
+                }
+                Err(_) => {
+                    if let Some(cb_fn) = cb {
+                        unsafe {
+                            cb_fn(
+                                user_data_raw as *mut c_void,
+                                DF_ERR_ENGINE,
+                                std::ptr::null(),
+                            )
+                        };
+                    }
+                }
+            }
+        });
+
+        DF_OK
+    })
 }
 
 /// Deletes a site login credential by pattern.
@@ -6130,25 +6259,27 @@ pub unsafe extern "C" fn df_site_credential_delete(
     handle: DfEngineHandle,
     pattern: *const c_char,
 ) -> c_int {
-    if handle.is_null() || pattern.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || pattern.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
 
-    let pat_str = match CStr::from_ptr(pattern).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
+        let pat_str = match CStr::from_ptr(pattern).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
 
-    let _ = ctx
-        .secrets
-        .delete(&download_storage::secrets::site_key(pat_str));
-    let storage = ctx.storage.lock().unwrap();
-    match storage.delete_site_credential(pat_str) {
-        Ok(true) => DF_OK,
-        Ok(false) => DF_ERR_NOT_FOUND,
-        Err(_) => DF_ERR_ENGINE,
-    }
+        let _ = ctx
+            .secrets
+            .delete(&download_storage::secrets::site_key(pat_str));
+        let storage = safe_lock(&ctx.storage);
+        match storage.delete_site_credential(pat_str) {
+            Ok(true) => DF_OK,
+            Ok(false) => DF_ERR_NOT_FOUND,
+            Err(_) => DF_ERR_ENGINE,
+        }
+    })
 }
 
 /// Deletes a site login credential by pattern asynchronously (P9-0).
@@ -6162,35 +6293,37 @@ pub unsafe extern "C" fn df_site_credential_delete_async(
     cb: Option<DfAsyncOpCallback>,
     user_data: *mut c_void,
 ) -> c_int {
-    if handle.is_null() || pattern.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-
-    let pat_str = match CStr::from_ptr(pattern).to_str() {
-        Ok(s) => s.to_string(),
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-
-    let secrets = Arc::clone(&ctx.secrets);
-    let storage = Arc::clone(&ctx.storage);
-    let user_data_raw = user_data as usize;
-
-    // Keyring and SQLite calls block: the blocking pool, never an async worker.
-    ctx.runtime.spawn_blocking(move || {
-        let key = download_storage::secrets::site_key(&pat_str);
-        let _ = secrets.delete(&key);
-        let rc = match storage.lock().unwrap().delete_site_credential(&pat_str) {
-            Ok(true) => DF_OK,
-            Ok(false) => DF_ERR_NOT_FOUND,
-            Err(_) => DF_ERR_ENGINE,
-        };
-        if let Some(cb_fn) = cb {
-            unsafe { cb_fn(user_data_raw as *mut c_void, rc) };
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || pattern.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-    });
+        let ctx = &*(handle as *const EngineContext);
 
-    DF_OK
+        let pat_str = match CStr::from_ptr(pattern).to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+
+        let secrets = Arc::clone(&ctx.secrets);
+        let storage = Arc::clone(&ctx.storage);
+        let user_data_raw = user_data as usize;
+
+        // Keyring and SQLite calls block: the blocking pool, never an async worker.
+        ctx.runtime.spawn_blocking(move || {
+            let key = download_storage::secrets::site_key(&pat_str);
+            let _ = secrets.delete(&key);
+            let rc = match safe_lock(&storage).delete_site_credential(&pat_str) {
+                Ok(true) => DF_OK,
+                Ok(false) => DF_ERR_NOT_FOUND,
+                Err(_) => DF_ERR_ENGINE,
+            };
+            if let Some(cb_fn) = cb {
+                unsafe { cb_fn(user_data_raw as *mut c_void, rc) };
+            }
+        });
+
+        DF_OK
+    })
 }
 
 /// Converts the job's file when it completes (P7-7): `format` is "mp3" or "m4a" (`kbps`
@@ -6208,42 +6341,44 @@ pub unsafe extern "C" fn df_download_set_conversion(
     kbps: u32,
     title: *const c_char,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (id, fmt, title) = match (req_str(job_id), opt_str(format), opt_str(title)) {
-        (Ok(i), Ok(f), Ok(t)) => (i, f.unwrap_or("").trim(), t),
-        _ => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    if !ctx.jobs.lock().map(|j| j.contains_key(id)).unwrap_or(false) {
-        return DF_ERR_NOT_FOUND;
-    }
-    if fmt.is_empty() {
-        if let Ok(mut m) = ctx.conversions.lock() {
-            m.remove(id);
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        return match ctx.storage.lock().map(|s| s.set_conversion(id, None)) {
-            Ok(Ok(())) => DF_OK,
-            _ => DF_ERR_ENGINE,
+        let (id, fmt, title) = match (req_str(job_id), opt_str(format), opt_str(title)) {
+            (Ok(i), Ok(f), Ok(t)) => (i, f.unwrap_or("").trim(), t),
+            _ => return DF_ERR_INVALID_UTF8,
         };
-    }
-    let Some(target) = download_core::convert::ConvertTarget::parse(fmt, kbps) else {
-        return DF_ERR_ENGINE;
-    };
-    let (f, k) = target.as_setting();
-    if let Ok(mut m) = ctx.conversions.lock() {
-        m.insert(id.to_string(), (target, title.map(str::to_string)));
-    }
-    // Saved now if the job's record exists; a job still probing saves it when the probe ends
-    // (`persist_job_overrides`), so it survives a restart either way.
-    if let Ok(st) = ctx.storage.lock() {
-        let exists = st.get_download(id).ok().flatten().is_some();
-        if exists && st.set_conversion(id, Some((&f, k, title))).is_err() {
-            return DF_ERR_ENGINE;
+        let ctx = &*(handle as *const EngineContext);
+        if !ctx.jobs.lock().map(|j| j.contains_key(id)).unwrap_or(false) {
+            return DF_ERR_NOT_FOUND;
         }
-    }
-    DF_OK
+        if fmt.is_empty() {
+            if let Ok(mut m) = ctx.conversions.lock() {
+                m.remove(id);
+            }
+            return match ctx.storage.lock().map(|s| s.set_conversion(id, None)) {
+                Ok(Ok(())) => DF_OK,
+                _ => DF_ERR_ENGINE,
+            };
+        }
+        let Some(target) = download_core::convert::ConvertTarget::parse(fmt, kbps) else {
+            return DF_ERR_ENGINE;
+        };
+        let (f, k) = target.as_setting();
+        if let Ok(mut m) = ctx.conversions.lock() {
+            m.insert(id.to_string(), (target, title.map(str::to_string)));
+        }
+        // Saved now if the job's record exists; a job still probing saves it when the probe ends
+        // (`persist_job_overrides`), so it survives a restart either way.
+        if let Ok(st) = ctx.storage.lock() {
+            let exists = st.get_download(id).ok().flatten().is_some();
+            if exists && st.set_conversion(id, Some((&f, k, title))).is_err() {
+                return DF_ERR_ENGINE;
+            }
+        }
+        DF_OK
+    })
 }
 
 /// Writes the conversion pending for a job ("mp3", "m4a", "srt", ...) into `out` (P7-7).
@@ -6258,26 +6393,28 @@ pub unsafe extern "C" fn df_download_get_conversion(
     out: *mut c_char,
     out_size: u32,
 ) -> c_int {
-    if handle.is_null() || job_id.is_null() || out.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let id = match req_str(job_id) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let found = ctx
-        .conversions
-        .lock()
-        .ok()
-        .and_then(|m| m.get(id).map(|(t, _)| t.as_setting().0));
-    match found {
-        Some(f) => {
-            write_job_id(&f, out, out_size);
-            DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || job_id.is_null() || out.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        None => DF_ERR_NOT_FOUND,
-    }
+        let id = match req_str(job_id) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        let found = ctx
+            .conversions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(id).map(|(t, _)| t.as_setting().0));
+        match found {
+            Some(f) => {
+                write_job_id(&f, out, out_size);
+                DF_OK
+            }
+            None => DF_ERR_NOT_FOUND,
+        }
+    })
 }
 
 /// Adds a BitTorrent download (P7-10): `source` is a `magnet:?` link or a local `.torrent`
@@ -6294,27 +6431,29 @@ pub unsafe extern "C" fn df_download_add_torrent(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
-    if handle.is_null() || source.is_null() || destination_dir.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (src, dir) = match (req_str(source), req_str(destination_dir)) {
-        (Ok(s), Ok(d)) => (s.trim(), d),
-        _ => return DF_ERR_INVALID_UTF8,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    match add_torrent(ctx, src, dir) {
-        Ok(id) => {
-            write_job_id(&id, out_job_id, out_job_id_size);
-            DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || source.is_null() || destination_dir.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        Err(rc) => rc,
-    }
+        let (src, dir) = match (req_str(source), req_str(destination_dir)) {
+            (Ok(s), Ok(d)) => (s.trim(), d),
+            _ => return DF_ERR_INVALID_UTF8,
+        };
+        let ctx = &*(handle as *const EngineContext);
+        match add_torrent(ctx, src, dir) {
+            Ok(id) => {
+                write_job_id(&id, out_job_id, out_job_id_size);
+                DF_OK
+            }
+            Err(rc) => rc,
+        }
+    })
 }
 
 /// 1 when this build downloads torrents (`torrent` feature), else 0.
 #[no_mangle]
 pub extern "C" fn df_torrent_supported() -> c_int {
-    c_int::from(cfg!(feature = "torrent"))
+    ffi_guard!(DF_ERR_PANIC, { c_int::from(cfg!(feature = "torrent")) })
 }
 
 /// Writes the path of the yt-dlp that resolver jobs would use (setting `ytdlp.path`, else
@@ -6329,24 +6468,26 @@ pub unsafe extern "C" fn df_ytdlp_find(
     out: *mut c_char,
     out_size: u32,
 ) -> c_int {
-    if handle.is_null() || out.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let configured = ctx
-        .storage
-        .lock()
-        .ok()
-        .and_then(|s| s.get_setting_or_default("ytdlp.path").ok())
-        .unwrap_or_default();
-    let configured = (!configured.trim().is_empty()).then(|| PathBuf::from(configured.trim()));
-    match download_ytdlp::find(configured.as_deref()) {
-        Some(p) => {
-            write_job_id(&p.to_string_lossy(), out, out_size);
-            DF_OK
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || out.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        None => DF_ERR_NOT_FOUND,
-    }
+        let ctx = &*(handle as *const EngineContext);
+        let configured = ctx
+            .storage
+            .lock()
+            .ok()
+            .and_then(|s| s.get_setting_or_default("ytdlp.path").ok())
+            .unwrap_or_default();
+        let configured = (!configured.trim().is_empty()).then(|| PathBuf::from(configured.trim()));
+        match download_ytdlp::find(configured.as_deref()) {
+            Some(p) => {
+                write_job_id(&p.to_string_lossy(), out, out_size);
+                DF_OK
+            }
+            None => DF_ERR_NOT_FOUND,
+        }
+    })
 }
 
 /// Adds a download from a web page resolved with yt-dlp ("extended site support", P7-6,
@@ -6367,78 +6508,80 @@ pub unsafe extern "C" fn df_download_add_resolved(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
-    if handle.is_null() || page_url.is_null() || destination_dir.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let (page, name, dir) = match (
-        req_str(page_url),
-        opt_str(filename),
-        req_str(destination_dir),
-    ) {
-        (Ok(u), Ok(f), Ok(d)) => (u.trim(), f.unwrap_or("").trim(), d),
-        _ => return DF_ERR_INVALID_UTF8,
-    };
-    if !(page.starts_with("http://") || page.starts_with("https://")) {
-        return DF_ERR_ENGINE;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let auth = parse_auth_from_headers_json(page, headers_json);
-    let public_only = !headers_json.is_null();
-    let spec = ResolveSpec {
-        dir: PathBuf::from(dir),
-        filename: if name.is_empty() {
-            String::new()
-        } else {
-            download_files::sanitize_filename(name)
-        },
-        connections: connections.clamp(1, 32) as usize,
-        public_only,
-        headers: auth.map(|a| a.custom_headers).unwrap_or_default(),
-    };
-    let job_id = Uuid::new_v4().to_string();
-    let rec = download_storage::DownloadRecord {
-        id: job_id.clone(),
-        kind: download_storage::DownloadKind::Plain,
-        parent_id: None,
-        url: page.to_string(),
-        filename: spec.filename.clone(),
-        directory: dir.to_string(),
-        category: "Video".to_string(),
-        connections: spec.connections as u32,
-        total_bytes: None,
-        status: "probing".to_string(),
-        validator: None,
-        ranges: true,
-        safe_headers_json: String::new(),
-        public_only,
-        error_code: None,
-        error_message: None,
-        final_path: None,
-        created_at: iso8601_now(),
-        updated_at: iso8601_now(),
-        completed_at: None,
-        speed_limit: 0,
-        file_exists_policy: None,
-        queue_name: None,
-    };
-    {
-        let Ok(storage) = ctx.storage.lock() else {
-            return DF_ERR_ENGINE;
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || page_url.is_null() || destination_dir.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let (page, name, dir) = match (
+            req_str(page_url),
+            opt_str(filename),
+            req_str(destination_dir),
+        ) {
+            (Ok(u), Ok(f), Ok(d)) => (u.trim(), f.unwrap_or("").trim(), d),
+            _ => return DF_ERR_INVALID_UTF8,
         };
-        if storage.upsert_download(&rec).is_err()
-            || storage.set_resolved_source(&job_id, page).is_err()
-        {
+        if !(page.starts_with("http://") || page.starts_with("https://")) {
             return DF_ERR_ENGINE;
         }
-    }
-    register(ctx, &job_id, JobKind::Resolve(spec), Phase::Preparing);
-    spawn_prepare(
-        Arc::clone(&ctx.shared),
-        ctx.runtime.handle(),
-        job_id.clone(),
-    );
-    write_job_id(&job_id, out_job_id, out_job_id_size);
-    DF_OK
+        let ctx = &*(handle as *const EngineContext);
+        let auth = parse_auth_from_headers_json(page, headers_json);
+        let public_only = !headers_json.is_null();
+        let spec = ResolveSpec {
+            dir: PathBuf::from(dir),
+            filename: if name.is_empty() {
+                String::new()
+            } else {
+                download_files::sanitize_filename(name)
+            },
+            connections: connections.clamp(1, 32) as usize,
+            public_only,
+            headers: auth.map(|a| a.custom_headers).unwrap_or_default(),
+        };
+        let job_id = Uuid::new_v4().to_string();
+        let rec = download_storage::DownloadRecord {
+            id: job_id.clone(),
+            kind: download_storage::DownloadKind::Plain,
+            parent_id: None,
+            url: page.to_string(),
+            filename: spec.filename.clone(),
+            directory: dir.to_string(),
+            category: "Video".to_string(),
+            connections: spec.connections as u32,
+            total_bytes: None,
+            status: "probing".to_string(),
+            validator: None,
+            ranges: true,
+            safe_headers_json: String::new(),
+            public_only,
+            error_code: None,
+            error_message: None,
+            final_path: None,
+            created_at: iso8601_now(),
+            updated_at: iso8601_now(),
+            completed_at: None,
+            speed_limit: 0,
+            file_exists_policy: None,
+            queue_name: None,
+        };
+        {
+            let Ok(storage) = ctx.storage.lock() else {
+                return DF_ERR_ENGINE;
+            };
+            if storage.upsert_download(&rec).is_err()
+                || storage.set_resolved_source(&job_id, page).is_err()
+            {
+                return DF_ERR_ENGINE;
+            }
+        }
+        register(ctx, &job_id, JobKind::Resolve(spec), Phase::Preparing);
+        spawn_prepare(
+            Arc::clone(&ctx.shared),
+            ctx.runtime.handle(),
+            job_id.clone(),
+        );
+        write_job_id(&job_id, out_job_id, out_job_id_size);
+        DF_OK
+    })
 }
 
 /// Stores the proxy password in the OS keyring (P7-5); NULL or "" removes it. The proxy is
@@ -6452,62 +6595,64 @@ pub unsafe extern "C" fn df_proxy_set_password(
     handle: DfEngineHandle,
     password: *const c_char,
 ) -> c_int {
-    if handle.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let pw = match opt_str(password) {
-        Ok(p) => p.unwrap_or(""),
-        Err(e) => return e,
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let pw_opt = if pw.is_empty() {
-        None
-    } else {
-        Some(pw.to_string())
-    };
-    *ctx.cached_proxy_password.lock().unwrap() = pw_opt.clone();
-    ctx.cached_has_proxy_password.store(
-        if pw_opt.is_some() { 1 } else { 0 },
-        std::sync::atomic::Ordering::SeqCst,
-    );
-
-    let settings = ctx
-        .storage
-        .lock()
-        .ok()
-        .and_then(|s| s.get_typed_settings().ok());
-    if let Some(t) = settings {
-        apply_settings(&ctx.engine, &t, pw_opt.as_deref());
-    }
-
-    // The keyring write runs off the caller's thread. Writes are numbered and applied under one
-    // lock, skipping any that a newer call superseded, so the last password saved is the one
-    // kept; a failed write is reported through df_proxy_has_password (Phase 9 review).
-    let gen = ctx.proxy_pw_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let shared = Arc::clone(&ctx.shared);
-    let pw_str = pw.to_string();
-    ctx.runtime.spawn_blocking(move || {
-        let _w = shared
-            .proxy_pw_write
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if shared.proxy_pw_gen.load(Ordering::SeqCst) != gen {
-            return;
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        let key = download_storage::secrets::PROXY_KEY;
-        let r = if pw_str.is_empty() {
-            shared.secrets.delete(key)
-        } else {
-            shared.secrets.set(key, &pw_str)
+        let pw = match opt_str(password) {
+            Ok(p) => p.unwrap_or(""),
+            Err(e) => return e,
         };
-        if let Err(e) = r {
-            eprintln!("[DownloadForge FFI] proxy password not saved to the keyring: {e}");
-            shared
-                .cached_has_proxy_password
-                .store(DF_ERR_ENGINE, Ordering::SeqCst);
+        let ctx = &*(handle as *const EngineContext);
+        let pw_opt = if pw.is_empty() {
+            None
+        } else {
+            Some(pw.to_string())
+        };
+        *safe_lock(&ctx.cached_proxy_password) = pw_opt.clone();
+        ctx.cached_has_proxy_password.store(
+            if pw_opt.is_some() { 1 } else { 0 },
+            std::sync::atomic::Ordering::SeqCst,
+        );
+
+        let settings = ctx
+            .storage
+            .lock()
+            .ok()
+            .and_then(|s| s.get_typed_settings().ok());
+        if let Some(t) = settings {
+            apply_settings(&ctx.engine, &t, pw_opt.as_deref());
         }
-    });
-    DF_OK
+
+        // The keyring write runs off the caller's thread. Writes are numbered and applied under one
+        // lock, skipping any that a newer call superseded, so the last password saved is the one
+        // kept; a failed write is reported through df_proxy_has_password (Phase 9 review).
+        let gen = ctx.proxy_pw_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let shared = Arc::clone(&ctx.shared);
+        let pw_str = pw.to_string();
+        ctx.runtime.spawn_blocking(move || {
+            let _w = shared
+                .proxy_pw_write
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if shared.proxy_pw_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let key = download_storage::secrets::PROXY_KEY;
+            let r = if pw_str.is_empty() {
+                shared.secrets.delete(key)
+            } else {
+                shared.secrets.set(key, &pw_str)
+            };
+            if let Err(e) = r {
+                tracing::error!("[DownloadForge FFI] proxy password not saved to the keyring: {e}");
+                shared
+                    .cached_has_proxy_password
+                    .store(DF_ERR_ENGINE, Ordering::SeqCst);
+            }
+        });
+        DF_OK
+    })
 }
 
 /// 1 when a proxy password is stored, 0 when not, negative on error. The password itself is
@@ -6517,12 +6662,14 @@ pub unsafe extern "C" fn df_proxy_set_password(
 /// `handle` must be a live engine handle.
 #[no_mangle]
 pub unsafe extern "C" fn df_proxy_has_password(handle: DfEngineHandle) -> c_int {
-    if handle.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    ctx.cached_has_proxy_password
-        .load(std::sync::atomic::Ordering::SeqCst)
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let ctx = &*(handle as *const EngineContext);
+        ctx.cached_has_proxy_password
+            .load(std::sync::atomic::Ordering::SeqCst)
+    })
 }
 
 /// Expands a wildcard URL template ([001-250], [a-z], step) into a JSON array of URLs (P8-1).
@@ -6534,26 +6681,28 @@ pub unsafe extern "C" fn df_wildcard_expand(
     pattern: *const c_char,
     out_json: *mut *mut c_char,
 ) -> c_int {
-    if pattern.is_null() || out_json.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let pat_str = match CStr::from_ptr(pattern).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_ENGINE,
-    };
-    match download_core::expand_wildcard(pat_str) {
-        Ok(urls) => match serde_json::to_string(&urls) {
-            Ok(json) => match CString::new(json) {
-                Ok(c_str) => {
-                    *out_json = c_str.into_raw();
-                    DF_OK
-                }
+    ffi_guard!(DF_ERR_PANIC, {
+        if pattern.is_null() || out_json.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let pat_str = match CStr::from_ptr(pattern).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        match download_core::expand_wildcard(pat_str) {
+            Ok(urls) => match serde_json::to_string(&urls) {
+                Ok(json) => match CString::new(json) {
+                    Ok(c_str) => {
+                        *out_json = c_str.into_raw();
+                        DF_OK
+                    }
+                    Err(_) => DF_ERR_ENGINE,
+                },
                 Err(_) => DF_ERR_ENGINE,
             },
             Err(_) => DF_ERR_ENGINE,
-        },
-        Err(_) => DF_ERR_ENGINE,
-    }
+        }
+    })
 }
 
 /// Imports URLs from text content (.txt, .lst, .csv) into a JSON array of objects (P8-2).
@@ -6566,41 +6715,43 @@ pub unsafe extern "C" fn df_urllist_import(
     format_hint: *const c_char,
     out_json: *mut *mut c_char,
 ) -> c_int {
-    if content.is_null() || out_json.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let text = match CStr::from_ptr(content).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_ENGINE,
-    };
-    let hint = if format_hint.is_null() {
-        ""
-    } else {
-        CStr::from_ptr(format_hint).to_str().unwrap_or("")
-    };
+    ffi_guard!(DF_ERR_PANIC, {
+        if content.is_null() || out_json.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let text = match CStr::from_ptr(content).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        let hint = if format_hint.is_null() {
+            ""
+        } else {
+            CStr::from_ptr(format_hint).to_str().unwrap_or("")
+        };
 
-    // An explicit hint wins; the first line is sniffed only when the caller has none.
-    let sniffed_csv = hint.is_empty()
-        && text
-            .lines()
-            .next()
-            .is_some_and(|l| l.contains(',') && l.to_ascii_lowercase().contains("url"));
-    let items = if hint.eq_ignore_ascii_case("csv") || sniffed_csv {
-        download_core::parse_csv(text)
-    } else {
-        download_core::parse_plain_or_lst(text)
-    };
+        // An explicit hint wins; the first line is sniffed only when the caller has none.
+        let sniffed_csv = hint.is_empty()
+            && text
+                .lines()
+                .next()
+                .is_some_and(|l| l.contains(',') && l.to_ascii_lowercase().contains("url"));
+        let items = if hint.eq_ignore_ascii_case("csv") || sniffed_csv {
+            download_core::parse_csv(text)
+        } else {
+            download_core::parse_plain_or_lst(text)
+        };
 
-    match serde_json::to_string(&items) {
-        Ok(json) => match CString::new(json) {
-            Ok(c_str) => {
-                *out_json = c_str.into_raw();
-                DF_OK
-            }
+        match serde_json::to_string(&items) {
+            Ok(json) => match CString::new(json) {
+                Ok(c_str) => {
+                    *out_json = c_str.into_raw();
+                    DF_OK
+                }
+                Err(_) => DF_ERR_ENGINE,
+            },
             Err(_) => DF_ERR_ENGINE,
-        },
-        Err(_) => DF_ERR_ENGINE,
-    }
+        }
+    })
 }
 
 /// Exports all downloads from storage as a JSON string (P8-2).
@@ -6612,31 +6763,33 @@ pub unsafe extern "C" fn df_download_export_all_json(
     handle: DfEngineHandle,
     out_json: *mut *mut c_char,
 ) -> c_int {
-    if handle.is_null() || out_json.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let ctx = &*(handle as *const EngineContext);
-    let storage = match ctx.storage.lock() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_ENGINE,
-    };
-    match storage.load_all() {
-        Ok(items) => {
-            let records: Vec<download_storage::DownloadRecord> =
-                items.into_iter().map(|(r, _)| r).collect();
-            match serde_json::to_string_pretty(&records) {
-                Ok(json) => match CString::new(json) {
-                    Ok(c_str) => {
-                        *out_json = c_str.into_raw();
-                        DF_OK
-                    }
-                    Err(_) => DF_ERR_ENGINE,
-                },
-                Err(_) => DF_ERR_ENGINE,
-            }
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || out_json.is_null() {
+            return DF_ERR_NULL_PTR;
         }
-        Err(_) => DF_ERR_ENGINE,
-    }
+        let ctx = &*(handle as *const EngineContext);
+        let storage = match ctx.storage.lock() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+        match storage.load_all() {
+            Ok(items) => {
+                let records: Vec<download_storage::DownloadRecord> =
+                    items.into_iter().map(|(r, _)| r).collect();
+                match serde_json::to_string_pretty(&records) {
+                    Ok(json) => match CString::new(json) {
+                        Ok(c_str) => {
+                            *out_json = c_str.into_raw();
+                            DF_OK
+                        }
+                        Err(_) => DF_ERR_ENGINE,
+                    },
+                    Err(_) => DF_ERR_ENGINE,
+                }
+            }
+            Err(_) => DF_ERR_ENGINE,
+        }
+    })
 }
 
 /// Called once when a Site Grabber crawl ends. `rc` is `DF_OK` with `json` a JSON array of
@@ -6659,54 +6812,57 @@ pub unsafe extern "C" fn df_spider_crawl(
     callback: Option<DfSpiderCallback>,
     user_data: *mut c_void,
 ) -> c_int {
-    if handle.is_null() || config_json.is_null() {
-        return DF_ERR_NULL_PTR;
-    }
-    let Some(callback) = callback else {
-        return DF_ERR_NULL_PTR;
-    };
-    let ctx = &*(handle as *const EngineContext);
-    let raw_cfg = match CStr::from_ptr(config_json).to_str() {
-        Ok(s) => s,
-        Err(_) => return DF_ERR_INVALID_UTF8,
-    };
-    let config: download_core::SpiderConfig = match serde_json::from_str(raw_cfg) {
-        Ok(cfg) => cfg,
-        Err(_) => return DF_ERR_ENGINE,
-    };
-
-    // The engine's shared client: the user's proxy applies, and `public_only` is enforced
-    // per request, per redirect and at DNS.
-    let spider = download_core::Spider::new(config, Arc::new(ctx.http_client.clone()));
-    let user = user_data as usize;
-    ctx.runtime.spawn(async move {
-        let (rc, json) = match spider.crawl().await {
-            Ok(files) => (
-                DF_OK,
-                serde_json::to_string(&files).unwrap_or_else(|_| "[]".into()),
-            ),
-            Err(e) => {
-                let code = match &e {
-                    download_core::SpiderError::PolicyBlocked(_) => "POLICY_BLOCKED",
-                    download_core::SpiderError::Url(_) => "URL_INVALID",
-                    download_core::SpiderError::Http(h) => {
-                        if h.code() == "POLICY_BLOCKED" {
-                            "POLICY_BLOCKED"
-                        } else {
-                            "NET_IO"
-                        }
-                    }
-                };
-                (
-                    DF_ERR_ENGINE,
-                    serde_json::json!({"error_code": code, "message": e.to_string()}).to_string(),
-                )
-            }
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || config_json.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let Some(callback) = callback else {
+            return DF_ERR_NULL_PTR;
         };
-        let c = CString::new(json).unwrap_or_default();
-        let _ = catch_unwind(|| callback(user as *mut c_void, rc, c.as_ptr()));
-    });
-    DF_OK
+        let ctx = &*(handle as *const EngineContext);
+        let raw_cfg = match CStr::from_ptr(config_json).to_str() {
+            Ok(s) => s,
+            Err(_) => return DF_ERR_INVALID_UTF8,
+        };
+        let config: download_core::SpiderConfig = match serde_json::from_str(raw_cfg) {
+            Ok(cfg) => cfg,
+            Err(_) => return DF_ERR_ENGINE,
+        };
+
+        // The engine's shared client: the user's proxy applies, and `public_only` is enforced
+        // per request, per redirect and at DNS.
+        let spider = download_core::Spider::new(config, Arc::new(ctx.http_client.clone()));
+        let user = user_data as usize;
+        ctx.runtime.spawn(async move {
+            let (rc, json) = match spider.crawl().await {
+                Ok(files) => (
+                    DF_OK,
+                    serde_json::to_string(&files).unwrap_or_else(|_| "[]".into()),
+                ),
+                Err(e) => {
+                    let code = match &e {
+                        download_core::SpiderError::PolicyBlocked(_) => "POLICY_BLOCKED",
+                        download_core::SpiderError::Url(_) => "URL_INVALID",
+                        download_core::SpiderError::Http(h) => {
+                            if h.code() == "POLICY_BLOCKED" {
+                                "POLICY_BLOCKED"
+                            } else {
+                                "NET_IO"
+                            }
+                        }
+                    };
+                    (
+                        DF_ERR_ENGINE,
+                        serde_json::json!({"error_code": code, "message": e.to_string()})
+                            .to_string(),
+                    )
+                }
+            };
+            let c = CString::new(json).unwrap_or_default();
+            let _ = catch_unwind(|| callback(user as *mut c_void, rc, c.as_ptr()));
+        });
+        DF_OK
+    })
 }
 
 /// Frees strings allocated inside a DfSiteCredential.
@@ -6716,24 +6872,40 @@ pub unsafe extern "C" fn df_spider_crawl(
 /// structs writable); `handle`, when taken, must be a live handle from `df_engine_create`.
 #[no_mangle]
 pub unsafe extern "C" fn df_site_credential_free(cred: *mut DfSiteCredential) {
-    if !cred.is_null() {
-        if !(*cred).pattern.is_null() {
-            let _ = CString::from_raw((*cred).pattern);
-            (*cred).pattern = std::ptr::null_mut();
+    ffi_guard!((), {
+        if !cred.is_null() {
+            if !(*cred).pattern.is_null() {
+                let _ = CString::from_raw((*cred).pattern);
+                (*cred).pattern = std::ptr::null_mut();
+            }
+            if !(*cred).username.is_null() {
+                let _ = CString::from_raw((*cred).username);
+                (*cred).username = std::ptr::null_mut();
+            }
+            if !(*cred).password.is_null() {
+                let _ = CString::from_raw((*cred).password);
+                (*cred).password = std::ptr::null_mut();
+            }
+            if !(*cred).custom_headers_json.is_null() {
+                let _ = CString::from_raw((*cred).custom_headers_json);
+                (*cred).custom_headers_json = std::ptr::null_mut();
+            }
         }
-        if !(*cred).username.is_null() {
-            let _ = CString::from_raw((*cred).username);
-            (*cred).username = std::ptr::null_mut();
+    })
+}
+
+/// Internal / test hook verifying that `ffi_guard!` catches panics and returns DF_ERR_PANIC.
+///
+/// # Safety
+/// Always safe to call from C; does not dereference any pointers.
+#[no_mangle]
+pub unsafe extern "C" fn df_test_panic_hook(should_panic: c_int) -> c_int {
+    ffi_guard!(DF_ERR_PANIC, {
+        if should_panic != 0 {
+            panic!("intentional panic for ffi_guard verification");
         }
-        if !(*cred).password.is_null() {
-            let _ = CString::from_raw((*cred).password);
-            (*cred).password = std::ptr::null_mut();
-        }
-        if !(*cred).custom_headers_json.is_null() {
-            let _ = CString::from_raw((*cred).custom_headers_json);
-            (*cred).custom_headers_json = std::ptr::null_mut();
-        }
-    }
+        DF_OK
+    })
 }
 
 #[cfg(test)]

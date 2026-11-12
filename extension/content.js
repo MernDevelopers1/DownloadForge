@@ -211,6 +211,37 @@
     };
   }
 
+  // TikTok: the page holds the real video in every quality; sniffed requests are previews and chunks.
+  function queryTikTokPage(id) {
+    return new Promise(resolve => {
+      const requestId = 'dftt_' + Math.random().toString(36).slice(2);
+      const timer = setTimeout(() => { window.removeEventListener('df-response-tiktok', onResponse); resolve(null); }, 400);
+      function onResponse(e) {
+        if (e.detail?.requestId !== requestId) return;
+        clearTimeout(timer); window.removeEventListener('df-response-tiktok', onResponse);
+        resolve(e.detail?.item || null);
+      }
+      window.addEventListener('df-response-tiktok', onResponse);
+      window.dispatchEvent(new CustomEvent('df-query-tiktok', {detail: {requestId, id}}));
+    });
+  }
+
+  // TikTok: the page holds the real video in every quality; sniffed requests are previews and chunks.
+  async function inspectTikTok(video) {
+    if (!/(^|\.)tiktok\.com$/.test(location.hostname)) return null;
+    const adapter = globalThis.tiktokAdapter;
+    if (!adapter) return null;
+    const id = adapter.idFromPlayer(video) || adapter.tiktokId(location.pathname)
+      || adapter.tiktokId(video.closest('article')?.querySelector('a[href*="/video/"]')?.getAttribute('href'));
+    if (!id) return null;
+    let items = [];
+    const script = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+    if (script) { try { items = adapter.tiktokItems(JSON.parse(script.textContent), id); } catch {} }
+    // Feed videos come from TikTok's API; tiktok-page.js (page context) keeps those records.
+    if (!items.length) items = adapter.itemsFromStruct(await queryTikTokPage(id));
+    return items.length ? items : null;
+  }
+
   function scan() {
     pending = false;
     if(!connected())return;
@@ -257,6 +288,8 @@
             if(!result?.ok)throw new Error(result?.error||'Could not list video formats.');
             hint.textContent='Choose a format to download';
             let candidates=result?.items||[];
+            const ttItems = await inspectTikTok(video).catch(() => null);
+            if (ttItems) candidates = ttItems;
             const youtube=/(^|\.)youtube\.com$/.test(location.hostname);
             // Site adapters are best-effort: if Instagram changes its page internals, fall back to the
             // generic media list instead of failing the whole menu.
@@ -271,7 +304,7 @@
             }
             if (!candidates.length) { hint.textContent=result.notice || (youtube?'Play the video briefly, then reopen this menu. No complete video with audio has been captured yet.':'No direct media links detected. Play the video and try again.'); return; }
             const poster = video.poster || video.getAttribute('poster') || video.closest('article, [role="presentation"]')?.querySelector('img')?.src;
-            const choices=globalThis.mediaChoices(candidates,{
+            const choices=ttItems||globalThis.mediaChoices(candidates,{
               url,
               poster,
               title: igMeta?.title,
@@ -283,7 +316,7 @@
               row.title=item.reason||'';
               const format=item.format||(/\.m3u8(?:[?#]|$)/i.test(item.url)?'HLS':/\.(mp4|webm|mp3|m4a|mov)(?:[?#]|$)/i.exec(item.url)?.[1]?.toUpperCase()||'Media');
               const title = item.title || (item.asset ? `Video ${item.asset}` : document.title || 'Video');
-              row.textContent = `${index+1}. ${item.quality || format} · ${format} · ${item.audioState}${item.bitrate ? ' · '+Math.round(item.bitrate/1000)+' kbps' : ''} — ${title}`;
+              row.textContent = `${index+1}. ${item.quality || format} · ${format} · ${item.audioState}${item.bitrate ? ' · '+Math.round(item.bitrate/1000)+' kbps' : ''}${item.size ? ' · '+(item.size/1048576).toFixed(1)+' MB' : ''} — ${title}`;
               row.onclick=async event=>{
                 event.preventDefault();event.stopPropagation();row.disabled=true;
                 hint.textContent='Opening download options…';

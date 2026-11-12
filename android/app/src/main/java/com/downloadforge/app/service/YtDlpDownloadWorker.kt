@@ -1,0 +1,157 @@
+package com.downloadforge.app.service
+
+import android.app.NotificationManager
+import android.content.Context
+import android.content.pm.ServiceInfo
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import com.downloadforge.app.DownloadForgeApplication
+import com.downloadforge.app.extractor.MediaExtractor
+import com.downloadforge.app.storage.DownloadStorageManager
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+/**
+ * Fallback when a site's CDN refuses DownloadForge's engine (TikTok 403s) or binds the stream to
+ * yt-dlp's own session: yt-dlp downloads the file itself (the approach Seal and YTDLnis use),
+ * into the same Downloads/DownloadForge folder, with progress in a notification.
+ */
+class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParameters) :
+    CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val url = inputData.getString(KEY_URL) ?: return Result.failure()
+        val notifyId = NOTIFICATION_BASE + (id.hashCode() and 0xFFF)
+        setForeground(foregroundInfo(notifyId, "Downloading with yt-dlp…", 0))
+        val dir = DownloadStorageManager.getDownloadDirectory(appContext)
+        val processId = id.toString()
+        val request = YoutubeDLRequest(url).apply {
+            addOption("--no-playlist")
+            // No bundled ffmpeg for merging: take the best single file that has video and audio.
+            addOption("-f", "b[ext=mp4]/b")
+            addOption("-o", File(dir, "%(title).80B [%(id)s].%(ext)s").absolutePath)
+            addOption("--no-mtime")
+            addOption("--newline")
+            addOption("--print", "after_move:filepath")
+            addOption("--no-simulate")
+            addOption("--progress")
+            MediaExtractor.cookiesOption(this)
+        }
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        var lastPct = -1
+        return try {
+            val response = withContext(Dispatchers.IO) {
+                YoutubeDL.getInstance().execute(request, processId) { progress, eta, _ ->
+                    val pct = progress.toInt().coerceIn(0, 100)
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        nm.notify(notifyId, notification("Downloading with yt-dlp… ${pct}% (${eta}s left)", pct))
+                    }
+                }
+            }
+            val path = response.out.lines().map { it.trim() }.lastOrNull { it.startsWith("/") && File(it).exists() }
+            if (path == null) {
+                done(nm, notifyId, "Download failed", "yt-dlp finished without a file")
+                return Result.failure()
+            }
+            DownloadStorageManager.registerCompletedFile(appContext, File(path))
+            recordHistory(appContext, path)
+            done(nm, notifyId, "Download complete", File(path).name)
+            Result.success(workDataOf(KEY_PATH to path))
+        } catch (e: Exception) {
+            if (isStopped) YoutubeDL.getInstance().destroyProcessById(processId)
+            val msg = MediaExtractor.friendlyErrorFor(e.message)
+            android.util.Log.e("YtDlpWorker", "yt-dlp download failed for $url: ${e.message}")
+            done(nm, notifyId, "Download failed", msg)
+            Result.failure(workDataOf(KEY_ERROR to msg))
+        }
+    }
+
+    private fun done(nm: NotificationManager, notifyId: Int, title: String, text: String) {
+        nm.notify(notifyId + 1, NotificationCompat.Builder(appContext, DownloadForgeApplication.CHANNEL_DOWNLOADS)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(title).setContentText(text).setAutoCancel(true).build())
+    }
+
+    private fun notification(text: String, pct: Int) =
+        NotificationCompat.Builder(appContext, DownloadForgeApplication.CHANNEL_DOWNLOADS)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("DownloadForge")
+            .setContentText(text)
+            .setProgress(100, pct, pct == 0)
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+
+    private fun foregroundInfo(notifyId: Int, text: String, pct: Int): ForegroundInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(notifyId, notification(text, pct), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(notifyId, notification(text, pct))
+        }
+
+    companion object {
+        const val KEY_URL = "url"
+        const val KEY_PATH = "path"
+        const val KEY_ERROR = "error"
+        const val TAG = "downloadforge_ytdlp"
+        private const val NOTIFICATION_BASE = 12000
+        private const val HISTORY = "ytdlp_history"
+
+        fun enqueue(context: Context, url: String) {
+            val request = OneTimeWorkRequestBuilder<YtDlpDownloadWorker>()
+                .setInputData(workDataOf(KEY_URL to url))
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .addTag(TAG)
+                .build()
+            // One run per link: sharing the same link twice does not download it twice.
+            WorkManager.getInstance(context).enqueueUniqueWork("ytdlp:$url", ExistingWorkPolicy.KEEP, request)
+        }
+
+        private fun recordHistory(context: Context, path: String) {
+            val prefs = context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE)
+            val list = (prefs.getString(HISTORY, "") ?: "").split('\n').filter { it.isNotBlank() }.toMutableList()
+            list.remove(path); list.add(0, path)
+            prefs.edit().putString(HISTORY, list.take(200).joinToString("\n")).apply()
+        }
+
+        fun history(context: Context): List<String> =
+            (context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE).getString(HISTORY, "") ?: "")
+                .split('\n').filter { it.isNotBlank() && File(it).exists() }
+    }
+}
+
+/** Keeps the bundled yt-dlp current: sites change weekly, a stale extractor is the first failure. */
+class YtDlpUpdateWorker(private val appContext: Context, params: WorkerParameters) :
+    CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val r = MediaExtractor.updateExtractor(appContext)
+        android.util.Log.i("YtDlpUpdate", r.message)
+        return if (r.success) Result.success() else Result.retry()
+    }
+
+    companion object {
+        fun schedule(context: Context) {
+            val request = PeriodicWorkRequestBuilder<YtDlpUpdateWorker>(7, TimeUnit.DAYS)
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
+                .build()
+            WorkManager.getInstance(context)
+                .enqueueUniquePeriodicWork("ytdlp_update", ExistingPeriodicWorkPolicy.KEEP, request)
+        }
+    }
+}

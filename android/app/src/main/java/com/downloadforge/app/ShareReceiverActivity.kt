@@ -4,7 +4,9 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
+import com.downloadforge.app.extractor.MediaExtractor
 import com.downloadforge.app.service.DownloadForegroundService
+import com.downloadforge.app.storage.DownloadStorageManager
 import uniffi.download_jni.DownloadForgeException
 
 class ShareReceiverActivity : Activity() {
@@ -14,7 +16,6 @@ class ShareReceiverActivity : Activity() {
         handleIntent(intent)
     }
 
-    // A share that reaches a still-open instance must not be dropped (Phase 10 review).
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntent(intent)
@@ -39,36 +40,33 @@ class ShareReceiverActivity : Activity() {
 
     private fun handleSharedUrl(url: String) {
         val engine = DownloadForgeApplication.instance.engine
-        val destDir = filesDir.resolve("downloads").apply { mkdirs() }.absolutePath
-        // The public-only check resolves the host name: never on the main thread.
+        val destDir = DownloadStorageManager.getDownloadDirectory(this).absolutePath
+        val defaultConns = DownloadStorageManager.getDefaultConnections(this).toUInt()
+
         Thread {
             val message: String = try {
-                val existing = engine.listDownloads().find { it.url == url }
-                if (existing != null) {
-                    // Another app may only restart jobs that were public-only themselves: a match on
-                    // a private URL must not bypass Contract A5.15 (Phase 10 review).
-                    if (existing.isPublicOnly && existing.status != "complete" && existing.status != "downloading") {
-                        DownloadForegroundService.start(this, existing.id)
+                if (MediaExtractor.isSupportedVideoUrl(url) || !com.downloadforge.app.extractor.RoutingRules.isDirectFile(url)) {
+                    runOnUiThread {
+                        Toast.makeText(applicationContext, "Looking for the video…", Toast.LENGTH_SHORT).show()
                     }
-                    "Download already exists: ${existing.filename}"
-                } else {
-                    // Shared URLs come from other apps: public destinations only (Contract A5.15).
-                    val jobId = engine.addDownload(
-                        url = url,
-                        filename = null,
-                        directory = destDir,
-                        connections = 8u,
-                        isPublicOnly = true
-                    )
-                    DownloadForegroundService.start(this, jobId)
-                    "DownloadForge: Download started"
+                }
+                when (val outcome = com.downloadforge.app.extractor.DownloadRouter.route(
+                    this, url, null, destDir, defaultConns, isPublicOnly = true
+                )) {
+                    is com.downloadforge.app.extractor.DownloadRouter.Outcome.EngineJob -> {
+                        DownloadForegroundService.start(this, outcome.jobId)
+                        "DownloadForge: ${outcome.message}"
+                    }
+                    else -> outcome.message
                 }
             } catch (e: DownloadForgeException.PolicyBlocked) {
                 "Blocked: shared links must point to public addresses (no loopback or private networks)"
             } catch (e: Exception) {
                 "Failed to add shared download: ${e.message}"
             }
+
             runOnUiThread {
+                android.util.Log.i("ShareReceiver", "Shared URL result: $message")
                 Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
                 openMainActivity()
                 finish()

@@ -71,12 +71,22 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 struct Engine {
     handle: DfEngineHandle,
     log: &'static Log,
-    _guard: std::sync::MutexGuard<'static, ()>,
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 impl Engine {
     fn open(root: &Path) -> Self {
         let guard = TEST_LOCK.lock().unwrap();
+        let mut e = Self::open_held(root);
+        e._guard = Some(guard);
+        e
+    }
+
+    /// For a test that restarts the engine: the caller holds TEST_LOCK for the whole test.
+    /// Releasing it between the two engines let another test overwrite the shared in-memory
+    /// keyring entry `site:127.0.0.1` with its own password, so the restarted job failed with
+    /// ACCESS_DENIED about half the time.
+    fn open_held(root: &Path) -> Self {
         let parts = CString::new(root.join("parts").to_str().unwrap()).unwrap();
         let log: &'static Log = Box::leak(Box::new(Mutex::new(Vec::new())));
         let handle = unsafe { df_engine_create(parts.as_ptr()) };
@@ -87,7 +97,7 @@ impl Engine {
         Self {
             handle,
             log,
-            _guard: guard,
+            _guard: None,
         }
     }
 
@@ -270,10 +280,11 @@ fn site_manager_login_is_used_for_the_host() {
 
 #[test]
 fn pause_then_start_finishes_without_starting_over() {
+    let _held = TEST_LOCK.lock().unwrap();
     let content = fixture(3 * 1024 * 1024);
     let f = ftp("/slow.bin", content.clone(), true);
     let r = root("pause");
-    let e = Engine::open(&r);
+    let e = Engine::open_held(&r);
     let id = e.add(
         &format!("ftp://user:pass@127.0.0.1:{}/slow.bin", f.srv.port),
         &r.join("out"),
@@ -308,12 +319,13 @@ fn pause_then_start_finishes_without_starting_over() {
 
 #[test]
 fn restart_mid_download_resumes_and_matches_sha256() {
+    let _held = TEST_LOCK.lock().unwrap();
     let content = fixture(3 * 1024 * 1024);
     let f = ftp("/big.bin", content.clone(), true);
     let r = root("restart");
     let url = format!("ftp://user:pass@127.0.0.1:{}/big.bin", f.srv.port);
     let id = {
-        let e = Engine::open(&r);
+        let e = Engine::open_held(&r);
         let id = e.add(&url, &r.join("out"), 3, None);
         assert_eq!(e.call(df_download_start, &id), DF_OK);
         e.wait(
@@ -331,7 +343,7 @@ fn restart_mid_download_resumes_and_matches_sha256() {
     );
     let before = f.srv.stats.rest_offsets.lock().unwrap().len();
 
-    let e = Engine::open(&r);
+    let e = Engine::open_held(&r);
     assert_eq!(
         e.call(df_download_start, &id),
         DF_OK,
@@ -391,9 +403,10 @@ fn deleting_an_ftp_job_removes_its_partial_files() {
 /// URL) after a restart.
 #[test]
 fn a_deleted_running_ftp_job_stays_deleted_after_restart() {
+    let _held = TEST_LOCK.lock().unwrap();
     let f = ftp("/slow.bin", fixture(3 * 1024 * 1024), true);
     let r = root("delete-restart");
-    let e = Engine::open(&r);
+    let e = Engine::open_held(&r);
     let id = e.add(
         &format!("ftp://user:pass@127.0.0.1:{}/slow.bin", f.srv.port),
         &r.join("out"),
@@ -421,7 +434,7 @@ fn a_deleted_running_ftp_job_stays_deleted_after_restart() {
         "the deleted job was written back to the database"
     );
     drop(st);
-    let e = Engine::open(&r);
+    let e = Engine::open_held(&r);
     let mut list: *mut DfJobInfo = std::ptr::null_mut();
     let mut count = 0u32;
     assert_eq!(
@@ -447,11 +460,12 @@ fn a_deleted_running_ftp_job_stays_deleted_after_restart() {
 /// A5.13/A5.20: a finished FTP job restored after a restart is never downloaded again.
 #[test]
 fn a_finished_ftp_job_is_not_downloaded_again_after_restart() {
+    let _held = TEST_LOCK.lock().unwrap();
     let content = fixture(32 * 1024);
     let f = ftp("/done.bin", content.clone(), false);
     let r = root("finished");
     let id = {
-        let e = Engine::open(&r);
+        let e = Engine::open_held(&r);
         let id = e.add(
             &format!("ftp://user:pass@127.0.0.1:{}/done.bin", f.srv.port),
             &r.join("out"),
@@ -463,7 +477,7 @@ fn a_finished_ftp_job_is_not_downloaded_again_after_restart() {
         id
     };
     let retr = f.srv.stats.retr.load(Ordering::SeqCst);
-    let e = Engine::open(&r);
+    let e = Engine::open_held(&r);
     assert_ne!(
         e.call(df_download_start, &id),
         DF_OK,
@@ -538,6 +552,7 @@ fn stripped_ftp_url_passwords_in_db_and_json_state() {
 // job still logs in.
 #[test]
 fn url_password_goes_to_the_keyring_not_the_database_and_survives_a_restart() {
+    let _held = TEST_LOCK.lock().unwrap();
     let content = fixture(32 * 1024);
     let f = ftp_with_login("/kr.bin", content.clone(), false, "kruser", "kr-secret-pw");
     let r = root("url_pwd_keyring");
@@ -545,7 +560,7 @@ fn url_password_goes_to_the_keyring_not_the_database_and_survives_a_restart() {
     // and other tests keep a password under `site:127.0.0.1`.
     let raw_url = format!("ftp://kruser:kr-secret-pw@localhost:{}/kr.bin", f.srv.port);
     let id = {
-        let e = Engine::open(&r);
+        let e = Engine::open_held(&r);
         e.add(&raw_url, &r.join("out"), 1, None)
     }; // engine dropped: restart
 
@@ -556,7 +571,7 @@ fn url_password_goes_to_the_keyring_not_the_database_and_survives_a_restart() {
         }
     }
 
-    let e = Engine::open(&r);
+    let e = Engine::open_held(&r);
     assert_eq!(e.call(df_download_start, &id), DF_OK);
     e.wait(
         &id,

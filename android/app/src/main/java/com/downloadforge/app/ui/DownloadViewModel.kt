@@ -4,7 +4,10 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.downloadforge.app.DownloadForgeApplication
+import com.downloadforge.app.extractor.MediaExtractor
 import com.downloadforge.app.service.DownloadForegroundService
+import com.downloadforge.app.service.DownloadScheduleWorker
+import com.downloadforge.app.storage.DownloadStorageManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,8 +40,29 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _globalSpeedLimitKbps = MutableStateFlow(0L)
     val globalSpeedLimitKbps: StateFlow<Long> = _globalSpeedLimitKbps.asStateFlow()
 
+    private val _downloadDirectory = MutableStateFlow(
+        DownloadStorageManager.getDownloadDirectory(application).absolutePath
+    )
+    val downloadDirectory: StateFlow<String> = _downloadDirectory.asStateFlow()
+
+    private val _defaultConnections = MutableStateFlow(
+        DownloadStorageManager.getDefaultConnections(application)
+    )
+    val defaultConnections: StateFlow<Int> = _defaultConnections.asStateFlow()
+
+    private val _scheduleDelayMinutes = MutableStateFlow(
+        DownloadStorageManager.getScheduleDelayMinutes(application)
+    )
+    val scheduleDelayMinutes: StateFlow<Int> = _scheduleDelayMinutes.asStateFlow()
+
+    private val _isUpdatingExtractor = MutableStateFlow(false)
+    val isUpdatingExtractor: StateFlow<Boolean> = _isUpdatingExtractor.asStateFlow()
+
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+
+    private val _infoMessage = MutableStateFlow<String?>(null)
+    val infoMessage: StateFlow<String?> = _infoMessage.asStateFlow()
 
     // One of several listeners: the foreground service listens too (Phase 10 review).
     private val listenerId: ULong = engine.addListener(this)
@@ -60,6 +84,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         _errorMessage.value = null
     }
 
+    fun clearInfo() {
+        _infoMessage.value = null
+    }
+
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -71,6 +99,51 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setDownloadDirectory(path: String) {
+        DownloadStorageManager.setDownloadDirectory(getApplication(), path)
+        _downloadDirectory.value = DownloadStorageManager.getDownloadDirectory(getApplication()).absolutePath
+    }
+
+    fun setDefaultConnections(connections: Int) {
+        DownloadStorageManager.setDefaultConnections(getApplication(), connections)
+        _defaultConnections.value = connections
+    }
+
+    fun setScheduleDelayMinutes(minutes: Int) {
+        DownloadStorageManager.setScheduleDelayMinutes(getApplication(), minutes)
+        _scheduleDelayMinutes.value = minutes
+    }
+
+    fun scheduleDownloads(delaySeconds: Long) {
+        DownloadScheduleWorker.schedule(getApplication(), delaySeconds)
+        val mins = delaySeconds / 60
+        _infoMessage.value = if (mins > 0) "Downloads scheduled in $mins minute(s)" else "Downloads scheduled in $delaySeconds seconds"
+    }
+
+    fun cancelSchedule() {
+        DownloadScheduleWorker.cancelSchedule(getApplication())
+        _infoMessage.value = "Scheduled downloads cancelled"
+    }
+
+    fun updateExtractor() {
+        if (_isUpdatingExtractor.value) return
+        _isUpdatingExtractor.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val res = MediaExtractor.updateExtractor(getApplication())
+                if (res.success) {
+                    _infoMessage.value = res.message
+                } else {
+                    _errorMessage.value = res.message
+                }
+            } catch (e: Exception) {
+                _errorMessage.value = "Extractor update failed: ${e.message}"
+            } finally {
+                _isUpdatingExtractor.value = false
+            }
+        }
+    }
+
     fun addDownload(
         url: String,
         filename: String?,
@@ -78,17 +151,18 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         isPublicOnly: Boolean,
         startImmediately: Boolean
     ) {
-        val destDir = getApplication<Application>().filesDir.resolve("downloads").apply { mkdirs() }.absolutePath
-        // A public-only add resolves the host name: never on the main thread.
+        val destDir = DownloadStorageManager.getDownloadDirectory(getApplication()).absolutePath
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val jobId = engine.addDownload(
-                    url = url,
-                    filename = filename?.ifBlank { null },
-                    directory = destDir,
-                    connections = connections.toUInt(),
-                    isPublicOnly = isPublicOnly
+                val outcome = com.downloadforge.app.extractor.DownloadRouter.route(
+                    getApplication(), url, filename?.ifBlank { null }, destDir, connections.toUInt(), isPublicOnly
                 )
+                val jobId = (outcome as? com.downloadforge.app.extractor.DownloadRouter.Outcome.EngineJob)?.jobId
+                if (jobId == null) {
+                    if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.Failed) _errorMessage.value = outcome.message
+                    else _infoMessage.value = outcome.message
+                    return@launch
+                }
                 refresh()
                 if (startImmediately) {
                     startDownload(jobId)
@@ -118,6 +192,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun removeDownload(jobId: String, deleteFile: Boolean) {
         try {
+            val job = _downloads.value.find { it.id == jobId }
+            if (deleteFile && job != null) {
+                DownloadStorageManager.deletePublicDownload(getApplication(), job.filename)
+            }
             engine.removeDownload(jobId, deleteFile)
             val current = _activeProgress.value.toMutableMap()
             current.remove(jobId)
@@ -135,8 +213,6 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     override fun onProgress(progress: AndroidJobProgress) {
         val current = _activeProgress.value.toMutableMap()
-        // The last events of a paused or finished run must not make it look running again
-        // (the card then offered "Pause" on a paused job: Phase 10 review, on a phone).
         if (progress.status !in RUNNING) {
             if (current.remove(progress.jobId) != null) {
                 _activeProgress.value = current
@@ -147,7 +223,6 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         val first = !current.containsKey(progress.jobId)
         current[progress.jobId] = progress
         _activeProgress.value = current
-        // The list's status ("queued") changes when the run starts.
         if (first) refresh()
     }
 

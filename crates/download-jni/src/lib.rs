@@ -295,6 +295,26 @@ impl AndroidDownloadEngine {
         connections: u32,
         is_public_only: bool,
     ) -> Result<String, DownloadForgeError> {
+        self.add_download_with_headers(url, filename, directory, connections, is_public_only, None)
+    }
+
+    /// Like `add_download`, plus request headers (JSON object) the origin demands, e.g. the
+    /// headers yt-dlp returns for a CDN stream. They are stored so resume sends them again.
+    pub fn add_download_with_headers(
+        &self,
+        url: String,
+        filename: Option<String>,
+        directory: String,
+        connections: u32,
+        is_public_only: bool,
+        headers_json: Option<String>,
+    ) -> Result<String, DownloadForgeError> {
+        let custom_headers: std::collections::HashMap<String, String> =
+            match headers_json.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(j) => serde_json::from_str(j)
+                    .map_err(|e| DownloadForgeError::UrlInvalid(format!("headers: {e}")))?,
+                None => Default::default(),
+            };
         let parsed_url =
             Url::parse(&url).map_err(|e| DownloadForgeError::UrlInvalid(format!("{url}: {e}")))?;
 
@@ -322,15 +342,17 @@ impl AndroidDownloadEngine {
         };
         let dir_path = PathBuf::from(&directory);
 
-        let auth = if is_public_only {
+        let auth = if is_public_only || !custom_headers.is_empty() {
             Some(RequestAuth {
-                public_only: true,
+                public_only: is_public_only,
+                custom_headers: custom_headers.clone(),
                 ..Default::default()
             })
         } else {
             None
         };
 
+        let auth_for_record = auth.clone();
         // Prepare job in core engine
         let core = self.core.clone();
         let id_str = job_id.clone();
@@ -355,7 +377,11 @@ impl AndroidDownloadEngine {
             status: "queued".to_string(),
             validator: None,
             ranges: true,
-            safe_headers_json: String::new(),
+            // D2: only non-secret headers are stored; Cookie/Authorization live for this start only.
+            safe_headers_json: download_core::persist::extract_safe_headers_and_public_only(
+                auth_for_record.as_ref(),
+            )
+            .0,
             public_only: is_public_only,
             error_code: None,
             error_message: None,

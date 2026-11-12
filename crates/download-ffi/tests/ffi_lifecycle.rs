@@ -1822,3 +1822,21 @@ fn public_only_job_blocked_at_probe_persists_and_survives_restart_as_error() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_ffi_guard_catches_panics() {
+    extern "C" {
+        fn df_test_panic_hook(should_panic: std::os::raw::c_int) -> std::os::raw::c_int;
+    }
+
+    // Normal invocation without panic returns DF_OK
+    let ok_rc = unsafe { df_test_panic_hook(0) };
+    assert_eq!(ok_rc, DF_OK, "normal execution must return DF_OK");
+
+    // Invocation with panic triggers catch_unwind and returns DF_ERR_PANIC without crashing
+    let panic_rc = unsafe { df_test_panic_hook(1) };
+    assert_eq!(
+        panic_rc, DF_ERR_PANIC,
+        "panic across FFI boundary must be caught by ffi_guard! and return DF_ERR_PANIC (-5)"
+    );
+}

@@ -63,6 +63,7 @@ struct JobState {
 pub struct FtpDownloader {
     job: FtpJob,
     opts: ClientOptions,
+    target_concurrency: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct Shared {
@@ -76,13 +77,22 @@ struct Shared {
     rest: bool,
     /// Active connection semaphore. Reduced dynamically when server returns 421 Too Many Connections.
     concurrency_limit: Arc<tokio::sync::Semaphore>,
-    target_concurrency: std::sync::atomic::AtomicUsize,
+    target_concurrency: Arc<std::sync::atomic::AtomicUsize>,
     active_open_connections: std::sync::atomic::AtomicUsize,
 }
 
 impl FtpDownloader {
     pub fn new(job: FtpJob, opts: ClientOptions) -> Self {
-        Self { job, opts }
+        let initial_concurrency = job.connections;
+        Self {
+            job,
+            opts,
+            target_concurrency: Arc::new(std::sync::atomic::AtomicUsize::new(initial_concurrency)),
+        }
+    }
+
+    pub fn target_concurrency(&self) -> usize {
+        self.target_concurrency.load(Ordering::SeqCst)
     }
 
     pub fn job(&self) -> &FtpJob {
@@ -158,6 +168,7 @@ impl FtpDownloader {
         save_state(&state_file, &state)?;
 
         let concurrency = state.segments.len().max(1);
+        self.target_concurrency.store(concurrency, Ordering::SeqCst);
         let shared = Arc::new(Shared {
             target: target.clone(),
             opts: self.opts.clone(),
@@ -165,7 +176,7 @@ impl FtpDownloader {
             cancel: cancel.child_token(),
             rest,
             concurrency_limit: Arc::new(tokio::sync::Semaphore::new(concurrency)),
-            target_concurrency: std::sync::atomic::AtomicUsize::new(concurrency),
+            target_concurrency: Arc::clone(&self.target_concurrency),
             active_open_connections: std::sync::atomic::AtomicUsize::new(0),
         });
         let counters: Vec<Arc<AtomicU64>> = state
@@ -339,6 +350,20 @@ async fn run_segment(shared: &Shared, seg: SegState, done: Arc<AtomicU64>) -> Re
     }
 }
 
+/// Lowers target concurrency by 1 on a 421 response, but never below active open connections
+/// (floor, P10-0 / P11-0). Returns true if concurrency was reduced (and permit should be forgotten).
+pub fn adjust_concurrency_on_421(
+    target_concurrency: &std::sync::atomic::AtomicUsize,
+    active_open_connections: usize,
+) -> bool {
+    let min_allowed = active_open_connections.max(1);
+    target_concurrency
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+            (c > min_allowed).then(|| c - 1)
+        })
+        .is_ok()
+}
+
 async fn transfer(shared: &Shared, seg: &SegState, done: &AtomicU64) -> Result<(), FtpError> {
     let permit = tokio::select! {
         _ = shared.cancel.cancelled() => return Err(FtpError::Cancelled),
@@ -359,14 +384,7 @@ async fn transfer(shared: &Shared, seg: &SegState, done: &AtomicU64) -> Result<(
             // permits, which would hang every remaining segment (Phase 9 review).
             // Never shrink below the connections this job really has open (Phase 10 review / P10-0).
             let current_open = shared.active_open_connections.load(Ordering::SeqCst);
-            let min_allowed = current_open.max(1);
-            if shared
-                .target_concurrency
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
-                    (c > min_allowed).then(|| c - 1)
-                })
-                .is_ok()
-            {
+            if adjust_concurrency_on_421(&shared.target_concurrency, current_open) {
                 permit.forget();
             }
             return Err(FtpError::TooManyConnections(msg));

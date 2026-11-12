@@ -42,11 +42,15 @@ public:
     void setGlobalCompletionActions(bool openFile, bool openFolder);
     bool openFolderOnComplete() const;
     bool turnOffComputerOnComplete() const;
+    // Where the finished file is; used by the completion view's Open / Open folder buttons.
+    void setFinalPath(const QString& path) { m_finalPath = path; }
 
 signals:
     void pauseRequested(const QString& jobId);
     void resumeRequested(const QString& jobId);
     void cancelRequested(const QString& jobId);
+    void openFileRequested(const QString& path);
+    void openFolderRequested(const QString& path);
 
 private slots:
     void onPauseResumeClicked();
@@ -97,6 +101,8 @@ private:
     QPushButton *m_btnPauseResume{nullptr};
     QPushButton *m_btnCancel{nullptr};
     QPushButton *m_btnHide{nullptr};
+    bool m_completed{false};
+    QString m_finalPath;
 };
 
 #endif // DOWNLOADSTATUSDIALOG_H

@@ -10,7 +10,7 @@ pub mod downloader;
 pub mod socks;
 
 pub use client::{ClientOptions, Security, Target};
-pub use downloader::{FtpDownloader, FtpJob};
+pub use downloader::{adjust_concurrency_on_421, FtpDownloader, FtpJob};
 pub use socks::Socks5;
 
 use thiserror::Error;
