@@ -5,7 +5,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
+import android.util.Log
+import com.yausername.youtubedl_android.YoutubeDL
 import uniffi.download_jni.AndroidDownloadEngine
+import uniffi.download_jni.AndroidDownloadListener
+import uniffi.download_jni.AndroidJobProgress
+import java.io.File
 
 class DownloadForgeApplication : Application() {
 
@@ -16,12 +21,19 @@ class DownloadForgeApplication : Application() {
         super.onCreate()
         instance = this
 
+        // Initialize YoutubeDL Android extraction engine (P11-0)
+        try {
+            YoutubeDL.getInstance().init(this)
+        } catch (e: Exception) {
+            Log.e("DownloadForge", "Failed to initialize YoutubeDL: ${e.message}")
+        }
+
         // Storage directory for SQLite DB and temporary partial chunks
         val storageDir = filesDir.absolutePath
         engine = AndroidDownloadEngine(storageDir)
-        // Lives as long as the process: every finished download is copied to Downloads, whether
-        // or not the foreground service or the screen still exist.
-        engine.addListener(ExportOnComplete(this))
+
+        // Lives as long as the process: registers every finished download with MediaStore/SAF
+        engine.addListener(RegisterOnComplete(this))
 
         createNotificationChannels()
     }
@@ -58,17 +70,14 @@ class DownloadForgeApplication : Application() {
     }
 }
 
-/** Copies each finished download to the public Downloads/DownloadForge folder. */
-private class ExportOnComplete(private val context: Context) : uniffi.download_jni.AndroidDownloadListener {
-    override fun onProgress(progress: uniffi.download_jni.AndroidJobProgress) {}
+/** Registers completed files directly with MediaStore/SAF without copying. */
+private class RegisterOnComplete(private val context: Context) : AndroidDownloadListener {
+    override fun onProgress(progress: AndroidJobProgress) {}
     override fun onError(jobId: String, errorCode: String, errorMessage: String) {}
     override fun onComplete(jobId: String, finalPath: String) {
-        // A large copy must not hold up the engine's callback thread.
-        Thread {
-            val file = java.io.File(finalPath)
-            if (file.exists()) {
-                com.downloadforge.app.storage.DownloadStorageManager.exportToPublicDownloads(context, file, file.name)
-            }
-        }.start()
+        val file = File(finalPath)
+        if (file.exists()) {
+            com.downloadforge.app.storage.DownloadStorageManager.registerCompletedFile(context, file)
+        }
     }
 }

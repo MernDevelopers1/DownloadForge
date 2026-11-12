@@ -306,7 +306,7 @@ impl JobStore {
                                 let record = snapshot.to_record();
                                 if let Err(e) = storage.upsert_download(&record) {
                                     let err_msg = e.to_string();
-                                    eprintln!(
+                                    tracing::error!(
                                         "[DownloadForge Storage] ENGINE_DB Upsert error for {}: {}",
                                         id, err_msg
                                     );
@@ -344,7 +344,7 @@ impl JobStore {
                                     .collect();
                                 if let Err(e) = storage.replace_segments(&id, &seg_records) {
                                     let err_msg = e.to_string();
-                                    eprintln!(
+                                    tracing::error!(
                                         "[DownloadForge Storage] ENGINE_DB Segments error for {}: {}",
                                         id, err_msg
                                     );
@@ -374,7 +374,7 @@ impl JobStore {
                             Persist::Delete(id) => {
                                 if let Err(e) = storage.delete_download(&id) {
                                     let err_msg = e.to_string();
-                                    eprintln!(
+                                    tracing::error!(
                                         "[DownloadForge Storage] ENGINE_DB Delete error for {}: {}",
                                         id, err_msg
                                     );
@@ -395,7 +395,7 @@ impl JobStore {
                                 };
                                 if let Err(e) = storage.record_attempt(&attempt) {
                                     let err_msg = e.to_string();
-                                    eprintln!(
+                                    tracing::error!(
                                         "[DownloadForge Storage] ENGINE_DB Attempt error for {}: {}",
                                         download_id, err_msg
                                     );

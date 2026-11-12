@@ -12,7 +12,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -59,10 +61,16 @@ fun MainScreen(viewModel: DownloadViewModel) {
     val activeProgress by viewModel.activeProgress.collectAsState()
     val selectedTab by viewModel.selectedTab.collectAsState()
     val speedLimit by viewModel.globalSpeedLimitKbps.collectAsState()
+    val downloadDir by viewModel.downloadDirectory.collectAsState()
+    val defaultConnections by viewModel.defaultConnections.collectAsState()
+    val scheduleDelayMinutes by viewModel.scheduleDelayMinutes.collectAsState()
+    val isUpdatingExtractor by viewModel.isUpdatingExtractor.collectAsState()
     val errorMessage by viewModel.errorMessage.collectAsState()
+    val infoMessage by viewModel.infoMessage.collectAsState()
 
     var showAddDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var deleteCandidateJob by remember { mutableStateOf<AndroidJobSummary?>(null) }
 
     val filteredDownloads = remember(downloads, selectedTab) {
         when (selectedTab) {
@@ -195,7 +203,7 @@ fun MainScreen(viewModel: DownloadViewModel) {
                             progress = activeProgress[job.id],
                             onStart = { viewModel.startDownload(job.id) },
                             onPause = { viewModel.pauseDownload(job.id) },
-                            onRemove = { viewModel.removeDownload(job.id, false) }
+                            onDeleteRequest = { deleteCandidateJob = job }
                         )
                     }
                 }
@@ -205,6 +213,7 @@ fun MainScreen(viewModel: DownloadViewModel) {
         // Add Download Dialog
         if (showAddDialog) {
             AddDownloadDialog(
+                defaultConnections = defaultConnections,
                 onDismiss = { showAddDialog = false },
                 onAdd = { url, name, conn, startNow ->
                     viewModel.addDownload(url, name, conn, isPublicOnly = false, startImmediately = startNow)
@@ -217,11 +226,81 @@ fun MainScreen(viewModel: DownloadViewModel) {
         if (showSettingsDialog) {
             SettingsDialog(
                 currentSpeedLimit = speedLimit,
+                currentFolder = downloadDir,
+                currentConnections = defaultConnections,
+                currentDelayMinutes = scheduleDelayMinutes,
+                isUpdatingExtractor = isUpdatingExtractor,
                 onDismiss = { showSettingsDialog = false },
-                onSave = { newLimit ->
-                    viewModel.setSpeedLimit(newLimit)
-                    showSettingsDialog = false
-                }
+                onSaveThrottle = { newLimit -> viewModel.setSpeedLimit(newLimit) },
+                onSaveFolder = { newFolder -> viewModel.setDownloadDirectory(newFolder) },
+                onSaveConnections = { newConns -> viewModel.setDefaultConnections(newConns) },
+                onScheduleDownloads = { delaySecs -> viewModel.scheduleDownloads(delaySecs) },
+                onCancelSchedule = { viewModel.cancelSchedule() },
+                onUpdateExtractor = { viewModel.updateExtractor() }
+            )
+        }
+
+        // Delete Confirmation Dialog
+        deleteCandidateJob?.let { job ->
+            var deleteFileOnDisk by remember { mutableStateOf(true) }
+            AlertDialog(
+                onDismissRequest = { deleteCandidateJob = null },
+                title = { Text("Delete Download?", color = StatusRed, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Are you sure you want to delete '${job.filename}'?",
+                            color = TextPrimary
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(top = 8.dp)
+                        ) {
+                            Checkbox(
+                                checked = deleteFileOnDisk,
+                                onCheckedChange = { deleteFileOnDisk = it },
+                                colors = CheckboxDefaults.colors(checkedColor = StatusRed)
+                            )
+                            Text(
+                                text = "Also delete downloaded file from storage",
+                                color = TextSecondary,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            viewModel.removeDownload(job.id, deleteFile = deleteFileOnDisk)
+                            deleteCandidateJob = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = StatusRed, contentColor = Color.White)
+                    ) {
+                        Text("Delete")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deleteCandidateJob = null }) {
+                        Text("Cancel", color = TextSecondary)
+                    }
+                },
+                containerColor = DarkSlate
+            )
+        }
+
+        // Info SnackBar / Alert
+        infoMessage?.let { info ->
+            AlertDialog(
+                onDismissRequest = { viewModel.clearInfo() },
+                title = { Text("DownloadForge", color = NeonCyan) },
+                text = { Text(info, color = TextPrimary) },
+                confirmButton = {
+                    TextButton(onClick = { viewModel.clearInfo() }) {
+                        Text("OK", color = NeonCyan)
+                    }
+                },
+                containerColor = DarkSlate
             )
         }
 
@@ -248,7 +327,7 @@ fun DownloadItemCard(
     progress: AndroidJobProgress?,
     onStart: () -> Unit,
     onPause: () -> Unit,
-    onRemove: () -> Unit
+    onDeleteRequest: () -> Unit
 ) {
     Card(
         modifier = Modifier
@@ -356,7 +435,7 @@ fun DownloadItemCard(
                         Icon(Icons.Default.PlayArrow, contentDescription = "Resume", tint = NeonCyan)
                     }
                 }
-                IconButton(onClick = onRemove) {
+                IconButton(onClick = onDeleteRequest) {
                     Icon(Icons.Default.Delete, contentDescription = "Delete", tint = StatusRed)
                 }
             }
@@ -420,12 +499,13 @@ fun StatusBadge(status: String) {
 
 @Composable
 fun AddDownloadDialog(
+    defaultConnections: Int,
     onDismiss: () -> Unit,
     onAdd: (url: String, filename: String?, connections: Int, startNow: Boolean) -> Unit
 ) {
     var url by remember { mutableStateOf("") }
     var filename by remember { mutableStateOf("") }
-    var connections by remember { mutableStateOf(8) }
+    var connections by remember { mutableStateOf(defaultConnections) }
     var startNow by remember { mutableStateOf(true) }
 
     AlertDialog(
@@ -508,25 +588,75 @@ fun AddDownloadDialog(
 @Composable
 fun SettingsDialog(
     currentSpeedLimit: Long,
+    currentFolder: String,
+    currentConnections: Int,
+    currentDelayMinutes: Int,
+    isUpdatingExtractor: Boolean,
     onDismiss: () -> Unit,
-    onSave: (Long) -> Unit
+    onSaveThrottle: (Long) -> Unit,
+    onSaveFolder: (String) -> Unit,
+    onSaveConnections: (Int) -> Unit,
+    onScheduleDownloads: (Long) -> Unit,
+    onCancelSchedule: () -> Unit,
+    onUpdateExtractor: () -> Unit
 ) {
     var limitInput by remember { mutableStateOf(if (currentSpeedLimit > 0) currentSpeedLimit.toString() else "") }
+    var folderInput by remember { mutableStateOf(currentFolder) }
+    var connections by remember { mutableStateOf(currentConnections) }
+    var delayMinutes by remember { mutableStateOf(currentDelayMinutes.toLong()) }
+
+    val scrollState = rememberScrollState()
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Bandwidth Throttle", color = NeonCyan, fontWeight = FontWeight.Bold) },
+        title = { Text("Settings & Automation", color = NeonCyan, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Set global speed limit in KB/s (0 or empty = unlimited):",
-                    color = TextSecondary,
-                    fontSize = 13.sp
+            Column(
+                modifier = Modifier
+                    .verticalScroll(scrollState)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // Section 1: Storage Location
+                Text("DOWNLOAD STORAGE", color = NeonCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                OutlinedTextField(
+                    value = folderInput,
+                    onValueChange = { folderInput = it },
+                    label = { Text("Storage Directory") },
+                    singleLine = false,
+                    maxLines = 3,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonCyan,
+                        focusedLabelColor = NeonCyan
+                    ),
+                    modifier = Modifier.fillMaxWidth()
                 )
+
+                // Section 2: Default Connections
+                Text("DEFAULT CONCURRENCY", color = NeonCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Text(
+                    text = "Default Connections per Download: $connections",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+                Slider(
+                    value = connections.toFloat(),
+                    onValueChange = { connections = it.toInt() },
+                    valueRange = 1f..32f,
+                    steps = 30,
+                    colors = SliderDefaults.colors(
+                        thumbColor = NeonCyan,
+                        activeTrackColor = NeonCyan
+                    )
+                )
+
+                // Section 3: Bandwidth Limit
+                Text("BANDWIDTH THROTTLE", color = NeonCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 OutlinedTextField(
                     value = limitInput,
                     onValueChange = { limitInput = it.filter { ch -> ch.isDigit() } },
-                    label = { Text("Speed Limit (KB/s)") },
+                    label = { Text("Speed Limit (KB/s, 0 = unlimited)") },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = NeonCyan,
@@ -534,13 +664,75 @@ fun SettingsDialog(
                     ),
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                // Section 4: Scheduled Background Downloads
+                Text("WORKMANAGER BACKGROUND SCHEDULING", color = NeonCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Text(
+                    text = "Runs paused/queued downloads in background with screen off.",
+                    color = TextSecondary,
+                    fontSize = 11.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(1L, 5L, 15L, 60L).forEach { mins ->
+                        FilterChip(
+                            selected = delayMinutes == mins,
+                            onClick = { delayMinutes = mins },
+                            label = { Text("${mins}m") }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { onScheduleDownloads(delayMinutes * 60) },
+                        colors = ButtonDefaults.buttonColors(containerColor = AlertAmber, contentColor = DarkNavy),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Schedule (${delayMinutes}m)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = onCancelSchedule,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Cancel", fontSize = 12.sp)
+                    }
+                }
+
+                // Section 5: Extractor (yt-dlp) Update
+                Text("MEDIA EXTRACTOR (YT-DLP)", color = NeonCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Button(
+                    onClick = onUpdateExtractor,
+                    enabled = !isUpdatingExtractor,
+                    colors = ButtonDefaults.buttonColors(containerColor = DarkSlate, contentColor = NeonCyan),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (isUpdatingExtractor) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), color = NeonCyan, strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Updating Extractor…", fontSize = 13.sp)
+                    } else {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Update yt-dlp Extractor", fontSize = 13.sp)
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
                     val limit = limitInput.toLongOrNull() ?: 0L
-                    onSave(limit)
+                    onSaveThrottle(limit)
+                    if (folderInput.isNotBlank()) {
+                        onSaveFolder(folderInput.trim())
+                    }
+                    onSaveConnections(connections)
+                    onDismiss()
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = DarkNavy)
             ) {
@@ -549,7 +741,7 @@ fun SettingsDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel", color = TextSecondary)
+                Text("Close", color = TextSecondary)
             }
         },
         containerColor = DarkSlate

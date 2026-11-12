@@ -451,15 +451,18 @@ fn browser_resend_preserves_public_only_after_a_restart() {
     let dest = f.out.clone();
     let headers_json = r#"{"Referer":"https://www.youtube.com/"}"#;
 
-    // 1. Initial browser add with headers -> public_only = true
-    let id = add_sabr(f.handle, &sabr_first, &dest, Some(headers_json));
+    // 1. Initial non-browser add without headers -> public_only = false
+    let id = add_sabr(f.handle, &sabr_first, &dest, None);
 
-    // Verify storage has public_only
+    // Verify storage has public_only = false initially
     let db_path = f.parts.join("downloads.db");
     {
         let storage = download_storage::Storage::open(&db_path).unwrap();
         let rec = storage.get_download(&id).unwrap().unwrap();
-        assert!(rec.public_only, "initial browser SABR must be public_only");
+        assert!(
+            !rec.public_only,
+            "initial non-browser SABR must not be public_only"
+        );
     }
 
     // 2. Restart the engine
@@ -470,22 +473,35 @@ fn browser_resend_preserves_public_only_after_a_restart() {
     assert!(!h.is_null());
     f.handle = h;
 
-    // 3. Browser re-sends (even without headers)
+    // 3. Browser re-sends with headers -> refresh_sabr_job must upgrade to public_only = true (A5.15)
     let sabr_second = sample_sabr_json("http://127.0.0.1:9997/videoplayback");
-    let again = add_sabr(h, &sabr_second, &dest, None);
+    let again = add_sabr(h, &sabr_second, &dest, Some(headers_json));
     assert_eq!(again, id, "must continue the existing job");
 
-    // Verify that storage still has public_only preserved
+    // Verify that storage was upgraded to public_only by refresh_sabr_job
     {
         let storage = download_storage::Storage::open(&db_path).unwrap();
         let rec2 = storage.get_download(&id).unwrap().unwrap();
         assert!(
             rec2.public_only,
-            "re-sent SABR job must preserve public_only across restart (A5.15)"
+            "browser re-sent SABR job with headers must upgrade to public_only (A5.15)"
         );
     }
 
-    // 4. Starting the re-sent job against loopback streaming URL must be blocked by policy
+    // 4. Subsequent re-send without headers must NOT downgrade public_only back to false
+    let sabr_third = sample_sabr_json("http://127.0.0.1:9996/videoplayback");
+    let third = add_sabr(h, &sabr_third, &dest, None);
+    assert_eq!(third, id);
+    {
+        let storage = download_storage::Storage::open(&db_path).unwrap();
+        let rec3 = storage.get_download(&id).unwrap().unwrap();
+        assert!(
+            rec3.public_only,
+            "subsequent re-send without headers must preserve public_only (A5.15)"
+        );
+    }
+
+    // 5. Starting the re-sent job against loopback streaming URL must be blocked by policy
     let c_id = CString::new(id.clone()).unwrap();
     assert_eq!(unsafe { df_download_start(h, c_id.as_ptr()) }, DF_OK);
 

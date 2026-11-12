@@ -4,7 +4,9 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
+import com.downloadforge.app.extractor.MediaExtractor
 import com.downloadforge.app.service.DownloadForegroundService
+import com.downloadforge.app.storage.DownloadStorageManager
 import uniffi.download_jni.DownloadForgeException
 
 class ShareReceiverActivity : Activity() {
@@ -14,7 +16,6 @@ class ShareReceiverActivity : Activity() {
         handleIntent(intent)
     }
 
-    // A share that reaches a still-open instance must not be dropped (Phase 10 review).
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntent(intent)
@@ -39,35 +40,63 @@ class ShareReceiverActivity : Activity() {
 
     private fun handleSharedUrl(url: String) {
         val engine = DownloadForgeApplication.instance.engine
-        val destDir = filesDir.resolve("downloads").apply { mkdirs() }.absolutePath
-        // The public-only check resolves the host name: never on the main thread.
+        val destDir = DownloadStorageManager.getDownloadDirectory(this).absolutePath
+        val defaultConns = DownloadStorageManager.getDefaultConnections(this).toUInt()
+
         Thread {
             val message: String = try {
-                val existing = engine.listDownloads().find { it.url == url }
-                if (existing != null) {
-                    // Another app may only restart jobs that were public-only themselves: a match on
-                    // a private URL must not bypass Contract A5.15 (Phase 10 review).
-                    if (existing.isPublicOnly && existing.status != "complete" && existing.status != "downloading") {
-                        DownloadForegroundService.start(this, existing.id)
+                if (MediaExtractor.isSupportedVideoUrl(url)) {
+                    // Extract media URL using bundled yt-dlp (ADR-0004 parity)
+                    runOnUiThread {
+                        Toast.makeText(applicationContext, "Extracting video stream…", Toast.LENGTH_SHORT).show()
                     }
-                    "Download already exists: ${existing.filename}"
+                    val extracted = MediaExtractor.extractMedia(url)
+                    if (extracted == null) {
+                        "Video extraction not supported or failed for this link"
+                    } else {
+                        val existing = engine.listDownloads().find { it.url == extracted.streamUrl }
+                        if (existing != null) {
+                            if (existing.isPublicOnly && existing.status != "complete" && existing.status != "downloading") {
+                                DownloadForegroundService.start(this, existing.id)
+                            }
+                            "Download already exists: ${existing.filename}"
+                        } else {
+                            val jobId = engine.addDownload(
+                                url = extracted.streamUrl,
+                                filename = extracted.title,
+                                directory = destDir,
+                                connections = defaultConns,
+                                isPublicOnly = true
+                            )
+                            DownloadForegroundService.start(this, jobId)
+                            "DownloadForge: Downloading video: ${extracted.title}"
+                        }
+                    }
                 } else {
-                    // Shared URLs come from other apps: public destinations only (Contract A5.15).
-                    val jobId = engine.addDownload(
-                        url = url,
-                        filename = null,
-                        directory = destDir,
-                        connections = 8u,
-                        isPublicOnly = true
-                    )
-                    DownloadForegroundService.start(this, jobId)
-                    "DownloadForge: Download started"
+                    val existing = engine.listDownloads().find { it.url == url }
+                    if (existing != null) {
+                        if (existing.isPublicOnly && existing.status != "complete" && existing.status != "downloading") {
+                            DownloadForegroundService.start(this, existing.id)
+                        }
+                        "Download already exists: ${existing.filename}"
+                    } else {
+                        val jobId = engine.addDownload(
+                            url = url,
+                            filename = null,
+                            directory = destDir,
+                            connections = defaultConns,
+                            isPublicOnly = true
+                        )
+                        DownloadForegroundService.start(this, jobId)
+                        "DownloadForge: Download started"
+                    }
                 }
             } catch (e: DownloadForgeException.PolicyBlocked) {
                 "Blocked: shared links must point to public addresses (no loopback or private networks)"
             } catch (e: Exception) {
                 "Failed to add shared download: ${e.message}"
             }
+
             runOnUiThread {
                 Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
                 openMainActivity()

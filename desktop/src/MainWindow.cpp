@@ -199,7 +199,7 @@ void MainWindow::setupUi()
     );
 
     auto *limiterMenu = new QMenu(m_btnSpeedLimiterToggle);
-    auto *actOff = limiterMenu->addAction(tr("Turn Off (Unlimited)"), [this]() { applyGlobalSpeedLimit(0); });
+    limiterMenu->addAction(tr("Turn Off (Unlimited)"), [this]() { applyGlobalSpeedLimit(0); });
     limiterMenu->addSeparator();
     limiterMenu->addAction("50 KB/s", [this]() { applyGlobalSpeedLimit(50); });
     limiterMenu->addAction("100 KB/s", [this]() { applyGlobalSpeedLimit(100); });

@@ -10,64 +10,11 @@ mod protocol;
 
 use download_files::sanitize_filename;
 use framing::{read_frame, write_frame};
+use ipc::launch_desktop;
 use protocol::{validate_url, NativeRequest, NativeResponse, RulesPayload};
 use std::io::IsTerminal;
-use std::path::PathBuf;
 use tokio::io::{stdin, stdout};
 use uuid::Uuid;
-
-/// Set on the desktop process we spawn, so a misconfigured launcher can never loop back into us.
-const LAUNCHED_BY_BRIDGE: &str = "DOWNLOADFORGE_LAUNCHED_BY_BRIDGE";
-
-fn desktop_binary_name() -> &'static str {
-    if cfg!(windows) {
-        "downloadforge-desktop.exe"
-    } else {
-        "downloadforge-desktop"
-    }
-}
-
-/// Finds the desktop executable without any machine-specific paths:
-/// `$DOWNLOADFORGE_DESKTOP`, next to this binary (installed layout), or the dev build tree.
-fn desktop_gui_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("DOWNLOADFORGE_DESKTOP").map(PathBuf::from) {
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let candidates = [
-        dir.join(desktop_binary_name()),
-        // Debian layout installs the desktop app as /usr/bin/downloadforge.
-        dir.join(if cfg!(windows) {
-            "downloadforge.exe"
-        } else {
-            "downloadforge"
-        }),
-        // Development: target/{debug,release}/downloadforge-bridge -> desktop/build/
-        dir.join("../../desktop/build").join(desktop_binary_name()),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// Starts the desktop app (detached). Used when it is not running yet.
-pub(crate) fn launch_desktop() {
-    if std::env::var_os(LAUNCHED_BY_BRIDGE).is_some() {
-        return;
-    }
-    match desktop_gui_path() {
-        Some(gui) => {
-            eprintln!("[DownloadForge Bridge] starting desktop app: {:?}", gui);
-            let _ = std::process::Command::new(gui)
-                .env(LAUNCHED_BY_BRIDGE, "1")
-                .spawn();
-        }
-        None => {
-            eprintln!("[DownloadForge Bridge] desktop app not found; set DOWNLOADFORGE_DESKTOP")
-        }
-    }
-}
 
 #[cfg(target_os = "linux")]
 fn send_desktop_notification(title: &str, message: &str) {

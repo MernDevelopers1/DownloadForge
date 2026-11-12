@@ -1,0 +1,55 @@
+[package]
+name = "downloadforge-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+download-sabr = { path = "../crates/download-sabr" }
+download-hls = { path = "../crates/download-hls" }
+download-dash = { path = "../crates/download-dash" }
+download-bridge = { path = "../crates/download-bridge" }
+download-files = { path = "../crates/download-files" }
+m3u8-rs = "6.0"
+tokio = { version = "1", features = ["full"] }
+
+[[bin]]
+name = "fuzz_ump"
+path = "fuzz_targets/fuzz_ump.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hls"
+path = "fuzz_targets/fuzz_hls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dash"
+path = "fuzz_targets/fuzz_dash.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_native_messaging"
+path = "fuzz_targets/fuzz_native_messaging.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_content_disposition"
+path = "fuzz_targets/fuzz_content_disposition.rs"
+test = false
+doc = false
+bench = false

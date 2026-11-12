@@ -536,3 +536,49 @@ async fn max_retries_setting_applies_at_runtime() {
         .expect("eight retries survive three 503s");
     assert_eq!(sha256_hex(&std::fs::read(dest).unwrap()), sha256_hex(&data));
 }
+
+#[tokio::test]
+async fn open_ended_zero_byte_body_fails_instead_of_completing() {
+    let faults = Faults {
+        no_content_length: true,
+        no_range_headers: true,
+        ..Default::default()
+    };
+    let srv = MockServer::start(Vec::new(), faults).await;
+    let dir = scratch();
+    let engine = DownloadEngine::new(dir.join("parts")).unwrap();
+    engine.set_max_retries(2);
+    let job = engine
+        .prepare_job("zero-open", &srv.url, "watch.html", dir.join("out"), 1)
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(100);
+    let collector = tokio::spawn(async move {
+        let mut v = Vec::new();
+        while let Some(e) = rx.recv().await {
+            v.push(e);
+        }
+        v
+    });
+    let res = engine
+        .start_download(&job.id, CancellationToken::new(), tx)
+        .await;
+    let events = collector.await.unwrap();
+    assert!(
+        res.is_err(),
+        "a 0-byte body on an open-ended stream must not complete as success"
+    );
+    let completes = events
+        .iter()
+        .filter(|e| e.status == DownloadStatus::Complete)
+        .count();
+    assert_eq!(
+        completes, 0,
+        "Complete event must not be emitted for a 0-byte open-ended body"
+    );
+    let final_file = dir.join("out").join("watch.html");
+    assert!(
+        !final_file.exists(),
+        "0-byte file must not be left in final location on disk"
+    );
+}

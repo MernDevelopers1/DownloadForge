@@ -59,6 +59,8 @@ pub struct Faults {
     /// Require this login on every request (P7-5); 401 with the scheme's challenge otherwise.
     /// NTLM authenticates the connection (keep-alive is forced for its handshake).
     pub require_auth: Option<auth::RequireAuth>,
+    /// Corrupt a single byte at this absolute body offset by replacing it with this byte value.
+    pub corrupt_byte_at: Option<(u64, u8)>,
 }
 
 /// Observations recorded by the server, for assertions.
@@ -462,7 +464,21 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
                 }
                 _ => chunk,
             };
-            if sock.write_all(chunk).await.is_err() {
+            let mut corrupt_buf;
+            let to_write = if let Some((corrupt_pos, corrupt_val)) = f.corrupt_byte_at {
+                let chunk_abs_start = start + written;
+                let chunk_abs_end = chunk_abs_start + chunk.len() as u64;
+                if corrupt_pos >= chunk_abs_start && corrupt_pos < chunk_abs_end {
+                    corrupt_buf = chunk.to_vec();
+                    corrupt_buf[(corrupt_pos - chunk_abs_start) as usize] = corrupt_val;
+                    &corrupt_buf[..]
+                } else {
+                    chunk
+                }
+            } else {
+                chunk
+            };
+            if sock.write_all(to_write).await.is_err() {
                 return Ok(());
             }
             written += chunk.len() as u64;

@@ -167,7 +167,7 @@ impl DynamicChunker {
                 .all(|s| s.done || s.remaining_bytes() == 0);
         match self.total_bytes {
             Some(total) => all_done && self.total_downloaded() == total && self.verify_integrity(),
-            None => all_done,
+            None => all_done && self.total_downloaded() > 0,
         }
     }
 

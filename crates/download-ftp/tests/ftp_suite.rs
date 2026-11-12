@@ -539,6 +539,11 @@ async fn server_connection_limit_421_reduces_concurrency_and_succeeds() {
     assert_eq!(sha(&content), expected_sha);
 
     let count_421 = server.stats.rejected_421.load(Ordering::SeqCst);
+    println!(
+        "DEBUG: count_421={}, target_concurrency={}",
+        count_421,
+        d.target_concurrency()
+    );
     assert!(
         count_421 > 0 && count_421 <= 2,
         "must encounter a small number of 421s ({count_421}) before backing off and lowering concurrency (<= 2)"
@@ -575,6 +580,21 @@ async fn ftp_421_never_shrinks_below_active_open_connections() {
     assert!(
         count_421 > 0 && count_421 <= 2,
         "must encounter <= 2 rejections when concurrency bounds to active connections: got {count_421}"
+    );
+
+    // Mutation check: with 2 active open connections and target concurrency 2,
+    // adjust_concurrency_on_421 must refuse to shrink below 2 (returns false).
+    // If reverted to (c > 1), it shrinks to 1 and returns true.
+    let target = std::sync::atomic::AtomicUsize::new(2);
+    let shrunk = download_ftp::adjust_concurrency_on_421(&target, 2);
+    assert!(
+        !shrunk,
+        "421 adjustment must not shrink when target equals active open connections (2)"
+    );
+    assert_eq!(
+        target.load(Ordering::SeqCst),
+        2,
+        "target concurrency must remain floored at 2"
     );
 }
 

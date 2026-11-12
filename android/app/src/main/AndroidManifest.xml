@@ -11,6 +11,7 @@
     <application
         android:name=".DownloadForgeApplication"
         android:allowBackup="true"
+        android:extractNativeLibs="true"
         android:icon="@android:drawable/stat_sys_download"
         android:label="DownloadForge"
         android:supportsRtl="true"
@@ -44,6 +45,14 @@
             android:name=".service.DownloadForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <receiver
+            android:name=".TestDownloadReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.downloadforge.app.TEST_DOWNLOAD" />
+            </intent-filter>
+        </receiver>
 
     </application>
 
