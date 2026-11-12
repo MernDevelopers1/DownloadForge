@@ -170,6 +170,18 @@ void AddDownloadDialog::setupUi()
     connect(m_chkExtendedSites, &QCheckBox::toggled, this, [this]() { triggerProbe(); });
     pLayout->addRow(m_chkExtendedSites);
 
+    m_comboQuality = new QComboBox(probeGroup);
+    m_comboQuality->setObjectName("comboQuality");
+    m_comboQuality->addItem(tr("Best quality (recommended)"), QString());
+    m_comboQuality->addItem(tr("1080p (Full HD)"), QStringLiteral("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"));
+    m_comboQuality->addItem(tr("720p (HD)"), QStringLiteral("bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/bv*+ba/b"));
+    m_comboQuality->addItem(tr("480p (SD)"), QStringLiteral("bv*[height<=480][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480]/bv*+ba/b"));
+    m_comboQuality->addItem(tr("360p (Low)"), QStringLiteral("bv*[height<=360][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=360]+ba/b[height<=360]/bv*+ba/b"));
+    m_comboQuality->addItem(tr("Audio only (MP3)"), QStringLiteral("ba[ext=m4a]/ba/b"));
+    m_comboQuality->setEnabled(m_chkExtendedSites->isChecked());
+    connect(m_chkExtendedSites, &QCheckBox::toggled, m_comboQuality, &QComboBox::setEnabled);
+    pLayout->addRow(tr("Quality:"), m_comboQuality);
+
     m_lblFileSize = new QLabel(tr("Pending URL..."), probeGroup);
     m_lblFileSize->setStyleSheet("color: #E6EDF3; font-weight: bold;");
     pLayout->addRow(tr("File Size:"), m_lblFileSize);
@@ -486,4 +498,12 @@ QString AddDownloadDialog::selectedQueue() const
 bool AddDownloadDialog::useExtendedSites() const
 {
     return m_chkExtendedSites && m_chkExtendedSites->isEnabled() && m_chkExtendedSites->isChecked();
+}
+
+QString AddDownloadDialog::ytdlpFormat() const
+{
+    if (!m_chkExtendedSites || !m_chkExtendedSites->isChecked()) {
+        return QString();
+    }
+    return m_comboQuality ? m_comboQuality->currentData().toString() : QString();
 }

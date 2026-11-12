@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Desktop empty state</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400;500;600;700&family=Source+Code+Pro:wght@500&display=swap">
+<style>:root,html[data-theme=dark]{--bg:oklch(0.2195 0.0077 285.74);--bg2:oklch(0.1900 0.0077 285.74);--sf:oklch(0.2624 0.0093 285.74);--rs:oklch(0.3000 0.0093 285.74);--ln:oklch(0.3089 0.0038 264.5091);--sel:oklch(0.3300 0.0900 274);--tx:oklch(0.9881 0 0);--mu:oklch(0.7200 0 164.055);--act:oklch(0.7400 0.1400 277.65);--amt:oklch(0.8200 0.1500 85);--grt:oklch(0.7800 0.1700 150);--rdt:oklch(0.7400 0.1700 25);--grbg:oklch(0.2900 0.0600 150);--ambg:oklch(0.3000 0.0600 85);--hero:oklch(0.2900 0.0700 274);--pri:oklch(0.5774 0.2091 273.85);--sec:oklch(0.7900 0.1000 277.65);--onpri:oklch(1 0 0)}
+html[data-theme=light]{--bg:oklch(0.9940 0 0);--bg2:oklch(0.9761 0 0);--sf:oklch(1 0 0);--rs:oklch(0.9612 0 0);--ln:oklch(0.9100 0 0);--sel:oklch(0.9450 0.0400 275);--tx:oklch(0.1500 0 0);--mu:oklch(0.5200 0 0);--act:oklch(0.5772 0.2129 274);--amt:oklch(0.4800 0.1100 80);--grt:oklch(0.5457 0.1464 149.3783);--rdt:oklch(0.5500 0.2100 25);--grbg:oklch(0.9562 0.0383 157.8236);--ambg:oklch(0.9500 0.0700 95);--hero:oklch(0.9500 0.0300 275);--pri:oklch(0.5772 0.2129 274);--sec:oklch(0.7037 0.1568 277.9576);--onpri:oklch(1 0 0)}
+body{margin:0}.btn{height:44px;padding:0 18px;border-radius:12px;border:1px solid var(--ln);background:var(--rs);color:var(--tx);font:500 14px 'Google Sans Flex',sans-serif}
+.pri{height:48px;padding:0 26px;border-radius:12px;border:0;background:var(--pri);color:var(--onpri);font:600 15px 'Google Sans Flex',sans-serif}</style>
+</helmet>
+<div style="width:1000px;height:600px;box-sizing:border-box;background:var(--bg);color:var(--tx);font-family:'Google Sans Flex',sans-serif;border:1px solid var(--ln);border-radius:12px;display:flex;flex-direction:column;overflow:hidden">
+  <div style="height:56px;background:var(--sf);border-bottom:1px solid var(--ln);display:flex;align-items:center;padding:0 16px;gap:12px"><img src="./logo.svg" alt="" style="width:26px;height:26px;border-radius:8px"><span style="font:700 14px 'Google Sans Flex',sans-serif">DownloadForge</span></div>
+  <div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:24px">
+    <svg width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="var(--act)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Empty download tray"><path d="M12 3v11M7.5 10l4.5 4.5 4.5-4.5M3 15v4a2 2 0 002 2h14a2 2 0 002-2v-4"/></svg>
+    <div style="font:700 26px 'Google Sans Flex',sans-serif">Nothing downloading yet</div>
+    <div style="font-size:15px;line-height:1.55;color:var(--mu);max-width:440px">Paste a link, drop one onto this window, or press the indigo button on any video in your browser.</div>
+    <div style="display:flex;gap:10px;margin-top:6px"><button type="button" class="pri">Add URL</button><button type="button" class="btn" style="height:48px">Install browser extension</button></div>
+    <div style="margin-top:8px;padding:10px 16px;border-radius:12px;border:1px dashed var(--ln);font:500 13px 'Source Code Pro',monospace;color:var(--mu)">Tip: Ctrl+N adds a download</div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light","system"],"default":"dark"},"$preview":{"width":1000,"height":600}}'>
+class Component extends DCLogic {
+  componentDidMount() { this.applyTheme(); }
+  componentDidUpdate() { this.applyTheme(); }
+  applyTheme() { try { var t = (this.state && this.state.theme) || (this.props && this.props.theme) || 'dark'; if (t === 'system') t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'; document.documentElement.setAttribute('data-theme', t); } catch (e) {} }
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

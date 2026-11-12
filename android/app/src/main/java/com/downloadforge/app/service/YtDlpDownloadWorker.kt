@@ -42,8 +42,10 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         val processId = id.toString()
         val request = YoutubeDLRequest(url).apply {
             addOption("--no-playlist")
-            // No bundled ffmpeg for merging: take the best single file that has video and audio.
-            addOption("-f", "b[ext=mp4]/b")
+            // Prefer H.264 + AAC up to best height, merge to MP4 with FFmpeg (P12-0)
+            val h = inputData.getInt(KEY_HEIGHT, 0).takeIf { it > 0 }
+            addOption("-f", com.downloadforge.app.extractor.RoutingRules.preferredFormat(h))
+            addOption("--merge-output-format", "mp4")
             addOption("-o", File(dir, "%(title).80B [%(id)s].%(ext)s").absolutePath)
             addOption("--no-mtime")
             addOption("--newline")
@@ -107,15 +109,20 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
 
     companion object {
         const val KEY_URL = "url"
+        const val KEY_HEIGHT = "height"
         const val KEY_PATH = "path"
         const val KEY_ERROR = "error"
         const val TAG = "downloadforge_ytdlp"
         private const val NOTIFICATION_BASE = 12000
         private const val HISTORY = "ytdlp_history"
 
-        fun enqueue(context: Context, url: String) {
+        fun enqueue(context: Context, url: String, height: Int? = null) {
+            val data = workDataOf(
+                KEY_URL to url,
+                KEY_HEIGHT to (height ?: 0)
+            )
             val request = OneTimeWorkRequestBuilder<YtDlpDownloadWorker>()
-                .setInputData(workDataOf(KEY_URL to url))
+                .setInputData(data)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .addTag(TAG)
                 .build()
@@ -133,6 +140,15 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         fun history(context: Context): List<String> =
             (context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE).getString(HISTORY, "") ?: "")
                 .split('\n').filter { it.isNotBlank() && File(it).exists() }
+
+        fun removeHistory(context: Context, path: String) {
+            val prefs = context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE)
+            val list = (prefs.getString(HISTORY, "") ?: "")
+                .split('\n')
+                .filter { it.isNotBlank() && it != path }
+                .toMutableList()
+            prefs.edit().putString(HISTORY, list.joinToString("\n")).apply()
+        }
     }
 }
 

@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Desktop main window</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400;500;600;700&family=Source+Code+Pro:wght@500&display=swap">
+<style>:root,html[data-theme=dark]{--bg:oklch(0.2195 0.0077 285.74);--bg2:oklch(0.1900 0.0077 285.74);--sf:oklch(0.2624 0.0093 285.74);--rs:oklch(0.3000 0.0093 285.74);--ln:oklch(0.3089 0.0038 264.5091);--sel:oklch(0.3300 0.0900 274);--tx:oklch(0.9881 0 0);--mu:oklch(0.7200 0 164.055);--act:oklch(0.7400 0.1400 277.65);--amt:oklch(0.8200 0.1500 85);--grt:oklch(0.7800 0.1700 150);--rdt:oklch(0.7400 0.1700 25);--grbg:oklch(0.2900 0.0600 150);--ambg:oklch(0.3000 0.0600 85);--hero:oklch(0.2900 0.0700 274);--pri:oklch(0.5774 0.2091 273.85);--sec:oklch(0.7900 0.1000 277.65);--onpri:oklch(1 0 0)}
+html[data-theme=light]{--bg:oklch(0.9940 0 0);--bg2:oklch(0.9761 0 0);--sf:oklch(1 0 0);--rs:oklch(0.9612 0 0);--ln:oklch(0.9100 0 0);--sel:oklch(0.9450 0.0400 275);--tx:oklch(0.1500 0 0);--mu:oklch(0.5200 0 0);--act:oklch(0.5772 0.2129 274);--amt:oklch(0.4800 0.1100 80);--grt:oklch(0.5457 0.1464 149.3783);--rdt:oklch(0.5500 0.2100 25);--grbg:oklch(0.9562 0.0383 157.8236);--ambg:oklch(0.9500 0.0700 95);--hero:oklch(0.9500 0.0300 275);--pri:oklch(0.5772 0.2129 274);--sec:oklch(0.7037 0.1568 277.9576);--onpri:oklch(1 0 0)}
+body{margin:0;background:radial-gradient(1200px 700px at 15% 0%,var(--hero),var(--bg2))}
+button,a{font-family:'Google Sans Flex',sans-serif;cursor:pointer}
+.mono{font-family:'Source Code Pro',monospace;font-weight:500;font-size:12px}
+.tb{min-width:64px;height:62px;border:0;border-radius:12px;background:transparent;color:var(--mu);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;font-size:12px;padding:0 8px;text-decoration:none}
+.tb:hover{background:var(--rs);color:var(--tx)}
+.nav{width:100%;min-height:36px;border:0;border-radius:10px;background:transparent;color:var(--mu);display:flex;align-items:center;gap:10px;font-size:13px;text-align:left}
+.nav:hover{background:var(--rs)}
+.cell{display:grid;grid-template-columns:36px minmax(0,2.6fr) 90px minmax(0,1.6fr) 90px 120px;gap:12px;align-items:center;padding:0 16px}
+.seg{height:6px;flex:1;border-radius:2px}
+</style>
+</helmet>
+<div style="padding:24px 20px">
+<div style="width:100%;max-width:1392px;min-height:800px;box-sizing:border-box;margin:0 auto;background:var(--bg);color:var(--tx);font-family:'Google Sans Flex',sans-serif;display:flex;flex-direction:column;border:1px solid var(--ln);border-radius:20px;overflow:hidden;box-shadow:0 25px 50px -10px #000a">
+  <div style="display:flex;align-items:center;gap:12px;padding:16px 24px 6px">
+    <img src="./logo.svg" alt="DownloadForge" style="width:24px;height:24px;border-radius:8px">
+    <span style="font:600 14px 'Google Sans Flex',sans-serif;flex:1">DownloadForge 1.0</span>
+    <span style="display:flex;gap:8px"><i style="width:12px;height:12px;border-radius:6px;background:var(--rs);display:block"></i><i style="width:12px;height:12px;border-radius:6px;background:var(--sec);display:block"></i><i style="width:12px;height:12px;border-radius:6px;background:var(--pri);display:block"></i></span>
+  </div>
+  <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px 22px;padding:6px 24px 14px;font-size:13px;color:var(--mu)">
+    <span>Tasks</span><span>File</span><span>Downloads</span><span>View</span><span>Help</span>
+    <div style="flex:1"></div>
+    <div style="height:44px;width:300px;max-width:100%;border-radius:16px;background:var(--sf);border:1px solid var(--ln);display:flex;align-items:center;gap:10px;padding:0 16px"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--tx)" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>Search in the list</div>
+  </div>
+  <div style="display:flex;flex-wrap:wrap;flex:1;min-height:0;border-top:1px solid var(--ln)">
+    <div style="flex:0 0 244px;box-sizing:border-box;padding:16px;background:var(--bg2);border-right:1px solid var(--ln);display:flex;flex-direction:column;gap:2px">
+      <sc-for list="{{tree}}" as="c" hint-placeholder-count="8">
+        <button type="button" class="nav" onClick="{{c.pick}}" style="padding-left:{{c.pad}};background:{{c.bg}};color:{{c.fg}}">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{c.d}}"/></svg><span style="flex:1">{{c.name}}</span><span class="mono" style="opacity:.8">{{c.n}}</span>
+        </button>
+      </sc-for>
+      <div style="margin-top:auto;padding-top:18px">
+        <div style="padding:14px;border-radius:16px;background:var(--sf);border:1px solid var(--ln);box-shadow:0 10px 30px #0004;display:flex;flex-direction:column;align-items:center;gap:4px">
+          <div style="display:flex;width:100%;font-size:13px;font-weight:600"><span style="flex:1">Disk space</span><span style="color:var(--mu)">⋯</span></div>
+          <svg width="150" height="86" viewBox="0 0 150 86" role="img" aria-label="Disk 90 percent used"><path d="M15 78a60 60 0 01120 0" fill="none" stroke="var(--ln)" stroke-width="12" stroke-linecap="round"/><path d="M15 78a60 60 0 01108-36" fill="none" stroke="var(--sec)" stroke-width="12" stroke-linecap="round"/><path d="M15 78a60 60 0 0124-48" fill="none" stroke="var(--pri)" stroke-width="12" stroke-linecap="round"/></svg>
+          <div style="font:700 22px 'Google Sans Flex',sans-serif;margin-top:-26px">90%</div>
+          <div class="mono" style="color:var(--mu)">~/Downloads</div>
+          <button type="button" style="margin-top:8px;width:100%;height:40px;border:0;border-radius:16px;background:var(--pri);color:var(--onpri);font:600 13px 'Google Sans Flex',sans-serif">Free up space</button>
+        </div>
+      </div>
+    </div>
+    <div style="flex:999 1 560px;min-width:0;display:flex;flex-direction:column">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:12px 18px;border-bottom:1px solid var(--ln)">
+        <div style="display:flex;align-items:center;gap:10px;height:52px;width:260px;padding:0 6px 0 16px;border-radius:18px;background:var(--sf);border:1px solid var(--ln);color:var(--mu);font-size:14px;box-sizing:border-box">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1"/></svg>
+          <span style="flex:1">Add URL</span>
+          <a href="AddUrl.dc.html" aria-label="Add a download" style="width:40px;height:40px;border-radius:16px;background:var(--pri);display:flex;align-items:center;justify-content:center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--onpri)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg></a>
+        </div>
+        <span style="width:1px;height:36px;background:var(--ln);margin:0 8px"></span>
+        <sc-for list="{{tools}}" as="t" hint-placeholder-count="7">
+          <button type="button" class="tb"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{t.d}}"/></svg>{{t.l}}</button>
+        </sc-for>
+      </div>
+      <div style="overflow-x:auto;flex:1">
+        <div style="min-width:860px">
+          <div class="cell mono" style="height:44px;color:var(--mu);border-bottom:1px solid var(--ln)"><input type="checkbox" aria-label="Select all rows" style="width:18px;height:18px;accent-color:var(--pri)"><span>NAME</span><span>SIZE</span><span>STATUS</span><span>TIME LEFT</span><span>MODIFIED</span></div>
+          <sc-for list="{{rows}}" as="r" hint-placeholder-count="7">
+            <div class="cell" style="min-height:64px;margin:4px 10px;border-radius:12px;background:{{r.bg}};padding:0 6px">
+              <input type="checkbox" aria-label="Select {{r.name}}" checked="{{r.chk}}" style="width:18px;height:18px;accent-color:var(--pri)">
+              <button type="button" onClick="{{r.pick}}" style="grid-column:span 1;display:flex;align-items:center;gap:12px;min-width:0;border:0;background:transparent;color:var(--tx);text-align:left;font-size:14px;padding:8px 0">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--mu)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none"><path d="{{r.d}}"/></svg>
+                <span style="min-width:0"><span style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{r.name}}</span><span style="display:block;font-size:11px;color:var(--mu)">{{r.cat}}</span></span>
+              </button>
+              <span class="mono">{{r.size}}</span>
+              <span style="display:flex;flex-direction:column;gap:5px"><span style="font-size:13px;color:{{r.sc}}">{{r.st}}</span><span style="display:flex;gap:2px"><sc-for list="{{r.segs}}" as="s" hint-placeholder-count="16"><span class="seg" style="background:{{s}}"></span></sc-for></span></span>
+              <span class="mono" style="color:var(--mu)">{{r.eta}}</span>
+              <span class="mono" style="color:var(--mu)">{{r.date}}</span>
+            </div>
+          </sc-for>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div style="display:flex;align-items:center;flex-wrap:wrap;gap:12px 28px;padding:12px 24px;border-top:1px solid var(--ln);background:var(--bg2);font-size:13px;color:var(--mu)">
+    <label style="display:flex;align-items:center;gap:10px;min-height:32px"><input type="checkbox" style="width:18px;height:18px;accent-color:var(--pri)">Select all</label>
+    <div style="flex:1"></div>
+    <span style="display:flex;align-items:center;gap:8px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--act)" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 16a8 8 0 1116 0M12 16l4-5"/></svg>Speed</span>
+    <span style="display:flex;align-items:center;gap:6px;color:var(--tx)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--mu)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg><span class="mono" style="font-size:14px">14.8 MB/s</span></span>
+    <span>3 active</span><span style="display:flex;align-items:center;gap:8px"><i style="width:8px;height:8px;border-radius:4px;background:var(--pri);display:block"></i>Browser extension connected</span>
+  </div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light","system"],"default":"dark"},"$preview":{"width":1440,"height":860}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { filter: 'All Downloads', sel: 0 }; }
+  componentDidMount() { this.applyTheme(); }
+  componentDidUpdate() { this.applyTheme(); }
+  applyTheme() { try { var t = (this.state && this.state.theme) || (this.props && this.props.theme) || 'dark'; if (t === 'system') t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'; document.documentElement.setAttribute('data-theme', t); } catch (e) {} }
+  segs(p, active) {
+    const out = [], n = 16, full = Math.floor(p * n);
+    for (let i = 0; i < n; i++) out.push(i < full ? 'var(--pri)' : (active && i < full + 2 ? 'var(--sec)' : 'var(--ln)'));
+    return out;
+  }
+  renderVals() {
+    const ic = { Video: 'M4 6h11v12H4zM15 10l5-3v10l-5-3', Music: 'M9 18V6l10-2v12M9 18a3 3 0 11-6 0 3 3 0 016 0zM19 16a3 3 0 11-6 0 3 3 0 016 0z', Compressed: 'M5 4h14v16H5zM12 4v8M10 8h4', Documents: 'M7 3h8l4 4v14H7zM15 3v4h4', Programs: 'M4 5h16v14H4zM4 9h16' };
+    const all = [
+      { name: 'Timber Hut Build, 4K timelapse.mp4', size: '412 MB', p: 0.62, eta: '00:12', cat: 'Video', st: 'a', date: '2026/11/12', chk: true },
+      { name: 'ubuntu-26.04-desktop-amd64.iso', size: '5.9 GB', p: 0.31, eta: '41:08', cat: 'Programs', st: 'a', date: '2026/11/12', chk: false },
+      { name: 'project-files.zip', size: '86.4 MB', p: 0.88, eta: '00:11', cat: 'Compressed', st: 'a', date: '2026/11/12', chk: false },
+      { name: 'annual-report-2026.pdf', size: '18.2 MB', p: 0.4, eta: '--', cat: 'Documents', st: 'u', date: '2026/11/11', chk: false, paused: true },
+      { name: 'night-drive-mix.mp3', size: '142 MB', p: 1, eta: '0 sec', cat: 'Music', st: 'f', date: '2026/11/10', chk: true },
+      { name: 'editor-setup-x64.exe', size: '64.0 MB', p: 1, eta: '0 sec', cat: 'Programs', st: 'f', date: '2026/11/09', chk: false },
+      { name: 'dataset-part-001.zip', size: '2.1 GB', p: 0.12, eta: '--', cat: 'Compressed', st: 'u', date: '2026/11/08', chk: false, queued: true }
+    ];
+    const f = this.state.filter;
+    const rows0 = all.filter((r) => f === 'All Downloads' || (f === 'Unfinished' && r.st !== 'f') || (f === 'Finished' && r.st === 'f') || r.cat === f);
+    const selRow = rows0[Math.min(this.state.sel, rows0.length - 1)];
+    const rows = rows0.map((r, i) => ({
+      name: r.name, cat: r.cat, size: r.size, eta: r.eta, date: r.date, chk: r.chk, d: ic[r.cat],
+      st: r.p === 1 ? 'Complete' : (r.paused ? 'Paused' : (r.queued ? 'Queued' : Math.round(r.p * 100) + '%')),
+      sc: r.p === 1 ? 'var(--grt)' : 'var(--tx)',
+      segs: this.segs(r.p, r.st === 'a'),
+      bg: r === selRow ? 'var(--sel)' : 'transparent',
+      pick: () => this.setState({ sel: i })
+    }));
+    const cnt = (fn) => all.filter(fn).length;
+    const t = [
+      ['All Downloads', 0, 'M4 6h16M4 12h16M4 18h16', all.length], ['Musics', 1, ic.Music, cnt((r) => r.cat === 'Music')], ['Compressed', 1, ic.Compressed, cnt((r) => r.cat === 'Compressed')],
+      ['Video', 1, ic.Video, cnt((r) => r.cat === 'Video')], ['Programs', 1, ic.Programs, cnt((r) => r.cat === 'Programs')], ['Documents', 1, ic.Documents, cnt((r) => r.cat === 'Documents')],
+      ['Unfinished', 0, 'M12 7v5l3 2M12 3a9 9 0 100 18 9 9 0 000-18z', cnt((r) => r.st !== 'f')], ['Finished', 0, 'M5 12l4 4 10-10', cnt((r) => r.st === 'f')]
+    ];
+    const tree = t.map((c) => { const key = c[0] === 'Musics' ? 'Music' : c[0]; const on = key === f; return { name: c[0], d: c[2], n: c[3], pad: c[1] ? '28px' : '12px', bg: on ? 'var(--sel)' : 'transparent', fg: on ? 'var(--tx)' : 'var(--mu)', pick: () => this.setState({ filter: key, sel: 0 }) }; });
+    const tools = [
+      { l: 'Resume', d: 'M8 5l11 7-11 7z' }, { l: 'Stop', d: 'M7 7h10v10H7z' }, { l: 'Stop all', d: 'M5 5h14v14H5zM9 9h6v6H9z' },
+      { l: 'Delete', d: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13' }, { l: 'Options', d: 'M12 8a4 4 0 100 8 4 4 0 000-8zM12 2v3M12 19v3M2 12h3M19 12h3' },
+      { l: 'Queues', d: 'M4 7h16M4 12h16M4 17h10' }, { l: 'Schedule', d: 'M5 5h14v15H5zM5 10h14M9 3v4M15 3v4' }
+    ];
+    return { rows, tree, tools };
+  }
+}
+</script>
+</body>
+</html>

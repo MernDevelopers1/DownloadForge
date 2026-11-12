@@ -1,0 +1,135 @@
+// Facebook adapter: extracts real Facebook video metadata and streams (one row per quality).
+// No hover previews, no duplicate chunks.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const adapter = require('./siteAdapters/facebook.js');
+
+const record = {
+  id: '10158912345678901',
+  author: 'Alice Cooper',
+  caption: 'Live performance in Detroit! #rock',
+  hdUrl: 'https://video.xx.fbcdn.net/v/t39.2544-2/1000_hd.mp4?bytestart=0&byteend=5000&_nc_rid=123',
+  sdUrl: 'https://video.xx.fbcdn.net/v/t39.2544-2/1000_sd.mp4?bytestart=0&byteend=2000&_nc_rid=123',
+  formats: [
+    { height: 1080, url: 'https://video.xx.fbcdn.net/v/t39.2544-2/1080.mp4?bytestart=0' },
+    { height: 720, url: 'https://video.xx.fbcdn.net/v/t39.2544-2/720.mp4' },
+    { height: 480, url: 'https://video.xx.fbcdn.net/v/t39.2544-2/480.mp4' },
+    { height: 720, url: 'https://video.xx.fbcdn.net/v/t39.2544-2/720.mp4' }, // Duplicate quality and url
+  ]
+};
+
+test('facebookId parses Facebook watch, video, and reel URLs', () => {
+  assert.equal(adapter.facebookId('https://www.facebook.com/watch/?v=10158912345678901'), '10158912345678901');
+  assert.equal(adapter.facebookId('https://www.facebook.com/user/videos/10158912345678901/'), '10158912345678901');
+  assert.equal(adapter.facebookId('https://www.facebook.com/reel/10158912345678901'), '10158912345678901');
+  assert.equal(adapter.facebookId('https://fb.watch/10158912345678901/'), '10158912345678901');
+  assert.equal(adapter.facebookId('https://www.facebook.com/home.php'), '');
+});
+
+test('itemsFromRecord deduplicates by quality and strips byte-range streaming parameters', () => {
+  const items = adapter.itemsFromRecord(record);
+  // Qualities should be ordered descending: 1080p, HD, 720p, SD, 480p (or HD deduplicated if 1080p)
+  const qualities = items.map(i => i.quality);
+  assert.ok(qualities.includes('HD') || qualities.includes('1080p'));
+  assert.ok(qualities.includes('720p'));
+  assert.ok(qualities.includes('SD') || qualities.includes('480p'));
+
+  // Ensure no duplicate quality in the result list
+  const seen = new Set();
+  for (const q of qualities) {
+    assert.equal(seen.has(q), false, `duplicate quality ${q}`);
+    seen.add(q);
+  }
+
+  // Ensure byte-range query parameters are stripped
+  for (const item of items) {
+    assert.match(item.url, /^https:\/\/video\.xx\.fbcdn\.net\//);
+    assert.doesNotMatch(item.url, /bytestart|byteend|_nc_rid/);
+    assert.equal(item.format, 'MP4');
+    assert.equal(item.outputFormat, 'mp4');
+    assert.equal(item.audioState, 'Video + audio');
+    assert.match(item.title, /^Alice Cooper: Live performance/);
+    assert.match(item.filename, /^Alice Cooper - Live performance/);
+  }
+});
+
+test('dashManifest fallback when no progressive URLs are present', () => {
+  const dashRecord = {
+    id: '99999',
+    author: 'Bob',
+    caption: 'Demo clip',
+    dashManifest: '<MPD>...</MPD>'
+  };
+  const items = adapter.itemsFromRecord(dashRecord);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].quality, 'HD');
+  assert.equal(items[0].dashManifest, '<MPD>...</MPD>');
+});
+
+test('idFromPlayer finds video ID from container links or attributes', () => {
+  const video = {
+    getAttribute: (attr) => attr === 'data-video-id' ? '123456789' : null,
+    parentElement: null
+  };
+  assert.equal(adapter.idFromPlayer(video), '123456789');
+
+  const videoInPost = {
+    getAttribute: () => null,
+    parentElement: {
+      getAttribute: () => null,
+      querySelectorAll: (sel) => sel.includes('a[href*="/reel/"]') ? [{ href: 'https://www.facebook.com/reel/9876543210' }] : [],
+      parentElement: null
+    }
+  };
+  assert.equal(adapter.idFromPlayer(videoInPost), '9876543210');
+});
+
+test('facebook-page helper intercepts fetch and responds to queries', async () => {
+  const listeners = {};
+  const dispatched = [];
+  const fakeGraphqlBody = {
+    data: {
+      video: {
+        id: '555555555',
+        playable_url_quality_hd: 'https://video.xx.fbcdn.net/555_hd.mp4',
+        playable_url: 'https://video.xx.fbcdn.net/555_sd.mp4',
+        owner: { name: 'Tech Insider' },
+        message: { text: 'New tech gadget' }
+      }
+    }
+  };
+  global.window = {
+    fetch: async () => ({
+      ok: true,
+      clone: () => ({ json: async () => fakeGraphqlBody })
+    }),
+    addEventListener: (n, f) => { listeners[n] = f; },
+    dispatchEvent: e => dispatched.push(e),
+  };
+  global.document = { querySelectorAll: () => [], addEventListener: () => {} };
+  global.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init.detail; } };
+
+  delete require.cache[require.resolve('./facebook-page.js')];
+  require('./facebook-page.js');
+
+  await window.fetch('https://www.facebook.com/api/graphql/');
+  await new Promise(r => setTimeout(r, 10));
+
+  listeners['df-query-facebook']({ detail: { requestId: 'req_fb', id: '555555555' } });
+  assert.ok(dispatched.length > 0);
+  const resp = dispatched.at(-1);
+  assert.equal(resp.detail.requestId, 'req_fb');
+  assert.equal(resp.detail.record.id, '555555555');
+  assert.equal(resp.detail.record.hdUrl, 'https://video.xx.fbcdn.net/555_hd.mp4');
+
+  const items = adapter.itemsFromRecord(resp.detail.record);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].quality, 'HD');
+  assert.equal(items[1].quality, 'SD');
+  assert.equal(items[0].title, 'Tech Insider: New tech gadget');
+
+  delete global.window;
+  delete global.document;
+  delete global.CustomEvent;
+});
+

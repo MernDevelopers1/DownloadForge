@@ -51,9 +51,9 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v11 (Phase 9): async site manager credentials, allow_unencrypted_http, non-blocking keyring.
+ * v12 (Phase 12): yt-dlp format selection on resolved downloads (df_download_add_resolved_with_format).
  */
-#define DF_ABI_VERSION         11
+#define DF_ABI_VERSION         12
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -1059,6 +1059,22 @@ DF_API int32_t df_download_add_resolved(
     const char* destination_dir,
     uint32_t connections,
     const char* headers_json,
+    char* out_job_id,
+    uint32_t out_job_id_size
+);
+
+/**
+ * @brief Adds a download from a web page resolved with yt-dlp using an explicit format selector.
+ * format may be NULL or empty for best quality.
+ */
+DF_API int32_t df_download_add_resolved_with_format(
+    df_engine_handle_t handle,
+    const char* page_url,
+    const char* filename,
+    const char* destination_dir,
+    uint32_t connections,
+    const char* headers_json,
+    const char* format,
     char* out_job_id,
     uint32_t out_job_id_size
 );

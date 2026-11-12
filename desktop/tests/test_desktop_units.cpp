@@ -25,6 +25,7 @@
 #include "EngineSettings.h"
 #include "Autostart.h"
 #include "DownloadSubmit.h"
+#include "UpdateChecker.h"
 #include "DownloadsTableView.h"
 #include "AddDownloadDialog.h"
 #include <algorithm>
@@ -1607,6 +1608,63 @@ private slots:
         // The form must NOT revert to alpha; it must remain beta!
         QCOMPARE(dlg.patternText(), QString("site-beta.lan"));
         QCOMPARE(dlg.usernameText(), QString("user-beta"));
+    }
+
+    // P12-0: Desktop Add URL offers quality selection for yt-dlp extended sites.
+    void addDownloadDialogQualitySelector()
+    {
+        AddDownloadDialog dlg;
+        dlg.setInitialUrl(QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        auto* chkExtended = dlg.findChild<QCheckBox*>(QStringLiteral("chkExtendedSites"));
+        auto* comboQuality = dlg.findChild<QComboBox*>(QStringLiteral("comboQuality"));
+        QVERIFY(chkExtended);
+        QVERIFY(comboQuality);
+
+        // Extended sites off: format must be empty
+        chkExtended->setChecked(false);
+        QVERIFY(dlg.ytdlpFormat().isEmpty());
+
+        // Enable extended sites
+        chkExtended->setChecked(true);
+        QVERIFY(comboQuality->isEnabled());
+
+        // Default is Best
+        comboQuality->setCurrentIndex(0);
+        QCOMPARE(comboQuality->currentText(), QStringLiteral("Best quality (recommended)"));
+        QVERIFY(dlg.ytdlpFormat().isEmpty()); // Best passes empty format string to engine (best default)
+
+        // Select 1080p
+        comboQuality->setCurrentIndex(1);
+        QCOMPARE(comboQuality->currentText(), QStringLiteral("1080p (Full HD)"));
+        QVERIFY(dlg.ytdlpFormat().contains(QStringLiteral("height<=1080")));
+
+        // Select 720p
+        comboQuality->setCurrentIndex(2);
+        QCOMPARE(comboQuality->currentText(), QStringLiteral("720p (HD)"));
+        QVERIFY(dlg.ytdlpFormat().contains(QStringLiteral("height<=720")));
+
+        // Select Audio Only
+        comboQuality->setCurrentIndex(5);
+        QCOMPARE(comboQuality->currentText(), QStringLiteral("Audio only (MP3)"));
+        QVERIFY(dlg.ytdlpFormat().contains(QStringLiteral("ba")));
+
+        // If extended sites unchecked again, format returns empty
+        chkExtended->setChecked(false);
+        QVERIFY(dlg.ytdlpFormat().isEmpty());
+    }
+
+    // P12-0: Auto-update checker version parsing and comparison
+    void updateCheckerVersionComparison()
+    {
+        // Newer version comparisons
+        QVERIFY(UpdateChecker::isNewerVersion(QStringLiteral("0.2.0"), QStringLiteral("0.1.0")));
+        QVERIFY(UpdateChecker::isNewerVersion(QStringLiteral("v1.0.0"), QStringLiteral("0.1.0")));
+        QVERIFY(UpdateChecker::isNewerVersion(QStringLiteral("0.1.1"), QStringLiteral("0.1.0")));
+
+        // Same or older version comparisons
+        QVERIFY(!UpdateChecker::isNewerVersion(QStringLiteral("0.1.0"), QStringLiteral("0.1.0")));
+        QVERIFY(!UpdateChecker::isNewerVersion(QStringLiteral("v0.1.0"), QStringLiteral("0.1.0")));
+        QVERIFY(!UpdateChecker::isNewerVersion(QStringLiteral("0.0.9"), QStringLiteral("0.1.0")));
     }
 
 

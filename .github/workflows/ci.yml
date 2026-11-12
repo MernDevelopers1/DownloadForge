@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, "phase-**" ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    name: Rust (Linux) - Format, Clippy, Tests & Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+
+      - name: Check code formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Check lints (cargo clippy)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests (cargo test)
+        run: cargo test --workspace
+
+      - name: Run torrent feature test
+        run: cargo test -p download-ffi --features torrent --test torrent_ffi
+
+      - name: Install and run cargo deny
+        run: |
+          cargo install --locked cargo-deny || true
+          cargo deny check
+
+      - name: Install and run cargo audit
+        run: |
+          cargo install --locked cargo-audit || true
+          cargo audit --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0293
+
+  windows-cross-check:
+    name: Rust (Windows Cross-Compile Check)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with mingw target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Check Windows compilation
+        run: cargo check --target x86_64-pc-windows-gnu -p download-core -p download-bridge -p download-ffi
+
+  desktop-ctest:
+    name: Desktop UI & C-ABI Tests (Qt6 & CTest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt6 and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev qt6-multimedia-dev libqt6multimedia6 cmake ninja-build
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure CMake
+        run: cmake -S desktop -B desktop/build -GNinja
+
+      - name: Build desktop and tests
+        run: cmake --build desktop/build
+
+      - name: Run CTest
+        run: ctest --test-dir desktop/build --output-on-failure
+
+  extension-tests:
+    name: WebExtension Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run extension tests
+        run: |
+          cd extension
+          npm test
+
+      - name: Build extension packages
+        run: node extension/build.mjs
+
+  packaging-smoke:
+    name: Linux Packaging Smoke Test (.deb & AppImage)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Debian package
+        run: ./packaging/linux/build-deb.sh
+
+      - name: Verify .deb package
+        run: |
+          dpkg-deb -I packaging/dist/*.deb
+          dpkg-deb -c packaging/dist/*.deb
+
+      - name: Build portable AppImage bundle
+        run: ./packaging/linux/build-appimage.sh
+
+  android-test:
+    name: Android Unit Tests & APK Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Rust and cargo-ndk
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk || true
+
+      - name: Run Android unit tests
+        run: |
+          cd android
+          ./gradlew testDebugUnitTest
+

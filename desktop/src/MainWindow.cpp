@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "UpdateChecker.h"
 #include "BatchDownloadDialog.h"
 #include "SiteGrabberWizard.h"
 #include "DropTargetWindow.h"
@@ -314,6 +315,7 @@ void MainWindow::createMenus()
     downloadsMenu->addAction("Stop Q&ueue", this, &MainWindow::onStopQueue);
 
     auto *helpMenu = menuBar->addMenu("&Help");
+    helpMenu->addAction("Check for &Updates...", this, &MainWindow::onCheckForUpdates);
     helpMenu->addAction("&About DownloadForge...", [this]() {
         QMessageBox::about(
             this,
@@ -645,8 +647,13 @@ void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headers
     req.queueName = dlg.selectedQueue();
     req.start = dlg.startImmediately();
     req.resolveWithYtdlp = dlg.useExtendedSites();
+    req.ytdlpFormat = dlg.ytdlpFormat();
     // P7-7: a browser click's MP3/M4A/SRT choice survives the File Info dialog.
-    req.outputFormat = conversionFor(outputFormat);
+    QString chosenFmt = conversionFor(outputFormat);
+    if (chosenFmt.isEmpty() && dlg.useExtendedSites() && dlg.ytdlpFormat().contains("ba[ext=m4a]")) {
+        chosenFmt = QStringLiteral("mp3");
+    }
+    req.outputFormat = chosenFmt;
     req.outputTitle = QFileInfo(req.provisionalName).completeBaseName();
 
     const SubmitResult r = submitDownload(m_engineHandle, m_downloadsTable, req);
@@ -1606,4 +1613,36 @@ void MainWindow::onClipboardUrlDetected(const QString& url) {
         // Clipboard text can be put there by any web page: public-only (A5.15).
         addFromDialog(dlg, QByteArray("{}"));
     }
+}
+
+void MainWindow::onCheckForUpdates()
+{
+    if (!m_updateChecker) {
+        m_updateChecker = new UpdateChecker(this);
+        connect(m_updateChecker, &UpdateChecker::updateAvailable, this, [this](const QString &latestVersion, const QString &notes, const QString &downloadUrl) {
+            const QString prompt = tr("A new version (%1) of DownloadForge is available.\n\nRelease Notes:\n%2\n\nWould you like to open the release download page?")
+                                       .arg(latestVersion, notes.left(400));
+            if (QMessageBox::question(this, tr("Update Available"), prompt, QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
+                // Check if any downloads are actively transferring
+                const int activeCount = m_downloadsTable ? m_downloadsTable->activeDownloadCount() : 0;
+                if (activeCount > 0) {
+                    QMessageBox::warning(this, tr("Active Downloads Running"),
+                        tr("DownloadForge currently has %1 active download(s) running.\n"
+                           "To prevent corrupt transfers, do not restart or update the application until active downloads are completed or paused.")
+                            .arg(activeCount));
+                }
+                QDesktopServices::openUrl(QUrl(downloadUrl));
+            }
+        });
+        connect(m_updateChecker, &UpdateChecker::alreadyLatest, this, [this](const QString &currentVersion) {
+            QMessageBox::information(this, tr("Check for Updates"),
+                tr("DownloadForge is up to date (version %1).").arg(currentVersion));
+        });
+        connect(m_updateChecker, &UpdateChecker::checkFailed, this, [this](const QString &error) {
+            QMessageBox::warning(this, tr("Update Check Failed"),
+                tr("Could not check for updates:\n%1").arg(error));
+        });
+    }
+
+    m_updateChecker->checkForUpdates(false);
 }

@@ -27,6 +27,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
+import com.downloadforge.app.storage.DownloadStorageManager
+import java.io.File
 import com.downloadforge.app.ui.theme.*
 import uniffi.download_jni.AndroidJobProgress
 import uniffi.download_jni.AndroidJobSummary
@@ -67,6 +70,7 @@ fun MainScreen(viewModel: DownloadViewModel) {
     val isUpdatingExtractor by viewModel.isUpdatingExtractor.collectAsState()
     val errorMessage by viewModel.errorMessage.collectAsState()
     val infoMessage by viewModel.infoMessage.collectAsState()
+    val context = LocalContext.current
 
     var showAddDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
@@ -203,6 +207,8 @@ fun MainScreen(viewModel: DownloadViewModel) {
                             progress = activeProgress[job.id],
                             onStart = { viewModel.startDownload(job.id) },
                             onPause = { viewModel.pauseDownload(job.id) },
+                            onOpen = { file -> DownloadStorageManager.openFile(context, file) },
+                            onShare = { file -> DownloadStorageManager.shareFile(context, file) },
                             onDeleteRequest = { deleteCandidateJob = job }
                         )
                     }
@@ -327,6 +333,8 @@ fun DownloadItemCard(
     progress: AndroidJobProgress?,
     onStart: () -> Unit,
     onPause: () -> Unit,
+    onOpen: (File) -> Unit = {},
+    onShare: (File) -> Unit = {},
     onDeleteRequest: () -> Unit
 ) {
     Card(
@@ -433,6 +441,16 @@ fun DownloadItemCard(
                 } else if (job.status != "complete") {
                     IconButton(onClick = onStart) {
                         Icon(Icons.Default.PlayArrow, contentDescription = "Resume", tint = NeonCyan)
+                    }
+                } else {
+                    val file = job.finalPath?.let { File(it) } ?: File(job.directory, job.filename)
+                    if (file.exists()) {
+                        IconButton(onClick = { onOpen(file) }) {
+                            Icon(Icons.Default.OpenInNew, contentDescription = "Open", tint = NeonCyan)
+                        }
+                        IconButton(onClick = { onShare(file) }) {
+                            Icon(Icons.Default.Share, contentDescription = "Share", tint = StatusGreen)
+                        }
                     }
                 }
                 IconButton(onClick = onDeleteRequest) {

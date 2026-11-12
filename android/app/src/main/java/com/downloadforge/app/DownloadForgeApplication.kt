@@ -22,11 +22,12 @@ class DownloadForgeApplication : Application() {
         super.onCreate()
         instance = this
 
-        // Initialize YoutubeDL Android extraction engine (P11-0)
+        // Initialize YoutubeDL Android extraction engine (P11-0) and FFmpeg merging runtime (P12-0)
         try {
             YoutubeDL.getInstance().init(this)
+            com.yausername.ffmpeg.FFmpeg.getInstance().init(this)
         } catch (e: Exception) {
-            Log.e("DownloadForge", "Failed to initialize YoutubeDL: ${e.message}")
+            Log.e("DownloadForge", "Failed to initialize YoutubeDL/FFmpeg: ${e.message}")
         }
 
         MediaExtractor.cookiesFile = CookieLoginActivity.cookiesFile(this)

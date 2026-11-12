@@ -91,7 +91,32 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val list = engine.listDownloads()
+                val list = engine.listDownloads().toMutableList()
+                val ytdlpPaths = com.downloadforge.app.service.YtDlpDownloadWorker.history(getApplication())
+                for (path in ytdlpPaths) {
+                    val file = java.io.File(path)
+                    if (file.exists()) {
+                        val already = list.any { it.filename == file.name || it.finalPath == file.absolutePath }
+                        if (!already) {
+                            list.add(
+                                AndroidJobSummary(
+                                    id = "ytdlp:" + file.absolutePath,
+                                    url = "",
+                                    filename = file.name,
+                                    directory = file.parent ?: "",
+                                    finalPath = file.absolutePath,
+                                    totalBytes = file.length().toULong(),
+                                    downloadedBytes = file.length().toULong(),
+                                    status = "complete",
+                                    category = "Video",
+                                    errorCode = null,
+                                    errorMessage = null,
+                                    isPublicOnly = false
+                                )
+                            )
+                        }
+                    }
+                }
                 _downloads.value = list
             } catch (e: Exception) {
                 _errorMessage.value = "Failed to list downloads: ${e.message}"
@@ -192,6 +217,16 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun removeDownload(jobId: String, deleteFile: Boolean) {
         try {
+            if (jobId.startsWith("ytdlp:")) {
+                val path = jobId.removePrefix("ytdlp:")
+                val file = java.io.File(path)
+                if (deleteFile) {
+                    DownloadStorageManager.deletePublicDownload(getApplication(), file)
+                }
+                com.downloadforge.app.service.YtDlpDownloadWorker.removeHistory(getApplication(), path)
+                refresh()
+                return
+            }
             val job = _downloads.value.find { it.id == jobId }
             if (deleteFile && job != null) {
                 DownloadStorageManager.deletePublicDownload(getApplication(), job.filename)

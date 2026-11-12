@@ -45,7 +45,7 @@ int main() {
     CHECK(std::strcmp(version, "0.1.0") == 0);
     std::cout << "[Test C-ABI] Core Version: " << version << " (Verified)" << std::endl;
     CHECK(df_abi_version() == DF_ABI_VERSION);
-    CHECK(DF_ABI_VERSION == 11);
+    CHECK(DF_ABI_VERSION == 12);
 
     // 2. Verify Engine Lifecycle
     const auto parts_dir = (std::filesystem::temp_directory_path() / "df_test_parts").string();
@@ -237,6 +237,7 @@ int main() {
     CHECK(found == DF_OK || found == DF_ERR_NOT_FOUND);
     char rid[64] = {0};
     CHECK(df_download_add_resolved(engine, "ftp://example.com/x", nullptr, "/tmp", 4, nullptr, rid, sizeof(rid)) == DF_ERR_ENGINE);
+    CHECK(df_download_add_resolved_with_format(engine, "ftp://example.com/x", nullptr, "/tmp", 4, nullptr, "bv*+ba/b", rid, sizeof(rid)) == DF_ERR_ENGINE);
 
     // ABI v9 (P7-10): torrent entry points exist in every build; a missing .torrent is reported.
     CHECK(df_torrent_supported() == 0 || df_torrent_supported() == 1);

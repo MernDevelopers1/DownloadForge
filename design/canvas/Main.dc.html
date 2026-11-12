@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Design language</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400;500;600;700&family=Source+Code+Pro:wght@500&display=swap">
+<style>:root,html[data-theme=dark]{--bg:oklch(0.2195 0.0077 285.74);--bg2:oklch(0.1900 0.0077 285.74);--sf:oklch(0.2624 0.0093 285.74);--rs:oklch(0.3000 0.0093 285.74);--ln:oklch(0.3089 0.0038 264.5091);--sel:oklch(0.3300 0.0900 274);--tx:oklch(0.9881 0 0);--mu:oklch(0.7200 0 164.055);--act:oklch(0.7400 0.1400 277.65);--amt:oklch(0.8200 0.1500 85);--grt:oklch(0.7800 0.1700 150);--rdt:oklch(0.7400 0.1700 25);--grbg:oklch(0.2900 0.0600 150);--ambg:oklch(0.3000 0.0600 85);--hero:oklch(0.2900 0.0700 274);--pri:oklch(0.5774 0.2091 273.85);--sec:oklch(0.7900 0.1000 277.65);--onpri:oklch(1 0 0)}
+html[data-theme=light]{--bg:oklch(0.9940 0 0);--bg2:oklch(0.9761 0 0);--sf:oklch(1 0 0);--rs:oklch(0.9612 0 0);--ln:oklch(0.9100 0 0);--sel:oklch(0.9450 0.0400 275);--tx:oklch(0.1500 0 0);--mu:oklch(0.5200 0 0);--act:oklch(0.5772 0.2129 274);--amt:oklch(0.4800 0.1100 80);--grt:oklch(0.5457 0.1464 149.3783);--rdt:oklch(0.5500 0.2100 25);--grbg:oklch(0.9562 0.0383 157.8236);--ambg:oklch(0.9500 0.0700 95);--hero:oklch(0.9500 0.0300 275);--pri:oklch(0.5772 0.2129 274);--sec:oklch(0.7037 0.1568 277.9576);--onpri:oklch(1 0 0)}
+
+body{margin:0}
+.sw{display:flex;flex-direction:column;gap:6px;font:500 12px 'Google Sans Flex',sans-serif;color:var(--mu)}
+.sw i{display:block;height:56px;border-radius:12px;border:1px solid var(--ln)}
+.seg{height:10px;border-radius:2px;flex:1}
+</style>
+</helmet>
+<div style="width:1280px;height:720px;box-sizing:border-box;background:var(--bg);color:var(--tx);font-family:'Google Sans Flex',sans-serif;padding:56px;display:flex;gap:56px">
+  <div style="flex:1;display:flex;flex-direction:column;gap:28px">
+    <div style="display:flex;align-items:center;gap:20px">
+      <img src="./logo.svg" alt="DownloadForge anvil logo" style="width:84px;height:84px;border-radius:16px;border:1px solid var(--ln)">
+      <div>
+        <div style="font:700 44px/1.05 'Google Sans Flex',sans-serif;letter-spacing:-0.02em">DownloadForge</div>
+        <div style="font-size:16px;color:var(--mu);margin-top:6px">Forge every file faster. One engine, three surfaces: browser, desktop, Android.</div>
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px">
+      <div class="sw"><i style="background:oklch(0.2195 0.0077 285.74)"></i>Graphite, dark background</div>
+      <div class="sw"><i style="background:oklch(0.2624 0.0093 285.74)"></i>Card, dark</div>
+      <div class="sw"><i style="background:oklch(0.9940 0 0)"></i>White, light background</div>
+      <div class="sw"><i style="background:oklch(0.5774 0.2091 273.85)"></i>Primary indigo</div>
+      <div class="sw"><i style="background:oklch(0.7900 0.1000 277.65)"></i>Accent violet</div>
+      <div class="sw"><i style="background:oklch(0.6540 0.2320 28.66)"></i>Destructive red</div>
+    </div>
+    <div style="display:flex;gap:32px">
+      <div style="flex:1;display:flex;flex-direction:column;gap:6px">
+        <div style="font:500 12px 'Source Code Pro',monospace;color:var(--act);letter-spacing:.08em">TYPE</div>
+        <div style="font:700 30px 'Google Sans Flex',sans-serif">Google Sans Flex headings</div>
+        <div style="font-size:15px;color:var(--mu);line-height:1.5">'Google Sans Flex' for labels and body. Source Code Pro for speeds, sizes and URLs so numbers never jitter while they change.</div>
+        <div style="font:500 15px 'Source Code Pro',monospace;color:var(--tx);margin-top:6px">12.4 MB/s &nbsp;·&nbsp; 02:41 left</div>
+      </div>
+      <div style="flex:1;display:flex;flex-direction:column;gap:12px">
+        <div style="font:500 12px 'Source Code Pro',monospace;color:var(--act);letter-spacing:.08em">SEGMENT BAR (SIGNATURE)</div>
+        <div style="display:flex;gap:3px">
+          <sc-for list="{{segs}}" as="s" hint-placeholder-count="16"><div class="seg" style="background:{{s.c}}"></div></sc-for>
+        </div>
+        <div style="font-size:13px;color:var(--mu);line-height:1.5">Every connection is one segment. Indigo is filled, light violet is being forged now, dark is waiting. It replaces the generic percent bar everywhere.</div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <button type="button" style="height:44px;padding:0 20px;border-radius:12px;border:0;background:var(--pri);color:var(--onpri);font:600 14px 'Google Sans Flex',sans-serif">Download</button>
+          <button type="button" style="height:44px;padding:0 20px;border-radius:12px;border:1px solid var(--ln);background:var(--rs);color:var(--tx);font:500 14px 'Google Sans Flex',sans-serif">Pause</button>
+          <span style="height:32px;align-self:center;padding:0 12px;border-radius:16px;background:var(--ambg);color:var(--amt);font:600 12px/32px 'Google Sans Flex',sans-serif">Downloading</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div style="width:340px;border-left:1px solid var(--ln);padding-left:40px;display:flex;flex-direction:column;gap:14px">
+    <div style="font:500 12px 'Source Code Pro',monospace;color:var(--act);letter-spacing:.08em">WHAT'S ON THIS CANVAS</div>
+    <sc-for list="{{map}}" as="m" hint-placeholder-count="5">
+      <div><div style="font:600 15px 'Google Sans Flex',sans-serif">{{m.t}}</div><div style="font-size:13px;color:var(--mu);line-height:1.45">{{m.d}}</div></div>
+    </sc-for>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light","system"],"default":"dark"},"$preview":{"width":1280,"height":720}}'>
+class Component extends DCLogic {
+  componentDidMount() { this.applyTheme(); }
+  componentDidUpdate() { this.applyTheme(); }
+  applyTheme() { try { var t = (this.state && this.state.theme) || (this.props && this.props.theme) || 'dark'; if (t === 'system') t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'; document.documentElement.setAttribute('data-theme', t); } catch (e) {} }
+
+  renderVals() {
+    const segs = [];
+    for (let i = 0; i < 16; i++) segs.push({ c: i < 10 ? 'var(--pri)' : (i < 13 ? 'var(--sec)' : 'var(--ln)') });
+    const map = [
+      { t: 'Browser', d: 'The Download this video button, its quality menu, and the toolbar popup.' },
+      { t: 'Desktop', d: 'Main window with categories, queue table, segment bars and status bar.' },
+      { t: 'Dialogs', d: 'Add URL, live progress, and download complete.' },
+      { t: 'Options and scheduler', d: 'Connections, speed limits, proxy, sounds and queue schedules.' },
+      { t: 'Android', d: 'Downloads, add sheet, detail and settings, driven by the same engine.' }
+    ];
+    return { segs, map };
+  }
+}
+</script>
+</body>
+</html>

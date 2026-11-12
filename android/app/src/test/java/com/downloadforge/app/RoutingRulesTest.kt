@@ -60,4 +60,11 @@ class RoutingRulesTest {
         assertFalse(RoutingRules.isPrivateHost("https://www.tiktok.com/@a/video/1"))
         assertFalse(RoutingRules.isPrivateHost("https://172.217.1.1/"))
     }
+
+    @Test
+    fun formatsPreferH264AndAACAndSupportHeightBounds() {
+        assertEquals("bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba/b", RoutingRules.preferredFormat(null))
+        assertEquals("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b", RoutingRules.preferredFormat(1080))
+        assertEquals("bv*[height<=360][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=360]+ba/b[height<=360]/bv*+ba/b", RoutingRules.preferredFormat(360))
+    }
 }

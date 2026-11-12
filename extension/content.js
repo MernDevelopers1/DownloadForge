@@ -84,6 +84,41 @@
     });
   }
 
+  function ensureFacebookPage() {
+    if (!/(^|\.)(facebook\.com|fb\.watch)$/.test(location.hostname)) return;
+    if (typeof document.getElementById === 'function' && document.getElementById('df-fb-script')) return;
+    try {
+      const s = document.createElement('script');
+      s.id = 'df-fb-script';
+      if (typeof api?.runtime?.getURL === 'function') {
+        s.src = api.runtime.getURL('facebook-page.js');
+      }
+      (document.head || document.documentElement)?.appendChild(s);
+    } catch {}
+  }
+
+  function queryFacebookPage(id, url) {
+    if (typeof window.dispatchEvent !== 'function' || typeof CustomEvent === 'undefined') return Promise.resolve(null);
+    return new Promise(resolve => {
+      const requestId = 'dffb_' + Math.random().toString(36).slice(2);
+      const timer = setTimeout(() => {
+        if (typeof window.removeEventListener === 'function') window.removeEventListener('df-response-facebook', onResponse);
+        resolve(null);
+      }, 250);
+      function onResponse(e) {
+        if (e.detail?.requestId === requestId) {
+          clearTimeout(timer);
+          if (typeof window.removeEventListener === 'function') window.removeEventListener('df-response-facebook', onResponse);
+          resolve(e.detail?.record || null);
+        }
+      }
+      if (typeof window.addEventListener === 'function') window.addEventListener('df-response-facebook', onResponse);
+      window.dispatchEvent(new CustomEvent('df-query-facebook', {
+        detail: { requestId, id, url }
+      }));
+    });
+  }
+
   function findReelCard(video) {
     if (!video) return null;
     let el = video.parentElement;
@@ -109,15 +144,15 @@
 
   async function inspectInstagram(video) {
     if (!/(^|\.)instagram\.com$/.test(location.hostname)) return null;
-
     ensureInstagramPage();
+    const adapter = globalThis.instagramAdapter;
+    if (!adapter?.enabled) return null;
 
     const container = findReelCard(video);
-
     const linkEl = container?.querySelector?.('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]');
     const permalink = linkEl?.getAttribute?.('href') || (/\/(?:reels?|p)\/[\w-]+/.test(location.pathname) ? location.pathname : '');
     const shortcodeMatch = permalink.match(/\/(?:reels?|p)\/([a-zA-Z0-9_-]+)/);
-    const shortcode = shortcodeMatch ? shortcodeMatch[1] : '';
+    const shortcode = shortcodeMatch ? shortcodeMatch[1] : (adapter.idFromPlayer ? adapter.idFromPlayer(video) : '');
 
     let username = '';
     const userEl = container?.querySelector?.('header a[role="link"], a[href^="/"][role="link"]:not([href^="/explore"]):not([href^="/reels"]):not([href^="/direct"]):not([href^="/stories"]):not([href^="/accounts"])');
@@ -140,7 +175,6 @@
       }
     }
 
-    let directItems = [];
     const videoDirectSrc = direct(video.currentSrc || video.src || '');
     const reqId = 'df_' + Math.random().toString(36).slice(2);
     try {
@@ -157,30 +191,13 @@
     }
 
     if (pageRecord) {
-      if (pageRecord.user && !username) username = pageRecord.user;
-      if (pageRecord.caption && !caption) caption = pageRecord.caption;
-
-      if (Array.isArray(pageRecord.progressiveUrls) && pageRecord.progressiveUrls.length > 0) {
-        directItems = pageRecord.progressiveUrls.map(p => ({
-          url: p.url,
-          format: 'MP4',
-          outputFormat: 'mp4',
-          quality: p.quality || 'HD',
-          audioState: 'Video + audio',
-          codecs: 'avc1,mp4a'
-        }));
-      } else if (pageRecord.dashManifest) {
-        directItems = [{
-          format: 'MP4',
-          outputFormat: 'mp4',
-          dashManifest: pageRecord.dashManifest,
-          quality: 'HD',
-          audioState: 'Video + audio'
-        }];
-      }
+      if (!pageRecord.user && username) pageRecord.user = username;
+      if (!pageRecord.caption && caption) pageRecord.caption = caption;
+      const items = adapter.itemsFromRecord ? adapter.itemsFromRecord(pageRecord) : [];
+      if (items && items.length) return items;
     }
 
-    if (shortcode && directItems.length === 0) {
+    if (shortcode) {
       try {
         const scripts = typeof document.querySelectorAll === 'function' ? document.querySelectorAll('script[type="application/json"]') : [];
         for (const script of scripts) {
@@ -189,26 +206,43 @@
           if (!text.includes(shortcode)) continue;
           try {
             const json = JSON.parse(text);
-            const extracted = findInstagramMediaNodes(json, shortcode);
+            const extracted = adapter.findInstagramMediaNodes(json, shortcode);
             if (extracted && extracted.length > 0) {
-              directItems = extracted;
-              break;
+              const postTitle = username && caption ? `@${username}: ${caption}` : username ? `@${username}` : caption || document.title;
+              return extracted.map(i => ({ ...i, title: postTitle, filename: `${postTitle} ${i.quality || 'HD'}.mp4` }));
             }
           } catch {}
         }
       } catch {}
     }
 
-    const postTitle = username && caption ? `${username}: ${caption}` : username ? `@${username}` : caption || 'Instagram Video';
+    return null;
+  }
 
-    return {
-      isInstagram: true,
-      shortcode,
-      username,
-      caption,
-      title: postTitle,
-      directItems
-    };
+  async function inspectFacebook(video) {
+    if (!/(^|\.)(facebook\.com|fb\.watch)$/.test(location.hostname)) return null;
+    ensureFacebookPage();
+    const adapter = globalThis.facebookAdapter;
+    if (!adapter?.enabled) return null;
+    const id = adapter.idFromPlayer ? adapter.idFromPlayer(video) : '';
+    const videoDirectSrc = direct(video.currentSrc || video.src || '');
+    const reqId = 'df_' + Math.random().toString(36).slice(2);
+    try {
+      if (typeof video.setAttribute === 'function') video.setAttribute('data-df-active', reqId);
+    } catch {}
+    let pageRecord = null;
+    try {
+      pageRecord = await queryFacebookPage(id, videoDirectSrc);
+    } finally {
+      try {
+        if (typeof video.removeAttribute === 'function') video.removeAttribute('data-df-active');
+      } catch {}
+    }
+    if (pageRecord) {
+      const items = adapter.itemsFromRecord ? adapter.itemsFromRecord(pageRecord) : [];
+      if (items && items.length) return items;
+    }
+    return null;
   }
 
   // TikTok: the page holds the real video in every quality; sniffed requests are previews and chunks.
@@ -246,6 +280,7 @@
     pending = false;
     if(!connected())return;
     ensureInstagramPage();
+    ensureFacebookPage();
     for (const video of document.querySelectorAll('video')) {
       if (seen.has(video)) continue;
       const initialSrc = video.currentSrc || video.src || '';
@@ -289,26 +324,20 @@
             hint.textContent='Choose a format to download';
             let candidates=result?.items||[];
             const ttItems = await inspectTikTok(video).catch(() => null);
-            if (ttItems) candidates = ttItems;
+            const igItems = await inspectInstagram(video).catch(() => null);
+            const fbItems = await inspectFacebook(video).catch(() => null);
+            const directSiteItems = ttItems || igItems || fbItems;
+            if (directSiteItems) candidates = directSiteItems;
             const youtube=/(^|\.)youtube\.com$/.test(location.hostname);
-            // Site adapters are best-effort: if Instagram changes its page internals, fall back to the
-            // generic media list instead of failing the whole menu.
-            const igMeta = await inspectInstagram(video).catch(err => { console.warn('[DownloadForge] Instagram adapter failed:', err); return null; });
-            if (igMeta && igMeta.directItems && igMeta.directItems.length > 0) {
-              candidates = igMeta.directItems.map(item => ({
-                ...item,
-                title: igMeta.title
-              }));
-            } else if (!youtube && url && !/tiktok_web_login_static/i.test(url) && !candidates.some(item => item.url === url)) {
-              candidates.unshift({ url, title: igMeta?.title || document.title });
+            if (!directSiteItems && !youtube && url && !/tiktok_web_login_static/i.test(url) && !candidates.some(item => item.url === url)) {
+              candidates.unshift({ url, title: document.title });
             }
             if (!candidates.length) { hint.textContent=result.notice || (youtube?'Play the video briefly, then reopen this menu. No complete video with audio has been captured yet.':'No direct media links detected. Play the video and try again.'); return; }
             const poster = video.poster || video.getAttribute('poster') || video.closest('article, [role="presentation"]')?.querySelector('img')?.src;
-            const choices=ttItems||globalThis.mediaChoices(candidates,{
+            const choices=directSiteItems||globalThis.mediaChoices(candidates,{
               url,
               poster,
-              title: igMeta?.title,
-              site: igMeta ? 'instagram' : undefined
+              title: document.title,
             });
             if(!choices.length){hint.textContent='No complete formats detected for this video yet. Play it briefly, then try again.';return;}
             choices.forEach((item,index)=>{
@@ -321,7 +350,7 @@
                 event.preventDefault();event.stopPropagation();row.disabled=true;
                 hint.textContent='Opening download options…';
                 try{
-                  const filename = (igMeta?.title ? `${igMeta.title.replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim()}.${item.outputFormat || 'mp4'}` : item.filename);
+                  const filename = item.filename || `${(item.title || 'video').replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim()}.${item.outputFormat || 'mp4'}`;
                   const response=await send({action:'download',item:{...item,filename,referer:location.href,startNow:false}});
                   globalThis.awesomeMenuResult(response,{
                     accepted:()=>{chooser.remove();position();},
