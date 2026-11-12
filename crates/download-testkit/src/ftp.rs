@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -57,6 +59,9 @@ pub struct FtpMockOptions {
     pub max_connections_per_ip: usize,
     /// Require TLS session resumption on data channels (mimics vsftpd require_ssl_reuse=YES).
     pub require_ssl_reuse: bool,
+    /// When true (default), if control connection closes while transferring, abort data transfer
+    /// immediately so server active connection count drops without lag (P10-0).
+    pub close_on_control_eof: bool,
 }
 
 impl Default for FtpMockOptions {
@@ -73,6 +78,7 @@ impl Default for FtpMockOptions {
             mdtm: Some("20261106120000".into()),
             max_connections_per_ip: 0,
             require_ssl_reuse: false,
+            close_on_control_eof: true,
         }
     }
 }
@@ -349,17 +355,37 @@ impl Session {
                     let offset = std::mem::take(&mut rest) as usize;
                     reply(&mut ctrl, "150 Opening BINARY mode data connection.").await?;
                     self.stats.retr.fetch_add(1, Ordering::SeqCst);
-                    let sent = self
-                        .send_data(
+                    let sent = if self.opts.close_on_control_eof {
+                        let data_fut = self.send_data(
+                            listener,
+                            &content[offset.min(content.len())..],
+                            protect_data,
+                        );
+                        let mut eof_b = [0u8; 1];
+                        tokio::select! {
+                            res = data_fut => res,
+                            read_res = ctrl.read(&mut eof_b) => {
+                                match read_res {
+                                    Ok(0) => Err(io::Error::new(io::ErrorKind::ConnectionReset, "control EOF")),
+                                    Ok(_) => Err(io::Error::new(io::ErrorKind::Interrupted, "control command during transfer")),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        }
+                    } else {
+                        self.send_data(
                             listener,
                             &content[offset.min(content.len())..],
                             protect_data,
                         )
-                        .await;
+                        .await
+                    };
                     match sent {
                         Ok(()) => reply(&mut ctrl, "226 Transfer complete.").await?,
                         Err(_) => {
-                            reply(&mut ctrl, "426 Connection closed; transfer aborted.").await?
+                            let _ =
+                                reply(&mut ctrl, "426 Connection closed; transfer aborted.").await;
+                            break;
                         }
                     }
                 }

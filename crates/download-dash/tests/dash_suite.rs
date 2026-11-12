@@ -269,3 +269,137 @@ async fn test_dash_segment_retries_transient_error_and_succeeds() {
         3
     );
 }
+
+/// Phase 10 (P10-0): A `Retry-After` header longer than policy (120s) must fail immediately
+/// rather than hammering the server.
+#[tokio::test]
+async fn a_retry_after_beyond_the_policy_fails_instead_of_hammering() {
+    let mpd = r#"<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" minBufferTime="PT1.5S" type="static" mediaPresentationDuration="PT10S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" contentType="video">
+      <SegmentTemplate timescale="1000" initialization="video_init.mp4" media="video_seg_$Number$.m4s" startNumber="0">
+        <SegmentTimeline>
+          <S t="0" d="1000" r="0" />
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v1080" bandwidth="2000000" width="1920" height="1080" />
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+    let v_init = b"DASH_INIT".to_vec();
+    let v_seg0 = b"DASH_SEG0".to_vec();
+
+    let server = MockDashServer::start_with_retry_after(
+        mpd.to_string(),
+        v_init,
+        vec![v_seg0],
+        None,
+        vec![],
+        1,
+        Some("3600".to_string()),
+    )
+    .await;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let parts_dir = temp_dir.path().join("parts");
+    let out_dir = temp_dir.path().join("out");
+    tokio::fs::create_dir_all(&parts_dir).await.unwrap();
+    tokio::fs::create_dir_all(&out_dir).await.unwrap();
+
+    let downloader = DashDownloader::new(
+        format!("{}/manifest.mpd", server.base_url),
+        out_dir,
+        "late_dash.mp4".to_string(),
+        HashMap::new(),
+        1,
+        false,
+    );
+
+    let (tx, mut rx) = mpsc::channel(32);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let r = downloader
+        .execute(
+            "test_dash_late_job",
+            &parts_dir,
+            CancellationToken::new(),
+            tx,
+        )
+        .await;
+
+    assert!(r.is_err(), "retried despite Retry-After: 3600");
+    assert_eq!(
+        server
+            .segment_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+/// Phase 10 (P10-0): An HTTP-date `Retry-After` header beyond policy must also be parsed and fail immediately.
+#[tokio::test]
+async fn a_retry_after_http_date_beyond_the_policy_fails_instead_of_hammering() {
+    let mpd = r#"<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" minBufferTime="PT1.5S" type="static" mediaPresentationDuration="PT10S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" contentType="video">
+      <SegmentTemplate timescale="1000" initialization="video_init.mp4" media="video_seg_$Number$.m4s" startNumber="0">
+        <SegmentTimeline>
+          <S t="0" d="1000" r="0" />
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v1080" bandwidth="2000000" width="1920" height="1080" />
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+    let v_init = b"DASH_INIT".to_vec();
+    let v_seg0 = b"DASH_SEG0".to_vec();
+
+    // Date far in the future
+    let server = MockDashServer::start_with_retry_after(
+        mpd.to_string(),
+        v_init,
+        vec![v_seg0],
+        None,
+        vec![],
+        1,
+        Some("Fri, 31 Dec 2030 23:59:59 GMT".to_string()),
+    )
+    .await;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let parts_dir = temp_dir.path().join("parts");
+    let out_dir = temp_dir.path().join("out");
+    tokio::fs::create_dir_all(&parts_dir).await.unwrap();
+    tokio::fs::create_dir_all(&out_dir).await.unwrap();
+
+    let downloader = DashDownloader::new(
+        format!("{}/manifest.mpd", server.base_url),
+        out_dir,
+        "late_date_dash.mp4".to_string(),
+        HashMap::new(),
+        1,
+        false,
+    );
+
+    let (tx, mut rx) = mpsc::channel(32);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let r = downloader
+        .execute(
+            "test_dash_late_date_job",
+            &parts_dir,
+            CancellationToken::new(),
+            tx,
+        )
+        .await;
+
+    assert!(r.is_err(), "retried despite future HTTP-date Retry-After");
+    assert_eq!(
+        server
+            .segment_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}

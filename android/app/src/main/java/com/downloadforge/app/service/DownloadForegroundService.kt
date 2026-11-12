@@ -1,0 +1,228 @@
+package com.downloadforge.app.service
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.downloadforge.app.DownloadForgeApplication
+import com.downloadforge.app.ui.MainActivity
+import uniffi.download_jni.AndroidDownloadListener
+import uniffi.download_jni.AndroidJobProgress
+import java.util.concurrent.ConcurrentHashMap
+
+class DownloadForegroundService : Service(), AndroidDownloadListener {
+
+    private val activeJobs = ConcurrentHashMap<String, AndroidJobProgress>()
+    private var listenerId: ULong? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        // One of several listeners: the screen listens too (Phase 10 review).
+        listenerId = DownloadForgeApplication.instance.engine.addListener(this)
+    }
+
+    override fun onDestroy() {
+        listenerId?.let { DownloadForgeApplication.instance.engine.removeListener(it) }
+        listenerId = null
+        super.onDestroy()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // startForegroundService() requires startForeground() within seconds, whatever happens
+        // next; waiting for the first progress event crashed the app (Phase 10 review, on a phone).
+        goForeground(buildNotification(null))
+
+        val action = intent?.action
+        val jobId = intent?.getStringExtra(EXTRA_JOB_ID)
+
+        when (action) {
+            null -> {
+                // Restarted by Android after the process was killed (START_STICKY).
+                if (DownloadForgeApplication.instance.resumeInterrupted(this) == 0) {
+                    updateOrStopForeground()
+                }
+            }
+            ACTION_START -> {
+                jobId?.let { id ->
+                    try {
+                        DownloadForgeApplication.instance.engine.startDownload(id)
+                        activeJobs[id] = placeholder(id)
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                }
+                updateOrStopForeground()
+            }
+            ACTION_PAUSE -> {
+                jobId?.let { id ->
+                    try {
+                        DownloadForgeApplication.instance.engine.pauseDownload(id)
+                        activeJobs.remove(id)
+                        updateOrStopForeground()
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                }
+            }
+            ACTION_CANCEL -> {
+                jobId?.let { id ->
+                    try {
+                        DownloadForgeApplication.instance.engine.removeDownload(id, true)
+                        activeJobs.remove(id)
+                        updateOrStopForeground()
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                }
+            }
+        }
+
+        return START_STICKY
+    }
+
+    private fun placeholder(id: String) = AndroidJobProgress(
+        jobId = id, status = "downloading", totalBytes = 0uL, downloadedBytes = 0uL,
+        speedBytesPerSec = 0uL, percent = 0.0, filename = "Starting download…",
+        finalPath = null, errorCode = null, errorMessage = null, segments = emptyList()
+    )
+
+    private fun goForeground(notification: Notification) {
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            notification,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
+        )
+    }
+
+    override fun onProgress(progress: AndroidJobProgress) {
+        // A pause from the screen reaches the service only as a "paused" event: drop the job, and
+        // stop the service when nothing is left (Phase 10 review).
+        if (progress.status !in setOf("queued", "probing", "downloading", "assembling")) {
+            activeJobs.remove(progress.jobId)
+            updateOrStopForeground()
+            return
+        }
+        activeJobs[progress.jobId] = progress
+        updateNotification()
+    }
+
+    override fun onComplete(jobId: String, finalPath: String) {
+        // The copy to Downloads is done by the application's listener: this service may already
+        // have stopped on the final "complete" progress event (Phase 10 review, on a phone).
+        activeJobs.remove(jobId)
+        updateOrStopForeground()
+    }
+
+    override fun onError(jobId: String, errorCode: String, errorMessage: String) {
+        activeJobs.remove(jobId)
+        updateOrStopForeground()
+    }
+
+    private fun updateOrStopForeground() {
+        if (activeJobs.isEmpty()) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            stopSelf()
+        } else {
+            updateNotification()
+        }
+    }
+
+    private fun updateNotification() {
+        val job = activeJobs.values.firstOrNull() ?: return
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        manager.notify(NOTIFICATION_ID, buildNotification(job))
+    }
+
+    private fun buildNotification(job: AndroidJobProgress?): Notification {
+        if (job == null) {
+            return NotificationCompat.Builder(this, DownloadForgeApplication.CHANNEL_DOWNLOADS)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle("DownloadForge")
+                .setContentText("Preparing downloads…")
+                .setProgress(0, 0, true)
+                .setOngoing(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .build()
+        }
+        val totalMb = job.totalBytes.toLong().toDouble() / (1024 * 1024)
+        val downloadedMb = job.downloadedBytes.toLong().toDouble() / (1024 * 1024)
+        val speedKb = (job.speedBytesPerSec / 1024uL).toLong()
+
+        val contentText = if (totalMb > 0) {
+            String.format("%.1f / %.1f MB (%.1f%%) • %d KB/s", downloadedMb, totalMb, job.percent, speedKb)
+        } else {
+            String.format("%.1f MB • %d KB/s", downloadedMb, speedKb)
+        }
+
+        val openIntent = Intent(this, MainActivity::class.java)
+        val pendingOpen = PendingIntent.getActivity(
+            this, 0, openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val pauseIntent = Intent(this, DownloadForegroundService::class.java).apply {
+            action = ACTION_PAUSE
+            putExtra(EXTRA_JOB_ID, job.jobId)
+        }
+        val pendingPause = PendingIntent.getService(
+            this, 1, pauseIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val cancelIntent = Intent(this, DownloadForegroundService::class.java).apply {
+            action = ACTION_CANCEL
+            putExtra(EXTRA_JOB_ID, job.jobId)
+        }
+        val pendingCancel = PendingIntent.getService(
+            this, 2, cancelIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val isIndeterminate = job.totalBytes == 0uL
+        return NotificationCompat.Builder(this, DownloadForgeApplication.CHANNEL_DOWNLOADS)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle(job.filename)
+            .setContentText(contentText)
+            .setProgress(100, job.percent.toInt(), isIndeterminate)
+            .setOngoing(true)
+            .setContentIntent(pendingOpen)
+            .addAction(android.R.drawable.ic_media_pause, "Pause", pendingPause)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", pendingCancel)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val NOTIFICATION_ID = 1001
+        const val ACTION_START = "com.downloadforge.app.action.START"
+        const val ACTION_PAUSE = "com.downloadforge.app.action.PAUSE"
+        const val ACTION_CANCEL = "com.downloadforge.app.action.CANCEL"
+        const val EXTRA_JOB_ID = "extra_job_id"
+
+        fun start(context: Context, jobId: String) {
+            val intent = Intent(context, DownloadForegroundService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_JOB_ID, jobId)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+    }
+}

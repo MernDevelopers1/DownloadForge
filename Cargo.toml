@@ -14,6 +14,7 @@ members = [
     "crates/download-ftp",
     "crates/download-ytdlp",
     "crates/download-testkit",
+    "crates/download-jni",
 ]
 
 [workspace.package]

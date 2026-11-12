@@ -305,3 +305,38 @@ fn many_slow_site_manager_saves_run_side_by_side() {
     unsafe { df_engine_destroy(h) };
     let _ = std::fs::remove_dir_all(&r);
 }
+
+#[test]
+fn engine_create_returns_immediately_with_slow_keyring() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let r = root("slow-create");
+    MemoryStore::shared().delete(PROXY_KEY).unwrap();
+    // Preset a proxy password in the memory store
+    MemoryStore::shared()
+        .set(PROXY_KEY, "stored-proxy-secret")
+        .unwrap();
+    std::env::set_var("DOWNLOADFORGE_SECRET_STORE", "slow:1000");
+
+    let parts = CString::new(r.join("parts").to_str().unwrap()).unwrap();
+    let t0 = Instant::now();
+    let h = unsafe { df_engine_create(parts.as_ptr()) };
+    assert!(!h.is_null());
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "df_engine_create took {:?} (expected < 150ms)",
+        elapsed
+    );
+
+    // Wait for background load to complete and populate cached_has_proxy_password = 1
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    while Instant::now() < deadline {
+        if unsafe { df_proxy_has_password(h) } == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(unsafe { df_proxy_has_password(h) }, 1);
+    unsafe { df_engine_destroy(h) };
+    let _ = std::fs::remove_dir_all(&r);
+}

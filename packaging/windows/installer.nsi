@@ -3,7 +3,7 @@
 ; Mental Model for MERN Developers:
 ; In Node/React, when distributing an Electron or Tauri app to Windows, tools like
 ; `electron-builder` or `nsis` generate an `.exe` setup wizard that:
-; 1. Unpacks files to `%ProgramFiles%\DownloadForge`
+; 1. Unpacks files to `%LOCALAPPDATA%\Programs\DownloadForge` (per-user install)
 ; 2. Creates desktop and start menu shortcuts
 ; 3. Writes registry keys so Chrome, Edge, and Firefox can talk to the native host!
 ; ==============================================================================
@@ -14,12 +14,16 @@
 !define PRODUCT_WEB_SITE "https://github.com/downloadforge/downloadforge"
 !define PRODUCT_DIR_REGKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\downloadforge.exe"
 !define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
-!define PRODUCT_UNINST_ROOT_KEY "HKLM"
+!define PRODUCT_UNINST_ROOT_KEY "HKCU"
+
+; Per-user install: no UAC elevation required, consistent with HKCU native host registry
+RequestExecutionLevel user
 
 SetCompressor /SOLID lzma
 
 ; MUI 1.67 compatible
 !include "MUI.nsh"
+!include "allowed_ids.nsh"
 
 ; MUI Settings
 !define MUI_ABORTWARNING
@@ -44,8 +48,8 @@ SetCompressor /SOLID lzma
 
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "..\dist\DownloadForge-Setup-${PRODUCT_VERSION}-x64.exe"
-InstallDir "$PROGRAMFILES64\DownloadForge"
-InstallDirRegKey HKLM "${PRODUCT_DIR_REGKEY}" ""
+InstallDir "$LOCALAPPDATA\Programs\DownloadForge"
+InstallDirRegKey HKCU "${PRODUCT_DIR_REGKEY}" ""
 ShowInstDetails show
 ShowUnInstDetails show
 
@@ -79,27 +83,27 @@ Section "MainSection" SEC01
   CreateShortCut "$SMPROGRAMS\DownloadForge\DownloadForge.lnk" "$INSTDIR\downloadforge.exe" "" "$INSTDIR\assets\branding\app-logo.ico"
   CreateShortCut "$DESKTOP\DownloadForge.lnk" "$INSTDIR\downloadforge.exe" "" "$INSTDIR\assets\branding\app-logo.ico"
 
-  ; Register Windows Native Messaging for Chrome, Chromium, Brave, Edge, and Firefox
+  ; Register Windows Native Messaging for Chrome, Chromium, Brave, Edge, and Firefox in HKCU
   WriteRegStr HKCU "Software\Google\Chrome\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
   WriteRegStr HKCU "Software\Chromium\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
   WriteRegStr HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
   WriteRegStr HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
   WriteRegStr HKCU "Software\Mozilla\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.firefox.json"
 
-  ; Generate Host Manifests with correct absolute path
+  ; Generate Host Manifests with correct absolute path and allowed IDs from allowed_ids.nsh
   FileOpen $0 "$INSTDIR\com.downloadforge.nativehost.json" w
-  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_origins":["chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/","chrome-extension://enfndmailbgoackchcchkpnemhakhoci/"]}'
+  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_origins":[${ALLOWED_ORIGINS_JSON}]}'
   FileClose $0
 
   FileOpen $0 "$INSTDIR\com.downloadforge.nativehost.firefox.json" w
-  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_extensions":["downloadforge@native.local","awesome-downloader@morluto.local"]}'
+  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_extensions":[${ALLOWED_EXTENSIONS_JSON}]}'
   FileClose $0
 
 SectionEnd
 
 Section -Post
   WriteUninstaller "$INSTDIR\uninst.exe"
-  WriteRegStr HKLM "${PRODUCT_DIR_REGKEY}" "" "$INSTDIR\downloadforge.exe"
+  WriteRegStr HKCU "${PRODUCT_DIR_REGKEY}" "" "$INSTDIR\downloadforge.exe"
   WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "DisplayName" "$(^Name)"
   WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "UninstallString" "$INSTDIR\uninst.exe"
   WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "DisplayIcon" "$INSTDIR\downloadforge.exe"
@@ -130,6 +134,6 @@ Section Uninstall
   RMDir "$INSTDIR"
 
   DeleteRegKey ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}"
-  DeleteRegKey HKLM "${PRODUCT_DIR_REGKEY}"
+  DeleteRegKey HKCU "${PRODUCT_DIR_REGKEY}"
   SetAutoClose true
 SectionEnd

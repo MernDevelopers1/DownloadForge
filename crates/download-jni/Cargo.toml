@@ -1,0 +1,40 @@
+[package]
+name = "download-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Android UniFFI native bindings for DownloadForge"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "lib"]
+name = "download_jni"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[dependencies]
+download-api = { path = "../download-api" }
+download-core = { path = "../download-core" }
+download-storage = { path = "../download-storage" }
+download-http = { path = "../download-http" }
+download-files = { path = "../download-files" }
+uniffi = { version = "0.32", features = ["tokio"] }
+tokio = { workspace = true }
+url = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+download-testkit = { path = "../download-testkit" }
+sha2 = { workspace = true }
+
+[features]
+default = []
+cli = ["uniffi/cli"]
+

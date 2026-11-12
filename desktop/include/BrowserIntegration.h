@@ -2,11 +2,16 @@
 #define BROWSER_INTEGRATION_H
 
 #include <QString>
+#include <QStringList>
 
 namespace BrowserIntegration {
 
 // Canonical native messaging host name
 inline const char* hostName() { return "com.downloadforge.nativehost"; }
+
+// Canonical allowed extension IDs read from extension/allowed-ids.json
+QStringList allowedChromiumIds();
+QStringList allowedFirefoxIds();
 
 // Resolves the bridge executable path (Windows: downloadforge-bridge.exe, Linux: downloadforge-bridge).
 QString resolveBridgePath(const QString& customPath = QString());

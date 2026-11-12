@@ -22,6 +22,15 @@ public:
     explicit SiteManagerDialog(df_engine_handle_t engineHandle, QWidget *parent = nullptr);
     ~SiteManagerDialog() override = default;
 
+    uint64_t currentSelectionId() const { return m_currentSelectionId; }
+    QString patternText() const;
+    QString usernameText() const;
+    QListWidget *listWidget() const { return m_listSites; }
+
+    void applyCredentialResult(uint64_t reqId, int32_t rc, const QString &pattern,
+                               const QString &username, const QString &password,
+                               const QString &headers, int allowInsecure);
+
 private slots:
     // Event handlers (like React onClick handlers)
     void onNewClicked();
@@ -46,6 +55,8 @@ private:
     QPushButton *m_btnSave{nullptr};
     QPushButton *m_btnDelete{nullptr};
     QPushButton *m_btnClose{nullptr};
+
+    uint64_t m_currentSelectionId{0};
 };
 
 #endif // SITEMANAGERDIALOG_H

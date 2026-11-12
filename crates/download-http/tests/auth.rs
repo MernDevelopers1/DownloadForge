@@ -277,6 +277,21 @@ async fn no_basic_auth_over_plain_http_without_opt_in() {
 
     let probe_opted = c.probe(&remote_url).await.expect("opted-in succeeds");
     assert_eq!(probe_opted.total_bytes, Some(1024));
+
+    // 3. When proxy is in between, even loopback URL refuses basic auth without allow_unencrypted_http
+    c.set_credential_provider(Some(Arc::new(move |_host: &str| {
+        Some(ResolvedSiteLogin {
+            username: "u".into(),
+            password: "p".into(),
+            allow_unencrypted_http: false,
+        })
+    })));
+    let loopback_url = format!("http://127.0.0.1:{}/file", srv_port);
+    let loopback_err = c.probe(&loopback_url).await.unwrap_err();
+    assert!(
+        matches!(loopback_err, HttpError::HttpStatus { code: 401, .. }),
+        "loopback must refuse basic auth over plain http when proxy is in between: {loopback_err:?}"
+    );
 }
 
 /// Raw HTTP fixtures for the redirect-then-401 path: `localhost:A` answers 302 to

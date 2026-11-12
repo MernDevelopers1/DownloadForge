@@ -1,0 +1,14 @@
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+app/build/
+# Build outputs of packaging/android/build-apk.sh (Phase 10 review): never committed, so the
+# Kotlin bindings always match the native library they were generated from.
+app/src/main/jniLibs/
+app/src/main/java/uniffi/

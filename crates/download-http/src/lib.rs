@@ -128,9 +128,122 @@ fn validator_of(headers: &HeaderMap) -> Option<String> {
 }
 
 pub fn retry_after_of(headers: &HeaderMap) -> Option<Duration> {
-    header_str(headers, RETRY_AFTER)
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
+    let s = header_str(headers, RETRY_AFTER)?.trim();
+    if let Ok(secs) = s.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    parse_http_date(s).map(|target| {
+        target
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or(Duration::ZERO)
+    })
+}
+
+/// Parses an HTTP-date per RFC 9110 §5.6.7 (IMF-fixdate, RFC 850, asctime).
+pub fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
+    let s = s.trim();
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+
+    fn parse_month(m: &str) -> Option<usize> {
+        match m.to_ascii_lowercase().as_str() {
+            "jan" => Some(1),
+            "feb" => Some(2),
+            "mar" => Some(3),
+            "apr" => Some(4),
+            "may" => Some(5),
+            "jun" => Some(6),
+            "jul" => Some(7),
+            "aug" => Some(8),
+            "sep" => Some(9),
+            "oct" => Some(10),
+            "nov" => Some(11),
+            "dec" => Some(12),
+            _ => None,
+        }
+    }
+
+    fn parse_time(t: &str) -> Option<(u32, u32, u32)> {
+        let mut it = t.split(':');
+        let h = it.next()?.parse::<u32>().ok()?;
+        let m = it.next()?.parse::<u32>().ok()?;
+        let s = it.next()?.parse::<u32>().ok()?;
+        if h < 24 && m < 60 && s <= 60 && it.next().is_none() {
+            Some((h, m, s))
+        } else {
+            None
+        }
+    }
+
+    fn is_leap_year(y: i64) -> bool {
+        (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+    }
+
+    fn days_from_1970(year: i64) -> i64 {
+        let y = year - 1;
+        let leaps = (y / 4 - y / 100 + y / 400) - (1969 / 4 - 1969 / 100 + 1969 / 400);
+        (year - 1970) * 365 + leaps
+    }
+
+    const DAYS_BEFORE_MONTH: [i64; 13] = [0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+    let (day, month, year, (hour, min, sec)) = if parts[0].ends_with(',') {
+        if parts[1].contains('-') {
+            // RFC 850: "06-Nov-94"
+            let mut date_parts = parts[1].split('-');
+            let d = date_parts.next()?.parse::<u32>().ok()?;
+            let m = parse_month(date_parts.next()?)?;
+            let mut y = date_parts.next()?.parse::<i64>().ok()?;
+            if y < 70 {
+                y += 2000;
+            } else if y < 100 {
+                y += 1900;
+            }
+            let time = parse_time(parts[2])?;
+            (d, m, y, time)
+        } else {
+            // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+            if parts.len() < 5 {
+                return None;
+            }
+            let d = parts[1].parse::<u32>().ok()?;
+            let m = parse_month(parts[2])?;
+            let y = parts[3].parse::<i64>().ok()?;
+            let time = parse_time(parts[4])?;
+            (d, m, y, time)
+        }
+    } else {
+        // asctime: "Sun Nov  6 08:49:37 1994"
+        if parts.len() < 5 {
+            return None;
+        }
+        let m = parse_month(parts[1])?;
+        let d = parts[2].parse::<u32>().ok()?;
+        let time = parse_time(parts[3])?;
+        let y = parts[4].parse::<i64>().ok()?;
+        (d, m, y, time)
+    };
+
+    if month == 0 || month > 12 || day == 0 || day > 31 {
+        return None;
+    }
+
+    let leap_day = if month > 2 && is_leap_year(year) {
+        1
+    } else {
+        0
+    };
+    let total_days = days_from_1970(year) + DAYS_BEFORE_MONTH[month] + leap_day + (day as i64 - 1);
+    if total_days < 0 {
+        return None;
+    }
+    let total_secs = total_days * 86400 + hour as i64 * 3600 + min as i64 * 60 + sec as i64;
+    if total_secs < 0 {
+        return None;
+    }
+    Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(total_secs as u64))
 }
 
 /// Parses `bytes START-END/TOTAL` (TOTAL may be `*`).
@@ -490,8 +603,12 @@ impl HttpClient {
                 || effective_host == "[::1]"
                 || effective_host.starts_with("127.0.0.1:")
                 || effective_host.starts_with("localhost:");
-            let is_secure =
-                final_url.scheme() == "https" || is_loopback || login.allow_unencrypted_http;
+            // Phase 10 (P10-0): Loopback exemption checks the connect target (no proxy in between),
+            // not merely the URL host, because a proxy could observe plain HTTP credentials.
+            let connect_target_is_loopback = is_loopback && !self.proxy().may_proxy();
+            let is_secure = final_url.scheme() == "https"
+                || connect_target_is_loopback
+                || login.allow_unencrypted_http;
             if !is_secure {
                 return Ok(res);
             }
@@ -963,5 +1080,53 @@ mod tests {
         assert!(!s(404).is_transient() && !s(403).is_transient() && !s(501).is_transient());
         assert!(!HttpError::RangeIgnored { offset: 1 }.is_transient());
         assert_eq!(s(404).code(), "HTTP_404");
+    }
+
+    #[test]
+    fn test_parse_http_date_formats() {
+        // Standard IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT -> 784111777 secs since UNIX_EPOCH
+        let t1 = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        assert_eq!(
+            t1.duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            784111777
+        );
+
+        // RFC 850 format
+        let t2 = parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT").unwrap();
+        assert_eq!(
+            t2.duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            784111777
+        );
+
+        // asctime format
+        let t3 = parse_http_date("Sun Nov  6 08:49:37 1994").unwrap();
+        assert_eq!(
+            t3.duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            784111777
+        );
+
+        // HeaderMap with HTTP-date in future
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Sun, 06 Nov 2050 08:49:37 GMT"),
+        );
+        let ra = retry_after_of(&headers);
+        assert!(ra.is_some());
+        assert!(ra.unwrap() > Duration::from_secs(86400 * 365));
+
+        // HeaderMap with integer seconds
+        let mut headers_secs = HeaderMap::new();
+        headers_secs.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(
+            retry_after_of(&headers_secs),
+            Some(Duration::from_secs(120))
+        );
     }
 }

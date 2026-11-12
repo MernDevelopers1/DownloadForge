@@ -540,8 +540,41 @@ async fn server_connection_limit_421_reduces_concurrency_and_succeeds() {
 
     let count_421 = server.stats.rejected_421.load(Ordering::SeqCst);
     assert!(
-        count_421 > 0 && count_421 <= 4,
-        "must encounter a small number of 421s ({count_421}) before backing off and lowering concurrency"
+        count_421 > 0 && count_421 <= 2,
+        "must encounter a small number of 421s ({count_421}) before backing off and lowering concurrency (<= 2)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ftp_421_never_shrinks_below_active_open_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = fixture(2 * 1024 * 1024);
+    let expected_sha = sha(&bytes);
+    let mut opts = server_opts("/compete.bin", bytes);
+    opts.max_connections_per_ip = 2;
+    opts.chunk_delay = Duration::from_millis(150);
+    opts.chunk = 64 * 1024;
+    opts.close_on_control_eof = true;
+    let server = MockFtpServer::start(opts).await;
+
+    let d = FtpDownloader::new(
+        job(
+            format!("ftp://127.0.0.1:{}/compete.bin", server.port),
+            dir.path(),
+            4,
+        ),
+        local_opts(),
+    );
+    let path = run(&d, dir.path(), CancellationToken::new())
+        .await
+        .expect("download should succeed without overshrinking permits");
+    let content = std::fs::read(&path).unwrap();
+    assert_eq!(sha(&content), expected_sha);
+
+    let count_421 = server.stats.rejected_421.load(Ordering::SeqCst);
+    assert!(
+        count_421 > 0 && count_421 <= 2,
+        "must encounter <= 2 rejections when concurrency bounds to active connections: got {count_421}"
     );
 }
 
@@ -572,20 +605,56 @@ async fn ftps_tls_session_reuse_on_data_channel() {
 
 #[test]
 fn test_sanitized_url_roundtrips_special_characters_and_ipv6() {
-    // Round-trip %23 (#), %3F (?), IPv6 host, and colon in username
-    let url = "ftp://user%3Aname:secret@[::1]:2121/path%23dir/file%3Fname.bin";
+    // Round-trip %23 (#), %3F (?), literal %, IPv6 host, and colon in username
+    let url = "ftp://user%3Aname:secret@[::1]:2121/path%23dir/100%25_free%3Fname.bin";
     let target = download_ftp::Target::parse(url, None).expect("parse valid target");
     assert_eq!(target.user, "user:name");
     assert_eq!(target.pass, "secret");
     assert_eq!(target.host, "::1");
     assert_eq!(target.port, 2121);
-    assert_eq!(target.path, "/path#dir/file?name.bin");
+    assert_eq!(target.path, "/path#dir/100%_free?name.bin");
 
     let sanitized = target.sanitized_url();
+    assert!(!sanitized.contains("secret"));
     // Re-parsing the sanitized URL must preserve host, port, user, and path without corruption
     let reparsed = download_ftp::Target::parse(&sanitized, None).expect("parse sanitized target");
     assert_eq!(reparsed.user, target.user);
     assert_eq!(reparsed.host, target.host);
     assert_eq!(reparsed.port, target.port);
     assert_eq!(reparsed.path, target.path);
+    // A literal '%' followed by hex digits must not be decoded on the way back.
+    let hex = download_ftp::Target::parse("ftp://host.example/a%2541.bin", None).unwrap();
+    assert_eq!(hex.path, "/a%41.bin");
+    let back = download_ftp::Target::parse(&hex.sanitized_url(), None).unwrap();
+    assert_eq!(back.path, "/a%41.bin");
+
+    // FTPS round-trip and password strip
+    let ftps_url = "ftps://admin:p%40ss@ftp.example.com:990/secure/archive.tar.gz";
+    let ftps_target = download_ftp::Target::parse(ftps_url, None).expect("parse ftps");
+    let ftps_sanitized = ftps_target.sanitized_url();
+    assert_eq!(
+        ftps_sanitized,
+        "ftps://admin@ftp.example.com/secure/archive.tar.gz"
+    );
+    let ftps_reparsed =
+        download_ftp::Target::parse(&ftps_sanitized, None).expect("parse ftps sanitized");
+    assert_eq!(ftps_reparsed.user, "admin");
+    assert_eq!(ftps_reparsed.host, "ftp.example.com");
+    assert_eq!(ftps_reparsed.port, 990);
+    assert_eq!(ftps_reparsed.path, "/secure/archive.tar.gz");
+
+    // FTPES round-trip and password strip
+    let ftpes_url = "ftpes://user:pass@ftp.example.com:2121/data.bin";
+    let ftpes_target = download_ftp::Target::parse(ftpes_url, None).expect("parse ftpes");
+    let ftpes_sanitized = ftpes_target.sanitized_url();
+    assert_eq!(
+        ftpes_sanitized,
+        "ftpes://user@ftp.example.com:2121/data.bin"
+    );
+    let ftpes_reparsed =
+        download_ftp::Target::parse(&ftpes_sanitized, None).expect("parse ftpes sanitized");
+    assert_eq!(ftpes_reparsed.user, "user");
+    assert_eq!(ftpes_reparsed.host, "ftp.example.com");
+    assert_eq!(ftpes_reparsed.port, 2121);
+    assert_eq!(ftpes_reparsed.path, "/data.bin");
 }

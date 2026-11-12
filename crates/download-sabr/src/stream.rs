@@ -146,7 +146,7 @@ impl SabrDownloader {
         let mut audio_file = File::create(&audio_part_path).await?;
 
         let mut current_stream_url = self.session.server_abr_streaming_url.clone();
-        check_stream_url(&current_stream_url, public_only)?;
+        check_stream_url(http_client, &current_stream_url, public_only).await?;
         let mut playback_cookie: Option<Vec<u8>> = None;
         let mut sabr_contexts: Vec<SabrContext> = Vec::new();
         let mut player_time_ms = 0i64;
@@ -332,7 +332,7 @@ impl SabrDownloader {
 
             // Every request, not only the first: a SabrRedirect part can point anywhere, and an
             // IP literal never reaches the public-only DNS filter (Phase 9 review).
-            check_stream_url(&current_stream_url, public_only)?;
+            check_stream_url(http_client, &current_stream_url, public_only).await?;
             let response = client
                 .post(&current_stream_url)
                 .headers(req_headers)
@@ -588,24 +588,31 @@ impl SabrDownloader {
 
 /// The public-only check for each SABR request URL: the page's `serverAbrStreamingUrl` and
 /// every `SabrRedirect` the server sends later.
-fn check_stream_url(url: &str, public_only: bool) -> Result<(), SabrStreamError> {
+async fn check_stream_url(
+    http_client: &HttpClient,
+    url: &str,
+    public_only: bool,
+) -> Result<(), SabrStreamError> {
     if !public_only {
         return Ok(());
     }
-    match reqwest::Url::parse(url) {
-        Ok(u) if download_http::policy::check_url(&u).is_ok() => Ok(()),
-        _ => Err(SabrStreamError::Blocked),
-    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| SabrStreamError::Blocked)?;
+    http_client
+        .check_public(&parsed)
+        .await
+        .map_err(|_| SabrStreamError::Blocked)
 }
 
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+    use download_http::ProxyConfig;
 
     /// Phase 9 review: a redirect target is checked like the first URL (an IP literal never
     /// reaches the public-only DNS filter).
-    #[test]
-    fn public_only_refuses_private_redirect_targets() {
+    #[tokio::test]
+    async fn public_only_refuses_private_redirect_targets() {
+        let http_client = HttpClient::new().unwrap();
         for url in [
             "http://10.0.0.1/videoplayback",
             "http://127.0.0.1:9/videoplayback",
@@ -613,11 +620,61 @@ mod policy_tests {
             "not a url",
         ] {
             assert!(
-                matches!(check_stream_url(url, true), Err(SabrStreamError::Blocked)),
+                matches!(
+                    check_stream_url(&http_client, url, true).await,
+                    Err(SabrStreamError::Blocked)
+                ),
                 "{url} must be blocked"
             );
-            assert!(check_stream_url(url, false).is_ok());
+            assert!(check_stream_url(&http_client, url, false).await.is_ok());
         }
-        assert!(check_stream_url("https://rr1---sn.googlevideo.com/videoplayback", true).is_ok());
+        assert!(check_stream_url(
+            &http_client,
+            "https://rr1---sn.googlevideo.com/videoplayback",
+            true
+        )
+        .await
+        .is_ok());
+    }
+
+    /// P10-0: A manual proxy that forwards host names must not allow a SABR job to reach a
+    /// private or loopback destination when public_only is enforced.
+    #[tokio::test]
+    async fn public_only_refuses_private_hostnames_through_manual_proxy() {
+        let proxy = ProxyConfig::from_settings("manual", "http", "127.0.0.1", 8080, "", None, "");
+        let http_client = HttpClient::with_proxy(proxy).unwrap();
+
+        // A hostname that is NOT literally "localhost" (so check_url passes it), but resolves
+        // locally to loopback (127.0.1.1 or ::1).
+        let host = std::fs::read_to_string("/etc/hostname")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let mut name = None;
+        for cand in [host.as_str(), "ip6-localhost", "localhost.localdomain"] {
+            if cand.is_empty() {
+                continue;
+            }
+            if let Ok(mut addrs) = tokio::net::lookup_host((cand, 80)).await {
+                if addrs.any(|a| !download_http::policy::is_public_ip(a.ip())) {
+                    name = Some(cand.to_string());
+                    break;
+                }
+            }
+        }
+        let Some(name) = name else {
+            return;
+        };
+
+        let target_url = format!("http://{name}/videoplayback");
+        let res = check_stream_url(&http_client, &target_url, true).await;
+        assert!(
+            matches!(res, Err(SabrStreamError::Blocked)),
+            "expected Blocked, got {res:?}"
+        );
+
+        // When public_only is false, it should be allowed
+        let res_no_pub = check_stream_url(&http_client, &target_url, false).await;
+        assert!(res_no_pub.is_ok());
     }
 }

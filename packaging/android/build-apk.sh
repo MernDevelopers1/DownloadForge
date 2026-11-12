@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+export JAVA_HOME="${JAVA_HOME:-/home/mern-developer/.local/lib/jdk-17}"
+export ANDROID_HOME="${ANDROID_HOME:-/home/mern-developer/.local/share/android-sdk}"
+export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/26.1.10909125}"
+export PATH="${JAVA_HOME}/bin:${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${HOME}/.cargo/bin:${PATH}"
+
+echo "=== Building DownloadForge Android Native JNI Libraries ==="
+cd "${WORKSPACE_ROOT}"
+cargo ndk -t arm64-v8a -t x86_64 -o "${WORKSPACE_ROOT}/android/app/src/main/jniLibs" build --package download-jni --release
+
+echo "=== Generating UniFFI Kotlin Bindings ==="
+cargo run --quiet -p download-jni --features cli --bin uniffi-bindgen -- generate \
+    target/aarch64-linux-android/release/libdownload_jni.so \
+    --language kotlin \
+    --out-dir "${WORKSPACE_ROOT}/android/app/src/main/java"
+
+echo "=== Building Android APK ==="
+cd "${WORKSPACE_ROOT}/android"
+./gradlew assembleDebug
+
+echo "=== APK Built Successfully ==="
+ls -lh "${WORKSPACE_ROOT}/android/app/build/outputs/apk/debug/app-debug.apk"
