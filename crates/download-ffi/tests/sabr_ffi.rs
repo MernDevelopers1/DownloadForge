@@ -26,6 +26,7 @@ impl Fixture {
         let parts_c = CString::new(parts.to_str().unwrap()).unwrap();
         let handle = unsafe { df_engine_create(parts_c.as_ptr()) };
         assert!(!handle.is_null());
+        no_ytdlp_fallback(handle);
         Self {
             handle,
             out: dir.join("out"),
@@ -357,6 +358,7 @@ fn browser_resend_continues_the_failed_sabr_job_after_a_restart() {
     f.handle = std::ptr::null_mut();
     let parts_c = CString::new(f.parts.to_str().unwrap()).unwrap();
     let h = unsafe { df_engine_create(parts_c.as_ptr()) };
+    no_ytdlp_fallback(h);
     assert!(!h.is_null());
     f.handle = h;
 
@@ -470,6 +472,7 @@ fn browser_resend_preserves_public_only_after_a_restart() {
     f.handle = std::ptr::null_mut();
     let parts_c = CString::new(f.parts.to_str().unwrap()).unwrap();
     let h = unsafe { df_engine_create(parts_c.as_ptr()) };
+    no_ytdlp_fallback(h);
     assert!(!h.is_null());
     f.handle = h;
 
@@ -597,4 +600,14 @@ fn a_session_that_gets_no_media_fails_fast_with_the_reason() {
         .load(std::sync::atomic::Ordering::SeqCst);
     assert!(requests <= 5, "kept asking: {requests} requests");
     assert!(!f.out.join("nothing.mp4").exists());
+}
+
+/// These tests check SABR itself; with yt-dlp installed on the machine a refused stream would
+/// otherwise continue through yt-dlp (ytdlp_ffi.rs covers that path with a fake yt-dlp).
+fn no_ytdlp_fallback(h: DfEngineHandle) {
+    let (k, v) = (
+        CString::new("ytdlp.youtube_fallback").unwrap(),
+        CString::new("false").unwrap(),
+    );
+    assert_eq!(unsafe { df_setting_set(h, k.as_ptr(), v.as_ptr()) }, DF_OK);
 }

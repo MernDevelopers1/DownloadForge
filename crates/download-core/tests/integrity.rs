@@ -582,3 +582,53 @@ async fn open_ended_zero_byte_body_fails_instead_of_completing() {
         "0-byte file must not be left in final location on disk"
     );
 }
+
+/// User report 2026-11-12 (YouTube via yt-dlp at ~28 KB/s): googlevideo paces one long range to
+/// playback speed; yt-dlp asks for <= 10 MiB per request. With a request cap every range the
+/// engine sends stays within it, a segment continues with the next range at once, and the file
+/// is byte-identical.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capped_requests_stay_within_the_cap_and_assemble_exactly() {
+    const CAP: u64 = 64 * 1024;
+    let body = fixture(1024 * 1024 + 123);
+    let srv = MockServer::start(body.clone(), Faults::default()).await;
+    let dir = scratch();
+    let config = download_core::EngineConfig {
+        max_request_bytes: Some(CAP),
+        ..Default::default()
+    };
+    let engine = DownloadEngine::with_config(dir.join("parts"), config).unwrap();
+    let job = engine
+        .prepare_job("job", &srv.url, "fixture.bin", dir.join("out"), 2)
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(10_000);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let started = std::time::Instant::now();
+    let path = tokio::time::timeout(
+        Duration::from_secs(60),
+        engine.start_download(&job.id, CancellationToken::new(), tx),
+    )
+    .await
+    .expect("timed out")
+    .expect("download");
+    assert_eq!(sha256_hex(&std::fs::read(path).unwrap()), sha256_hex(&body));
+    let ranges = srv.stats.ranges.lock().unwrap().clone();
+    let mut sized = 0;
+    for r in &ranges {
+        if let Some((a, b)) = r.trim_start_matches("bytes=").split_once('-') {
+            if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                assert!(b - a < CAP, "range {r} exceeds the cap");
+                sized += 1;
+            }
+        }
+    }
+    assert!(sized >= 16, "expected many capped requests, got {ranges:?}");
+    // Continuing a capped segment is immediate, not a retry with back-off.
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "took {:?}",
+        started.elapsed()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

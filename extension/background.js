@@ -330,12 +330,11 @@ async function enqueue(item, tabId) {
     const audio=player.formats.find(f=>f.itag===audioItag&&/^audio\/mp4/i.test(f.mimeType));
     const video=videoItag===undefined?undefined:player.formats.find(f=>f.itag===videoItag&&/^video\/mp4/i.test(f.mimeType));
     const captured=await sabrCapture(tabId);
-    if(!captured)throw new Error('Play this YouTube video briefly so its streaming session can be captured, then try again.');
-    const serverAbrStreamingUrl=captured.url;
+    const serverAbrStreamingUrl=captured?.url||player.sabrUrl;
     if(!audio||videoItag!==undefined&&!video||!globalThis.youtubeMedia.sabrUrl(serverAbrStreamingUrl)||!player.ustreamerConfig)throw new Error('The captured YouTube SABR session is incomplete. Play the video briefly and reopen the menu.');
     // Native messaging is limited to 1 MiB. The desktop only needs the two
     // selected tracks, not every format advertised by YouTube's player.
-    sabr={videoId:player.videoId,serverAbrStreamingUrl,videoPlaybackUstreamerConfig:player.ustreamerConfig,clientInfo:{clientName:player.clientName,clientVersion:player.clientVersion},formats:[video,audio].filter(Boolean),videoItag,audioItag,requestBody:captured.requestBody};
+    sabr={videoId:player.videoId,serverAbrStreamingUrl,videoPlaybackUstreamerConfig:player.ustreamerConfig,clientInfo:{clientName:player.clientName,clientVersion:player.clientVersion},formats:[video,audio].filter(Boolean),videoItag,audioItag,requestBody:captured?.requestBody};
   }
   const dashManifest = item.dashManifest || undefined;
   const baseUrl = httpUrl(item.baseUrl) || undefined;
@@ -507,10 +506,10 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
         const capture=player.sabr?await sabrCapture(sender.tab.id):undefined;
         const active={...player,sabrUrl:capture?.url||player.sabrUrl};
         let items=globalThis.youtubeMedia.choices(active,youtubeObserved.get(sender.tab.id)||[]);
-        if(!capture&&items.some(item=>item.sabrSelection)){
-          items=items.filter(item=>!item.sabrSelection);
-          if(!items.length)return {ok:true,items,notice:'Play this video for a few seconds so its streaming session can be captured, then reopen this menu.'};
-        }
+        // No captured streaming request (e.g. after YouTube's in-page navigation): still offer
+        // every quality. The desktop uses the player's streaming URL and, if YouTube refuses
+        // the stream, falls back to yt-dlp for this video (user report 2026-11-12: the menu
+        // showed only a subtitle file).
         return {ok:true,items};
       }
       await serial;

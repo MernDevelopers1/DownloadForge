@@ -174,6 +174,8 @@ const SCHEMA: &[(&str, &[&str], SettingKind)] = &[
     ("ytdlp.path", &["ytdlp_path"], SettingKind::Text),
     // P7-10 (torrent builds): find peers through the DHT (needed by most magnet links).
     ("torrent.dht", &["torrent_dht"], SettingKind::Bool),
+    // When YouTube refuses the browser's SABR stream, continue the job through yt-dlp (if found).
+    ("ytdlp.youtube_fallback", &[], SettingKind::Bool),
 ];
 
 /// Why a setting write was refused.
@@ -242,6 +244,7 @@ pub struct TypedSettings {
     pub proxy_bypass: String,
     pub ytdlp_path: String,
     pub torrent_dht: bool,
+    pub ytdlp_youtube_fallback: bool,
 }
 
 impl Default for TypedSettings {
@@ -291,6 +294,7 @@ impl Default for TypedSettings {
             proxy_bypass: String::new(),
             ytdlp_path: String::new(),
             torrent_dht: true,
+            ytdlp_youtube_fallback: true,
         }
     }
 }
@@ -428,6 +432,7 @@ impl TypedSettings {
             "proxy.bypass" => def.proxy_bypass,
             "ytdlp.path" => def.ytdlp_path,
             "torrent.dht" => def.torrent_dht.to_string(),
+            "ytdlp.youtube_fallback" => def.ytdlp_youtube_fallback.to_string(),
             _ => return None,
         };
         Some(v)
@@ -479,6 +484,7 @@ impl TypedSettings {
         let snd_on = flag("sounds.enabled", def.sounds_enabled)?;
         let av = flag("antivirus.enabled", def.antivirus_enabled)?;
         let dht = flag("torrent.dht", def.torrent_dht)?;
+        let yt_fallback = flag("ytdlp.youtube_fallback", def.ytdlp_youtube_fallback)?;
         let mut text = |k: &str, d: String| -> Result<String, E> { Ok(get(k)?.unwrap_or(d)) };
         Ok(Self {
             max_connections_per_download: max_conn_dl as u32,
@@ -533,6 +539,7 @@ impl TypedSettings {
             proxy_bypass: text("proxy.bypass", def.proxy_bypass)?,
             ytdlp_path: text("ytdlp.path", def.ytdlp_path)?,
             torrent_dht: dht,
+            ytdlp_youtube_fallback: yt_fallback,
         })
     }
 
@@ -642,6 +649,10 @@ impl TypedSettings {
             ("proxy.bypass", self.proxy_bypass.clone()),
             ("ytdlp.path", self.ytdlp_path.clone()),
             ("torrent.dht", self.torrent_dht.to_string()),
+            (
+                "ytdlp.youtube_fallback",
+                self.ytdlp_youtube_fallback.to_string(),
+            ),
         ]
     }
 }

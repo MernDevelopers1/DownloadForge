@@ -80,6 +80,11 @@ impl SabrDownloader {
         }
     }
 
+    /// The session this downloader streams (video id and the formats the user picked).
+    pub fn session(&self) -> &NormalizedSabrSession {
+        &self.session
+    }
+
     pub async fn execute(
         &self,
         job_id: &str,

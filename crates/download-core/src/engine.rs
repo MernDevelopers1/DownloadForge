@@ -163,6 +163,20 @@ pub struct EngineConfig {
     pub max_connections_per_host: usize,
     /// Action to take when target file already exists in the destination folder.
     pub file_exists_policy: FileExistsPolicy,
+    /// Largest byte range asked for in one request (None = the whole segment). YouTube's media
+    /// servers (googlevideo.com) always get 10 MiB: they pace one long range to playback speed.
+    pub max_request_bytes: Option<u64>,
+}
+
+/// yt-dlp's `http_chunk_size` for YouTube.
+const GOOGLEVIDEO_MAX_REQUEST: u64 = 10 * 1024 * 1024;
+
+fn request_cap(config: &EngineConfig, url: &str) -> Option<u64> {
+    config.max_request_bytes.filter(|c| *c > 0).or_else(|| {
+        let host = url::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+        (host == "googlevideo.com" || host.ends_with(".googlevideo.com"))
+            .then_some(GOOGLEVIDEO_MAX_REQUEST)
+    })
 }
 
 impl Default for EngineConfig {
@@ -173,6 +187,7 @@ impl Default for EngineConfig {
             progress_interval: Duration::from_millis(200),
             max_connections_per_host: 32,
             file_exists_policy: FileExistsPolicy::Rename,
+            max_request_bytes: None,
         }
     }
 }
@@ -245,8 +260,13 @@ struct Transfer {
 
 enum StreamEnd {
     Complete,
+    /// A capped request delivered all it asked for; the segment continues with the next range.
+    ChunkDone,
     Cancelled,
-    Interrupted { progressed: bool, err: HttpError },
+    Interrupted {
+        progressed: bool,
+        err: HttpError,
+    },
 }
 
 impl DownloadEngine {
@@ -1412,7 +1432,15 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
             }
         };
 
-        let end_opt = if open_ended { None } else { Some(end) };
+        let end_opt = if open_ended {
+            None
+        } else {
+            match request_cap(&t.config, &t.url) {
+                Some(cap) if t.ranges => Some(end.min(offset.saturating_add(cap - 1))),
+                _ => Some(end),
+            }
+        };
+        let capped = end_opt.is_some_and(|e| e < end);
         let _host_permit = tokio::select! {
             _ = t.token.cancelled() => return Ok(()),
             permit = t.host_limiter.acquire(&t.host) => permit,
@@ -1428,8 +1456,15 @@ async fn transfer_segment(t: &Transfer, idx: usize) -> Result<(), Failure> {
             )
             .await
         {
-            Ok(resp) => match stream_body(t, idx, resp).await.map_err(Failure::Fatal)? {
+            Ok(resp) => match stream_body(t, idx, resp, capped)
+                .await
+                .map_err(Failure::Fatal)?
+            {
                 StreamEnd::Complete | StreamEnd::Cancelled => return Ok(()),
+                StreamEnd::ChunkDone => {
+                    attempt = 0;
+                    continue;
+                }
                 StreamEnd::Interrupted { progressed, err } => {
                     if progressed {
                         attempt = 0; // forward progress: the connection is usable, keep going
@@ -1502,6 +1537,7 @@ async fn stream_body(
     t: &Transfer,
     idx: usize,
     resp: reqwest::Response,
+    capped: bool,
 ) -> Result<StreamEnd, EngineError> {
     let mut stream = resp.bytes_stream();
     let mut progressed = false;
@@ -1547,6 +1583,9 @@ async fn stream_body(
                 }
                 if seg.done || seg.remaining_bytes() == 0 {
                     return Ok(StreamEnd::Complete);
+                }
+                if capped && progressed {
+                    return Ok(StreamEnd::ChunkDone);
                 }
                 return Ok(StreamEnd::Interrupted {
                     progressed,

@@ -85,10 +85,21 @@ test('captured YouTube session survives a service worker restart',async()=>{
  await restarted.request({action:'download',item:{...item,startNow:true}},sender);
  assert.equal(restarted.nativeRequests[0].sabr.requestBody,'AQID');
 });
-test('SABR choices are hidden until the browser captures a usable session',async()=>{
+test('without a captured stream request every quality is still offered and sent with the player session',async()=>{
+ // User report 2026-11-12: after YouTube's in-page navigation the menu showed only a subtitle
+ // file. The desktop now falls back to yt-dlp when YouTube refuses the stream, so the qualities
+ // stay in the menu and the player's own streaming URL is sent (no captured request body).
  const h=harness(),sender={id:'extension-id',tab:{id:29,url:'https://www.youtube.com/watch?v=wLdZWyLOJCI'}};
- await h.request({action:'playerResponse',data:{videoId:'wLdZWyLOJCI',title:'Captured',sabr:true,sabrUrl:'https://r1.googlevideo.com/videoplayback?id=asset&sabr=1&expire=9999999999',ustreamerConfig:'AQID',clientName:1,clientVersion:'2.20261022.00.00',formats:[{itag:137,mimeType:'video/mp4',height:1080,qualityLabel:'1080p',bitrate:3000000},{itag:140,mimeType:'audio/mp4',bitrate:128000}]}},sender);
- const result=await h.request({action:'listForFrame'},sender);assert.equal(result.items.length,0);assert.match(result.notice,/captured/i);
+ const sabrUrl='https://r1.googlevideo.com/videoplayback?id=asset&sabr=1&expire=9999999999';
+ await h.request({action:'playerResponse',data:{videoId:'wLdZWyLOJCI',title:'Captured',sabr:true,sabrUrl,ustreamerConfig:'AQID',clientName:1,clientVersion:'2.20261022.00.00',formats:[{itag:137,mimeType:'video/mp4',height:1080,qualityLabel:'1080p',bitrate:3000000},{itag:140,mimeType:'audio/mp4',bitrate:128000}]}},sender);
+ const result=await h.request({action:'listForFrame'},sender);
+ const hd=result.items.find(i=>i.quality==='1080p');
+ assert.ok(hd&&hd.sabrSelection,'1080p missing: '+JSON.stringify(result));
+ await h.request({action:'download',item:{...hd,referer:sender.tab.url}},sender);
+ const sent=h.nativeRequests.at(-1);
+ assert.equal(sent.sabr.serverAbrStreamingUrl,sabrUrl);
+ assert.equal(sent.sabr.videoItag,137);
+ assert.equal(sent.sabr.requestBody,undefined);
 });
 test('duplicate browser downloads share one native handoff',async()=>{
  const h=harness();

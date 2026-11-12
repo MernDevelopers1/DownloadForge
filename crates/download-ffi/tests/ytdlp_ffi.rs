@@ -505,3 +505,78 @@ fn proxy_password_is_not_on_the_ytdlp_command_line() {
         "config file must be private: {cfg}"
     );
 }
+
+// User report 2026-11-12: YouTube downloads from the browser failed. YouTube's SABR stream now
+// answers our client with "reload player" and no media even with the browser's PO token. With
+// yt-dlp installed, the same job falls back to yt-dlp for that video, at the height the user
+// picked, and completes.
+#[test]
+fn a_sabr_job_without_media_falls_back_to_ytdlp_at_the_chosen_height() {
+    use download_sabr::{MockSabrOptions, MockSabrServer};
+    let rt = rt();
+    let body = fixture(400 * 1024);
+    let media = rt.block_on(MockServer::start(body.clone(), Faults::default()));
+    let sabr = rt.block_on(MockSabrServer::start(MockSabrOptions {
+        no_media: true,
+        ..Default::default()
+    }));
+    let e = Env::new("sabr-fallback");
+    // The fake yt-dlp records its arguments and prints a single progressive file.
+    let args = e.root.join("bin/args.txt");
+    let out = e.root.join("bin/out.json");
+    std::fs::write(&out, progressive(&media.url, "Show")).unwrap();
+    let bin = e.root.join("bin/yt-dlp");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\ncat '{}'\n",
+            args.display(),
+            out.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let session = format!(
+        r#"{{"videoId":"gVXPgchtBb8","serverAbrStreamingUrl":"{}","videoPlaybackUstreamerConfig":"Y2Zn","videoItag":160,"audioItag":140,
+            "formats":[{{"itag":160,"mimeType":"video/mp4","height":144,"width":256}},{{"itag":140,"mimeType":"audio/mp4"}}]}}"#,
+        sabr.base_url
+    );
+    let (s, d, n) = (
+        CString::new(session).unwrap(),
+        CString::new(e.root.join("out").to_str().unwrap()).unwrap(),
+        CString::new("Show 144p.mp4").unwrap(),
+    );
+    let mut id = [0 as c_char; 64];
+    let rc = unsafe {
+        df_download_add_sabr(
+            e.h,
+            s.as_ptr(),
+            n.as_ptr(),
+            d.as_ptr(),
+            std::ptr::null(),
+            id.as_mut_ptr(),
+            64,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let id = unsafe { CStr::from_ptr(id.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(e.start(&id), DF_OK);
+    let done = e.wait(&id, DF_STATUS_COMPLETE, 0);
+    let path = done.final_path.expect("final path");
+    assert_eq!(
+        sha256_hex(&std::fs::read(&path).unwrap()),
+        sha256_hex(&body)
+    );
+    let a = std::fs::read_to_string(&args).expect("yt-dlp never ran");
+    assert!(
+        a.contains("https://www.youtube.com/watch?v=gVXPgchtBb8"),
+        "{a}"
+    );
+    assert!(
+        a.contains("height<=144"),
+        "the chosen quality was not kept: {a}"
+    );
+}

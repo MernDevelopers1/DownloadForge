@@ -235,6 +235,8 @@ struct ResolveSpec {
     public_only: bool,
     /// Browser headers (Referer, User-Agent...), already filtered.
     headers: HashMap<String, String>,
+    /// yt-dlp format selector; None = best video + best audio.
+    format: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -474,6 +476,9 @@ enum Outcome {
     Done,
     Cancelled,
     Failed(String, String),
+    /// The job was turned into another kind (YouTube SABR → yt-dlp) and must be prepared and
+    /// run again.
+    Requeued,
 }
 
 fn engine_failure(e: &EngineError) -> Outcome {
@@ -1054,7 +1059,7 @@ async fn resolve_step(
     let r = download_ytdlp::resolve_with_proxy(
         &bin,
         &page,
-        None,
+        spec.format.as_deref(),
         proxy_url.as_deref(),
         std::time::Duration::from_secs(120),
     )
@@ -1197,6 +1202,7 @@ fn resolve_spec_of(
         connections,
         public_only: auth.is_some_and(|a| a.public_only),
         headers: auth.map(|a| a.custom_headers.clone()).unwrap_or_default(),
+        format: None,
     }
 }
 
@@ -1312,10 +1318,12 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
             Outcome::Failed(code, msg) => {
                 emit_status(&shared, &job_id, &last, DF_STATUS_ERROR, Some((code, msg)))
             }
-            Outcome::Done | Outcome::Cancelled => {}
+            Outcome::Done | Outcome::Cancelled | Outcome::Requeued => {}
         }
         safe_lock(&shared.active_jobs).remove(&job_id);
-        if cancelled && active.resume_requested.load(Ordering::SeqCst) {
+        if matches!(outcome, Outcome::Requeued) && !cancelled {
+            spawn_prepare(shared, &rt2, job_id);
+        } else if cancelled && active.resume_requested.load(Ordering::SeqCst) {
             spawn_run(shared, &rt2, job_id);
         } else if !cancelled {
             // The job may have run inside its queue or been started by hand while it waited;
@@ -1328,7 +1336,7 @@ fn spawn_run(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: String) {
                             shared.scheduler.on_job_failed(&queue_name, &job_id);
                         (next, act)
                     }
-                    Outcome::Cancelled => (Vec::new(), None),
+                    Outcome::Cancelled | Outcome::Requeued => (Vec::new(), None),
                 };
                 start_queued(&shared, &rt2, &queue_name, next_jobs);
                 if let Some(action) = drained {
@@ -1644,6 +1652,16 @@ async fn run_sabr(
                 "SABR streaming URL blocked by public_only policy".into(),
             )
         }
+        Err(
+            ref e @ (download_sabr::SabrStreamError::NoMedia(_)
+            | download_sabr::SabrStreamError::ServerSabrError(..)
+            | download_sabr::SabrStreamError::HttpStatus(403)),
+        ) if sabr_to_ytdlp(shared, job_id, d.session()) => {
+            tracing::warn!(
+                "[download-ffi] YouTube stream failed ({e}); job {job_id} continues through yt-dlp"
+            );
+            Outcome::Requeued
+        }
         Err(e) => {
             if let Ok(storage) = shared.storage.lock() {
                 if let Ok(Some(mut r)) = storage.get_download(job_id) {
@@ -1658,6 +1676,90 @@ async fn run_sabr(
         }
     };
     (outcome, last)
+}
+
+/// YouTube's SABR stream refused us (no media / "reload player"): when yt-dlp is installed, turn
+/// the job into a yt-dlp resolve of the same video at the height the user picked (ADR-0004:
+/// yt-dlp extracts, the engine downloads). Returns false when yt-dlp is missing or the job is gone.
+fn sabr_to_ytdlp(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    session: &download_sabr::NormalizedSabrSession,
+) -> bool {
+    let configured = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_setting_or_default("ytdlp.path").ok())
+        .unwrap_or_default();
+    let configured = (!configured.trim().is_empty()).then(|| PathBuf::from(configured.trim()));
+    let enabled = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| s.get_setting_or_default("ytdlp.youtube_fallback").ok())
+        .is_none_or(|v| v.trim() != "false");
+    if !enabled || download_ytdlp::find(configured.as_deref()).is_none() {
+        return false;
+    }
+    // A SABR job runs on one connection; the yt-dlp tracks use the user's default.
+    let connections = shared
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| {
+            s.get_setting_or_default("connection.max_connections_per_download")
+                .ok()
+        })
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(8)
+        .clamp(1, 32);
+    let page = format!("https://www.youtube.com/watch?v={}", session.video_id);
+    let format = match &session.video_format {
+        Some(v) => match v.height {
+            // H.264 + AAC first (plays everywhere, like the "MP4" the menu shows), then any codec.
+            Some(h) => format!(
+                "bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+            ),
+            None => "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba/b".to_string(),
+        },
+        None => "ba[ext=m4a]/ba/b".to_string(),
+    };
+    let spec = {
+        let Ok(storage) = shared.storage.lock() else {
+            return false;
+        };
+        let Ok(Some(mut r)) = storage.get_download(job_id) else {
+            return false;
+        };
+        if storage.set_resolved_source(job_id, &page).is_err() {
+            return false;
+        }
+        r.kind = download_storage::DownloadKind::Plain;
+        r.connections = connections as u32;
+        r.url = page.clone();
+        r.status = "probing".to_string();
+        r.error_code = None;
+        r.error_message = None;
+        r.updated_at = iso8601_now();
+        let _ = storage.upsert_download(&r);
+        ResolveSpec {
+            dir: PathBuf::from(&r.directory),
+            filename: r.filename.clone(),
+            connections,
+            public_only: r.public_only,
+            headers: HashMap::new(),
+            format: Some(format),
+        }
+    };
+    let mut jobs = safe_lock(&shared.jobs);
+    let Some(entry) = jobs.get_mut(job_id) else {
+        return false;
+    };
+    entry.kind = JobKind::Resolve(spec);
+    entry.phase = Phase::Preparing;
+    entry.start_when_ready = true;
+    true
 }
 
 /// Runs an FTP/FTPS job (P7-3) with the current Site Manager login and file-exists policy.
@@ -6541,6 +6643,7 @@ pub unsafe extern "C" fn df_download_add_resolved(
             connections: connections.clamp(1, 32) as usize,
             public_only,
             headers: auth.map(|a| a.custom_headers).unwrap_or_default(),
+            format: None,
         };
         let job_id = Uuid::new_v4().to_string();
         let rec = download_storage::DownloadRecord {
