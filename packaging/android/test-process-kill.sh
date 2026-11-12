@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
+export PATH="/home/mern-developer/.local/share/android-sdk/platform-tools:${PATH}"
+
 echo "=== DownloadForge Android Process-Kill & Resume Verification ==="
 
 # 1. Check device connectivity
@@ -14,6 +16,9 @@ if [ -z "${DEVICE_STATUS}" ]; then
     exit 1
 fi
 echo "Target device connected."
+
+echo "=== Ensuring latest APK is installed ==="
+adb install -r "${WORKSPACE_ROOT}/android/app/build/outputs/apk/debug/app-debug.apk"
 
 # 2. Build testkit device_server binary
 echo "=== Building testkit device_server ==="
@@ -63,10 +68,15 @@ adb reverse "tcp:${PORT}" "tcp:${PORT}"
 # 5. Clean prior test file
 adb shell run-as com.downloadforge.app.debug rm -f files/downloads/kill_fixture.bin || true
 
-# 6. Trigger download via TestDownloadReceiver
+# 6. Bring app to foreground and trigger download via TestDownloadReceiver
+echo "Launching app in foreground..."
+adb shell am start -n com.downloadforge.app.debug/com.downloadforge.app.ui.MainActivity
+sleep 1
+
 TEST_URL="http://127.0.0.1:${PORT}/files/fixture.bin"
 echo "Triggering download of ${TEST_URL} via broadcast..."
 adb shell am broadcast -a com.downloadforge.app.TEST_DOWNLOAD \
+    -n com.downloadforge.app.debug/com.downloadforge.app.TestDownloadReceiver \
     --es url "${TEST_URL}" \
     --es filename "kill_fixture.bin" \
     --ei connections 4
@@ -131,3 +141,4 @@ else
     echo "FAILURE: Checksum mismatch after resume!"
     exit 1
 fi
+

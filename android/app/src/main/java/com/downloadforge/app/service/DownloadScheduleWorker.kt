@@ -22,8 +22,10 @@ class DownloadScheduleWorker(
     override suspend fun doWork(): Result {
         // Crucial rule for Android 12+: Never start foreground service from background worker!
         // Instead, use setForeground(ForegroundInfo) directly inside the worker.
+        android.util.Log.i("ScheduleWorker", "DownloadScheduleWorker doWork started in background. Calling setForeground()...")
         val foregroundInfo = createForegroundInfo("Running scheduled downloads…")
         setForeground(foregroundInfo)
+        android.util.Log.i("ScheduleWorker", "setForeground() succeeded without exception.")
 
         val engine = DownloadForgeApplication.instance.engine
 
@@ -31,10 +33,12 @@ class DownloadScheduleWorker(
         val jobs = try {
             engine.listDownloads()
         } catch (e: Exception) {
+            android.util.Log.e("ScheduleWorker", "Failed to list downloads: ${e.message}", e)
             return Result.failure()
         }
 
         val candidates = jobs.filter { it.status == "queued" || it.status == "paused" }
+        android.util.Log.i("ScheduleWorker", "Found ${candidates.size} queued/paused candidate jobs.")
         if (candidates.isEmpty()) {
             return Result.success()
         }
@@ -141,3 +145,4 @@ class DownloadScheduleWorker(
         }
     }
 }
+

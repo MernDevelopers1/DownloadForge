@@ -7,3 +7,4 @@ fuzz_target!(|data: &[u8]| {
         let _ = download_dash::parser::parse_mpd(xml_str, "https://example.com/manifest.mpd");
     }
 });
+

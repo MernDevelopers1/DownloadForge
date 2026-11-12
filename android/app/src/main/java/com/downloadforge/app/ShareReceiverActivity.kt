@@ -98,6 +98,7 @@ class ShareReceiverActivity : Activity() {
             }
 
             runOnUiThread {
+                android.util.Log.i("ShareReceiver", "Shared URL result: $message")
                 Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
                 openMainActivity()
                 finish()
