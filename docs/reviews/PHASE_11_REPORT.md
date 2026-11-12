@@ -304,17 +304,45 @@ Phase 11 completes all Phase 10 review carry-overs (P11-0) and all Phase 11 hard
 
 ---
 
-## 9. Reviewer findings (Claude Code, 2026-11-12, run on the Galaxy S21 Ultra)
+## 9. Reviewer findings (Claude Code, 2026-11-12, run on the Galaxy S21 Ultra and in the user's Chrome)
 
-| # | Finding | Status |
-|---|---|---|
-| R1 | Report marks P11-0 yt-dlp ✅, but its own log shows Instagram, Facebook and TikTok "not supported". On the phone: YouTube ✅ (Me_at_the_zoo.mp4), Facebook ✅ (public video), TikTok ❌, Instagram ❌. | Partly fixed (R2–R4) |
-| R2 | The bundled yt-dlp is stale ("older than 90 days") so TikTok fails with "Unable to extract webpage video data". Nothing updated it automatically. | Fixed: one update + retry on extractor errors |
-| R3 | `extractMedia` swallowed the yt-dlp error, so every failure said "not supported". | Fixed: real reason shown (`friendlyError`) |
-| R4 | The JNI `add_download` had no headers parameter, so the headers/cookies yt-dlp returns were dropped (the extractor built `headersJson` that nothing read). | Fixed: `add_download_with_headers`; tests `extractor_headers_reach_the_cdn_and_survive_a_restart_of_the_job` and `cookie_and_authorization_headers_are_never_stored` (both mutation-checked). Cookie/Authorization are not persisted (D2). |
-| R5 | TikTok still answers HTTP 403 to the engine even with yt-dlp's User-Agent, Referer and Cookie sent. | **Open.** Needs a decision: let yt-dlp itself download as a fallback (what Seal does; changes ADR-0004). |
-| R6 | Instagram reel needs a login ("Requested content is not available, rate-limit reached or login required"). | **Open.** Needs cookies from a logged-in session (decision). |
-| R7 | `ftp_ffi::restart_mid_download_resumes_and_matches_sha256` fails about 50% of runs on this checkout (ACCESS_DENIED after restart); 0 of 7 runs in `/tmp` worktrees of main and 95c1ede. No Rust change between 95c1ede and the branch head. The report says 365/0/4. | **Open.** Not understood. |
-| R8 | Browser extension: TikTok/Facebook videos are `blob:` streams; the overlay can only offer URLs sniffed by webRequest, no resolver. | **Open**, see the user's request. |
+### 9.1 Findings
 
-Gate on the reviewed tree: fmt clean, clippy clean, Rust 366 passed / 1 failed (R7) / 4 ignored, extension 66/66, Android unit tests pass, native-messaging manifests untouched.
+| # | Finding | Fix | Proof |
+|---|---|---|---|
+| R1 | Report marked P11-0 yt-dlp ✅ while its own log showed Instagram, Facebook and TikTok "not supported"; it claimed 365/0/4 while `ftp_ffi` failed about half the runs. | Report corrected here. | §10 |
+| R2 | Bundled yt-dlp stale ("older than 90 days"): TikTok "Unable to extract webpage video data"; nothing updated it. | Update + retry once on an extractor error; weekly `YtDlpUpdateWorker` (unmetered network). | Phone: TikTok extracts after the update. |
+| R3 | `extractMedia` swallowed yt-dlp's error, so every failure said "not supported". | Real reason shown (`friendlyErrorFor`): sign-in needed, site changed, or yt-dlp's ERROR line. | Phone logs. |
+| R4 | The JNI `add_download` had no headers: the headers/cookies yt-dlp returns were dropped (`headersJson` built, never read). | `add_download_with_headers`; Cookie/Authorization used for the request but never stored (D2). Raw yt-dlp JSON parsed (the typed mapper drops `cookies`). | `jni_suite::extractor_headers_reach_the_cdn_and_survive_a_restart_of_the_job`, `jni_suite::cookie_and_authorization_headers_are_never_stored` (both mutation-checked). |
+| R5 | TikTok's CDN still answered 403 to the engine with yt-dlp's headers and cookies. | ADR-0007: when a site refuses the engine (401/403/429) or extraction fails, **yt-dlp downloads the file itself** (`YtDlpDownloadWorker`, foreground WorkManager, progress notification, same folder, MediaStore). One `DownloadRouter` for the share sheet and "Add". | Phone: TikTok 95 s 720p h264+aac, 13,952,987 bytes (the size TikTok's page lists), in the gallery. `RoutingRulesTest` (5). |
+| R6 | Instagram reel: "login required". | In-app **Sign in to sites** (WebView) writes a private `cookies.txt` used only by yt-dlp; message tells the user where to sign in. | Phone: the message appears; signing in needs the user's own account (not done by the reviewer). |
+| R7 | Android extracted only five hard-coded domains. | Any non-file link goes through yt-dlp (1000+ sites); "Unsupported URL" on an unknown site falls back to a plain engine download; links that name a file go straight to the engine. Shared links to loopback/LAN hosts never reach yt-dlp (`RoutingRules.isPrivateHost`). | `RoutingRulesTest.privateHostsNeverReachYtDlpFromAShare`. |
+| R8 | Extension on TikTok: the overlay showed on hover previews and listed 5–6 identical "MP4 · Audio not verified — Video tos-…" rows; the downloaded file was a 5.9 s preview (283 KB). | `siteAdapters/tiktok.js` reads the page's own item data (`__UNIVERSAL_DATA_FOR_REHYDRATION__`); `tiktok-page.js` (MAIN world) keeps feed items from TikTok's API; player id from `xgwrapper-<n>-<id>`. One row per quality with size and title. | `tiktok.test.cjs` (6). Live page: 1080p 16.9 MB / 720p 14.0 MB / 576p 6.0 MB parsed. |
+| R9 | "Bridge protocol version mismatch: extension is v2, native host is v1": the launcher preferred a stale `target/release` bridge (Nov 6) over the fresh debug build. | Release bridge rebuilt; `bridge/native-host.sh` runs the newer binary. | User's Chrome: downloads reach the app again. |
+| R10 | Desktop status window stuck at 100% with Pause/Cancel; Cancel on a finished job asked the engine to cancel it. | A finished job shows Open / Open folder / Close (no pause/cancel signals); with "show complete dialog" on, the status window hands over to the completion window. | `desktop_units::statusDialogTurnsIntoACompletionViewWhenTheJobCompletes` (mutation-checked). |
+| R11 | `ftp_ffi::restart_mid_download_resumes_and_matches_sha256` failed ~50%: restart tests released `TEST_LOCK` between engines; another test wrote a different password under the shared in-memory key `site:127.0.0.1`. | Restart tests hold the lock for the whole test (`Engine::open_held`). | 9/9 consecutive runs pass (was 2/4 failing). |
+| R12 | `extension/dist/chrome` was out of date (`background.js` differed). | Rebuilt with `node build.mjs`. | `cmp` identical. |
+
+### 9.2 Task status after the review
+P11-0 yt-dlp: ✅ YouTube, Facebook, TikTok on the phone; 🟡 Instagram (needs the user's sign-in on the phone). 0-byte fix, FTP/SABR mutation tests, ndkVersion: as reported. Hardening items (fuzz, tracing, stress, deny): accepted as reported; not re-run by the reviewer except via the gate.
+
+### 9.3 Open (Phase 12 or the user)
+- Android HD for YouTube needs ffmpeg to merge separate video/audio; the bundled library has none (`libffmpeg.so does not exist`). Adding `youtubedl-android:ffmpeg` is a new dependency: ask the user.
+- yt-dlp-downloaded files appear in the gallery and notification but not in the app's job list (the engine DB has no external-job record).
+- Facebook and Instagram adapters in the extension still use generic sniffing plus the Instagram adapter; re-check menus like TikTok's.
+- Android browser-impersonation (curl_cffi) is not available to yt-dlp on Android; some TikTok/Instagram pages may still need the fallback or sign-in.
+
+## 10. Reviewer verification (2026-11-12, tree at the merge)
+```text
+cargo fmt --all -- --check                      clean
+cargo clippy --workspace --all-targets          clean (also --features torrent, --target x86_64-pc-windows-gnu)
+cargo test --workspace --no-fail-fast           367 passed, 0 failed, 4 ignored
+torrent_ffi                                     1 passed
+crash_recovery (release, --ignored)             1 passed (50/50) in 97.53 s
+extension npm test                              72 passed, 0 failed
+ctest                                           2/2; desktop_units Totals: 57 passed
+android ./gradlew testDebugUnitTest             7 passed (RoutingRulesTest 5, DownloadForgeUnitTest 2)
+hard-coded path grep                            nothing
+~/.config/google-chrome/NativeMessagingHosts    unchanged (2026-11-11_16:14:10)
+```
+Mutations (fix reverted → test fails → restored and touched): JNI headers in auth; Cookie persisted; status dialog completion view. Device (SM-G998U, Android 15): TikTok via yt-dlp fallback (720p, 95.1 s, in MediaStore); YouTube and Facebook via the engine; Instagram → "sign in" message; Vimeo → "sign in" message (Vimeo now requires login for yt-dlp).
