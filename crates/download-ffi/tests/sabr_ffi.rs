@@ -536,3 +536,65 @@ fn browser_resend_preserves_public_only_after_a_restart() {
         "resumed SABR job must enforce public_only"
     );
 }
+
+// User report 2026-11-12: a YouTube download sent ~5000 requests that returned no media (the
+// server wanted a PO token), then merged two empty files and failed in FFmpeg ("moov atom not
+// found"). It must stop after a few empty answers, say why, and leave no output file.
+#[test]
+fn a_session_that_gets_no_media_fails_fast_with_the_reason() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(MockSabrServer::start(MockSabrOptions {
+        no_media: true,
+        ..Default::default()
+    }));
+    let f = Fixture::new("sabr_no_media");
+    let c_sabr = CString::new(sample_sabr_json(&server.base_url)).unwrap();
+    let c_dest = CString::new(f.out.to_str().unwrap()).unwrap();
+    let c_name = CString::new("nothing.mp4").unwrap();
+    let mut id_buf = [0 as c_char; 64];
+    let rc = unsafe {
+        df_download_add_sabr(
+            f.handle,
+            c_sabr.as_ptr(),
+            c_name.as_ptr(),
+            c_dest.as_ptr(),
+            std::ptr::null(),
+            id_buf.as_mut_ptr(),
+            64,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let id = unsafe { CStr::from_ptr(id_buf.as_ptr()) }.to_owned();
+    assert_eq!(unsafe { df_download_start(f.handle, id.as_ptr()) }, DF_OK);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut message = None;
+    while std::time::Instant::now() < deadline && message.is_none() {
+        let mut list: *mut DfJobInfo = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        if unsafe { df_download_list(f.handle, &mut list, &mut count) } == DF_OK && count > 0 {
+            let item = unsafe { &*list };
+            assert_ne!(item.status, DF_STATUS_COMPLETE, "an empty stream completed");
+            if item.status == DF_STATUS_ERROR && !item.error_message.is_null() {
+                message = Some(
+                    unsafe { CStr::from_ptr(item.error_message) }
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            unsafe { df_download_list_free(list, count) };
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let message = message.expect("the job never failed");
+    assert!(message.to_lowercase().contains("no media"), "{message}");
+    assert!(message.contains("PO token"), "{message}");
+    assert!(
+        !message.contains("moov"),
+        "it still ran the muxer: {message}"
+    );
+    let requests = server
+        .request_count
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(requests <= 5, "kept asking: {requests} requests");
+    assert!(!f.out.join("nothing.mp4").exists());
+}

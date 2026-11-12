@@ -2149,6 +2149,11 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                 Ok(s) => s,
                 Err(_) => return std::ptr::null_mut(),
             };
+            // The engine log: <data dir>/logs/downloadforge.log (data dir = parent of parts/).
+            {
+                let parts = std::path::Path::new(parts_path_str);
+                download_core::init_logging(parts.parent().unwrap_or(parts));
+            }
             let runtime = match Runtime::new() {
                 Ok(rt) => rt,
                 Err(_) => return std::ptr::null_mut(),

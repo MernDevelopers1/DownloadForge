@@ -17,6 +17,9 @@ pub struct MockSabrOptions {
     pub video_chunks: Vec<Vec<u8>>,
     /// Audio track chunks to stream (itag 140).
     pub audio_chunks: Vec<Vec<u8>>,
+    /// Like YouTube without a PO token: answer every request with only a
+    /// StreamProtectionStatus (attestation required) part and no media.
+    pub no_media: bool,
 }
 
 pub struct MockSabrServer {
@@ -88,6 +91,19 @@ impl MockSabrServer {
                                 err.encode(&mut err_buf).unwrap();
                                 let ump_payload = encode_ump_frame(UmpPartId::SabrError, &err_buf);
 
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    ump_payload.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                let _ = stream.write_all(&ump_payload).await;
+                                return;
+                            }
+
+                            if opts.no_media {
+                                let mut b = Vec::new();
+                                StreamProtectionStatus { status: Some(3) }.encode(&mut b).unwrap();
+                                let ump_payload = encode_ump_frame(UmpPartId::StreamProtectionStatus, &b);
                                 let header = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                     ump_payload.len()

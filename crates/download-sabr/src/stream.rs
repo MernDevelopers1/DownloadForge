@@ -41,7 +41,12 @@ pub enum SabrStreamError {
     Blocked,
     #[error("Download was cancelled")]
     Cancelled,
+    #[error("YouTube sent no media: {0}")]
+    NoMedia(String),
 }
+
+/// Consecutive answers without media after which a SABR session is given up.
+const MAX_EMPTY_RESPONSES: u32 = 3;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -166,6 +171,9 @@ impl SabrDownloader {
 
         let mut request_num = 0;
         let max_requests = 5000; // safety ceiling
+        let mut empty_responses = 0u32;
+        let mut protection_status: Option<i32> = None;
+        let mut finished = false;
 
         while request_num < max_requests {
             if cancel_token.is_cancelled() {
@@ -178,10 +186,12 @@ impl SabrDownloader {
                 audio_end_segment > 0 && audio_last_completed_segment >= audio_end_segment;
 
             if video_done && audio_done {
+                finished = true;
                 break;
             }
 
             request_num += 1;
+            let downloaded_before = total_downloaded;
             let elapsed_ms = start_time.elapsed().as_millis() as i64;
 
             // Build ClientAbrState
@@ -347,6 +357,7 @@ impl SabrDownloader {
 
             let mut stream = response.bytes_stream();
             let mut ump_reader = UmpReader::new();
+            let mut part_ids: Vec<u32> = Vec::new();
 
             while let Some(chunk_res) = stream.next().await {
                 if cancel_token.is_cancelled() {
@@ -357,6 +368,9 @@ impl SabrDownloader {
                 ump_reader.feed(&chunk);
 
                 while let Some(part) = ump_reader.next_part() {
+                    if part_ids.len() < 64 {
+                        part_ids.push(part.part_type as u32);
+                    }
                     match part.part_type {
                         UmpPartId::SabrError => {
                             if let Ok(err) = SabrError::decode(&part.data[..]) {
@@ -509,10 +523,49 @@ impl SabrDownloader {
                         UmpPartId::EndOfTrack => {
                             // Track finished
                         }
+                        UmpPartId::StreamProtectionStatus => {
+                            if let Ok(p) = StreamProtectionStatus::decode(&part.data[..]) {
+                                protection_status = p.status;
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
+
+            // A server that keeps answering without media (no PO token, expired session) used
+            // to be asked 5000 times, after which two empty files were muxed.
+            if total_downloaded == downloaded_before {
+                tracing::info!(
+                    "[download-sabr] request {request_num} for job {job_id}: no media; parts {:?}; po_token {}; client {:?} {:?}",
+                    part_ids,
+                    self.session.po_token_bytes.as_ref().map_or(0, |t| t.len()),
+                    self.session.client_info.client_name,
+                    self.session.client_info.client_version
+                );
+                empty_responses += 1;
+                if empty_responses >= MAX_EMPTY_RESPONSES {
+                    break;
+                }
+            } else {
+                empty_responses = 0;
+            }
+        }
+
+        if !finished {
+            drop(video_file);
+            drop(audio_file);
+            let _ = tokio::fs::remove_file(&video_part_path).await;
+            let _ = tokio::fs::remove_file(&audio_part_path).await;
+            let reason = match protection_status {
+                Some(2) | Some(3) => "YouTube requires a PO token (attestation) for this video. Play it in the browser for a few seconds, then download again from the DownloadForge menu".to_string(),
+                _ if total_downloaded == 0 => format!(
+                    "{empty_responses} answers in a row without media. Reopen the video in the browser and download again (the PO token or session may have expired)"
+                ),
+                _ => format!("the stream stopped after {total_downloaded} bytes before both tracks ended; reopen the video and download again"),
+            };
+            tracing::warn!("[download-sabr] {} for job {job_id}", reason);
+            return Err(SabrStreamError::NoMedia(reason));
         }
 
         // Flush and close temp files

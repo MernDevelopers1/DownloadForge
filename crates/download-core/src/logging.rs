@@ -34,6 +34,26 @@ pub fn redact_url(raw: &str) -> String {
 }
 
 /// Visitor that collects formatted event fields and redacts detected URLs.
+/// Redacts every http(s)/ftp URL inside a log message (passwords, query tokens).
+pub fn redact_urls_in(message: &str) -> String {
+    message
+        .split(' ')
+        .map(|w| {
+            let lower = w.to_ascii_lowercase();
+            if lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("ftp://")
+                || lower.starts_with("ftps://")
+            {
+                redact_url(w)
+            } else {
+                w.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 struct MessageVisitor {
     message: String,
 }
@@ -126,13 +146,19 @@ impl Subscriber for DownloadForgeSubscriber {
             .unwrap_or_default()
             .as_secs();
 
+        let message = redact_urls_in(&visitor.message);
         let line = format!(
             "[{}] [{}] [{}] {}\n",
             now,
             event.metadata().level(),
             event.metadata().target(),
-            visitor.message
+            message
         );
+        // Warnings and errors also go to stderr, as the eprintln! calls they replaced did (the
+        // browser bridge's stderr lands in the system journal).
+        if *event.metadata().level() <= Level::WARN {
+            eprint!("{line}");
+        }
 
         if let Ok(mut guard) = self.file.lock() {
             if let Some(f) = guard.as_mut() {
@@ -153,7 +179,12 @@ pub fn init_logging(data_dir: &Path) {
     INIT_LOGGER.call_once(|| {
         let log_dir = data_dir.join("logs");
         let log_file = log_dir.join("downloadforge.log");
-        let subscriber = DownloadForgeSubscriber::new(Some(log_file), Level::DEBUG);
+        // Keep one previous file; start a new one past 5 MiB.
+        if std::fs::metadata(&log_file).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+            let _ = std::fs::rename(&log_file, log_dir.join("downloadforge.log.1"));
+        }
+        // INFO: DEBUG let the HTTP stack write a line per pooled connection (10k lines a video).
+        let subscriber = DownloadForgeSubscriber::new(Some(log_file), Level::INFO);
         let _ = tracing::subscriber::set_global_default(subscriber);
     });
 }

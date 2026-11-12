@@ -249,3 +249,10 @@ pub struct SabrContextUpdate {
     #[prost(bytes = "vec", optional, tag = "2")]
     pub value: Option<Vec<u8>>,
 }
+
+/// UMP part 58: whether the stream needs attestation (1 ok, 2 pending, 3 required).
+#[derive(Clone, PartialEq, Message)]
+pub struct StreamProtectionStatus {
+    #[prost(int32, optional, tag = "1")]
+    pub status: Option<i32>,
+}
