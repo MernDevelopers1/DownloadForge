@@ -15,14 +15,29 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **340 passed, 0 failed, 4 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations` pass with `-- --ignored`; two real-keyring tests are run by hand) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (98.5 s at the Phase 9 review) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **352 passed, 0 failed, 4 ignored** (`large_256mib_32_connections` and `crash_recovery_50_iterations` pass with `-- --ignored`; two real-keyring tests are run by hand) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (139.1 s at Phase 10 verification) |
 | 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.17 s** on this machine |
 | Browser extension (single shared source) | `cd extension && npm test` | **66 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 54 QtTest results on real widgets (with `HOME` sandboxed) (offscreen), incl. 10 real downloads with the event-loop gap p99 ≤ 16 ms (worst ≤ 100 ms), the link picker driven over the real IPC socket, the browser File Info path, power countdown, Scheduler dialog round trip, wildcard batch expansion, drop target, clipboard monitor, site grabber, and CLI IPC command dispatch |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **2/2 passed**; `desktop_units` = 48 QtTest cases + `c_abi` = 17 QtTest cases (65 QtTest results total on real widgets with `HOME` sandboxed) (offscreen) |
+| Android JVM Unit Tests | `cd android && ./gradlew test` | **3 passed, 0 failed** (`DownloadForgeUnitTest` covering progress math, job summaries, public-only policy) |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings` (also `--features torrent`, and `--target x86_64-pc-windows-gnu -p download-core -p download-bridge -p download-ffi`), `cargo fmt --all -- --check` | clean, run with the exact commands shown |
 
-Before the Phase 9 review the counts were 332 Rust tests and 65 extension tests (the review added 8 and 1); before the Phase 8 review they were 305 Rust tests and 50 QtTest results (the review added 22 and 2); before the Phase 7 review the counts were 263 Rust tests and 44 QtTest results; before Phase 7 they were 180 Rust tests, 58 extension tests and 40 QtTest results; before the Phase 6 review the counts were 179 Rust tests, 50 extension tests and 38 QtTest results; before Phase 6 they were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review reports: [PHASE_7_REPORT.md](docs/reviews/PHASE_7_REPORT.md), [PHASE_8_REPORT.md](docs/reviews/PHASE_8_REPORT.md), [PHASE_9_REPORT.md](docs/reviews/PHASE_9_REPORT.md). DF_ABI_VERSION is 11.
+Before Phase 10 the counts were 340 Rust tests and 54 QtTest results (Phase 10 added 12 Rust tests and 11 QtTest results, bringing totals to 352 Rust and 65 QtTest); before the Phase 9 review the counts were 332 Rust tests and 65 extension tests (the review added 8 and 1); before the Phase 8 review they were 305 Rust tests and 50 QtTest results (the review added 22 and 2); before the Phase 7 review the counts were 263 Rust tests and 44 QtTest results; before Phase 7 they were 180 Rust tests, 58 extension tests and 40 QtTest results; before the Phase 6 review the counts were 179 Rust tests, 50 extension tests and 38 QtTest results; before Phase 6 they were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review reports: [PHASE_7_REPORT.md](docs/reviews/PHASE_7_REPORT.md), [PHASE_8_REPORT.md](docs/reviews/PHASE_8_REPORT.md), [PHASE_9_REPORT.md](docs/reviews/PHASE_9_REPORT.md), [PHASE_10_REPORT.md](docs/reviews/PHASE_10_REPORT.md). DF_ABI_VERSION is 11.
+
+### Phase 10 task status (Phase 9 carry-overs, Android)
+
+Antigravity implemented it on `phase-10-android`.
+
+| Package | Status | Notes |
+|---|---|---|
+| P10-0 Phase 9 leftovers | ✅ (Linux) | All 12 items from PHASE_9_REPORT §9.3 resolved: per-user installer scope, allowed-ids.json sync, FTP 421 atomic floor, Basic auth connect target check, sanitized_url roundtrip with % and ftps, MockProxy forwarding, async proxy password loading in df_engine_create, Site Manager stale response guard, DASH Retry-After date parsing and tests, ffi_lifecycle flake root-cause fixed. (Commit `3e8908e`). |
+| P10-1 crates/download-jni | ✅ | UniFFI binding crate on top of download-api. Cross-compiled via cargo ndk for arm64-v8a and x86_64. Off-thread runtime management with safe Drop guard. Native test suite passes 3/3. |
+| P10-2 Kotlin/Compose app UI | ✅ | Jetpack Compose app UI with Cyber-Industrial theme, state filter tabs, multi-connection segment visualizer, Add Download dialog, and Speed Throttle dialog. |
+| P10-3 Foreground Service & Scheduler | ✅ | Persistent foreground service with ongoing download notification (ID 1001), speed readout, and pause/cancel actions. WorkManager CoroutineWorker for scheduled download queues. |
+| P10-4 Scoped Storage (SAF / MediaStore) | ✅ | Scoped storage using MediaStore.Downloads under /Download/DownloadForge for Android 10+ (API 29+) with legacy fallback. SQLite downloads.db as source of truth. |
+| P10-5 Share URL to DownloadForge Intent | ✅ | ACTION_SEND (text/plain) handler with strict public-only enforcement (Contract A5.15) rejecting loopback/private IPs, deduplication against active jobs, and foreground service handoff. |
+| P10-6 Local Debug APK & JVM Tests | 🟡 | Local debug APK (app-debug.apk, 31 MB) generated and verified with unstripped native libs; JVM tests pass 3/3. Marked 🟡 because physical hardware / emulator execution is unavailable in headless Linux environment. |
 
 ### Phase 9 task status (Phase 8 carry-overs, Windows)
 
