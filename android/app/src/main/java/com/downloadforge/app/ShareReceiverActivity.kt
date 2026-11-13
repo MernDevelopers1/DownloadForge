@@ -4,10 +4,6 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
-import com.downloadforge.app.extractor.MediaExtractor
-import com.downloadforge.app.service.DownloadForegroundService
-import com.downloadforge.app.storage.DownloadStorageManager
-import uniffi.download_jni.DownloadForgeException
 
 class ShareReceiverActivity : Activity() {
 
@@ -38,46 +34,12 @@ class ShareReceiverActivity : Activity() {
         }
     }
 
+    /** The app looks the link up and shows its quality popup; nothing is chosen here. */
     private fun handleSharedUrl(url: String) {
-        val engine = DownloadForgeApplication.instance.engine
-        val destDir = DownloadStorageManager.getDownloadDirectory(this).absolutePath
-        val defaultConns = DownloadStorageManager.getDefaultConnections(this).toUInt()
-
-        Thread {
-            val message: String = try {
-                if (MediaExtractor.isSupportedVideoUrl(url) || !com.downloadforge.app.extractor.RoutingRules.isDirectFile(url)) {
-                    runOnUiThread {
-                        Toast.makeText(applicationContext, "Looking for the video…", Toast.LENGTH_SHORT).show()
-                    }
-                }
-                when (val outcome = com.downloadforge.app.extractor.DownloadRouter.route(
-                    this, url, null, destDir, defaultConns, isPublicOnly = true
-                )) {
-                    is com.downloadforge.app.extractor.DownloadRouter.Outcome.EngineJob -> {
-                        DownloadForegroundService.start(this, outcome.jobId)
-                        "DownloadForge: ${outcome.message}"
-                    }
-                    else -> outcome.message
-                }
-            } catch (e: DownloadForgeException.PolicyBlocked) {
-                "Blocked: shared links must point to public addresses (no loopback or private networks)"
-            } catch (e: Exception) {
-                "Failed to add shared download: ${e.message}"
-            }
-
-            runOnUiThread {
-                android.util.Log.i("ShareReceiver", "Shared URL result: $message")
-                Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
-                openMainActivity()
-                finish()
-            }
-        }.start()
-    }
-
-    private fun openMainActivity() {
-        val mainIntent = Intent(this, com.downloadforge.app.ui.MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        startActivity(mainIntent)
+        startActivity(Intent(this, com.downloadforge.app.ui.MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(com.downloadforge.app.ui.MainActivity.EXTRA_SHARED_URL, url)
+        })
+        finish()
     }
 }

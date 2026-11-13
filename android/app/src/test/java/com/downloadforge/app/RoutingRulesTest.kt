@@ -26,6 +26,17 @@ class RoutingRulesTest {
     }
 
     @Test
+    fun networkFailuresAreNotTreatedAsSiteErrors() {
+        // Both seen on the phone on 2026-11-13; each made the app download a quality nobody chose.
+        assertTrue(RoutingRules.isNetworkError("ERROR: [Instagram] DfeHgX3hakI: Video info extraction failed: [Errno 7] No address associated with hostname (caused by TransportError('[Errno 7] No address associated with hostname'))"))
+        assertTrue(RoutingRules.isNetworkError("ERROR: [TikTok] 77: Unable to download webpage: The read operation timed out (caused by TransportError('The read operation timed out'))"))
+        assertTrue(RoutingRules.isNetworkError("[Errno 101] Network is unreachable"))
+        assertFalse(RoutingRules.isNetworkError("ERROR: [Instagram] X: There is no video in this post"))
+        assertFalse(RoutingRules.isNetworkError("ERROR: [TikTok] 1: Unable to extract webpage video data"))
+        assertFalse(RoutingRules.isNetworkError(null))
+    }
+
+    @Test
     fun yt_dlp_errorsAreClassified() {
         assertTrue(RoutingRules.needsLogin("ERROR: [Instagram] X: Requested content is not available, rate-limit reached or login required. Use --cookies"))
         assertFalse(RoutingRules.needsLogin("ERROR: [TikTok] 1: Unable to extract webpage video data"))

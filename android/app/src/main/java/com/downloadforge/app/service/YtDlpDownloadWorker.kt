@@ -44,9 +44,11 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             addOption("--no-playlist")
             // Prefer H.264 + AAC up to best height, merge to MP4 with FFmpeg (P12-0)
             val h = inputData.getInt(KEY_HEIGHT, 0).takeIf { it > 0 }
-            addOption("-f", com.downloadforge.app.extractor.RoutingRules.preferredFormat(h))
+            addOption("-f", inputData.getString(KEY_FORMAT) ?: com.downloadforge.app.extractor.RoutingRules.preferredFormat(h))
             addOption("--merge-output-format", "mp4")
-            addOption("-o", File(dir, "%(title).80B [%(id)s].%(ext)s").absolutePath)
+            // "Title [720p].mp4" like the engine's files when the user picked a quality; else the video id.
+            val tag = inputData.getString(KEY_LABEL)?.filter { it.isLetterOrDigit() || it == ' ' }?.ifBlank { null } ?: "%(id)s"
+            addOption("-o", File(dir, "%(title).80B [$tag].%(ext)s").absolutePath)
             addOption("--no-mtime")
             addOption("--newline")
             addOption("--print", "after_move:filepath")
@@ -110,24 +112,30 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
     companion object {
         const val KEY_URL = "url"
         const val KEY_HEIGHT = "height"
+        const val KEY_FORMAT = "format"
+        const val KEY_LABEL = "label"
         const val KEY_PATH = "path"
         const val KEY_ERROR = "error"
         const val TAG = "downloadforge_ytdlp"
         private const val NOTIFICATION_BASE = 12000
         private const val HISTORY = "ytdlp_history"
 
-        fun enqueue(context: Context, url: String, height: Int? = null) {
+        fun enqueue(context: Context, url: String, height: Int? = null, format: String? = null, label: String? = null) {
             val data = workDataOf(
                 KEY_URL to url,
-                KEY_HEIGHT to (height ?: 0)
+                KEY_HEIGHT to (height ?: 0),
+                KEY_FORMAT to format,
+                KEY_LABEL to label
             )
             val request = OneTimeWorkRequestBuilder<YtDlpDownloadWorker>()
                 .setInputData(data)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .addTag(TAG)
                 .build()
-            // One run per link: sharing the same link twice does not download it twice.
-            WorkManager.getInstance(context).enqueueUniqueWork("ytdlp:$url", ExistingWorkPolicy.KEEP, request)
+            // One run per link and quality: sharing the same link twice does not download it twice,
+            // but the same video in another quality is a separate download.
+            WorkManager.getInstance(context)
+                .enqueueUniqueWork("ytdlp:${height ?: 0}:${format.orEmpty()}:$url", ExistingWorkPolicy.KEEP, request)
         }
 
         private fun recordHistory(context: Context, path: String) {

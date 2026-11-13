@@ -22,6 +22,13 @@ object RoutingRules {
     fun needsLogin(error: String?): Boolean =
         error != null && Regex("login required|locked behind the login|--cookies|sign in to confirm|age.?restricted", RegexOption.IGNORE_CASE).containsMatchIn(error)
 
+    /** The phone could not reach the site: say so; never fall back to downloading something unasked. */
+    fun isNetworkError(error: String?): Boolean =
+        error != null && Regex(
+            "Errno (7|101|110|111|113)\\]|timed out|Network is unreachable|name resolution|No address associated|Connection reset|Failed to resolve",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(error)
+
     fun unsupportedSite(error: String?): Boolean =
         error != null && error.contains("Unsupported URL", ignoreCase = true)
 
