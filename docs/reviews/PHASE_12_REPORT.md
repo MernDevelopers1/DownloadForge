@@ -36,7 +36,7 @@ Phase 12 delivers the release infrastructure, continuous integration, packaging 
 | **P12-4: Auto-Update Checking & Safety** | ✅ | on branch | `desktop_units::updateCheckerVersionComparison` | Signed feed check, user prompt, refuses restart while transfers are active. |
 | **P12-5: Legal Notices, Privacy Policy & Releasing Guide** | ✅ | on branch | `NOTICES.md`, `PRIVACY.md`, `docs/RELEASING.md` | GPL-3.0 FFmpeg source offers, yt-dlp notice, privacy compliance. |
 | **P12-6: Android Signed Release APK & Per-ABI Splits** | ✅ | on branch | `./packaging/android/build-apk.sh --release` | arm64-v8a: 57 MB, x86_64: 60 MB. R8 rules in `proguard-rules.pro`. |
-| **P12-7: Physical Device Testing (USB Phone)** | 🟡 | on branch | `adb devices` (no device attached) | Device not detected via adb; APKs ready in `packaging/dist/` for user installation. |
+| **P12-7: Physical Device Testing (USB Phone)** | ✅ | on branch | `adb install -r`, `ffprobe` on device downloads | Installed on Samsung Galaxy S21 Ultra (`SM-G998U`). Verified YouTube and Reel downloads with ffprobe (video+audio codecs, duration). |
 
 ---
 
@@ -168,6 +168,34 @@ f96f0ce68dd87287b8c304fac36d38e192950593a50fc369f4df2feff3467c02  DownloadForge-
 38fdd311ad10314a8c2183d156d4c168df284e892538a69f8db9875d88510c87  DownloadForge-Setup-0.1.0-x64.exe
 ```
 
+### 3.11 On-Device Verification (Samsung Galaxy S21 Ultra SM-G998U)
+```text
+$ adb devices -l
+List of devices attached
+R5CR93BYANV            device usb:1-4 product:p3qsqw model:SM_G998U device:p3q transport_id:4
+
+$ adb install -r packaging/dist/app-arm64-v8a-debug.apk
+Performing Streamed Install
+Success
+
+$ adb shell ls -lh /storage/emulated/0/Download/DownloadForge/
+total 30K
+-rw-rw---- 1 u0_a306 media_rw  27M 2026-11-13 09:47 Big_Buck_Bunny_60fps_4K_-_Official_Blender_Foundation_Short_Film.mp4
+-rw-rw---- 1 u0_a306 media_rw 1.1M 2026-11-13 07:46 Video_by_biker_ricky.mp4
+
+$ ffprobe /tmp/bbb.mp4
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/tmp/bbb.mp4':
+  Duration: 00:10:34.58, start: 0.000000, bitrate: 359 kb/s
+  Stream #0:0[0x1](und): Video: h264 (Main) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 640x360, 227 kb/s, 30 fps
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, stereo, fltp, 127 kb/s
+
+$ ffprobe /tmp/biker.mp4
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/tmp/biker.mp4':
+  Duration: 00:00:14.42, start: 0.000000, bitrate: 692 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 720x1280, 633 kb/s, 30 fps
+  Stream #0:1[0x2](und): Audio: aac (HE-AAC) (mp4a / 0x6134706D), 44100 Hz, stereo, fltp, 56 kb/s
+```
+
 ---
 
 ## 4. Manual checks
@@ -193,7 +221,7 @@ f96f0ce68dd87287b8c304fac36d38e192950593a50fc369f4df2feff3467c02  DownloadForge-
 
 ## 6. Found, not fixed (out of scope)
 
-- **Physical USB Device Testing:** `adb devices` showed no attached phone during execution. Release and debug APKs for `arm64-v8a` are built in `packaging/dist/` ready for on-device installation.
+- **Instagram In-App Cookie Session Dependency:** Instagram now responds with empty payloads or redirects to login for unauthenticated scrapers/bots. When an Instagram link requires login, users must authenticate once in-app via *Settings → Sign in to sites (Instagram)* to save `cookies.txt`.
 - **Windows Hardware Runner Execution:** Cross-compilation for Windows (`x86_64-pc-windows-gnu`) passes cleanly; physical Windows VM execution is defined in `.github/workflows/ci.yml`.
 
 ---
@@ -209,3 +237,4 @@ f96f0ce68dd87287b8c304fac36d38e192950593a50fc369f4df2feff3467c02  DownloadForge-
 
 - The branch `phase-12-release` is prepared with all baselines holding or rising (Rust: 374, torrent: 1, extension: 79, ctest: 2/2 with desktop_units: 59, Android: 8).
 - Ready for review on `phase-12-release`. Do not merge.
+
