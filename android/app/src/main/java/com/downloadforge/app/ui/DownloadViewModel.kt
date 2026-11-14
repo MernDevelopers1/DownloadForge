@@ -64,6 +64,21 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _infoMessage = MutableStateFlow<String?>(null)
     val infoMessage: StateFlow<String?> = _infoMessage.asStateFlow()
 
+    /** A link whose qualities are on screen; the app never picks one itself. */
+    data class QualityPrompt(
+        val probe: com.downloadforge.app.extractor.Probe,
+        val filename: String?,
+        val connections: Int,
+        val isPublicOnly: Boolean,
+        val startImmediately: Boolean,
+    )
+    private val _qualityPrompt = MutableStateFlow<QualityPrompt?>(null)
+    val qualityPrompt: StateFlow<QualityPrompt?> = _qualityPrompt.asStateFlow()
+
+    /** The link being looked up (spinner), or null. */
+    private val _lookingUp = MutableStateFlow<String?>(null)
+    val lookingUp: StateFlow<String?> = _lookingUp.asStateFlow()
+
     // One of several listeners: the foreground service listens too (Phase 10 review).
     private val listenerId: ULong = engine.addListener(this)
 
@@ -91,7 +106,32 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val list = engine.listDownloads()
+                val list = engine.listDownloads().toMutableList()
+                val ytdlpPaths = com.downloadforge.app.service.YtDlpDownloadWorker.history(getApplication())
+                for (path in ytdlpPaths) {
+                    val file = java.io.File(path)
+                    if (file.exists()) {
+                        val already = list.any { it.filename == file.name || it.finalPath == file.absolutePath }
+                        if (!already) {
+                            list.add(
+                                AndroidJobSummary(
+                                    id = "ytdlp:" + file.absolutePath,
+                                    url = "",
+                                    filename = file.name,
+                                    directory = file.parent ?: "",
+                                    finalPath = file.absolutePath,
+                                    totalBytes = file.length().toULong(),
+                                    downloadedBytes = file.length().toULong(),
+                                    status = "complete",
+                                    category = "Video",
+                                    errorCode = null,
+                                    errorMessage = null,
+                                    isPublicOnly = false
+                                )
+                            )
+                        }
+                    }
+                }
                 _downloads.value = list
             } catch (e: Exception) {
                 _errorMessage.value = "Failed to list downloads: ${e.message}"
@@ -153,23 +193,56 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     ) {
         val destDir = DownloadStorageManager.getDownloadDirectory(getApplication()).absolutePath
         viewModelScope.launch(Dispatchers.IO) {
+            _lookingUp.value = url
             try {
                 val outcome = com.downloadforge.app.extractor.DownloadRouter.route(
                     getApplication(), url, filename?.ifBlank { null }, destDir, connections.toUInt(), isPublicOnly
                 )
-                val jobId = (outcome as? com.downloadforge.app.extractor.DownloadRouter.Outcome.EngineJob)?.jobId
-                if (jobId == null) {
-                    if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.Failed) _errorMessage.value = outcome.message
-                    else _infoMessage.value = outcome.message
-                    return@launch
+                if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.Choose) {
+                    _qualityPrompt.value = QualityPrompt(outcome.probe, filename?.ifBlank { null }, connections, isPublicOnly, startImmediately)
+                } else {
+                    handleOutcome(outcome, startImmediately)
                 }
-                refresh()
-                if (startImmediately) {
-                    startDownload(jobId)
-                }
+            } catch (e: uniffi.download_jni.DownloadForgeException.PolicyBlocked) {
+                _errorMessage.value = "Blocked: shared links must point to public addresses (no loopback or private networks)"
+            } catch (e: Exception) {
+                _errorMessage.value = e.message ?: "Failed to add download"
+            } finally {
+                _lookingUp.value = null
+            }
+        }
+    }
+
+    fun chooseQuality(option: com.downloadforge.app.extractor.QualityOptions.Option) {
+        val prompt = _qualityPrompt.value ?: return
+        _qualityPrompt.value = null
+        val destDir = DownloadStorageManager.getDownloadDirectory(getApplication()).absolutePath
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val outcome = com.downloadforge.app.extractor.DownloadRouter.download(
+                    getApplication(), prompt.probe, option, prompt.filename, destDir, prompt.connections.toUInt(), prompt.isPublicOnly
+                )
+                handleOutcome(outcome, prompt.startImmediately)
             } catch (e: Exception) {
                 _errorMessage.value = e.message ?: "Failed to add download"
             }
+        }
+    }
+
+    fun cancelQuality() {
+        _qualityPrompt.value = null
+    }
+
+    private fun handleOutcome(outcome: com.downloadforge.app.extractor.DownloadRouter.Outcome, startImmediately: Boolean) {
+        val jobIds = (outcome as? com.downloadforge.app.extractor.DownloadRouter.Outcome.EngineJob)?.jobIds
+        if (jobIds == null) {
+            if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.Failed) _errorMessage.value = outcome.message
+            else _infoMessage.value = outcome.message
+            return
+        }
+        refresh()
+        if (startImmediately) {
+            jobIds.forEach { startDownload(it) }
         }
     }
 
@@ -192,6 +265,16 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun removeDownload(jobId: String, deleteFile: Boolean) {
         try {
+            if (jobId.startsWith("ytdlp:")) {
+                val path = jobId.removePrefix("ytdlp:")
+                val file = java.io.File(path)
+                if (deleteFile) {
+                    DownloadStorageManager.deletePublicDownload(getApplication(), file)
+                }
+                com.downloadforge.app.service.YtDlpDownloadWorker.removeHistory(getApplication(), path)
+                refresh()
+                return
+            }
             val job = _downloads.value.find { it.id == jobId }
             if (deleteFile && job != null) {
                 DownloadStorageManager.deletePublicDownload(getApplication(), job.filename)

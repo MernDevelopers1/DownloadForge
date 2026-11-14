@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scheduler dialog</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400;500;600;700&family=Source+Code+Pro:wght@500&display=swap">
+<style>:root,html[data-theme=dark]{--bg:oklch(0.2195 0.0077 285.74);--bg2:oklch(0.1900 0.0077 285.74);--sf:oklch(0.2624 0.0093 285.74);--rs:oklch(0.3000 0.0093 285.74);--ln:oklch(0.3089 0.0038 264.5091);--sel:oklch(0.3300 0.0900 274);--tx:oklch(0.9881 0 0);--mu:oklch(0.7200 0 164.055);--act:oklch(0.7400 0.1400 277.65);--amt:oklch(0.8200 0.1500 85);--grt:oklch(0.7800 0.1700 150);--rdt:oklch(0.7400 0.1700 25);--grbg:oklch(0.2900 0.0600 150);--ambg:oklch(0.3000 0.0600 85);--hero:oklch(0.2900 0.0700 274);--pri:oklch(0.5774 0.2091 273.85);--sec:oklch(0.7900 0.1000 277.65);--onpri:oklch(1 0 0)}
+html[data-theme=light]{--bg:oklch(0.9940 0 0);--bg2:oklch(0.9761 0 0);--sf:oklch(1 0 0);--rs:oklch(0.9612 0 0);--ln:oklch(0.9100 0 0);--sel:oklch(0.9450 0.0400 275);--tx:oklch(0.1500 0 0);--mu:oklch(0.5200 0 0);--act:oklch(0.5772 0.2129 274);--amt:oklch(0.4800 0.1100 80);--grt:oklch(0.5457 0.1464 149.3783);--rdt:oklch(0.5500 0.2100 25);--grbg:oklch(0.9562 0.0383 157.8236);--ambg:oklch(0.9500 0.0700 95);--hero:oklch(0.9500 0.0300 275);--pri:oklch(0.5772 0.2129 274);--sec:oklch(0.7037 0.1568 277.9576);--onpri:oklch(1 0 0)}
+body{margin:0}.lbl{font:500 11px 'Source Code Pro',monospace;color:var(--mu);letter-spacing:.08em}
+.ck{display:flex;align-items:center;gap:12px;min-height:44px;font-size:14px}.ck input{width:20px;height:20px;accent-color:var(--act)}</style>
+</helmet>
+<div style="width:680px;height:520px;box-sizing:border-box;background:var(--sf);color:var(--tx);font-family:'Google Sans Flex',sans-serif;border:1px solid var(--ln);border-radius:16px;display:flex;flex-direction:column;overflow:hidden">
+  <div style="padding:16px 22px;border-bottom:1px solid var(--ln);font:700 20px 'Google Sans Flex',sans-serif">Scheduler</div>
+  <div style="display:flex;flex:1;min-height:0">
+    <div style="width:220px;border-right:1px solid var(--ln);background:var(--bg2);padding:12px;display:flex;flex-direction:column;gap:6px">
+      <div class="lbl" style="padding:4px 8px">QUEUES</div>
+      <div style="padding:12px;border-radius:12px;background:var(--sel);box-shadow:inset 3px 0 0 var(--pri)"><div style="font-size:14px;font-weight:500">Main download queue</div><div style="font:500 12px 'Source Code Pro',monospace;color:var(--mu)">Daily · 02:00 · 4 files</div></div>
+      <div style="padding:12px;border-radius:12px"><div style="font-size:14px;font-weight:500">Synchronization queue</div><div style="font:500 12px 'Source Code Pro',monospace;color:var(--mu)">Off</div></div>
+      <button type="button" style="margin-top:auto;height:44px;border-radius:12px;border:1px dashed var(--ln);background:transparent;color:var(--act);font:500 14px 'Google Sans Flex',sans-serif">New queue</button>
+    </div>
+    <div style="flex:1;padding:22px 26px;display:flex;flex-direction:column;gap:14px">
+      <label class="ck"><input type="checkbox" checked>Start this queue at</label>
+      <div style="display:flex;gap:12px;padding-left:32px">
+        <input value="02:00" aria-label="Start time" style="width:110px;height:44px;border-radius:12px;border:1px solid var(--ln);background:var(--bg);color:var(--tx);padding:0 14px;font:500 14px 'Source Code Pro',monospace;box-sizing:border-box">
+        <select aria-label="Repeat" style="height:44px;border-radius:12px;border:1px solid var(--ln);background:var(--rs);color:var(--tx);padding:0 12px;font:14px 'Google Sans Flex',sans-serif"><option>Every day</option></select>
+      </div>
+      <div class="lbl" style="padding-left:32px">ON DAYS</div>
+      <div style="display:flex;gap:8px;padding-left:32px">
+        <sc-for list="{{days}}" as="d" hint-placeholder-count="7"><span style="width:44px;height:44px;border-radius:16px;display:flex;align-items:center;justify-content:center;font:600 13px 'Google Sans Flex',sans-serif;background:{{d.bg}};color:{{d.fg}};border:1px solid var(--ln)">{{d.n}}</span></sc-for>
+      </div>
+      <label class="ck"><input type="checkbox" checked>Stop at <span style="font:500 14px 'Source Code Pro',monospace;margin-left:6px">07:00</span></label>
+      <div style="height:1px;background:var(--ln);margin:2px 0"></div>
+      <div class="lbl">WHEN THE QUEUE FINISHES</div>
+      <select aria-label="Action when finished" style="height:44px;border-radius:12px;border:1px solid var(--ln);background:var(--rs);color:var(--tx);padding:0 12px;font:14px 'Google Sans Flex',sans-serif"><option>Turn off computer</option><option>Do nothing</option></select>
+    </div>
+  </div>
+  <div style="padding:14px 22px;border-top:1px solid var(--ln);display:flex;gap:10px;justify-content:flex-end">
+    <button type="button" style="height:44px;padding:0 20px;border-radius:12px;border:1px solid var(--ln);background:var(--rs);color:var(--tx);font:500 14px 'Google Sans Flex',sans-serif">Close</button>
+    <button type="button" style="height:44px;padding:0 24px;border-radius:12px;border:0;background:var(--pri);color:var(--onpri);font:600 14px 'Google Sans Flex',sans-serif">Apply</button>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light","system"],"default":"dark"},"$preview":{"width":680,"height":520}}'>
+class Component extends DCLogic {
+  componentDidMount() { this.applyTheme(); }
+  componentDidUpdate() { this.applyTheme(); }
+  applyTheme() { try { var t = (this.state && this.state.theme) || (this.props && this.props.theme) || 'dark'; if (t === 'system') t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'; document.documentElement.setAttribute('data-theme', t); } catch (e) {} }
+
+  renderVals() {
+    const on = [1,1,1,1,1,0,0];
+    return { days: ['M','T','W','T','F','S','S'].map((n, i) => ({ n, bg: on[i] ? 'var(--pri)' : 'var(--rs)', fg: on[i] ? 'var(--onpri)' : 'var(--tx)' })) };
+  }
+}
+</script>
+</body>
+</html>

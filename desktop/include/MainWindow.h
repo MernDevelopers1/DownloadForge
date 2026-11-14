@@ -72,6 +72,7 @@ private slots:
     void onSiteManager();
     void onStartQueue();
     void onStopQueue();
+    void onCheckForUpdates();
 
     void onCategorySelected(const QString& category);
     void onDownloadDoubleClicked(const QString& jobId);
@@ -179,6 +180,7 @@ private:
     bool m_isQuitting{false};
     class DropTargetWindow* m_dropTarget{nullptr};
     class ClipboardMonitor* m_clipboardMonitor{nullptr};
+    class UpdateChecker* m_updateChecker{nullptr};
     void setupSystemTray();
     void playCompletionSound();
 };

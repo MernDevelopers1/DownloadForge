@@ -45,6 +45,10 @@ public:
     bool startImmediately() const;
     // P7-6: resolve the page with yt-dlp ("extended site support").
     bool useExtendedSites() const;
+    // Format selector for yt-dlp of the row the user chose; empty when none is chosen.
+    QString ytdlpFormat() const;
+    // Output conversion of the chosen row ("mp3" for Audio only), else empty.
+    QString ytdlpConversion() const;
     // The user's answer to the duplicate question (None when it was not asked).
     ExistsChoice existsChoice() const { return m_existsChoice; }
     // "overwrite"/"rename" for df_download_set_file_exists_policy, or empty.
@@ -65,10 +69,12 @@ private slots:
     void onStartNowClicked();
     void onDownloadLaterClicked();
     void handleProbeResult(bool success, quint64 totalBytes, bool resumable, QString validator);
+    void updateConfirmButtons();
 
 private:
     void setupUi();
     class QCheckBox* m_chkExtendedSites{nullptr};
+    class QComboBox* m_comboQuality{nullptr};
     void triggerProbe();
     bool checkDuplicateAndAsk();
     ExistsChoice askExists(const QString& name, const QString& dir);

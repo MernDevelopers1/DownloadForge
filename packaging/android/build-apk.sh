@@ -19,9 +19,16 @@ cargo run --quiet -p download-jni --features cli --bin uniffi-bindgen -- generat
     --language kotlin \
     --out-dir "${WORKSPACE_ROOT}/android/app/src/main/java"
 
-echo "=== Building Android APK ==="
+BUILD_TYPE="debug"
+GRADLE_TASK="assembleDebug"
+if [[ "${1:-}" == "--release" ]]; then
+    BUILD_TYPE="release"
+    GRADLE_TASK="assembleRelease"
+fi
+
+echo "=== Building Android APK (${BUILD_TYPE}) ==="
 cd "${WORKSPACE_ROOT}/android"
-./gradlew assembleDebug
+./gradlew "${GRADLE_TASK}"
 
 echo "=== APK Built Successfully ==="
-ls -lh "${WORKSPACE_ROOT}/android/app/build/outputs/apk/debug/app-debug.apk"
+ls -lh "${WORKSPACE_ROOT}/android/app/build/outputs/apk/${BUILD_TYPE}"/*.apk

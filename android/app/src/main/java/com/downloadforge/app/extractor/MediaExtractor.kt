@@ -6,12 +6,8 @@ import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.net.URI
 
-data class ExtractedMedia(
-    val streamUrl: String,
-    val title: String,
-    val ext: String,
-    val headersJson: String? = null
-)
+/** What yt-dlp found for a link: a title and the qualities the user picks from. */
+data class Probe(val url: String, val title: String, val options: List<QualityOptions.Option>)
 
 object MediaExtractor {
 
@@ -51,13 +47,13 @@ object MediaExtractor {
     @Volatile private var updatedThisProcess = false
 
     /** Extracts; if yt-dlp says the site changed (stale extractor), updates yt-dlp once and retries. */
-    fun extractMedia(url: String, context: Context? = null): ExtractedMedia? {
-        extractOnce(url)?.let { return it }
+    fun probe(url: String, context: Context? = null): Probe? {
+        probeOnce(url)?.let { return it }
         val err = lastError.orEmpty()
         if (context != null && !updatedThisProcess && Regex("Unable to extract|older than|nsig|signature", RegexOption.IGNORE_CASE).containsMatchIn(err)) {
             updatedThisProcess = true
             kotlinx.coroutines.runBlocking { updateExtractor(context) }
-            return extractOnce(url)
+            return probeOnce(url)
         }
         return null
     }
@@ -70,6 +66,8 @@ object MediaExtractor {
         return when {
             RoutingRules.needsLogin(e) ->
                 "This link needs you to be signed in: Settings → Sign in to sites"
+            Regex("HTTP Error (403|429)").containsMatchIn(e) ->
+                "The site refused the request right now (it limits automated access). Try again in a minute."
             Regex("Unable to extract|Unsupported URL", RegexOption.IGNORE_CASE).containsMatchIn(e) ->
                 "Could not extract this video (site changed; try Update extractor in Settings)"
             Regex("ERROR:[^\n]*", RegexOption.IGNORE_CASE).find(e) != null ->
@@ -78,43 +76,70 @@ object MediaExtractor {
         }
     }
 
-    private fun extractOnce(url: String): ExtractedMedia? {
+    private fun probeOnce(url: String): Probe? {
         lastError = null
         return try {
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
-                addOption("-f", "best[ext=mp4]/best")
+                // Only lists the formats; the user picks one. (A selector that matches nothing would fail here.)
+                addOption("-f", "bv*+ba/b")
                 addOption("--dump-single-json")
                 cookiesOption(this)
             }
             // Raw JSON: the typed VideoInfo drops the per-format `cookies` that TikTok's CDN needs.
             val root = org.json.JSONObject(YoutubeDL.getInstance().execute(request).out.trim())
-            val chosen = root.optJSONArray("requested_formats")?.optJSONObject(0)
-                ?: root.optJSONArray("requested_downloads")?.optJSONObject(0)
-                ?: root
-            val streamUrl = chosen.optString("url").ifBlank { root.optString("url") }
-            if (streamUrl.isBlank()) { lastError = "ERROR: no direct stream URL"; return null }
-            val title = root.optString("title", "video").replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val ext = chosen.optString("ext").ifBlank { root.optString("ext", "mp4") }
-
-            val headers = org.json.JSONObject()
-            (chosen.optJSONObject("http_headers") ?: root.optJSONObject("http_headers"))?.let { h ->
-                h.keys().forEach { k -> headers.put(k, h.getString(k)) }
+            val title = root.optString("title", "video").replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").trim().take(80).ifBlank { "video" }
+            val list = root.optJSONArray("formats")
+            val formats = if (list != null && list.length() > 0) {
+                (0 until list.length()).mapNotNull { i -> list.optJSONObject(i)?.let { formatOf(it, root) } }
+            } else {
+                listOfNotNull(formatOf(root, root)) // extractors that return one file and no format list
             }
-            val cookies = chosen.optString("cookies").ifBlank { root.optString("cookies") }
-            if (cookies.isNotBlank()) headers.put("Cookie", cookies)
-
-            ExtractedMedia(
-                streamUrl = streamUrl,
-                title = "$title.$ext",
-                ext = ext,
-                headersJson = headers.takeIf { it.length() > 0 }?.toString()
-            )
+            if (android.util.Log.isLoggable("DFExtract", android.util.Log.DEBUG)) {
+                for (i in 0 until (list?.length() ?: 0)) list!!.optJSONObject(i)?.let { o ->
+                    android.util.Log.d("DFExtract", listOf("format_id", "ext", "protocol", "vcodec", "acodec", "height", "resolution", "video_ext", "format_note")
+                        .joinToString(" ") { k -> "$k=" + (if (o.isNull(k)) "null" else o.opt(k)) })
+                }
+            }
+            val options = QualityOptions.build(formats)
+            if (options.isEmpty()) { lastError = "ERROR: no downloadable format"; return null }
+            Probe(url, title, options)
         } catch (e: Exception) {
             lastError = e.message
             android.util.Log.e("DFExtract", "yt-dlp failed for $url: ${e.message}", e)
             null
         }
+    }
+
+    private fun formatOf(f: org.json.JSONObject, root: org.json.JSONObject): QualityOptions.Format? {
+        val url = f.optString("url")
+        if (url.isBlank()) return null
+        val headers = org.json.JSONObject()
+        (f.optJSONObject("http_headers") ?: root.optJSONObject("http_headers"))?.let { h ->
+            h.keys().forEach { k -> headers.put(k, h.getString(k)) }
+        }
+        val cookies = f.optString("cookies").ifBlank { root.optString("cookies") }
+        if (cookies.isNotBlank()) headers.put("Cookie", cookies)
+        fun int(k: String) = if (f.has(k) && !f.isNull(k)) f.optInt(k).takeIf { it > 0 } else null
+        fun dbl(k: String) = if (f.has(k) && !f.isNull(k)) f.optDouble(k).takeIf { !it.isNaN() && it > 0 } else null
+        fun str(k: String) = if (f.has(k) && !f.isNull(k)) f.optString(k) else null
+        val size = (dbl("filesize") ?: dbl("filesize_approx"))?.toLong()
+        return QualityOptions.Format(
+            id = f.optString("format_id"),
+            url = url,
+            ext = f.optString("ext", "mp4"),
+            protocol = f.optString("protocol"),
+            width = int("width"),
+            height = int("height"),
+            fps = dbl("fps"),
+            note = str("format_note"),
+            vcodec = str("vcodec"),
+            acodec = str("acodec"),
+            sizeBytes = size,
+            tbr = dbl("tbr"),
+            headersJson = headers.takeIf { it.length() > 0 }?.toString(),
+            audioOnlyHint = str("resolution") == "audio only" || str("video_ext") == "none",
+        )
     }
 
     data class UpdateResult(val success: Boolean, val message: String)

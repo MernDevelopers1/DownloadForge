@@ -7,17 +7,25 @@ import com.downloadforge.app.service.YtDlpDownloadWorker
 /**
  * One path for every link the user gives the app (share sheet or "Add"):
  *  1. a link that names a file → DownloadForge engine;
- *  2. otherwise yt-dlp extracts the stream (1000+ sites) → engine downloads it with yt-dlp's
- *     headers and cookies;
- *  3. the site refuses the engine (403/401/429) → yt-dlp downloads the file itself;
+ *  2. otherwise yt-dlp lists the formats (1000+ sites) and the user picks a quality
+ *     ([Outcome.Choose], then [download]): a single-file quality → engine, with yt-dlp's headers
+ *     and cookies; a quality that only exists as separate video + audio → yt-dlp + ffmpeg merge;
+ *  3. the site refuses the engine (403/401/429) → yt-dlp downloads the same quality itself;
  *  4. yt-dlp does not know the site → plain engine download of the link (generic file);
- *  5. the site needs a login → tell the user to sign in (Settings → Sign in to sites).
+ *  5. the site needs a login → tell the user to sign in (Settings → Sign in to sites);
+ *  6. an Instagram post with no video (photos, photo + music, carousels) → its items are read from
+ *     Instagram with the sign-in cookies and each one goes to the engine.
  */
 object DownloadRouter {
     sealed class Outcome(val message: String) {
-        class EngineJob(val jobId: String, name: String) : Outcome("Downloading: $name")
+        class EngineJob(val jobIds: List<String>, name: String) : Outcome("Downloading: $name") {
+            constructor(jobId: String, name: String) : this(listOf(jobId), name)
+            val jobId: String get() = jobIds.first()
+        }
         class YtDlp(url: String) : Outcome("Downloading with yt-dlp (see the notification)")
         class Failed(message: String) : Outcome(message)
+        /** The app never picks a quality itself: the caller shows [probe]'s options, then calls [download]. */
+        class Choose(val probe: Probe) : Outcome("Choose a quality")
     }
 
     fun route(
@@ -38,35 +46,83 @@ object DownloadRouter {
             val id = engine.addDownloadWithHeaders(url, filename, directory, connections, true, null)
             return Outcome.EngineJob(id, filename ?: url)
         }
-        val extracted = MediaExtractor.extractMedia(url, context)
-        if (extracted == null) {
+        // Instagram: the app's own request first (www.instagram.com covers videos, photos and
+        // carousels). yt-dlp's signed-in requests go to i.instagram.com, which some networks do not
+        // resolve (the user's phone, 2026-11-13); it stays the fallback.
+        if (InstagramMedia.shortcode(url) != null) {
+            instagramItems(url, directory, connections, isPublicOnly)?.let { return it }
+        }
+        val probe = MediaExtractor.probe(url, context)
+        if (probe == null) {
             val err = MediaExtractor.lastError
+            if (RoutingRules.isNetworkError(err)) {
+                return Outcome.Failed("Could not reach the site (no connection or it timed out). Check the connection and try again.")
+            }
             return when {
                 RoutingRules.needsLogin(err) -> Outcome.Failed(MediaExtractor.friendlyErrorFor(err))
                 RoutingRules.unsupportedSite(err) && !MediaExtractor.isSupportedVideoUrl(url) -> {
                     val id = engine.addDownloadWithHeaders(url, filename, directory, connections, isPublicOnly, null)
                     Outcome.EngineJob(id, filename ?: url)
                 }
-                else -> {
-                    // Extraction failed in our process; yt-dlp's own downloader sometimes still
-                    // succeeds (other client, other format). It reports its own error if not.
-                    YtDlpDownloadWorker.enqueue(context, url)
-                    Outcome.YtDlp(url)
-                }
+                // No list of qualities, no download: the app never picks one itself (a yt-dlp run with
+                // the same request fails the same way, e.g. TikTok's 403, 2026-11-13).
+                else -> Outcome.Failed(MediaExtractor.friendlyErrorFor(err))
             }
         }
+        return Outcome.Choose(probe)
+    }
+
+    /** Downloads the quality the user picked from [Outcome.Choose]. */
+    fun download(
+        context: Context,
+        probe: Probe,
+        option: QualityOptions.Option,
+        filename: String?,
+        directory: String,
+        connections: UInt,
+        isPublicOnly: Boolean,
+    ): Outcome {
+        val direct = option.direct
+        if (direct == null) {
+            YtDlpDownloadWorker.enqueue(context, probe.url, height = option.mergeHeight, label = option.label)
+            return Outcome.YtDlp(probe.url)
+        }
+        val name = filename ?: QualityOptions.fileName(probe.title, option)
         return try {
-            val id = engine.addDownloadWithHeaders(
-                extracted.streamUrl, filename ?: extracted.title, directory, connections, isPublicOnly, extracted.headersJson
+            val id = DownloadForgeApplication.instance.engine.addDownloadWithHeaders(
+                direct.url, name, directory, connections, isPublicOnly, direct.headersJson
             )
-            Outcome.EngineJob(id, filename ?: extracted.title)
+            Outcome.EngineJob(id, name)
         } catch (e: Exception) {
-            if (RoutingRules.engineRefused(e.message)) {
-                YtDlpDownloadWorker.enqueue(context, url)
-                Outcome.YtDlp(url)
-            } else {
-                throw e
-            }
+            if (!RoutingRules.engineRefused(e.message)) throw e
+            // The CDN is bound to yt-dlp's session (TikTok): yt-dlp downloads the same format.
+            val format = QualityOptions.fallbackFormat(option) ?: throw e
+            YtDlpDownloadWorker.enqueue(context, probe.url, height = direct.height, format = format,
+                label = if (option.audioOnly) null else option.label)
+            Outcome.YtDlp(probe.url)
         }
+    }
+
+    /** Null when Instagram gave nothing usable; the caller then reports yt-dlp's own error. */
+    private fun instagramItems(url: String, directory: String, connections: UInt, isPublicOnly: Boolean): Outcome? {
+        val post = try {
+            InstagramMedia.fetchPost(url, MediaExtractor.cookiesFile)
+        } catch (e: Exception) {
+            android.util.Log.w("DFExtract", "Instagram media info failed: ${e.message}")
+            if (RoutingRules.needsLogin(e.message)) return Outcome.Failed(MediaExtractor.friendlyErrorFor(e.message))
+            return null
+        } ?: return null
+        // One video: the user picks its size. Photos and carousels: every item, largest size.
+        InstagramMedia.videoFormats(post)?.let { formats ->
+            val options = QualityOptions.build(formats)
+            if (options.isNotEmpty()) return Outcome.Choose(Probe(url, InstagramMedia.title(post), options))
+        }
+        val items = InstagramMedia.items(post)
+        if (items.isEmpty()) return null
+        val engine = DownloadForgeApplication.instance.engine
+        val headers = InstagramMedia.downloadHeadersJson()
+        val ids = items.map { engine.addDownloadWithHeaders(it.url, it.filename, directory, connections, isPublicOnly, headers) }
+        val name = if (items.size == 1) items[0].filename else "${items.size} items from this post"
+        return Outcome.EngineJob(ids, name)
     }
 }

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Extension popup</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400;500;600;700&family=Source+Code+Pro:wght@500&display=swap">
+<style>:root,html[data-theme=dark]{--bg:oklch(0.2195 0.0077 285.74);--bg2:oklch(0.1900 0.0077 285.74);--sf:oklch(0.2624 0.0093 285.74);--rs:oklch(0.3000 0.0093 285.74);--ln:oklch(0.3089 0.0038 264.5091);--sel:oklch(0.3300 0.0900 274);--tx:oklch(0.9881 0 0);--mu:oklch(0.7200 0 164.055);--act:oklch(0.7400 0.1400 277.65);--amt:oklch(0.8200 0.1500 85);--grt:oklch(0.7800 0.1700 150);--rdt:oklch(0.7400 0.1700 25);--grbg:oklch(0.2900 0.0600 150);--ambg:oklch(0.3000 0.0600 85);--hero:oklch(0.2900 0.0700 274);--pri:oklch(0.5774 0.2091 273.85);--sec:oklch(0.7900 0.1000 277.65);--onpri:oklch(1 0 0)}
+html[data-theme=light]{--bg:oklch(0.9940 0 0);--bg2:oklch(0.9761 0 0);--sf:oklch(1 0 0);--rs:oklch(0.9612 0 0);--ln:oklch(0.9100 0 0);--sel:oklch(0.9450 0.0400 275);--tx:oklch(0.1500 0 0);--mu:oklch(0.5200 0 0);--act:oklch(0.5772 0.2129 274);--amt:oklch(0.4800 0.1100 80);--grt:oklch(0.5457 0.1464 149.3783);--rdt:oklch(0.5500 0.2100 25);--grbg:oklch(0.9562 0.0383 157.8236);--ambg:oklch(0.9500 0.0700 95);--hero:oklch(0.9500 0.0300 275);--pri:oklch(0.5772 0.2129 274);--sec:oklch(0.7037 0.1568 277.9576);--onpri:oklch(1 0 0)}
+body{margin:0}</style>
+</helmet>
+<div style="width:380px;height:560px;box-sizing:border-box;background:var(--bg);color:var(--tx);font-family:'Google Sans Flex',sans-serif;display:flex;flex-direction:column;border:1px solid var(--ln);border-radius:16px;overflow:hidden">
+  <div style="display:flex;align-items:center;gap:12px;padding:16px;border-bottom:1px solid var(--ln)">
+    <img src="./logo.svg" alt="DownloadForge" style="width:40px;height:40px;border-radius:12px">
+    <div style="flex:1"><div style="font:700 18px 'Google Sans Flex',sans-serif">DownloadForge</div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--grt)"><span style="width:8px;height:8px;border-radius:4px;background:var(--pri)"></span>Connected to desktop app</div></div>
+    <button type="button" aria-label="Pause capturing" style="width:44px;height:44px;border-radius:12px;border:1px solid var(--ln);background:var(--rs);display:flex;align-items:center;justify-content:center">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--act)" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 3v9M6.5 6.5a8 8 0 1011 0"/></svg></button>
+  </div>
+  <div style="padding:16px;display:flex;flex-direction:column;gap:10px">
+    <div style="font:500 11px 'Source Code Pro',monospace;color:var(--mu);letter-spacing:.08em">ON THIS PAGE</div>
+    <sc-for list="{{found}}" as="f" hint-placeholder-count="3">
+      <div style="display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:12px;background:var(--sf);border:1px solid var(--ln)">
+        <div style="width:40px;height:40px;border-radius:12px;background:var(--rs);display:flex;align-items:center;justify-content:center;font:600 11px 'Source Code Pro',monospace;color:var(--amt)">{{f.ext}}</div>
+        <div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{f.name}}</div><div style="font:500 12px 'Source Code Pro',monospace;color:var(--mu)">{{f.size}}</div></div>
+        <button type="button" aria-label="Download {{f.name}}" style="width:44px;height:44px;border:0;border-radius:12px;background:var(--pri);display:flex;align-items:center;justify-content:center">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--onpri)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg></button>
+      </div>
+    </sc-for>
+  </div>
+  <div style="padding:0 16px;display:flex;flex-direction:column;gap:10px">
+    <div style="font:500 11px 'Source Code Pro',monospace;color:var(--mu);letter-spacing:.08em">SETTINGS</div>
+    <label style="display:flex;align-items:center;gap:12px;min-height:44px;font-size:13px"><input type="checkbox" checked style="width:20px;height:20px;accent-color:var(--act)">Capture downloads from this browser</label>
+    <label style="display:flex;align-items:center;gap:12px;min-height:44px;font-size:13px;color:var(--tx)"><input type="checkbox" style="width:20px;height:20px;accent-color:var(--act)"><span>Send this site's cookies with direct links <span style="color:var(--mu)">(kept in memory only)</span></span></label>
+  </div>
+  <div style="margin-top:auto;padding:14px 16px;border-top:1px solid var(--ln);display:flex;gap:10px">
+    <button type="button" style="flex:1;height:44px;border-radius:12px;border:0;background:var(--pri);color:var(--onpri);font:600 14px 'Google Sans Flex',sans-serif">Open DownloadForge</button>
+    <button type="button" style="height:44px;padding:0 16px;border-radius:12px;border:1px solid var(--ln);background:var(--rs);color:var(--tx);font:500 14px 'Google Sans Flex',sans-serif">Hide button</button>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light","system"],"default":"dark"},"$preview":{"width":380,"height":560}}'>
+class Component extends DCLogic {
+  componentDidMount() { this.applyTheme(); }
+  componentDidUpdate() { this.applyTheme(); }
+  applyTheme() { try { var t = (this.state && this.state.theme) || (this.props && this.props.theme) || 'dark'; if (t === 'system') t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'; document.documentElement.setAttribute('data-theme', t); } catch (e) {} }
+
+  renderVals() {
+    return { found: [
+      { ext: 'MP4', name: 'Timber Hut Build, 4K timelapse', size: '412 MB · 1080p' },
+      { ext: 'M4A', name: 'Timber Hut Build (audio only)', size: '14 MB' },
+      { ext: 'ZIP', name: 'project-files.zip', size: '86.4 MB' }
+    ] };
+  }
+}
+</script>
+</body>
+</html>

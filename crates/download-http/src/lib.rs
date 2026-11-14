@@ -875,7 +875,15 @@ impl HttpClient {
             other => other,
         };
         let response = match head_res {
-            Ok(res) if res.status().is_success() && res.headers().contains_key(CONTENT_LENGTH) => {
+            // A HEAD saying `Content-Length: 0` is not trusted: dynamic pages (YouTube watch
+            // pages) answer HEAD that way and still send a body to GET. A really empty file is
+            // confirmed by the GET fallbacks below.
+            Ok(res)
+                if res.status().is_success()
+                    && header_str(res.headers(), CONTENT_LENGTH)
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .is_some_and(|n| n > 0) =>
+            {
                 res
             }
             _ => {

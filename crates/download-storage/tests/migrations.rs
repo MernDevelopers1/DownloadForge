@@ -349,3 +349,45 @@ fn test_migration_v2_to_v3_keeps_data_and_accepts_new_kinds() {
     drop(st);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Phase 12 review (F-D): a database from before the `resolved_sources.format` column keeps its
+/// resolver jobs (format = best) and stores a chosen format after the upgrade.
+#[test]
+fn test_resolved_sources_gain_a_format_column() {
+    let dir = std::env::temp_dir().join(format!("df_storage_rs_fmt_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("downloads.db");
+    {
+        let st = Storage::open(&db).unwrap();
+        st.connection()
+            .execute_batch(
+                "INSERT INTO downloads (id, kind, url, filename, directory, category, connections,
+                    status, created_at, updated_at)
+                 VALUES ('job-1', 'plain', 'https://video.example/w', '', '/d', 'Video', 1,
+                    'probing', 't0', 't0');
+                 ALTER TABLE resolved_sources DROP COLUMN format;
+                 INSERT INTO resolved_sources (job_id, page_url) VALUES ('job-1', 'https://video.example/w');",
+            )
+            .unwrap();
+    }
+    let st = Storage::open(&db).expect("upgrade");
+    assert_eq!(
+        st.resolved_source("job-1").unwrap().as_deref(),
+        Some("https://video.example/w")
+    );
+    assert_eq!(st.resolved_format("job-1").unwrap(), None);
+    st.set_resolved_source(
+        "job-1",
+        "https://video.example/w",
+        Some("bv*[height<=720]+ba/b"),
+    )
+    .unwrap();
+    assert_eq!(
+        st.resolved_format("job-1").unwrap().as_deref(),
+        Some("bv*[height<=720]+ba/b")
+    );
+    st.set_resolved_source("job-1", "https://video.example/w", None)
+        .unwrap();
+    assert_eq!(st.resolved_format("job-1").unwrap(), None);
+}

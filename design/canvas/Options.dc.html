@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Options dialog</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400;500;600;700&family=Source+Code+Pro:wght@500&display=swap">
+<style>:root,html[data-theme=dark]{--bg:oklch(0.2195 0.0077 285.74);--bg2:oklch(0.1900 0.0077 285.74);--sf:oklch(0.2624 0.0093 285.74);--rs:oklch(0.3000 0.0093 285.74);--ln:oklch(0.3089 0.0038 264.5091);--sel:oklch(0.3300 0.0900 274);--tx:oklch(0.9881 0 0);--mu:oklch(0.7200 0 164.055);--act:oklch(0.7400 0.1400 277.65);--amt:oklch(0.8200 0.1500 85);--grt:oklch(0.7800 0.1700 150);--rdt:oklch(0.7400 0.1700 25);--grbg:oklch(0.2900 0.0600 150);--ambg:oklch(0.3000 0.0600 85);--hero:oklch(0.2900 0.0700 274);--pri:oklch(0.5774 0.2091 273.85);--sec:oklch(0.7900 0.1000 277.65);--onpri:oklch(1 0 0)}
+html[data-theme=light]{--bg:oklch(0.9940 0 0);--bg2:oklch(0.9761 0 0);--sf:oklch(1 0 0);--rs:oklch(0.9612 0 0);--ln:oklch(0.9100 0 0);--sel:oklch(0.9450 0.0400 275);--tx:oklch(0.1500 0 0);--mu:oklch(0.5200 0 0);--act:oklch(0.5772 0.2129 274);--amt:oklch(0.4800 0.1100 80);--grt:oklch(0.5457 0.1464 149.3783);--rdt:oklch(0.5500 0.2100 25);--grbg:oklch(0.9562 0.0383 157.8236);--ambg:oklch(0.9500 0.0700 95);--hero:oklch(0.9500 0.0300 275);--pri:oklch(0.5772 0.2129 274);--sec:oklch(0.7037 0.1568 277.9576);--onpri:oklch(1 0 0)}
+body{margin:0}.lbl{font:500 11px 'Source Code Pro',monospace;color:var(--mu);letter-spacing:.08em}
+.in{height:44px;border-radius:12px;border:1px solid var(--ln);background:var(--bg);color:var(--tx);padding:0 14px;font:500 14px 'Source Code Pro',monospace;box-sizing:border-box}
+.ck{display:flex;align-items:center;gap:12px;min-height:44px;font-size:14px}.ck input{width:20px;height:20px;accent-color:var(--act)}</style>
+</helmet>
+<div style="width:760px;height:560px;box-sizing:border-box;background:var(--sf);color:var(--tx);font-family:'Google Sans Flex',sans-serif;border:1px solid var(--ln);border-radius:16px;display:flex;flex-direction:column;overflow:hidden">
+  <div style="padding:16px 22px;border-bottom:1px solid var(--ln);font:700 20px 'Google Sans Flex',sans-serif">Options</div>
+  <div style="display:flex;flex:1;min-height:0">
+    <div style="width:196px;padding:12px;border-right:1px solid var(--ln);background:var(--bg2);display:flex;flex-direction:column;gap:2px">
+      <sc-for list="{{tabs}}" as="t" hint-placeholder-count="7">
+        <button type="button" onClick="{{t.pick}}" style="height:44px;border:0;border-radius:12px;text-align:left;padding:0 14px;font:14px 'Google Sans Flex',sans-serif;color:var(--tx);background:{{t.bg}};box-shadow:{{t.bar}}">{{t.n}}</button>
+      </sc-for>
+    </div>
+    <sc-if value="{{isApp}}" hint-placeholder-val="{{ false }}">
+    <div style="flex:1;padding:22px 26px;display:flex;flex-direction:column;gap:16px">
+      <div style="font:700 18px 'Google Sans Flex',sans-serif">Appearance</div>
+      <div class="lbl">INTERFACE THEME</div>
+      <div style="display:flex;gap:12px">
+        <sc-for list="{{themes}}" as="h" hint-placeholder-count="3">
+          <button type="button" onClick="{{h.pick}}" style="flex:1;padding:10px;border-radius:12px;background:var(--bg);color:var(--tx);border:2px solid {{h.a}};display:flex;flex-direction:column;gap:10px;font:600 14px 'Google Sans Flex',sans-serif">
+            <span style="height:64px;border-radius:10px;border:1px solid var(--ln);background:{{h.p}}"></span>{{h.k}}
+          </button>
+        </sc-for>
+      </div>
+      <div style="font-size:13px;line-height:1.5;color:var(--mu)">System follows your operating system and switches automatically when it changes. Try the three cards: this whole window changes.</div>
+      <div style="display:flex;flex-direction:column;gap:6px"><label class="lbl" for="lg">LANGUAGE</label>
+        <select id="lg" style="height:44px;border-radius:12px;border:1px solid var(--ln);background:var(--rs);color:var(--tx);padding:0 12px;font:14px 'Google Sans Flex',sans-serif"><option>English (en)</option></select></div>
+    </div>
+    </sc-if>
+    <sc-if value="{{isGen}}" hint-placeholder-val="{{ false }}">
+    <div style="flex:1;padding:22px 26px;display:flex;flex-direction:column;gap:6px;overflow:auto">
+      <div style="font:700 18px 'Google Sans Flex',sans-serif;margin-bottom:8px">General</div>
+      <label class="ck"><input type="checkbox" checked>Start DownloadForge when I sign in</label>
+      <label class="ck"><input type="checkbox" checked>Show the Download complete dialog</label>
+      <label class="ck"><input type="checkbox" checked>Show file info before each download starts</label>
+      <label class="ck"><input type="checkbox">Start downloading immediately without asking</label>
+      <label class="ck"><input type="checkbox" checked>Open the containing folder when finished</label>
+      <div class="lbl" style="margin-top:8px">WHEN A FILE ALREADY EXISTS</div>
+      <select aria-label="File exists policy" class="in" style="font-family:'Google Sans Flex',sans-serif;font-size:14px;background:var(--rs)"><option>Ask me what to do</option><option>Keep both (add a number)</option><option>Overwrite</option></select>
+    </div>
+    </sc-if>
+    <sc-if value="{{isSave}}" hint-placeholder-val="{{ false }}">
+    <div style="flex:1;padding:22px 26px;display:flex;flex-direction:column;gap:12px;overflow:auto">
+      <div style="font:700 18px 'Google Sans Flex',sans-serif">Save to</div>
+      <div style="display:flex;flex-direction:column;gap:6px"><label class="lbl" for="s1">DEFAULT DOWNLOAD FOLDER</label><div style="display:flex;gap:8px"><input id="s1" class="in" value="/home/user/Downloads" style="flex:1"><button type="button" style="height:44px;padding:0 16px;border-radius:12px;border:1px solid var(--ln);background:var(--rs);color:var(--tx);font:500 14px 'Google Sans Flex',sans-serif">Browse</button></div></div>
+      <div style="display:flex;flex-direction:column;gap:6px"><label class="lbl" for="s2">TEMPORARY FOLDER</label><input id="s2" class="in" value="/home/user/Downloads/.partial"></div>
+      <div class="lbl">CATEGORY FOLDERS</div>
+      <sc-for list="{{cats}}" as="c" hint-placeholder-count="5"><div style="display:flex;align-items:center;gap:12px;font-size:13px"><span style="width:110px">{{c.n}}</span><span style="flex:1;font:500 12px 'Source Code Pro',monospace;color:var(--mu)">{{c.p}}</span></div></sc-for>
+    </div>
+    </sc-if>
+    <sc-if value="{{isTypes}}" hint-placeholder-val="{{ false }}">
+    <div style="flex:1;padding:22px 26px;display:flex;flex-direction:column;gap:12px;overflow:auto">
+      <div style="font:700 18px 'Google Sans Flex',sans-serif">File types</div>
+      <div style="display:flex;flex-direction:column;gap:6px"><label class="lbl" for="t1">ALWAYS CAPTURE THESE EXTENSIONS</label><input id="t1" class="in" value="zip rar 7z iso exe msi pdf mp4 mkv mp3 deb" style="height:64px"></div>
+      <div style="display:flex;flex-direction:column;gap:6px"><label class="lbl" for="t2">IGNORE FILES SMALLER THAN (BYTES)</label><input id="t2" class="in" value="256000"></div>
+      <div style="display:flex;flex-direction:column;gap:6px"><label class="lbl" for="t3">NEVER CAPTURE FROM THESE ADDRESSES</label><input id="t3" class="in" value="*.internal.lan update.microsoft.com"></div>
+    </div>
+    </sc-if>
+    <sc-if value="{{isSnd}}" hint-placeholder-val="{{ false }}">
+    <div style="flex:1;padding:22px 26px;display:flex;flex-direction:column;gap:8px;overflow:auto">
+      <div style="font:700 18px 'Google Sans Flex',sans-serif">Sounds</div>
+      <label class="ck"><input type="checkbox" checked>Play event sounds</label>
+      <sc-for list="{{sounds}}" as="s" hint-placeholder-count="3"><div style="display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;background:var(--bg);border:1px solid var(--ln)"><span style="flex:1;font-size:14px">{{s.n}}</span><span style="font:500 12px 'Source Code Pro',monospace;color:var(--mu)">{{s.f}}</span><button type="button" aria-label="Play {{s.n}}" style="width:44px;height:44px;border:0;border-radius:16px;background:var(--rs);color:var(--act);font-size:16px">▶</button></div></sc-for>
+    </div>
+    </sc-if>
+    <sc-if value="{{isProxy}}" hint-placeholder-val="{{ false }}">
+    <div style="flex:1;padding:22px 26px;display:flex;flex-direction:column;gap:6px;overflow:auto">
+      <div style="font:700 18px 'Google Sans Flex',sans-serif;margin-bottom:6px">Proxy</div>
+      <label class="ck"><input type="radio" name="px">No proxy</label>
+      <label class="ck"><input type="radio" name="px" checked>Use system settings</label>
+      <label class="ck"><input type="radio" name="px">Manual configuration</label>
+      <div style="display:flex;gap:12px;opacity:.6"><input class="in" aria-label="Host" value="proxy.example.com" style="flex:1"><input class="in" aria-label="Port" value="8080" style="width:90px"></div>
+      <div style="display:flex;gap:12px;opacity:.6;margin-top:6px"><input class="in" aria-label="User name" value="user" style="flex:1"><input class="in" aria-label="Password" type="password" value="secretsecret" style="flex:1"></div>
+      <div style="font-size:12px;color:var(--mu);margin-top:6px">The password is stored in your system keyring.</div>
+    </div>
+    </sc-if>
+    <sc-if value="{{isLogin}}" hint-placeholder-val="{{ false }}">
+    <div style="flex:1;padding:22px 26px;display:flex;flex-direction:column;gap:10px;overflow:auto">
+      <div style="font:700 18px 'Google Sans Flex',sans-serif">Site logins</div>
+      <sc-for list="{{sites}}" as="s" hint-placeholder-count="3"><div style="display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:12px;background:var(--bg);border:1px solid var(--ln)"><div style="flex:1"><div style="font:500 13px 'Source Code Pro',monospace">{{s.h}}</div><div style="font-size:12px;color:var(--mu)">{{s.u}}</div></div><span style="font-size:12px;color:var(--grt)">Saved</span></div></sc-for>
+      <button type="button" style="height:44px;border-radius:12px;border:1px dashed var(--ln);background:transparent;color:var(--act);font:500 14px 'Google Sans Flex',sans-serif">Open site manager</button>
+    </div>
+    </sc-if>
+    <sc-if value="{{isConn}}" hint-placeholder-val="{{ true }}">
+    <div style="flex:1;padding:22px 26px;display:flex;flex-direction:column;gap:16px;overflow:hidden">
+      <div style="font:700 18px 'Google Sans Flex',sans-serif">Connection</div>
+      <div style="display:flex;gap:16px">
+        <div style="flex:1;display:flex;flex-direction:column;gap:6px"><label class="lbl" for="a">CONNECTIONS PER DOWNLOAD</label><input id="a" class="in" value="16"></div>
+        <div style="flex:1;display:flex;flex-direction:column;gap:6px"><label class="lbl" for="b">CONNECTIONS PER SERVER</label><input id="b" class="in" value="32"></div>
+      </div>
+      <div style="display:flex;gap:16px">
+        <div style="flex:1;display:flex;flex-direction:column;gap:6px"><label class="lbl" for="c">TIMEOUT (SEC)</label><input id="c" class="in" value="30"></div>
+        <div style="flex:1;display:flex;flex-direction:column;gap:6px"><label class="lbl" for="d">RETRIES ON ERROR</label><input id="d" class="in" value="5"></div>
+      </div>
+      <div style="padding:14px;border-radius:12px;border:1px solid var(--ln);background:var(--bg);display:flex;flex-direction:column;gap:4px">
+        <label class="ck" style="min-height:36px"><input type="checkbox" checked>Global speed limiter</label>
+        <div style="display:flex;align-items:center;gap:12px;padding-left:32px"><input class="in" value="4096" style="width:120px" aria-label="Limit in KB per second"><span style="font-size:13px;color:var(--mu)">KB/s (0 = unlimited)</span></div>
+      </div>
+      <label class="ck"><input type="checkbox" checked>Capture downloads from Chrome, Firefox, Edge and Brave</label>
+      <label class="ck"><input type="checkbox">Monitor clipboard for downloadable links</label>
+    </div>
+    </sc-if>
+  </div>
+  <div style="padding:14px 22px;border-top:1px solid var(--ln);display:flex;gap:10px;justify-content:flex-end">
+    <button type="button" style="height:44px;padding:0 20px;border-radius:12px;border:1px solid var(--ln);background:var(--rs);color:var(--tx);font:500 14px 'Google Sans Flex',sans-serif">Cancel</button>
+    <button type="button" style="height:44px;padding:0 24px;border-radius:12px;border:0;background:var(--pri);color:var(--onpri);font:600 14px 'Google Sans Flex',sans-serif">Save</button>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light","system"],"default":"dark"},"$preview":{"width":760,"height":560}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { tab: 'Appearance', theme: 'dark' }; }
+  componentDidMount() { this.applyTheme(); }
+  componentDidUpdate() { this.applyTheme(); }
+  applyTheme() { try { var t = (this.state && this.state.theme) || (this.props && this.props.theme) || 'dark'; if (t === 'system') t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'; document.documentElement.setAttribute('data-theme', t); } catch (e) {} }
+
+  renderVals() {
+    const names = ['General', 'Connection', 'Save to', 'File types', 'Sounds', 'Proxy', 'Site logins', 'Appearance'];
+    return { tabs: names.map((n) => ({ n, bg: n === this.state.tab ? 'var(--sel)' : 'transparent', bar: n === this.state.tab ? 'inset 3px 0 0 var(--pri)' : 'none', pick: () => this.setState({ tab: n }) })), isConn: this.state.tab === 'Connection', isApp: this.state.tab === 'Appearance', isGen: this.state.tab === 'General', isSave: this.state.tab === 'Save to', isTypes: this.state.tab === 'File types', isSnd: this.state.tab === 'Sounds', isProxy: this.state.tab === 'Proxy', isLogin: this.state.tab === 'Site logins',
+      cats: [['Video', '~/Downloads/Video'], ['Music', '~/Downloads/Music'], ['Documents', '~/Downloads/Documents'], ['Compressed', '~/Downloads/Compressed'], ['Programs', '~/Downloads/Programs']].map((a) => ({ n: a[0], p: a[1] })),
+      sounds: [['Download complete', 'download-complete.wav'], ['Download failed', 'system default'], ['Queue finished', 'system default']].map((a) => ({ n: a[0], f: a[1] })),
+      sites: [['files.example.com', 'max'], ['ftp.mirror.org', 'anonymous']].map((a) => ({ h: a[0], u: a[1] })), themes: ['dark', 'light', 'system'].map((k) => ({ k: k[0].toUpperCase() + k.slice(1), a: k === this.state.theme ? 'var(--pri)' : 'var(--ln)', p: k === 'dark' ? 'linear-gradient(90deg,oklch(0.2195 0.0077 285.74) 50%,oklch(0.2624 0.0093 285.74) 50%)' : (k === 'light' ? 'linear-gradient(90deg,oklch(0.9940 0 0) 50%,#FFFFFF 50%)' : 'linear-gradient(90deg,oklch(0.2195 0.0077 285.74) 50%,oklch(0.9940 0 0) 50%)'), pick: () => this.setState({ theme: k }) })) };
+  }
+}
+</script>
+</body>
+</html>

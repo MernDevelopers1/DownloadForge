@@ -17,13 +17,15 @@ SubmitResult submitDownload(df_engine_handle_t engine, DownloadsTableView* table
     const QByteArray dir = req.directory.toUtf8();
     char jobIdBuf[64] = {0};
     if (req.resolveWithYtdlp) {
-        result.rc = df_download_add_resolved(
+        const QByteArray yFmt = req.ytdlpFormat.trimmed().toUtf8();
+        result.rc = df_download_add_resolved_with_format(
             engine,
             url.constData(),
             name.isEmpty() ? nullptr : name.constData(),
             dir.constData(),
             req.connections == 0 ? 1 : req.connections,
             req.headersJson.isEmpty() ? nullptr : req.headersJson.constData(),
+            yFmt.isEmpty() ? nullptr : yFmt.constData(),
             jobIdBuf,
             sizeof(jobIdBuf));
     } else {

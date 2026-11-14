@@ -3,8 +3,7 @@ Version: 0.1.0
 Section: net
 Priority: optional
 Architecture: amd64
-Depends: libc6 (>= 2.31), libgcc-s1 (>= 4.2), libstdc++6 (>= 11), ffmpeg
-Recommends: libqt6widgets6 (>= 6.4) | libqt5widgets5 (>= 5.15)
+Depends: ffmpeg
 Maintainer: DownloadForge Developers <dev@downloadforge.internal>
 Description: High-performance native multi-connection download accelerator and video grabber
  DownloadForge is a native C++/Rust redevelopment of Internet Download
@@ -13,4 +12,4 @@ Description: High-performance native multi-connection download accelerator and v
  throttling, SQLite state persistence, and native browser messaging integration
  with Chrome, Brave, Edge, and Firefox.
 Homepage: https://github.com/downloadforge/downloadforge
-Installed-Size: 13320
+Installed-Size: 23016

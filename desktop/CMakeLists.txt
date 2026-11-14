@@ -57,6 +57,7 @@ set(CORE_SOURCES
     src/EngineSettings.cpp
     src/Autostart.cpp
     src/BrowserIntegration.cpp
+    src/UpdateChecker.cpp
 )
 
 set(CORE_HEADERS
@@ -68,6 +69,7 @@ set(CORE_HEADERS
     include/EngineSettings.h
     include/Autostart.h
     include/BrowserIntegration.h
+    include/UpdateChecker.h
 )
 
 set(APP_SOURCES
@@ -119,6 +121,7 @@ set(HEADERS
     include/SoundManager.h
     include/DownloadSubmit.h
     include/AppTheme.h
+    include/UpdateChecker.h
     src/BatchDownloadDialog.h
     src/DropTargetWindow.h
     src/ClipboardMonitor.h
@@ -168,6 +171,14 @@ target_link_libraries(test_c_abi PRIVATE download_ffi pthread dl m)
 set_target_properties(test_c_abi PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
 add_dependencies(test_c_abi download_ffi_rust)
 add_test(NAME c_abi COMMAND test_c_abi)
+
+# Phase 12 review (F-G, F-J): the Linux packaging scripts refuse to ship a fake AppImage or a
+# .deb without the app, and the .deb depends on the Qt libraries the app links against.
+if (UNIX AND NOT APPLE)
+    add_test(NAME packaging_linux
+             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../packaging/linux/tests/packaging_test.sh
+                     $<TARGET_FILE:downloadforge-desktop>)
+endif()
 
 add_executable(capture_screenshots tests/capture_screenshots.cpp ${CORE_SOURCES} ${APP_SOURCES} ${HEADERS} resources.qrc)
 target_link_directories(capture_screenshots PRIVATE ${DOWNLOADFORGE_LIB_DIR})

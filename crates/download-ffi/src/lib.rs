@@ -61,7 +61,7 @@ macro_rules! ffi_guard {
 }
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 11;
+pub const DF_ABI_VERSION: u32 = 12;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -989,18 +989,17 @@ async fn resolve_step(
     job_id: &str,
     kind: JobKind,
 ) -> Result<(JobKind, bool), (String, String)> {
-    let page = shared
-        .storage
-        .lock()
-        .ok()
-        .and_then(|s| s.resolved_source(job_id).ok().flatten());
-    let Some(page) = page else {
+    let stored = shared.storage.lock().ok().and_then(|s| {
+        let page = s.resolved_source(job_id).ok().flatten()?;
+        Some((page, s.resolved_format(job_id).ok().flatten()))
+    });
+    let Some((page, format)) = stored else {
         return Ok((kind, false));
     };
     let (spec, retry) = match &kind {
         JobKind::Resolve(s) => (s.clone(), false),
         JobKind::Plain(p) => (
-            resolve_spec_of(&p.dir, &p.filename, p.connections, p.auth.as_ref()),
+            resolve_spec_of(&p.dir, &p.filename, p.connections, p.auth.as_ref(), format),
             true,
         ),
         JobKind::Adaptive {
@@ -1014,6 +1013,7 @@ async fn resolve_step(
                 output_name,
                 video.connections,
                 video.auth.as_ref(),
+                format,
             ),
             true,
         ),
@@ -1195,6 +1195,7 @@ fn resolve_spec_of(
     name: &str,
     connections: usize,
     auth: Option<&RequestAuth>,
+    format: Option<String>,
 ) -> ResolveSpec {
     ResolveSpec {
         dir: dir.to_path_buf(),
@@ -1202,7 +1203,7 @@ fn resolve_spec_of(
         connections,
         public_only: auth.is_some_and(|a| a.public_only),
         headers: auth.map(|a| a.custom_headers.clone()).unwrap_or_default(),
-        format: None,
+        format,
     }
 }
 
@@ -1732,7 +1733,10 @@ fn sabr_to_ytdlp(
         let Ok(Some(mut r)) = storage.get_download(job_id) else {
             return false;
         };
-        if storage.set_resolved_source(job_id, &page).is_err() {
+        if storage
+            .set_resolved_source(job_id, &page, Some(&format))
+            .is_err()
+        {
             return false;
         }
         r.kind = download_storage::DownloadKind::Plain;
@@ -2556,6 +2560,10 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                                     &rec.filename,
                                     rec.connections.max(1) as usize,
                                     auth.as_ref(),
+                                    storage
+                                        .lock()
+                                        .ok()
+                                        .and_then(|s| s.resolved_format(id).ok().flatten()),
                                 )),
                                 phase: Phase::Failed,
                                 start_when_ready: false,
@@ -6615,6 +6623,36 @@ pub unsafe extern "C" fn df_download_add_resolved(
     out_job_id: *mut c_char,
     out_job_id_size: u32,
 ) -> c_int {
+    df_download_add_resolved_with_format(
+        handle,
+        page_url,
+        filename,
+        destination_dir,
+        connections,
+        headers_json,
+        std::ptr::null(),
+        out_job_id,
+        out_job_id_size,
+    )
+}
+
+/// Adds a download from a web page resolved with yt-dlp using an explicit format selector (P12-0).
+/// `format` may be NULL or empty for default best quality.
+///
+/// # Safety
+/// String arguments must be NULL or NUL-terminated; `out_job_id` must hold `out_job_id_size`.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_resolved_with_format(
+    handle: DfEngineHandle,
+    page_url: *const c_char,
+    filename: *const c_char,
+    destination_dir: *const c_char,
+    connections: u32,
+    headers_json: *const c_char,
+    format: *const c_char,
+    out_job_id: *mut c_char,
+    out_job_id_size: u32,
+) -> c_int {
     ffi_guard!(DF_ERR_PANIC, {
         if handle.is_null() || page_url.is_null() || destination_dir.is_null() {
             return DF_ERR_NULL_PTR;
@@ -6626,6 +6664,18 @@ pub unsafe extern "C" fn df_download_add_resolved(
         ) {
             (Ok(u), Ok(f), Ok(d)) => (u.trim(), f.unwrap_or("").trim(), d),
             _ => return DF_ERR_INVALID_UTF8,
+        };
+        let resolved_format = match opt_str(format) {
+            Ok(Some(fmt)) => {
+                let trimmed = fmt.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Ok(None) => None,
+            Err(_) => return DF_ERR_INVALID_UTF8,
         };
         if !(page.starts_with("http://") || page.starts_with("https://")) {
             return DF_ERR_ENGINE;
@@ -6643,7 +6693,7 @@ pub unsafe extern "C" fn df_download_add_resolved(
             connections: connections.clamp(1, 32) as usize,
             public_only,
             headers: auth.map(|a| a.custom_headers).unwrap_or_default(),
-            format: None,
+            format: resolved_format,
         };
         let job_id = Uuid::new_v4().to_string();
         let rec = download_storage::DownloadRecord {
@@ -6676,7 +6726,9 @@ pub unsafe extern "C" fn df_download_add_resolved(
                 return DF_ERR_ENGINE;
             };
             if storage.upsert_download(&rec).is_err()
-                || storage.set_resolved_source(&job_id, page).is_err()
+                || storage
+                    .set_resolved_source(&job_id, page, spec.format.as_deref())
+                    .is_err()
             {
                 return DF_ERR_ENGINE;
             }

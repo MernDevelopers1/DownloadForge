@@ -18,6 +18,11 @@
 #include <QPointer>
 #include <QCoreApplication>
 
+namespace {
+// Item data of a quality row: the output conversion it implies ("mp3"), if any.
+constexpr int kConversionRole = Qt::UserRole + 1;
+}
+
 AddDownloadDialog::AddDownloadDialog(df_engine_handle_t engineHandle, QWidget *parent)
     : QDialog(parent), m_engineHandle(engineHandle)
 {
@@ -170,6 +175,26 @@ void AddDownloadDialog::setupUi()
     connect(m_chkExtendedSites, &QCheckBox::toggled, this, [this]() { triggerProbe(); });
     pLayout->addRow(m_chkExtendedSites);
 
+    m_comboQuality = new QComboBox(probeGroup);
+    m_comboQuality->setObjectName("comboQuality");
+    // The app never picks a quality itself (user decision 2026-11-13): the first row is a prompt
+    // with no selector, and the dialog cannot be confirmed until the user picks a real row.
+    m_comboQuality->addItem(tr("Choose a quality..."), QVariant());
+    m_comboQuality->addItem(tr("Best available"), QStringLiteral("bv*+ba/b"));
+    for (const int h : {1080, 720, 480, 360}) {
+        m_comboQuality->addItem(
+            tr("%1p").arg(h),
+            QStringLiteral("bv*[height<=%1][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=%1]+ba/b[height<=%1]").arg(h));
+    }
+    m_comboQuality->addItem(tr("Audio only (MP3)"), QStringLiteral("ba[ext=m4a]/ba/b"));
+    // The conversion is a property of the row, not something guessed from the selector text.
+    m_comboQuality->setItemData(m_comboQuality->count() - 1, QStringLiteral("mp3"), kConversionRole);
+    m_comboQuality->setEnabled(m_chkExtendedSites->isChecked());
+    connect(m_chkExtendedSites, &QCheckBox::toggled, m_comboQuality, &QComboBox::setEnabled);
+    connect(m_chkExtendedSites, &QCheckBox::toggled, this, &AddDownloadDialog::updateConfirmButtons);
+    connect(m_comboQuality, &QComboBox::currentIndexChanged, this, &AddDownloadDialog::updateConfirmButtons);
+    pLayout->addRow(tr("Quality:"), m_comboQuality);
+
     m_lblFileSize = new QLabel(tr("Pending URL..."), probeGroup);
     m_lblFileSize->setStyleSheet("color: #E6EDF3; font-weight: bold;");
     pLayout->addRow(tr("File Size:"), m_lblFileSize);
@@ -198,6 +223,7 @@ void AddDownloadDialog::setupUi()
 
     // Adds the job to the chosen queue without starting it immediately.
     m_btnDownloadLater = new QPushButton(tr("Download &Later"));
+    m_btnDownloadLater->setObjectName("btnDownloadLater");
     m_btnDownloadLater->setToolTip(tr("Add to queue without starting"));
     connect(m_btnDownloadLater, &QPushButton::clicked, this, &AddDownloadDialog::onDownloadLaterClicked);
     btnLayout->addWidget(m_btnDownloadLater);
@@ -207,6 +233,7 @@ void AddDownloadDialog::setupUi()
     btnLayout->addWidget(m_btnCancel);
 
     mainLayout->addLayout(btnLayout);
+    updateConfirmButtons();
 }
 
 void AddDownloadDialog::setInitialUrl(const QString& url)
@@ -407,6 +434,9 @@ bool AddDownloadDialog::confirm(bool startNow)
         QMessageBox::warning(this, tr("Invalid Address"), tr("Please provide a valid download URL."));
         return false;
     }
+    if (useExtendedSites() && ytdlpFormat().isEmpty()) {
+        return false; // no quality chosen: the buttons are disabled, this guards other callers
+    }
     if (!checkDuplicateAndAsk()) return false;
     m_startNow = startNow;
     accept();
@@ -486,4 +516,31 @@ QString AddDownloadDialog::selectedQueue() const
 bool AddDownloadDialog::useExtendedSites() const
 {
     return m_chkExtendedSites && m_chkExtendedSites->isEnabled() && m_chkExtendedSites->isChecked();
+}
+
+QString AddDownloadDialog::ytdlpFormat() const
+{
+    if (!useExtendedSites() || !m_comboQuality) {
+        return QString();
+    }
+    return m_comboQuality->currentData().toString();
+}
+
+QString AddDownloadDialog::ytdlpConversion() const
+{
+    if (!useExtendedSites() || !m_comboQuality) {
+        return QString();
+    }
+    return m_comboQuality->currentData(kConversionRole).toString();
+}
+
+void AddDownloadDialog::updateConfirmButtons()
+{
+    // Extended site support needs a quality the user chose; a plain download needs none.
+    const bool ok = !useExtendedSites() || !ytdlpFormat().isEmpty();
+    if (m_btnDownloadNow) m_btnDownloadNow->setEnabled(ok);
+    if (m_btnDownloadLater) m_btnDownloadLater->setEnabled(ok);
+    if (m_comboQuality) {
+        m_comboQuality->setToolTip(ok ? QString() : tr("Choose a quality to download"));
+    }
 }

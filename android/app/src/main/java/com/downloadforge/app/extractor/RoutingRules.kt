@@ -22,6 +22,13 @@ object RoutingRules {
     fun needsLogin(error: String?): Boolean =
         error != null && Regex("login required|locked behind the login|--cookies|sign in to confirm|age.?restricted", RegexOption.IGNORE_CASE).containsMatchIn(error)
 
+    /** The phone could not reach the site: say so; never fall back to downloading something unasked. */
+    fun isNetworkError(error: String?): Boolean =
+        error != null && Regex(
+            "Errno (7|101|110|111|113)\\]|timed out|Network is unreachable|name resolution|No address associated|Connection reset|Failed to resolve",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(error)
+
     fun unsupportedSite(error: String?): Boolean =
         error != null && error.contains("Unsupported URL", ignoreCase = true)
 
@@ -60,5 +67,14 @@ object RoutingRules {
         val (a, b) = parts[0]!! to parts[1]!!
         return a == 10 || a == 127 || a == 0 || (a == 169 && b == 254) || (a == 172 && b in 16..31) ||
             (a == 192 && b == 168) || (a == 100 && b in 64..127)
+    }
+
+    /** Formats for yt-dlp merging: prefer H.264 + AAC up to the given height, then any, merge to MP4. */
+    fun preferredFormat(height: Int? = null): String {
+        return if (height != null && height > 0) {
+            "bv*[height<=$height][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=$height]+ba/b[height<=$height]/bv*+ba/b"
+        } else {
+            "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba/b"
+        }
     }
 }

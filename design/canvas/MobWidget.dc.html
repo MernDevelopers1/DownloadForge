@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Android home widget</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400;500;600;700&family=Source+Code+Pro:wght@500&display=swap">
+<style>:root,html[data-theme=dark]{--bg:oklch(0.2195 0.0077 285.74);--bg2:oklch(0.1900 0.0077 285.74);--sf:oklch(0.2624 0.0093 285.74);--rs:oklch(0.3000 0.0093 285.74);--ln:oklch(0.3089 0.0038 264.5091);--sel:oklch(0.3300 0.0900 274);--tx:oklch(0.9881 0 0);--mu:oklch(0.7200 0 164.055);--act:oklch(0.7400 0.1400 277.65);--amt:oklch(0.8200 0.1500 85);--grt:oklch(0.7800 0.1700 150);--rdt:oklch(0.7400 0.1700 25);--grbg:oklch(0.2900 0.0600 150);--ambg:oklch(0.3000 0.0600 85);--hero:oklch(0.2900 0.0700 274);--pri:oklch(0.5774 0.2091 273.85);--sec:oklch(0.7900 0.1000 277.65);--onpri:oklch(1 0 0)}
+html[data-theme=light]{--bg:oklch(0.9940 0 0);--bg2:oklch(0.9761 0 0);--sf:oklch(1 0 0);--rs:oklch(0.9612 0 0);--ln:oklch(0.9100 0 0);--sel:oklch(0.9450 0.0400 275);--tx:oklch(0.1500 0 0);--mu:oklch(0.5200 0 0);--act:oklch(0.5772 0.2129 274);--amt:oklch(0.4800 0.1100 80);--grt:oklch(0.5457 0.1464 149.3783);--rdt:oklch(0.5500 0.2100 25);--grbg:oklch(0.9562 0.0383 157.8236);--ambg:oklch(0.9500 0.0700 95);--hero:oklch(0.9500 0.0300 275);--pri:oklch(0.5772 0.2129 274);--sec:oklch(0.7037 0.1568 277.9576);--onpri:oklch(1 0 0)}
+body{margin:0}.mono{font-family:'Source Code Pro',monospace;font-weight:500;font-size:12px}</style>
+</helmet>
+<div style="width:390px;height:600px;box-sizing:border-box;background:linear-gradient(170deg,var(--hero),var(--bg2));color:var(--tx);font-family:'Google Sans Flex',sans-serif;padding:24px 16px;display:flex;flex-direction:column;gap:16px;overflow:hidden">
+  <div style="font:500 12px 'Source Code Pro',monospace;color:var(--mu);letter-spacing:.08em">HOME SCREEN WIDGETS</div>
+  <div style="padding:16px;border-radius:20px;background:var(--sf);border:1px solid var(--ln);display:flex;flex-direction:column;gap:10px">
+    <div style="display:flex;align-items:center;gap:10px"><img src="./logo.svg" alt="" style="width:30px;height:30px;border-radius:10px"><div style="flex:1"><div style="font:700 15px 'Google Sans Flex',sans-serif">DownloadForge</div><div class="mono" style="color:var(--act)">14.8 MB/s · 3 active</div></div>
+      <button type="button" aria-label="Add download" style="width:44px;height:44px;border:0;border-radius:16px;background:var(--pri);color:var(--onpri);font:700 22px 'Google Sans Flex',sans-serif">+</button></div>
+    <sc-for list="{{rows}}" as="r" hint-placeholder-count="3"><div style="display:flex;flex-direction:column;gap:5px"><div style="display:flex;font-size:13px"><span style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{r.n}}</span><span class="mono" style="color:var(--mu)">{{r.p}}</span></div><div style="height:6px;border-radius:3px;background:var(--ln);overflow:hidden"><div style="height:6px;width:{{r.p}};background:var(--pri)"></div></div></div></sc-for>
+  </div>
+  <div style="display:flex;gap:16px">
+    <button type="button" style="flex:1;height:88px;border-radius:18px;border:1px solid var(--ln);background:var(--sf);color:var(--tx);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;font:600 13px 'Google Sans Flex',sans-serif"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="var(--act)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Paste link</button>
+    <button type="button" style="flex:1;height:88px;border-radius:18px;border:1px solid var(--ln);background:var(--sf);color:var(--tx);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;font:600 13px 'Google Sans Flex',sans-serif"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="var(--amt)" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M8 5v14M16 5v14"/></svg>Pause all</button>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light","system"],"default":"dark"},"$preview":{"width":390,"height":600}}'>
+class Component extends DCLogic {
+  componentDidMount() { this.applyTheme(); }
+  componentDidUpdate() { this.applyTheme(); }
+  applyTheme() { try { var t = (this.state && this.state.theme) || (this.props && this.props.theme) || 'dark'; if (t === 'system') t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'; document.documentElement.setAttribute('data-theme', t); } catch (e) {} }
+  renderVals() { return { rows: [{ n: 'Timber Hut Build.mp4', p: '62%' }, { n: 'ubuntu-26.04.iso', p: '31%' }, { n: 'project-files.zip', p: '88%' }] }; }
+}
+</script>
+</body>
+</html>

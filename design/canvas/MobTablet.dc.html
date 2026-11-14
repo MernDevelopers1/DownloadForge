@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Android tablet layout</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400;500;600;700&family=Source+Code+Pro:wght@500&display=swap">
+<style>:root,html[data-theme=dark]{--bg:oklch(0.2195 0.0077 285.74);--bg2:oklch(0.1900 0.0077 285.74);--sf:oklch(0.2624 0.0093 285.74);--rs:oklch(0.3000 0.0093 285.74);--ln:oklch(0.3089 0.0038 264.5091);--sel:oklch(0.3300 0.0900 274);--tx:oklch(0.9881 0 0);--mu:oklch(0.7200 0 164.055);--act:oklch(0.7400 0.1400 277.65);--amt:oklch(0.8200 0.1500 85);--grt:oklch(0.7800 0.1700 150);--rdt:oklch(0.7400 0.1700 25);--grbg:oklch(0.2900 0.0600 150);--ambg:oklch(0.3000 0.0600 85);--hero:oklch(0.2900 0.0700 274);--pri:oklch(0.5774 0.2091 273.85);--sec:oklch(0.7900 0.1000 277.65);--onpri:oklch(1 0 0)}
+html[data-theme=light]{--bg:oklch(0.9940 0 0);--bg2:oklch(0.9761 0 0);--sf:oklch(1 0 0);--rs:oklch(0.9612 0 0);--ln:oklch(0.9100 0 0);--sel:oklch(0.9450 0.0400 275);--tx:oklch(0.1500 0 0);--mu:oklch(0.5200 0 0);--act:oklch(0.5772 0.2129 274);--amt:oklch(0.4800 0.1100 80);--grt:oklch(0.5457 0.1464 149.3783);--rdt:oklch(0.5500 0.2100 25);--grbg:oklch(0.9562 0.0383 157.8236);--ambg:oklch(0.9500 0.0700 95);--hero:oklch(0.9500 0.0300 275);--pri:oklch(0.5772 0.2129 274);--sec:oklch(0.7037 0.1568 277.9576);--onpri:oklch(1 0 0)}
+body{margin:0}.mono{font-family:'Source Code Pro',monospace;font-weight:500;font-size:12px}</style>
+</helmet>
+<div style="width:1000px;height:640px;box-sizing:border-box;background:var(--bg);color:var(--tx);font-family:'Google Sans Flex',sans-serif;border:1px solid var(--ln);border-radius:16px;display:flex;overflow:hidden">
+  <div style="width:84px;background:var(--sf);border-right:1px solid var(--ln);display:flex;flex-direction:column;align-items:center;padding:20px 0;gap:22px">
+    <img src="./logo.svg" alt="DownloadForge" style="width:44px;height:44px;border-radius:12px">
+    <div style="display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px;color:var(--act)"><span style="width:56px;height:32px;border-radius:16px;background:var(--sel);display:flex;align-items:center;justify-content:center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--act)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg></span>Downloads</div>
+    <div style="display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px;color:var(--mu)"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--mu)" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>Queues</div>
+    <div style="display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px;color:var(--mu)"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--mu)" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 8a4 4 0 100 8 4 4 0 000-8zM12 2v3M12 19v3M2 12h3M19 12h3"/></svg>Settings</div>
+  </div>
+  <div style="width:380px;border-right:1px solid var(--ln);padding:20px 16px;display:flex;flex-direction:column;gap:10px;overflow:hidden">
+    <div style="font:700 22px 'Google Sans Flex',sans-serif">Downloads</div>
+    <sc-for list="{{rows}}" as="r" hint-placeholder-count="4"><div style="padding:12px;border-radius:16px;border:1px solid {{r.b}};background:{{r.bg}};display:flex;flex-direction:column;gap:8px"><div style="display:flex;gap:10px;align-items:center"><span class="mono" style="width:36px;height:36px;border-radius:10px;background:var(--rs);color:var(--amt);text-align:center;line-height:36px;font-size:10px">{{r.e}}</span><div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{r.n}}</div><div class="mono" style="color:var(--mu)">{{r.m}}</div></div></div><div style="height:6px;border-radius:3px;background:var(--ln);overflow:hidden"><div style="height:6px;width:{{r.p}};background:var(--pri)"></div></div></div></sc-for>
+  </div>
+  <div style="flex:1;padding:28px;display:flex;flex-direction:column;gap:18px">
+    <div style="font:700 22px/1.25 'Google Sans Flex',sans-serif">Timber Hut Build, 4K timelapse.mp4</div>
+    <div style="display:flex;align-items:flex-end;gap:16px"><div style="font:700 60px/1 'Google Sans Flex',sans-serif">62<span style="font-size:26px;color:var(--mu)">%</span></div><div style="flex:1"></div><div style="text-align:right"><div class="mono" style="font-size:20px;color:var(--act)">12.4 MB/s</div><div class="mono" style="color:var(--mu)">00:12 LEFT</div></div></div>
+    <div style="display:grid;grid-template-columns:repeat(16,minmax(0,1fr));gap:3px"><sc-for list="{{segs}}" as="s" hint-placeholder-count="16"><div style="height:40px;border-radius:4px;background:var(--ln);position:relative;overflow:hidden"><div style="position:absolute;left:0;right:0;bottom:0;height:{{s.h}};background:{{s.c}}"></div></div></sc-for></div>
+    <div style="display:flex;gap:10px;margin-top:auto"><button type="button" style="flex:1;height:52px;border-radius:16px;border:1px solid var(--rdt);background:transparent;color:var(--rdt);font:500 15px 'Google Sans Flex',sans-serif">Cancel</button><button type="button" style="flex:2;height:52px;border:0;border-radius:16px;background:var(--sec);color:var(--onpri);font:600 16px 'Google Sans Flex',sans-serif">Pause</button></div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light","system"],"default":"dark"},"$preview":{"width":1000,"height":640}}'>
+class Component extends DCLogic {
+  componentDidMount() { this.applyTheme(); }
+  componentDidUpdate() { this.applyTheme(); }
+  applyTheme() { try { var t = (this.state && this.state.theme) || (this.props && this.props.theme) || 'dark'; if (t === 'system') t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'; document.documentElement.setAttribute('data-theme', t); } catch (e) {} }
+  renderVals() {
+    const lv = [1,1,1,1,1,1,1,1,1,1,.8,.55,.3,.1,0,0];
+    const d = [['MP4', 'Timber Hut Build.mp4', '255 / 412 MB', '62%', 1], ['ISO', 'ubuntu-26.04.iso', '1.8 / 5.9 GB', '31%', 0], ['ZIP', 'project-files.zip', '76 / 86 MB', '88%', 0], ['ZIP', 'dataset-part-001.zip', 'Queued', '12%', 0]];
+    return { segs: lv.map((v) => ({ h: Math.round(v * 100) + '%', c: v === 1 ? 'var(--pri)' : 'var(--sec)' })), rows: d.map((x) => ({ e: x[0], n: x[1], m: x[2], p: x[3], b: x[4] ? 'var(--pri)' : 'var(--ln)', bg: x[4] ? 'var(--sel)' : 'var(--sf)' })) };
+  }
+}
+</script>
+</body>
+</html>

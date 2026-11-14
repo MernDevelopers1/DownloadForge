@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -27,6 +28,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
+import com.downloadforge.app.storage.DownloadStorageManager
+import java.io.File
 import com.downloadforge.app.ui.theme.*
 import uniffi.download_jni.AndroidJobProgress
 import uniffi.download_jni.AndroidJobSummary
@@ -51,6 +55,25 @@ class MainActivity : ComponentActivity() {
                 MainScreen(viewModel)
             }
         }
+        // A link shared from another app: look it up here, so its quality popup is shown in the app.
+        if (savedInstanceState == null) handleSharedLink(intent)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        handleSharedLink(intent)
+    }
+
+    private fun handleSharedLink(intent: android.content.Intent?) {
+        val url = intent?.getStringExtra(EXTRA_SHARED_URL) ?: return
+        intent.removeExtra(EXTRA_SHARED_URL) // not again after a rotation or a return to the app
+        val conns = com.downloadforge.app.storage.DownloadStorageManager.getDefaultConnections(this)
+        // Shared links are public-only (A5.15).
+        viewModel.addDownload(url, null, conns, isPublicOnly = true, startImmediately = true)
+    }
+
+    companion object {
+        const val EXTRA_SHARED_URL = "com.downloadforge.app.SHARED_URL"
     }
 }
 
@@ -67,6 +90,9 @@ fun MainScreen(viewModel: DownloadViewModel) {
     val isUpdatingExtractor by viewModel.isUpdatingExtractor.collectAsState()
     val errorMessage by viewModel.errorMessage.collectAsState()
     val infoMessage by viewModel.infoMessage.collectAsState()
+    val qualityPrompt by viewModel.qualityPrompt.collectAsState()
+    val lookingUp by viewModel.lookingUp.collectAsState()
+    val context = LocalContext.current
 
     var showAddDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
@@ -203,6 +229,8 @@ fun MainScreen(viewModel: DownloadViewModel) {
                             progress = activeProgress[job.id],
                             onStart = { viewModel.startDownload(job.id) },
                             onPause = { viewModel.pauseDownload(job.id) },
+                            onOpen = { file -> DownloadStorageManager.openFile(context, file) },
+                            onShare = { file -> DownloadStorageManager.shareFile(context, file) },
                             onDeleteRequest = { deleteCandidateJob = job }
                         )
                     }
@@ -289,6 +317,29 @@ fun MainScreen(viewModel: DownloadViewModel) {
             )
         }
 
+        lookingUp?.let { url ->
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text("Looking for qualities…", color = NeonCyan) },
+                text = {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        CircularProgressIndicator(color = NeonCyan, modifier = Modifier.size(24.dp), strokeWidth = 3.dp)
+                        Text(url, color = TextSecondary, fontSize = 12.sp, maxLines = 2)
+                    }
+                },
+                confirmButton = {},
+                containerColor = DarkSlate
+            )
+        }
+
+        qualityPrompt?.let { prompt ->
+            QualityDialog(
+                prompt = prompt,
+                onPick = { viewModel.chooseQuality(it) },
+                onDismiss = { viewModel.cancelQuality() }
+            )
+        }
+
         // Info SnackBar / Alert
         infoMessage?.let { info ->
             AlertDialog(
@@ -327,6 +378,8 @@ fun DownloadItemCard(
     progress: AndroidJobProgress?,
     onStart: () -> Unit,
     onPause: () -> Unit,
+    onOpen: (File) -> Unit = {},
+    onShare: (File) -> Unit = {},
     onDeleteRequest: () -> Unit
 ) {
     Card(
@@ -433,6 +486,16 @@ fun DownloadItemCard(
                 } else if (job.status != "complete") {
                     IconButton(onClick = onStart) {
                         Icon(Icons.Default.PlayArrow, contentDescription = "Resume", tint = NeonCyan)
+                    }
+                } else {
+                    val file = job.finalPath?.let { File(it) } ?: File(job.directory, job.filename)
+                    if (file.exists()) {
+                        IconButton(onClick = { onOpen(file) }) {
+                            Icon(Icons.Default.OpenInNew, contentDescription = "Open", tint = NeonCyan)
+                        }
+                        IconButton(onClick = { onShare(file) }) {
+                            Icon(Icons.Default.Share, contentDescription = "Share", tint = StatusGreen)
+                        }
                     }
                 }
                 IconButton(onClick = onDeleteRequest) {
@@ -757,6 +820,57 @@ fun SettingsDialog(
             TextButton(onClick = onDismiss) {
                 Text("Close", color = TextSecondary)
             }
+        },
+        containerColor = DarkSlate
+    )
+}
+
+/** One row per quality, like the browser menu; nothing is downloaded until a row is tapped. */
+@Composable
+fun QualityDialog(
+    prompt: DownloadViewModel.QualityPrompt,
+    onPick: (com.downloadforge.app.extractor.QualityOptions.Option) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("Choose quality", color = NeonCyan, fontWeight = FontWeight.Bold)
+                Text(prompt.probe.title, color = TextSecondary, fontSize = 13.sp, maxLines = 2)
+            }
+        },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.heightIn(max = 420.dp)) {
+                items(prompt.probe.options) { option ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.dp, NeonCyan.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .clickable { onPick(option) }
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        Icon(
+                            if (option.audioOnly) Icons.Default.MusicNote else Icons.Default.Movie,
+                            contentDescription = null,
+                            tint = NeonCyan,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(option.label, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                            Text(option.detail, color = TextSecondary, fontSize = 12.sp)
+                        }
+                        Icon(Icons.Default.Download, contentDescription = "Download ${option.label}", tint = NeonCyan)
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) }
         },
         containerColor = DarkSlate
     )
