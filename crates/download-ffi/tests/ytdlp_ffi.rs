@@ -580,3 +580,207 @@ fn a_sabr_job_without_media_falls_back_to_ytdlp_at_the_chosen_height() {
         "the chosen quality was not kept: {a}"
     );
 }
+
+// ---- Phase 12 review F-D: the chosen yt-dlp format survives a restart and a re-resolve ----
+
+const CHOSEN: &str = "bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/b[height<=720]";
+
+impl Env {
+    fn add_with_format(&self, page: &str, format: &str) -> String {
+        let (p, d, f) = (
+            CString::new(page).unwrap(),
+            CString::new(self.root.join("out").to_str().unwrap()).unwrap(),
+            CString::new(format).unwrap(),
+        );
+        let mut id = [0 as c_char; 64];
+        let rc = unsafe {
+            df_download_add_resolved_with_format(
+                self.h,
+                p.as_ptr(),
+                std::ptr::null(),
+                d.as_ptr(),
+                1,
+                std::ptr::null(),
+                f.as_ptr(),
+                id.as_mut_ptr(),
+                64,
+            )
+        };
+        assert_eq!(rc, DF_OK);
+        unsafe { CStr::from_ptr(id.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// The fake yt-dlp appends its arguments (one run per line) to `bin/args.txt` and prints JSON.
+    fn ytdlp_records_and_prints(&self, json: &str) -> PathBuf {
+        let args = self.root.join("bin/args.txt");
+        let out = self.root.join("bin/out.json");
+        std::fs::write(&out, json).unwrap();
+        let bin = self.root.join("bin/yt-dlp");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\ncat '{}'\n",
+                args.display(),
+                out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        args
+    }
+}
+
+fn runs_with_format(args: &Path) -> Vec<String> {
+    std::fs::read_to_string(args)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The app quits while yt-dlp resolves a page added at 720p: after the restart it is resolved
+/// at 720p again, not at the default best quality.
+#[test]
+fn the_chosen_format_survives_quitting_while_resolving() {
+    let rt = rt();
+    let body = fixture(128 * 1024);
+    let srv = rt.block_on(MockServer::start(body.clone(), Faults::default()));
+    let (root, id);
+    {
+        let e = Env::new("fmt-quit-resolving");
+        let bin = e.root.join("bin/yt-dlp");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 20\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        id = e.add_with_format("https://video.example/watch?v=8", CHOSEN);
+        e.wait(&id, DF_STATUS_PROBING, 0);
+        root = e.root.clone();
+    }
+    let e = Env::open(root);
+    let args = e.ytdlp_records_and_prints(&progressive(&srv.url, "Chosen"));
+    assert_eq!(e.start(&id), DF_OK);
+    let done = e.wait(&id, DF_STATUS_COMPLETE, 0);
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.final_path.unwrap()).unwrap()),
+        sha256_hex(&body)
+    );
+    let runs = runs_with_format(&args);
+    assert!(!runs.is_empty(), "yt-dlp never ran after the restart");
+    for run in &runs {
+        assert!(
+            run.contains(&format!("-f {CHOSEN}")),
+            "re-resolved without the chosen format: {run}"
+        );
+    }
+}
+
+/// The media URLs of a 720p job expire and the app restarts: the page is resolved again at
+/// 720p (P7-9 refresh), not at the default best quality.
+#[test]
+fn the_chosen_format_is_kept_when_expired_urls_are_resolved_again_after_a_restart() {
+    let rt = rt();
+    let body = fixture(2 * 1024 * 1024);
+    let old = rt.block_on(MockServer::start(
+        body.clone(),
+        Faults {
+            throttle_per_64k: Some(Duration::from_millis(5)),
+            drop_after_bytes: Some(600 * 1024),
+            drop_count: 1,
+            expire_after: Some(2),
+            ..Default::default()
+        },
+    ));
+    let fresh = rt.block_on(MockServer::start(body.clone(), Faults::default()));
+    let (root, id);
+    {
+        let e = Env::new("fmt-refresh");
+        e.ytdlp_prints(&progressive(&old.url, "Long"));
+        id = e.add_with_format("https://video.example/watch?v=9", CHOSEN);
+        assert_eq!(e.start(&id), DF_OK);
+        e.wait(&id, DF_STATUS_ERROR, 0);
+        root = e.root.clone();
+    }
+    let e = Env::open(root);
+    let args = e.ytdlp_records_and_prints(&progressive(&fresh.url, "Long"));
+    assert_eq!(e.start(&id), DF_OK);
+    let done = e.wait(&id, DF_STATUS_COMPLETE, 0);
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.final_path.unwrap()).unwrap()),
+        sha256_hex(&body)
+    );
+    let runs = runs_with_format(&args);
+    assert!(!runs.is_empty(), "the expired URLs were not resolved again");
+    for run in &runs {
+        assert!(
+            run.contains(&format!("-f {CHOSEN}")),
+            "re-resolved without the chosen format: {run}"
+        );
+    }
+}
+
+/// A SABR job (144p chosen in the browser) falls back to yt-dlp, and the app quits while
+/// yt-dlp resolves: after the restart the page is resolved at 144p again, not at best.
+#[test]
+fn the_sabr_fallback_height_survives_a_restart() {
+    use download_sabr::{MockSabrOptions, MockSabrServer};
+    let rt = rt();
+    let body = fixture(256 * 1024);
+    let media = rt.block_on(MockServer::start(body.clone(), Faults::default()));
+    let sabr = rt.block_on(MockSabrServer::start(MockSabrOptions {
+        no_media: true,
+        ..Default::default()
+    }));
+    let (root, id);
+    {
+        let e = Env::new("sabr-fallback-restart");
+        let bin = e.root.join("bin/yt-dlp");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 20\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let session = format!(
+            r#"{{"videoId":"gVXPgchtBb8","serverAbrStreamingUrl":"{}","videoPlaybackUstreamerConfig":"Y2Zn","videoItag":160,"audioItag":140,
+                "formats":[{{"itag":160,"mimeType":"video/mp4","height":144,"width":256}},{{"itag":140,"mimeType":"audio/mp4"}}]}}"#,
+            sabr.base_url
+        );
+        let (s, d, n) = (
+            CString::new(session).unwrap(),
+            CString::new(e.root.join("out").to_str().unwrap()).unwrap(),
+            CString::new("Show 144p.mp4").unwrap(),
+        );
+        let mut buf = [0 as c_char; 64];
+        let rc = unsafe {
+            df_download_add_sabr(
+                e.h,
+                s.as_ptr(),
+                n.as_ptr(),
+                d.as_ptr(),
+                std::ptr::null(),
+                buf.as_mut_ptr(),
+                64,
+            )
+        };
+        assert_eq!(rc, DF_OK);
+        id = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(e.start(&id), DF_OK);
+        e.wait(&id, DF_STATUS_PROBING, 0);
+        root = e.root.clone();
+    }
+    let e = Env::open(root);
+    let args = e.ytdlp_records_and_prints(&progressive(&media.url, "Show"));
+    assert_eq!(e.start(&id), DF_OK);
+    let done = e.wait(&id, DF_STATUS_COMPLETE, 0);
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.final_path.unwrap()).unwrap()),
+        sha256_hex(&body)
+    );
+    let runs = runs_with_format(&args);
+    assert!(!runs.is_empty(), "yt-dlp never ran after the restart");
+    for run in &runs {
+        assert!(
+            run.contains("height<=144"),
+            "the chosen height was lost: {run}"
+        );
+    }
+}

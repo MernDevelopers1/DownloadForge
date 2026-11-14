@@ -134,4 +134,50 @@ class QualityOptionsTest {
         assertEquals("Clip [360p].mp4", QualityOptions.fileName("Clip", o[0]))
         assertEquals("Clip.m4a", QualityOptions.fileName("Clip", o[1]))
     }
+
+    // Phase 12 review F-F: when the engine refuses a chosen single file (TikTok's CDN), yt-dlp
+    // must download that same format, never the best one.
+    @Test
+    fun theFallbackAsksYtDlpForTheChosenFormatId() {
+        val fb = QualityOptions.build(listOf(
+            f("sd", null, null, note = "sd", size = 1_000_000, tbr = 500.0),
+            f("hd", null, null, note = "hd", size = 3_000_000, tbr = 1500.0),
+        ))
+        val sd = fb.single { it.label == "SD" }
+        // No height: only that id. A "/best" tail would turn an SD choice into HD.
+        assertEquals("sd", QualityOptions.fallbackFormat(sd))
+
+        val tt = QualityOptions.build(listOf(
+            f("h264_540p_1-0", 576, 1024, size = 4_000_000),
+            f("download_addr-0", 576, 1024, note = "watermarked", size = 5_000_000),
+        ))
+        assertEquals(
+            "h264_540p_1-0/" + com.downloadforge.app.extractor.RoutingRules.preferredFormat(1024),
+            QualityOptions.fallbackFormat(tt.first()),
+        )
+
+        val audio = QualityOptions.build(listOf(
+            f("18", 640, 360), f("140", null, null, v = "none", ext = "m4a"),
+        )).single { it.audioOnly }
+        assertEquals("140/ba[ext=m4a]/ba", QualityOptions.fallbackFormat(audio))
+    }
+
+    @Test
+    fun aFormatIdThatIsNotAPlainIdIsNotPutInTheSelector() {
+        // yt-dlp selector syntax in an id would change what is selected: fall back to the height.
+        val o = QualityOptions.build(listOf(f("a/b+c", 640, 360)))
+        assertEquals(com.downloadforge.app.extractor.RoutingRules.preferredFormat(360), QualityOptions.fallbackFormat(o.first()))
+        // ...and without a height there is nothing safe to ask for.
+        val n = QualityOptions.build(listOf(f("x[y]", null, null, note = "hd")))
+        assertNull(QualityOptions.fallbackFormat(n.first()))
+    }
+
+    @Test
+    fun aMergedRowHasNoEngineFallbackFormat() {
+        val o = QualityOptions.build(listOf(
+            f("137", 1920, 1080, a = "none"), f("140", null, null, v = "none", ext = "m4a"),
+        ))
+        assertNull(o.first().direct)
+        assertNull(QualityOptions.fallbackFormat(o.first())) // the merge path passes the height itself
+    }
 }

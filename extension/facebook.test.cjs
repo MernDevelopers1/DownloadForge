@@ -133,3 +133,55 @@ test('facebook-page helper intercepts fetch and responds to queries', async () =
   delete global.CustomEvent;
 });
 
+
+// Phase 12 review: facebook.com (2026-11) no longer sends playable_url / browser_native_*_url.
+// The video is in `videoDeliveryResponseResult` with `progressive_urls` (SD/HD, video + audio)
+// and an inline `dash_manifests[].manifest_xml`. Shape copied from the live NASA watch page.
+test('facebook-page helper reads the videoDeliveryResponseResult shape from the page JSON', () => {
+  const listeners = {};
+  const dispatched = [];
+  const pageJson = {
+    require: [['ScheduledServerJS', 'handle', null, [{ __bbox: { result: { data: { video: { story: {
+      attachments: [{ media: {
+        __typename: 'Video',
+        id: '985176134108927',
+        videoDeliveryResponseFragment: { videoDeliveryResponseResult: {
+          id: '985176134108927',
+          progressive_urls: [
+            { progressive_url: 'https://scontent.xx.fbcdn.net/o1/v/t2/f2/m412/sd.mp4?_nc_rid=9&efg=1', failure_reason: null, metadata: { quality: 'SD' } },
+            { progressive_url: 'https://scontent.xx.fbcdn.net/o1/v/t2/f2/m366/hd.mp4?efg=2', failure_reason: null, metadata: { quality: 'HD' } }
+          ],
+          dash_manifests: [{ manifest_xml: '<MPD><Period><AdaptationSet><Representation bandwidth="1"/></AdaptationSet></Period></MPD>', failure_reason: null }],
+          dash_manifest_urls: [{ manifest_url: 'https://www.facebook.com/dash_mpd_debug.mpd?v=985176134108927', failure_reason: null }],
+          hls_playlist_urls: []
+        } }
+      } }]
+    } } } } } }]]]
+  };
+  const script = { textContent: JSON.stringify(pageJson) };
+  global.window = {
+    addEventListener: (n, f) => { listeners[n] = f; },
+    dispatchEvent: e => dispatched.push(e),
+  };
+  global.document = { querySelectorAll: () => [script], querySelector: () => null, addEventListener: () => {} };
+  global.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init.detail; } };
+
+  delete require.cache[require.resolve('./facebook-page.js')];
+  require('./facebook-page.js');
+
+  listeners['df-query-facebook']({ detail: { requestId: 'req_new', id: '985176134108927' } });
+  const record = dispatched.at(-1).detail.record;
+  assert.ok(record, 'the new shape must give a record');
+  assert.equal(record.id, '985176134108927');
+  assert.equal(record.hdUrl, 'https://scontent.xx.fbcdn.net/o1/v/t2/f2/m366/hd.mp4?efg=2');
+  assert.equal(record.sdUrl, 'https://scontent.xx.fbcdn.net/o1/v/t2/f2/m412/sd.mp4?efg=1');
+  assert.match(record.dashManifest, /^<MPD>/);
+
+  const items = adapter.itemsFromRecord(record);
+  assert.deepEqual(items.map(i => i.quality), ['HD', 'SD']);
+  assert.equal(items[0].audioState, 'Video + audio');
+
+  delete global.window;
+  delete global.document;
+  delete global.CustomEvent;
+});

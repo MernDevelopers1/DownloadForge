@@ -126,8 +126,9 @@ jobs:
           dpkg-deb -I packaging/dist/*.deb
           dpkg-deb -c packaging/dist/*.deb
 
-      - name: Build portable AppImage bundle
-        run: ./packaging/linux/build-appimage.sh
+      # Not an AppImage: appimagetool/linuxdeploy are not set up yet (Phase 12F).
+      - name: Build portable bundle (.tar.gz, needs Qt 6 on the target)
+        run: ./packaging/linux/build-appimage.sh --portable
 
   android-test:
     name: Android Unit Tests & APK Build

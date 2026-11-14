@@ -21,6 +21,9 @@ pub struct Faults {
     pub ignore_range: bool,
     /// Answer HEAD with this status (e.g. 405) instead of 200.
     pub head_status: Option<u16>,
+    /// Answer HEAD with `200` and `Content-Length: 0` although GET sends the body (YouTube
+    /// watch pages do this).
+    pub head_zero_length: bool,
     /// Delay applied after every 64 KiB written for ranges whose start is in `[from, to)`.
     pub slow_range: Option<(u64, u64, Duration)>,
     /// Delay applied after every 64 KiB for every response.
@@ -380,7 +383,12 @@ async fn serve_conn(mut sock: TcpStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
 
         if is_head {
             let status = f.head_status.unwrap_or(200);
-            let h = if status == 200 && f.no_content_length {
+            let h = if status == 200 && f.head_zero_length {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n{}Connection: {}\r\n\r\n",
+                    extra, conn_hdr
+                )
+            } else if status == 200 && f.no_content_length {
                 format!("HTTP/1.1 200 OK\r\n{}Connection: close\r\n\r\n", extra)
             } else if status == 200 {
                 format!(

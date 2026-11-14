@@ -172,6 +172,14 @@ set_target_properties(test_c_abi PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR
 add_dependencies(test_c_abi download_ffi_rust)
 add_test(NAME c_abi COMMAND test_c_abi)
 
+# Phase 12 review (F-G, F-J): the Linux packaging scripts refuse to ship a fake AppImage or a
+# .deb without the app, and the .deb depends on the Qt libraries the app links against.
+if (UNIX AND NOT APPLE)
+    add_test(NAME packaging_linux
+             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../packaging/linux/tests/packaging_test.sh
+                     $<TARGET_FILE:downloadforge-desktop>)
+endif()
+
 add_executable(capture_screenshots tests/capture_screenshots.cpp ${CORE_SOURCES} ${APP_SOURCES} ${HEADERS} resources.qrc)
 target_link_directories(capture_screenshots PRIVATE ${DOWNLOADFORGE_LIB_DIR})
 target_link_libraries(capture_screenshots PRIVATE ${QT_LIBRARIES} download_ffi pthread dl m)

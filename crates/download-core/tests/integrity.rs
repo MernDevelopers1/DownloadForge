@@ -191,6 +191,46 @@ async fn head_blocked_probe_size() {
     assert_exact(&run, &body, "head-blocked");
 }
 
+/// Phase 12 review: a YouTube watch page answers HEAD with `Content-Length: 0` while GET streams
+/// the page without a length. The engine trusted the HEAD and finished an empty file as complete.
+#[tokio::test]
+async fn a_zero_length_head_is_not_trusted() {
+    let body = fixture(900 * 1024);
+    let srv = MockServer::start(
+        body.clone(),
+        Faults {
+            head_zero_length: true,
+            no_content_length: true,
+            no_range_headers: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let run = download(&srv.url, 8).await;
+    assert_exact(&run, &body, "zero-length HEAD, chunked GET");
+
+    // The same HEAD in front of a GET that does send its length and ranges.
+    let srv = MockServer::start(
+        body.clone(),
+        Faults {
+            head_zero_length: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let run = download(&srv.url, 8).await;
+    assert_exact(&run, &body, "zero-length HEAD, ranged GET");
+}
+
+/// A file that really is empty still completes, as an empty file.
+#[tokio::test]
+async fn a_really_empty_file_completes_empty() {
+    let body: Vec<u8> = Vec::new();
+    let srv = MockServer::start(body.clone(), Faults::default()).await;
+    let run = download(&srv.url, 8).await;
+    assert_exact(&run, &body, "empty file");
+}
+
 /// Persistent keep-alive connections must not hang workers at 100 %.
 #[tokio::test]
 async fn keep_alive_server() {

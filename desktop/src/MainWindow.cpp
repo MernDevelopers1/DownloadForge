@@ -650,8 +650,8 @@ void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headers
     req.ytdlpFormat = dlg.ytdlpFormat();
     // P7-7: a browser click's MP3/M4A/SRT choice survives the File Info dialog.
     QString chosenFmt = conversionFor(outputFormat);
-    if (chosenFmt.isEmpty() && dlg.useExtendedSites() && dlg.ytdlpFormat().contains("ba[ext=m4a]")) {
-        chosenFmt = QStringLiteral("mp3");
+    if (chosenFmt.isEmpty()) {
+        chosenFmt = dlg.ytdlpConversion(); // "mp3" only for the Audio only row
     }
     req.outputFormat = chosenFmt;
     req.outputTitle = QFileInfo(req.provisionalName).completeBaseName();

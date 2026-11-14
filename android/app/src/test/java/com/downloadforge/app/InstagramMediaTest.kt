@@ -3,7 +3,6 @@ package com.downloadforge.app
 import com.downloadforge.app.extractor.InstagramMedia
 import com.downloadforge.app.extractor.InstagramMedia.Candidate
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -26,14 +25,6 @@ class InstagramMediaTest {
         assertEquals("4013964752333959094", InstagramMedia.mediaId("De0d6zjze-2"))
         assertEquals("0", InstagramMedia.mediaId("A"))
         assertEquals("63", InstagramMedia.mediaId("_"))
-    }
-
-    @Test
-    fun photoPostErrorsFromYtDlpAreRecognised() {
-        assertTrue(InstagramMedia.isNoVideoError("ERROR: [Instagram] De0d6zjze-2: There is no video in this post"))
-        assertTrue(InstagramMedia.isNoVideoError("ERROR: [Instagram] X: Instagram sent an empty media response. Check if"))
-        assertFalse(InstagramMedia.isNoVideoError("ERROR: [Instagram] X: Unable to extract shared data"))
-        assertFalse(InstagramMedia.isNoVideoError(null))
     }
 
     @Test

@@ -644,14 +644,34 @@ impl Storage {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    /// Remembers the page a resolver job was created from (P7-6).
-    pub fn set_resolved_source(&self, job_id: &str, page_url: &str) -> Result<(), StorageError> {
+    /// Remembers the page a resolver job was created from (P7-6) and the yt-dlp format the user
+    /// chose (None = best), so a restart or a re-resolve (P7-9) asks for the same quality.
+    pub fn set_resolved_source(
+        &self,
+        job_id: &str,
+        page_url: &str,
+        format: Option<&str>,
+    ) -> Result<(), StorageError> {
         self.conn.execute(
-            "INSERT INTO resolved_sources (job_id, page_url) VALUES (?1, ?2)
-             ON CONFLICT(job_id) DO UPDATE SET page_url = excluded.page_url;",
-            rusqlite::params![job_id, page_url],
+            "INSERT INTO resolved_sources (job_id, page_url, format) VALUES (?1, ?2, ?3)
+             ON CONFLICT(job_id) DO UPDATE SET page_url = excluded.page_url,
+                                               format = excluded.format;",
+            rusqlite::params![job_id, page_url, format],
         )?;
         Ok(())
+    }
+
+    /// The yt-dlp format stored with a resolver job; None = best quality (or not a resolver job).
+    pub fn resolved_format(&self, job_id: &str) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT format FROM resolved_sources WHERE job_id = ?1;",
+                rusqlite::params![job_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     pub fn resolved_source(&self, job_id: &str) -> Result<Option<String>, StorageError> {
@@ -1048,6 +1068,21 @@ fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
              page_url TEXT NOT NULL
          );",
     )?;
+    // Phase 12 review (F-D): the yt-dlp format chosen for a resolver job; NULL = best.
+    let has_resolved_format: bool = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('resolved_sources') WHERE name='format';",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+    if !has_resolved_format {
+        conn.execute(
+            "ALTER TABLE resolved_sources ADD COLUMN format TEXT NULL;",
+            [],
+        )?;
+    }
 
     // P9-0: allow unencrypted HTTP for Basic auth on site credentials
     let has_allow_unenc: bool = conn

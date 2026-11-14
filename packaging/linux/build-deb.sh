@@ -41,19 +41,13 @@ cp "${PROJECT_ROOT}/target/release/libdownload_ffi.so" "${STAGING_DIR}/usr/lib/"
 strip --strip-unneeded "${STAGING_DIR}/usr/lib/libdownload_ffi.so" || true
 chmod 755 "${STAGING_DIR}/usr/lib/libdownload_ffi.so"
 
-# Check if desktop binary exists from CMake build, else stage wrapper/binary
-if [ -f "${PROJECT_ROOT}/desktop/build/downloadforge-desktop" ]; then
-    cp "${PROJECT_ROOT}/desktop/build/downloadforge-desktop" "${STAGING_DIR}/usr/bin/downloadforge"
-    strip --strip-unneeded "${STAGING_DIR}/usr/bin/downloadforge" || true
-    chmod 755 "${STAGING_DIR}/usr/bin/downloadforge"
-else
-    # Create the launcher script pointing to the native engine
-    cat << 'EOF' > "${STAGING_DIR}/usr/bin/downloadforge"
-#!/bin/sh
-exec /usr/bin/downloadforge-bridge "$@"
-EOF
-    chmod 755 "${STAGING_DIR}/usr/bin/downloadforge"
-fi
+# The desktop app is the product: required (never a wrapper around the bridge).
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+df_require_desktop "${PROJECT_ROOT}/desktop/build/downloadforge-desktop"
+cp "${PROJECT_ROOT}/desktop/build/downloadforge-desktop" "${STAGING_DIR}/usr/bin/downloadforge"
+strip --strip-unneeded "${STAGING_DIR}/usr/bin/downloadforge" || true
+chmod 755 "${STAGING_DIR}/usr/bin/downloadforge"
 
 # 3. Stage Assets & Desktop Integration
 echo "[3/5] Staging branding assets and desktop entry..."
@@ -77,8 +71,17 @@ chmod 755 "${STAGING_DIR}/DEBIAN/postinst"
 chmod 755 "${STAGING_DIR}/DEBIAN/prerm"
 chmod 644 "${STAGING_DIR}/DEBIAN/control"
 
-# 4. Compute Installed Size and Inject into DEBIAN/control
-echo "[4/5] Computing installed size..."
+# 4. Dependencies (from the binaries' shared libraries: Qt 6, libc...) and installed size
+echo "[4/5] Computing dependencies and installed size..."
+SHLIB_DEPENDS="$(DF_PRIVATE_LIBDIR="${STAGING_DIR}/usr/lib" df_shlib_depends \
+    "${STAGING_DIR}/usr/bin/downloadforge" "${STAGING_DIR}/usr/bin/downloadforge-bridge" \
+    "${STAGING_DIR}/usr/lib/libdownload_ffi.so")"
+if ! grep -q "libqt6widgets6" <<<"${SHLIB_DEPENDS}"; then
+    echo "error: could not compute the Qt 6 dependencies (dpkg-shlibdeps: '${SHLIB_DEPENDS}')" >&2
+    exit 1
+fi
+sed -i "/^Depends:/d; /^Recommends:/d" "${STAGING_DIR}/DEBIAN/control"
+sed -i "/^Architecture:/a Depends: ${SHLIB_DEPENDS}, ffmpeg" "${STAGING_DIR}/DEBIAN/control"
 INSTALLED_SIZE=$(du -sk "${STAGING_DIR}" | awk '{print $1}')
 sed -i "/^Installed-Size:/d" "${STAGING_DIR}/DEBIAN/control"
 echo "Installed-Size: ${INSTALLED_SIZE}" >> "${STAGING_DIR}/DEBIAN/control"

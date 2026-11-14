@@ -1619,6 +1619,7 @@ private slots:
         auto* comboQuality = dlg.findChild<QComboBox*>(QStringLiteral("comboQuality"));
         QVERIFY(chkExtended);
         QVERIFY(comboQuality);
+        chkExtended->setEnabled(true); // yt-dlp is not looked up without an engine
 
         // Extended sites off: format must be empty
         chkExtended->setChecked(false);
@@ -1628,29 +1629,46 @@ private slots:
         chkExtended->setChecked(true);
         QVERIFY(comboQuality->isEnabled());
 
-        // Default is Best
-        comboQuality->setCurrentIndex(0);
-        QCOMPARE(comboQuality->currentText(), QStringLiteral("Best quality (recommended)"));
-        QVERIFY(dlg.ytdlpFormat().isEmpty()); // Best passes empty format string to engine (best default)
+        // Phase 12 review: the app never picks a quality itself (user decision 2026-11-13).
+        // Nothing is pre-selected, and the dialog cannot be confirmed until a row is chosen.
+        auto* btnStart = dlg.findChild<QPushButton*>(QStringLiteral("btnStartNow"));
+        auto* btnLater = dlg.findChild<QPushButton*>(QStringLiteral("btnDownloadLater"));
+        QVERIFY(btnStart && btnLater);
+        QVERIFY(!comboQuality->currentData().isValid());
+        QVERIFY(dlg.ytdlpFormat().isEmpty());
+        QVERIFY(!btnStart->isEnabled());
+        QVERIFY(!btnLater->isEnabled());
 
-        // Select 1080p
-        comboQuality->setCurrentIndex(1);
-        QCOMPARE(comboQuality->currentText(), QStringLiteral("1080p (Full HD)"));
+        const auto select = [&](const QString& prefix) {
+            const int i = comboQuality->findText(prefix, Qt::MatchStartsWith);
+            QVERIFY2(i >= 0, qPrintable(prefix));
+            comboQuality->setCurrentIndex(i);
+        };
+
+        // "Best available" is a row the user picks, with an explicit selector.
+        select(QStringLiteral("Best available"));
+        QVERIFY(!dlg.ytdlpFormat().isEmpty());
+        QVERIFY(btnStart->isEnabled());
+        QVERIFY(dlg.ytdlpConversion().isEmpty());
+
+        select(QStringLiteral("1080p"));
         QVERIFY(dlg.ytdlpFormat().contains(QStringLiteral("height<=1080")));
+        QVERIFY(dlg.ytdlpConversion().isEmpty());
 
-        // Select 720p
-        comboQuality->setCurrentIndex(2);
-        QCOMPARE(comboQuality->currentText(), QStringLiteral("720p (HD)"));
+        // Phase 12 review: every video selector ends in "+ba[ext=m4a]", which made 720p an MP3.
+        select(QStringLiteral("720p"));
         QVERIFY(dlg.ytdlpFormat().contains(QStringLiteral("height<=720")));
+        QCOMPARE(dlg.ytdlpConversion(), QString());
 
-        // Select Audio Only
-        comboQuality->setCurrentIndex(5);
-        QCOMPARE(comboQuality->currentText(), QStringLiteral("Audio only (MP3)"));
-        QVERIFY(dlg.ytdlpFormat().contains(QStringLiteral("ba")));
+        select(QStringLiteral("Audio only"));
+        QVERIFY(dlg.ytdlpFormat().startsWith(QStringLiteral("ba")));
+        QCOMPARE(dlg.ytdlpConversion(), QStringLiteral("mp3"));
 
-        // If extended sites unchecked again, format returns empty
+        // If extended sites unchecked again, format returns empty and a plain download can start.
         chkExtended->setChecked(false);
         QVERIFY(dlg.ytdlpFormat().isEmpty());
+        QVERIFY(dlg.ytdlpConversion().isEmpty());
+        QVERIFY(btnStart->isEnabled());
     }
 
     // P12-0: Auto-update checker version parsing and comparison
@@ -1665,6 +1683,69 @@ private slots:
         QVERIFY(!UpdateChecker::isNewerVersion(QStringLiteral("0.1.0"), QStringLiteral("0.1.0")));
         QVERIFY(!UpdateChecker::isNewerVersion(QStringLiteral("v0.1.0"), QStringLiteral("0.1.0")));
         QVERIFY(!UpdateChecker::isNewerVersion(QStringLiteral("0.0.9"), QStringLiteral("0.1.0")));
+    }
+
+    // Phase 12 review F-E: the feed is not signed, so whatever it says is checked before the
+    // app shows it or opens a page. A tampered feed must not open another site or a scheme.
+    void updateFeedRejectsTamperedReleases()
+    {
+        const QString repo = QStringLiteral("MernDevelopers1/DownloadForge");
+        QCOMPARE(UpdateChecker::repository(), repo);
+        auto feed = [](const QString &tag, const QString &url, const QString &extra = QString()) {
+            return QStringLiteral(R"({"tag_name":"%1","body":"Notes","html_url":"%2"%3})")
+                .arg(tag, url, extra)
+                .toUtf8();
+        };
+        const QString good = QStringLiteral("https://github.com/MernDevelopers1/DownloadForge/releases/tag/v1.2.3");
+
+        const auto ok = UpdateChecker::parseFeed(feed(QStringLiteral("v1.2.3"), good), repo);
+        QVERIFY2(ok.ok, qPrintable(ok.error));
+        QCOMPARE(ok.tag, QStringLiteral("v1.2.3"));
+        QCOMPARE(ok.notes, QStringLiteral("Notes"));
+        QCOMPARE(ok.page, QUrl(good));
+        QVERIFY(UpdateChecker::parseFeed(feed(QStringLiteral("0.2"), good), repo).ok);
+
+        const QStringList badUrls = {
+            QStringLiteral("http://github.com/MernDevelopers1/DownloadForge/releases/tag/v1.2.3"),
+            QStringLiteral("https://evil.example/MernDevelopers1/DownloadForge/releases/tag/v1.2.3"),
+            QStringLiteral("https://github.com.evil.example/MernDevelopers1/DownloadForge/releases/tag/v1.2.3"),
+            QStringLiteral("https://user@github.com/MernDevelopers1/DownloadForge/releases/tag/v1.2.3"),
+            QStringLiteral("https://github.com:8443/MernDevelopers1/DownloadForge/releases/tag/v1.2.3"),
+            QStringLiteral("https://github.com/attacker/DownloadForge/releases/tag/v1.2.3"),
+            QStringLiteral("https://github.com/MernDevelopers1/DownloadForge-evil/releases/tag/v1.2.3"),
+            QStringLiteral("https://github.com/MernDevelopers1/DownloadForge/issues/1"),
+            QStringLiteral("https://github.com/MernDevelopers1/DownloadForge/releases/../../../attacker/x"),
+            QStringLiteral("file:///etc/passwd"),
+            QStringLiteral("javascript:alert(1)"),
+            QStringLiteral(""),
+        };
+        for (const QString &u : badUrls) {
+            const auto f = UpdateChecker::parseFeed(feed(QStringLiteral("v1.2.3"), u), repo);
+            QVERIFY2(!f.ok, qPrintable(QStringLiteral("accepted page: ") + u));
+            QVERIFY(!f.error.isEmpty());
+        }
+
+        const QStringList badTags = {
+            QString(), QStringLiteral("latest"), QStringLiteral("v1.2.3-evil"),
+            QStringLiteral("1.2.3 ; rm -rf"), QStringLiteral("v"), QStringLiteral("99999999999.0"),
+        };
+        for (const QString &t : badTags) {
+            QVERIFY2(!UpdateChecker::parseFeed(feed(t, good), repo).ok,
+                     qPrintable(QStringLiteral("accepted tag: ") + t));
+        }
+
+        QVERIFY(!UpdateChecker::parseFeed(feed(QStringLiteral("v1.2.3"), good, QStringLiteral(R"(,"draft":true)")), repo).ok);
+        QVERIFY(!UpdateChecker::parseFeed(feed(QStringLiteral("v1.2.3"), good, QStringLiteral(R"(,"prerelease":true)")), repo).ok);
+        QVERIFY(!UpdateChecker::parseFeed(QByteArray("not json"), repo).ok);
+        QVERIFY(!UpdateChecker::parseFeed(QByteArray("[1,2]"), repo).ok);
+        // Very long notes are cut before they reach a dialog.
+        const auto longNotes = UpdateChecker::parseFeed(
+            QStringLiteral(R"({"tag_name":"v1.2.3","body":"%1","html_url":"%2"})")
+                .arg(QString(100000, QLatin1Char('x')), good)
+                .toUtf8(),
+            repo);
+        QVERIFY(longNotes.ok);
+        QVERIFY(longNotes.notes.size() <= 2000);
     }
 
 

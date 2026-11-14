@@ -989,18 +989,17 @@ async fn resolve_step(
     job_id: &str,
     kind: JobKind,
 ) -> Result<(JobKind, bool), (String, String)> {
-    let page = shared
-        .storage
-        .lock()
-        .ok()
-        .and_then(|s| s.resolved_source(job_id).ok().flatten());
-    let Some(page) = page else {
+    let stored = shared.storage.lock().ok().and_then(|s| {
+        let page = s.resolved_source(job_id).ok().flatten()?;
+        Some((page, s.resolved_format(job_id).ok().flatten()))
+    });
+    let Some((page, format)) = stored else {
         return Ok((kind, false));
     };
     let (spec, retry) = match &kind {
         JobKind::Resolve(s) => (s.clone(), false),
         JobKind::Plain(p) => (
-            resolve_spec_of(&p.dir, &p.filename, p.connections, p.auth.as_ref()),
+            resolve_spec_of(&p.dir, &p.filename, p.connections, p.auth.as_ref(), format),
             true,
         ),
         JobKind::Adaptive {
@@ -1014,6 +1013,7 @@ async fn resolve_step(
                 output_name,
                 video.connections,
                 video.auth.as_ref(),
+                format,
             ),
             true,
         ),
@@ -1195,6 +1195,7 @@ fn resolve_spec_of(
     name: &str,
     connections: usize,
     auth: Option<&RequestAuth>,
+    format: Option<String>,
 ) -> ResolveSpec {
     ResolveSpec {
         dir: dir.to_path_buf(),
@@ -1202,7 +1203,7 @@ fn resolve_spec_of(
         connections,
         public_only: auth.is_some_and(|a| a.public_only),
         headers: auth.map(|a| a.custom_headers.clone()).unwrap_or_default(),
-        format: None,
+        format,
     }
 }
 
@@ -1732,7 +1733,10 @@ fn sabr_to_ytdlp(
         let Ok(Some(mut r)) = storage.get_download(job_id) else {
             return false;
         };
-        if storage.set_resolved_source(job_id, &page).is_err() {
+        if storage
+            .set_resolved_source(job_id, &page, Some(&format))
+            .is_err()
+        {
             return false;
         }
         r.kind = download_storage::DownloadKind::Plain;
@@ -2556,6 +2560,10 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                                     &rec.filename,
                                     rec.connections.max(1) as usize,
                                     auth.as_ref(),
+                                    storage
+                                        .lock()
+                                        .ok()
+                                        .and_then(|s| s.resolved_format(id).ok().flatten()),
                                 )),
                                 phase: Phase::Failed,
                                 start_when_ready: false,
@@ -6718,7 +6726,9 @@ pub unsafe extern "C" fn df_download_add_resolved_with_format(
                 return DF_ERR_ENGINE;
             };
             if storage.upsert_download(&rec).is_err()
-                || storage.set_resolved_source(&job_id, page).is_err()
+                || storage
+                    .set_resolved_source(&job_id, page, spec.format.as_deref())
+                    .is_err()
             {
                 return DF_ERR_ENGINE;
             }

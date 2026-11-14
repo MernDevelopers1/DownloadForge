@@ -115,6 +115,26 @@ object QualityOptions {
         listOfNotNull(ext.uppercase(Locale.ROOT), size?.let(::humanSize), if (merged) "video + audio merged" else null)
             .joinToString(" · ")
 
+    /**
+     * The yt-dlp `-f` selector for a single-file row when the engine refused its URL (ADR-0007):
+     * that same format by id, then (only when it has a height) the same height. Never "best":
+     * a row without a height (Facebook "sd") gets its id alone. Null for merged rows (they pass
+     * their height) and when there is nothing safe to ask for.
+     */
+    fun fallbackFormat(option: Option): String? {
+        val direct = option.direct ?: return null
+        val id = direct.id.takeIf { PLAIN_ID.matches(it) }
+        val tail = when {
+            option.audioOnly -> "ba[ext=m4a]/ba"
+            direct.height != null && direct.height > 0 -> RoutingRules.preferredFormat(direct.height)
+            else -> null
+        }
+        return listOfNotNull(id, tail).joinToString("/").ifEmpty { null }
+    }
+
+    /** A format id with no yt-dlp selector syntax (`/ + , [ ] ( ) *`, spaces...). */
+    private val PLAIN_ID = Regex("^[A-Za-z0-9_.:-]+$")
+
     /** "Title [720p].mp4"; "Title.m4a" for audio. */
     fun fileName(title: String, option: Option): String {
         val ext = option.direct?.ext?.ifBlank { null } ?: "mp4"

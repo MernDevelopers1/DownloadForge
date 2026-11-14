@@ -37,9 +37,19 @@
   function createRecordFromNode(node) {
     if (!node || typeof node !== 'object') return null;
     const id = String(node.id || node.video_id || node.videoId || '');
-    const hdUrl = node.playable_url_quality_hd || node.browser_native_hd_url || node.hd_src || node.hdUrl || '';
-    const sdUrl = node.playable_url || node.browser_native_sd_url || node.sd_src || node.sdUrl || '';
-    const dashManifest = node.dash_manifest || node.dashManifest || '';
+    // facebook.com since 2026: `videoDeliveryResponseResult` has `progressive_urls`
+    // ([{progressive_url, metadata: {quality: 'HD' | 'SD'}}]) and inline `dash_manifests`.
+    const progressive = quality => {
+      if (!Array.isArray(node.progressive_urls)) return '';
+      const p = node.progressive_urls.find(e => e && !e.failure_reason && e.metadata?.quality === quality);
+      return typeof p?.progressive_url === 'string' ? p.progressive_url : '';
+    };
+    const inlineDash = Array.isArray(node.dash_manifests)
+      ? node.dash_manifests.find(d => d && !d.failure_reason && typeof d.manifest_xml === 'string')?.manifest_xml || ''
+      : '';
+    const hdUrl = node.playable_url_quality_hd || node.browser_native_hd_url || node.hd_src || node.hdUrl || progressive('HD');
+    const sdUrl = node.playable_url || node.browser_native_sd_url || node.sd_src || node.sdUrl || progressive('SD');
+    const dashManifest = node.dash_manifest || node.dashManifest || inlineDash;
 
     if (!hdUrl && !sdUrl && !dashManifest && !Array.isArray(node.formats) && !Array.isArray(node.video_versions)) {
       return null;
@@ -143,7 +153,7 @@
       const scripts = document.querySelectorAll('script[type="application/json"]');
       for (const s of scripts) {
         const txt = s.textContent;
-        if (txt && (txt.includes('playable_url') || txt.includes('dash_manifest') || txt.includes('browser_native_hd_url'))) {
+        if (txt && (txt.includes('playable_url') || txt.includes('progressive_url') || txt.includes('dash_manifest') || txt.includes('browser_native_hd_url'))) {
           try { processJson(JSON.parse(txt)); } catch {}
         }
       }

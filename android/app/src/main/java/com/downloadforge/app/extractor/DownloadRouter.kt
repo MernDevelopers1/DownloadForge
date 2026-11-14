@@ -95,8 +95,9 @@ object DownloadRouter {
             Outcome.EngineJob(id, name)
         } catch (e: Exception) {
             if (!RoutingRules.engineRefused(e.message)) throw e
-            // The CDN is bound to yt-dlp's session (TikTok): yt-dlp downloads the same quality.
-            YtDlpDownloadWorker.enqueue(context, probe.url, height = direct.height, format = if (option.audioOnly) "ba[ext=m4a]/ba" else null,
+            // The CDN is bound to yt-dlp's session (TikTok): yt-dlp downloads the same format.
+            val format = QualityOptions.fallbackFormat(option) ?: throw e
+            YtDlpDownloadWorker.enqueue(context, probe.url, height = direct.height, format = format,
                 label = if (option.audioOnly) null else option.label)
             Outcome.YtDlp(probe.url)
         }

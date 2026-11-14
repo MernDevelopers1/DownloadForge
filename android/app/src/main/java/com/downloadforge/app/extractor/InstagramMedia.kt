@@ -42,10 +42,6 @@ object InstagramMedia {
         return n.toString()
     }
 
-    /** yt-dlp's answers for a post that has no video, or whose media it could not read. */
-    fun isNoVideoError(error: String?): Boolean =
-        error != null && Regex("no video in this post|empty media response", RegexOption.IGNORE_CASE).containsMatchIn(error)
-
     /** The largest rendition. */
     fun best(candidates: List<Candidate>): Candidate? = candidates.maxByOrNull { it.width.toLong() * it.height }
 
