@@ -185,3 +185,50 @@ test('facebook-page helper reads the videoDeliveryResponseResult shape from the 
   delete global.document;
   delete global.CustomEvent;
 });
+
+test('Facebook DASH manifest with inline Representations yields explicit resolutions and titles', () => {
+  const dashXml = `<MPD>
+    <Period>
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="1080" bandwidth="4500000" width="1920" height="1080" FBQualityLabel="1080p"/>
+        <Representation id="720" bandwidth="2200000" width="1280" height="720" FBQualityLabel="720p"/>
+        <Representation id="540" bandwidth="1200000" width="960" height="540" FBQualityLabel="540p"/>
+      </AdaptationSet>
+      <AdaptationSet mimeType="audio/mp4">
+        <Representation id="audio" bandwidth="128000" FBQualityLabel="128k"/>
+      </AdaptationSet>
+    </Period>
+  </MPD>`;
+
+  const dashRecord = {
+    id: '7788990011',
+    author: 'NASA',
+    caption: 'Artemis mission launch live coverage',
+    hdUrl: 'https://video.xx.fbcdn.net/hd.mp4',
+    dashManifest: dashXml
+  };
+
+  const items = adapter.itemsFromRecord(dashRecord);
+  const qualities = items.map(i => i.quality);
+  // Qualities should include 1080p, HD (from progressive), 720p, 540p
+  assert.ok(qualities.includes('1080p'), 'includes 1080p DASH');
+  assert.ok(qualities.includes('HD'), 'includes HD progressive');
+  assert.ok(qualities.includes('720p'), 'includes 720p DASH');
+  assert.ok(qualities.includes('540p'), 'includes 540p DASH');
+
+  // Verify DASH items have dashManifest attached
+  const item1080 = items.find(i => i.quality === '1080p');
+  assert.ok(item1080.dashManifest, '1080p choice has dashManifest');
+  assert.equal(item1080.title, 'NASA: Artemis mission launch live coverage');
+  assert.match(item1080.filename, /^NASA - Artemis mission launch live coverage/);
+
+  // Author-only title fallback
+  const authorOnlyRecord = {
+    id: '12345',
+    author: 'SpaceX',
+    dashManifest: dashXml
+  };
+  const authorItems = adapter.itemsFromRecord(authorOnlyRecord);
+  assert.equal(authorItems[0].title, "SpaceX's video");
+});
+
