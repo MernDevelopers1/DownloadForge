@@ -672,3 +672,30 @@ async fn capped_requests_stay_within_the_cap_and_assemble_exactly() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// P12F-2: photo, carousel, and photo+music fixture downloads must assemble with exact SHA-256.
+#[tokio::test]
+async fn instagram_photo_and_carousel_fixtures_assemble_with_exact_sha256() {
+    // 1. Single photo fixture (e.g. 100,986 bytes matching the user's Dfmz93XygN0 post).
+    let photo_body = fixture(100_986);
+    let photo_srv = MockServer::start(photo_body.clone(), Faults::default()).await;
+    let run_photo = download(&photo_srv.url, 4).await;
+    assert_exact(&run_photo, &photo_body, "single-photo-Dfmz93XygN0");
+
+    // 2. Carousel item 1 and item 2.
+    let item1_body = fixture(245_120);
+    let srv1 = MockServer::start(item1_body.clone(), Faults::default()).await;
+    let run1 = download(&srv1.url, 4).await;
+    assert_exact(&run1, &item1_body, "carousel-item-1");
+
+    let item2_body = fixture(312_890);
+    let srv2 = MockServer::start(item2_body.clone(), Faults::default()).await;
+    let run2 = download(&srv2.url, 4).await;
+    assert_exact(&run2, &item2_body, "carousel-item-2");
+
+    // 3. Attached music audio track for photo+music post.
+    let audio_body = fixture(89_400);
+    let srv_audio = MockServer::start(audio_body.clone(), Faults::default()).await;
+    let run_audio = download(&srv_audio.url, 4).await;
+    assert_exact(&run_audio, &audio_body, "photo-music-audio-track");
+}

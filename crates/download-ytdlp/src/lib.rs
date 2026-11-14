@@ -14,6 +14,8 @@ use serde::Deserialize;
 use thiserror::Error;
 use tokio::process::Command;
 
+pub mod instagram;
+
 #[derive(Debug, Error)]
 pub enum YtdlpError {
     #[error(

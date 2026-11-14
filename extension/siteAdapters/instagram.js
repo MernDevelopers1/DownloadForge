@@ -39,12 +39,24 @@
     }
   }
 
+  function extensionOf(url, fallback) {
+    const s = String(url || '');
+    const m = /dst-(jpg|jpeg|png|webp)/i.exec(s);
+    if (m) return m[1].toLowerCase();
+    try {
+      const p = new URL(s).pathname;
+      const ext = p.substring(p.lastIndexOf('.') + 1).toLowerCase();
+      if (['jpg', 'jpeg', 'png', 'webp', 'mp4', 'm4a', 'mp3'].includes(ext)) return ext;
+    } catch {}
+    return fallback || 'jpg';
+  }
+
   function itemsFromRecord(record) {
     if (!record) return [];
     const author = record.user || record.owner || record.author || '';
     const desc = clean(record.caption || record.title || '').slice(0, 80);
-    const title = author ? `@${author}: ${desc || 'Instagram video'}` : desc || 'Instagram video';
-    const base = clean(`${author ? author + ' - ' : ''}${desc || 'Instagram video'}`).slice(0, 90);
+    const title = author ? `@${author}: ${desc || 'Instagram media'}` : desc || 'Instagram media';
+    const base = clean(`${author ? author + ' - ' : ''}${desc || 'Instagram media'}`).slice(0, 90);
     const id = record.shortcode || record.code || record.id || '';
 
     const candidates = [];
@@ -89,6 +101,59 @@
         filename: `${base}${id ? ' [' + id + ']' : ''} ${c.quality}.mp4`
       });
     }
+
+    // Carousel items (P12F-2: every item numbered)
+    if (Array.isArray(record.carouselItems) && record.carouselItems.length > 0) {
+      const total = record.carouselItems.length;
+      for (let i = 0; i < total; i++) {
+        const item = record.carouselItems[i];
+        if (!item || !item.url) continue;
+        const ext = extensionOf(item.url, item.isVideo ? 'mp4' : 'jpg');
+        const num = String(i + 1).padStart(3, '0');
+        const filename = `${num} - ${base}${id ? ' [' + id + ']' : ''}.${ext}`;
+        out.push({
+          url: stripByteRanges(item.url),
+          format: ext.toUpperCase(),
+          outputFormat: ext,
+          quality: item.quality || (item.isVideo ? 'Video' : 'Photo'),
+          audioState: item.isVideo ? 'Video + audio' : 'Photo',
+          title: `${title} (${i + 1}/${total})`,
+          filename
+        });
+      }
+    } else if (Array.isArray(record.photos) && record.photos.length > 0) {
+      // Single photo post
+      const bestPhoto = [...record.photos].sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0))[0];
+      if (bestPhoto && bestPhoto.url) {
+        const ext = extensionOf(bestPhoto.url, 'jpg');
+        const filename = `${base}${id ? ' [' + id + ']' : ''}.${ext}`;
+        out.push({
+          url: stripByteRanges(bestPhoto.url),
+          format: ext.toUpperCase(),
+          outputFormat: ext,
+          quality: bestPhoto.width ? `${bestPhoto.width}x${bestPhoto.height}` : 'Full size',
+          audioState: 'Photo',
+          title,
+          filename
+        });
+      }
+    }
+
+    // Attached music audio track (photo + music)
+    if (record.musicUrl) {
+      const ext = extensionOf(record.musicUrl, 'm4a');
+      const filename = `${base}${id ? ' [' + id + ']' : ''} - Audio.${ext}`;
+      out.push({
+        url: stripByteRanges(record.musicUrl),
+        format: ext.toUpperCase(),
+        outputFormat: ext,
+        quality: 'Audio',
+        audioState: 'Audio only',
+        title: `${title} - Audio`,
+        filename
+      });
+    }
+
     const dash = record.dashManifest || record.video_dash_manifest;
     if (!out.length && dash) {
       out.push({
@@ -117,6 +182,47 @@
 
       const matchesShortcode = shortcode ? (curr.code === shortcode || curr.shortcode === shortcode) : false;
 
+      // 1. Carousel media
+      if (Array.isArray(curr.carousel_media) && curr.carousel_media.length > 0 && matchesShortcode) {
+        const total = curr.carousel_media.length;
+        for (let i = 0; i < total; i++) {
+          const slide = curr.carousel_media[i];
+          const vids = Array.isArray(slide.video_versions) ? slide.video_versions : [];
+          if (vids.length > 0) {
+            const best = [...vids].sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0))[0];
+            if (best?.url) {
+              results.push({
+                url: best.url,
+                format: 'MP4',
+                outputFormat: 'mp4',
+                quality: best.height ? `${Math.min(best.width || best.height, best.height)}p` : 'HD',
+                audioState: 'Video + audio',
+                codecs: 'avc1,mp4a',
+                filename: `${String(i + 1).padStart(3, '0')} - slide_${i + 1}.mp4`
+              });
+              continue;
+            }
+          }
+          const imgs = slide.image_versions2?.candidates || [];
+          if (imgs.length > 0) {
+            const best = [...imgs].sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0))[0];
+            if (best?.url) {
+              const ext = extensionOf(best.url, 'jpg');
+              results.push({
+                url: best.url,
+                format: ext.toUpperCase(),
+                outputFormat: ext,
+                quality: best.width ? `${best.width}x${best.height}` : 'Photo',
+                audioState: 'Photo',
+                filename: `${String(i + 1).padStart(3, '0')} - slide_${i + 1}.${ext}`
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      // 2. Progressive video versions
       if (Array.isArray(curr.video_versions) && curr.video_versions.length > 0 && matchesShortcode) {
         const sorted = [...curr.video_versions].sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0));
         for (const v of sorted) {
@@ -134,6 +240,7 @@
         return;
       }
 
+      // 3. DASH manifest
       if (typeof curr.video_dash_manifest === 'string' && matchesShortcode) {
         results.push({
           format: 'MP4',
@@ -142,6 +249,37 @@
           quality: 'HD',
           audioState: 'Video + audio'
         });
+        return;
+      }
+
+      // 4. Single photo & music
+      if (curr.image_versions2?.candidates && matchesShortcode) {
+        const imgs = curr.image_versions2.candidates;
+        const best = [...imgs].sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0))[0];
+        if (best?.url) {
+          const ext = extensionOf(best.url, 'jpg');
+          results.push({
+            url: best.url,
+            format: ext.toUpperCase(),
+            outputFormat: ext,
+            quality: best.width ? `${best.width}x${best.height}` : 'Photo',
+            audioState: 'Photo',
+            filename: `photo.${ext}`
+          });
+        }
+        const musicUrl = curr.music_metadata?.music_info?.music_asset_info?.progressive_download_url ||
+                         curr.clips_metadata?.music_info?.music_asset_info?.progressive_download_url;
+        if (musicUrl) {
+          const ext = extensionOf(musicUrl, 'm4a');
+          results.push({
+            url: musicUrl,
+            format: ext.toUpperCase(),
+            outputFormat: ext,
+            quality: 'Audio',
+            audioState: 'Audio only',
+            filename: `audio.${ext}`
+          });
+        }
         return;
       }
 

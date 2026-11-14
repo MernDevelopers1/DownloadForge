@@ -176,6 +176,8 @@ const SCHEMA: &[(&str, &[&str], SettingKind)] = &[
     ("torrent.dht", &["torrent_dht"], SettingKind::Bool),
     // When YouTube refuses the browser's SABR stream, continue the job through yt-dlp (if found).
     ("ytdlp.youtube_fallback", &[], SettingKind::Bool),
+    // P12F-2: Instagram API base URL (empty means https://www.instagram.com).
+    ("instagram.api_base", &[], SettingKind::Text),
 ];
 
 /// Why a setting write was refused.
@@ -245,6 +247,7 @@ pub struct TypedSettings {
     pub ytdlp_path: String,
     pub torrent_dht: bool,
     pub ytdlp_youtube_fallback: bool,
+    pub instagram_api_base: String,
 }
 
 impl Default for TypedSettings {
@@ -295,6 +298,7 @@ impl Default for TypedSettings {
             ytdlp_path: String::new(),
             torrent_dht: true,
             ytdlp_youtube_fallback: true,
+            instagram_api_base: String::new(),
         }
     }
 }
@@ -433,6 +437,7 @@ impl TypedSettings {
             "ytdlp.path" => def.ytdlp_path,
             "torrent.dht" => def.torrent_dht.to_string(),
             "ytdlp.youtube_fallback" => def.ytdlp_youtube_fallback.to_string(),
+            "instagram.api_base" => def.instagram_api_base,
             _ => return None,
         };
         Some(v)
@@ -540,6 +545,7 @@ impl TypedSettings {
             ytdlp_path: text("ytdlp.path", def.ytdlp_path)?,
             torrent_dht: dht,
             ytdlp_youtube_fallback: yt_fallback,
+            instagram_api_base: text("instagram.api_base", def.instagram_api_base)?,
         })
     }
 
@@ -653,6 +659,7 @@ impl TypedSettings {
                 "ytdlp.youtube_fallback",
                 self.ytdlp_youtube_fallback.to_string(),
             ),
+            ("instagram.api_base", self.instagram_api_base.clone()),
         ]
     }
 }

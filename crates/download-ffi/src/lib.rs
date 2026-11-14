@@ -989,6 +989,92 @@ fn fail_prepare(shared: &Arc<Shared>, job_id: &str, code: &str, msg: &str) {
     }
 }
 
+async fn resolve_instagram_media(
+    http_client: &HttpClient,
+    page: &str,
+    base_url: &str,
+    headers: &HashMap<String, String>,
+    public_only: bool,
+) -> Result<download_ytdlp::instagram::InstagramPost, (String, String)> {
+    let code = download_ytdlp::instagram::shortcode(page).ok_or_else(|| {
+        (
+            "RESOLVE_FAILED".to_string(),
+            "Invalid Instagram URL".to_string(),
+        )
+    })?;
+    let mid = download_ytdlp::instagram::media_id(code).ok_or_else(|| {
+        (
+            "RESOLVE_FAILED".to_string(),
+            "Invalid Instagram shortcode".to_string(),
+        )
+    })?;
+    let api_url = format!("{base_url}/api/v1/media/{mid}/info/");
+    let parsed =
+        url::Url::parse(&api_url).map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
+    if public_only {
+        http_client
+            .check_public(&parsed)
+            .await
+            .map_err(|e| ("POLICY_BLOCKED".to_string(), e.to_string()))?;
+    }
+    let client = http_client.raw_client(public_only);
+    let mut req = client
+        .get(parsed)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36",
+        )
+        .header("X-IG-App-ID", "936619743392459")
+        .header("Accept", "application/json")
+        .header("Referer", format!("https://www.instagram.com/p/{code}/"))
+        .timeout(std::time::Duration::from_secs(25));
+
+    if let Some(cookie) = headers.get("Cookie").or_else(|| headers.get("cookie")) {
+        req = req.header("Cookie", cookie);
+        if let Some(pos) = cookie.find("csrftoken=") {
+            let sub = &cookie[pos + 10..];
+            let token = sub.split(';').next().unwrap_or("").trim();
+            if !token.is_empty() {
+                req = req.header("X-CSRFToken", token);
+            }
+        }
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        (
+            "RESOLVE_FAILED".to_string(),
+            format!("Instagram request failed: {e}"),
+        )
+    })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err((
+                "LOGIN_REQUIRED".to_string(),
+                format!(
+                    "Instagram login required (HTTP {}). Use --cookies or Site Logins",
+                    status.as_u16()
+                ),
+            ));
+        }
+        return Err((
+            "RESOLVE_FAILED".to_string(),
+            format!("Instagram API returned HTTP {}", status.as_u16()),
+        ));
+    }
+
+    let text = resp.text().await.map_err(|e| {
+        (
+            "RESOLVE_FAILED".to_string(),
+            format!("Failed to read Instagram response: {e}"),
+        )
+    })?;
+
+    download_ytdlp::instagram::parse_media_info(&text, code)
+        .map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))
+}
+
 /// Resolves a page with yt-dlp when the job came from one (P7-6). A first resolution turns a
 /// `Resolve` job into a `Plain` or `Adaptive` one. On a retry of an already resolved job (its
 /// media URLs expired), the fresh URLs refresh the tracks in place, keeping their bytes (P7-9).
@@ -1065,29 +1151,178 @@ async fn resolve_step(
             "the manual proxy setting is not usable; fix it in Options > Proxy".to_string(),
         ));
     }
-    let r = download_ytdlp::resolve_with_proxy(
+    let ytdlp_res = download_ytdlp::resolve_with_proxy(
         &bin,
         &page,
         spec.format.as_deref(),
         proxy_url.as_deref(),
         std::time::Duration::from_secs(120),
     )
-    .await
-    .map_err(|e| {
-        let msg = e.to_string();
-        let lower = msg.to_lowercase();
-        if lower.contains("unavailable")
-            || lower.contains("private")
-            || lower.contains("deleted")
-            || lower.contains("not available")
-            || lower.contains("geo-restricted")
-            || lower.contains("login")
-        {
-            ("SKIPPED".to_string(), format!("Skipped: {msg}"))
-        } else {
-            ("RESOLVE_FAILED".to_string(), msg)
+    .await;
+
+    let r = match ytdlp_res {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = e.to_string();
+            let is_instagram = download_ytdlp::instagram::shortcode(&page).is_some();
+            if is_instagram
+                && (msg
+                    .to_lowercase()
+                    .contains("there is no video in this post")
+                    || msg.to_lowercase().contains("no video"))
+            {
+                let base = shared
+                    .storage
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.get_setting_or_default("instagram.api_base").ok())
+                    .unwrap_or_default();
+                let base_url = if base.trim().is_empty() {
+                    std::env::var("DOWNLOADFORGE_INSTAGRAM_API_BASE")
+                        .unwrap_or_else(|_| "https://www.instagram.com".to_string())
+                } else {
+                    base.trim().to_string()
+                };
+                match resolve_instagram_media(
+                    &shared.http_client,
+                    &page,
+                    &base_url,
+                    &spec.headers,
+                    spec.public_only,
+                )
+                .await
+                {
+                    Ok(ig_post) => {
+                        let item0 = &ig_post.items[0];
+                        let mut ig_headers = HashMap::new();
+                        ig_headers.insert(
+                            "User-Agent".to_string(),
+                            "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36".to_string(),
+                        );
+                        ig_headers.insert(
+                            "Referer".to_string(),
+                            "https://www.instagram.com/".to_string(),
+                        );
+
+                        if ig_post.items.len() > 1 {
+                            for item in ig_post.items.iter().skip(1) {
+                                let sibling_id = Uuid::new_v4().to_string();
+                                let sibling_rec = download_storage::DownloadRecord {
+                                    id: sibling_id.clone(),
+                                    kind: download_storage::DownloadKind::Plain,
+                                    parent_id: Some(job_id.to_string()),
+                                    url: item.url.clone(),
+                                    filename: item.filename.clone(),
+                                    directory: spec.dir.to_string_lossy().to_string(),
+                                    category: match item.kind {
+                                        download_ytdlp::instagram::InstagramItemKind::Audio => {
+                                            "Music".to_string()
+                                        }
+                                        download_ytdlp::instagram::InstagramItemKind::Video => {
+                                            "Video".to_string()
+                                        }
+                                        download_ytdlp::instagram::InstagramItemKind::Photo => {
+                                            "Other".to_string()
+                                        }
+                                    },
+                                    connections: spec.connections as u32,
+                                    total_bytes: None,
+                                    status: "queued".to_string(),
+                                    validator: None,
+                                    ranges: true,
+                                    safe_headers_json: String::new(),
+                                    public_only: spec.public_only,
+                                    error_code: None,
+                                    error_message: None,
+                                    final_path: None,
+                                    created_at: iso8601_now(),
+                                    updated_at: iso8601_now(),
+                                    completed_at: None,
+                                    speed_limit: 0,
+                                    file_exists_policy: None,
+                                    queue_name: None,
+                                };
+                                if let Ok(storage) = shared.storage.lock() {
+                                    let _ = storage.upsert_download(&sibling_rec);
+                                }
+                                let sibling_auth = Some(RequestAuth {
+                                    custom_headers: ig_headers.clone(),
+                                    public_only: spec.public_only,
+                                    ..Default::default()
+                                });
+                                let sibling_spec = PlainSpec {
+                                    url: item.url.clone(),
+                                    filename: item.filename.clone(),
+                                    dir: spec.dir.clone(),
+                                    connections: spec.connections,
+                                    auth: sibling_auth,
+                                };
+                                safe_lock(&shared.jobs).insert(
+                                    sibling_id.clone(),
+                                    JobEntry {
+                                        kind: JobKind::Plain(sibling_spec),
+                                        phase: Phase::Preparing,
+                                        start_when_ready: true,
+                                        speed_limit: None,
+                                        file_exists_policy: None,
+                                    },
+                                );
+                                spawn_prepare(
+                                    Arc::clone(shared),
+                                    &tokio::runtime::Handle::current(),
+                                    sibling_id,
+                                );
+                            }
+                        }
+
+                        let ext = download_ytdlp::instagram::extension_of(
+                            &item0.url,
+                            if item0.kind == download_ytdlp::instagram::InstagramItemKind::Video {
+                                "mp4"
+                            } else {
+                                "jpg"
+                            },
+                        );
+                        let title = if ig_post.items.len() > 1 {
+                            item0
+                                .filename
+                                .strip_suffix(&format!(".{ext}"))
+                                .unwrap_or(&item0.filename)
+                                .to_string()
+                        } else {
+                            ig_post.title.clone()
+                        };
+
+                        download_ytdlp::Resolved {
+                            title,
+                            ext: ext.clone(),
+                            video: download_ytdlp::Track {
+                                url: item0.url.clone(),
+                                headers: ig_headers,
+                                ext,
+                                filesize: None,
+                            },
+                            audio: None,
+                        }
+                    }
+                    Err(ig_err) => return Err(ig_err),
+                }
+            } else {
+                let lower = msg.to_lowercase();
+                if lower.contains("unavailable")
+                    || lower.contains("private")
+                    || lower.contains("deleted")
+                    || lower.contains("not available")
+                    || lower.contains("geo-restricted")
+                    || lower.contains("login")
+                {
+                    return Err(("SKIPPED".to_string(), format!("Skipped: {msg}")));
+                } else {
+                    return Err(("RESOLVE_FAILED".to_string(), msg));
+                }
+            }
         }
-    })?;
+    };
 
     // yt-dlp's headers plus the browser's; the job's public_only policy covers the media URLs
     // too (checked on every request, A5.15).

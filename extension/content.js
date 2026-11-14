@@ -202,14 +202,14 @@
         const scripts = typeof document.querySelectorAll === 'function' ? document.querySelectorAll('script[type="application/json"]') : [];
         for (const script of scripts) {
           const text = script.textContent;
-          if (!text || (!text.includes('video_versions') && !text.includes('video_dash_manifest'))) continue;
+          if (!text || (!text.includes('video_versions') && !text.includes('video_dash_manifest') && !text.includes('image_versions2') && !text.includes('carousel_media'))) continue;
           if (!text.includes(shortcode)) continue;
           try {
             const json = JSON.parse(text);
             const extracted = adapter.findInstagramMediaNodes(json, shortcode);
             if (extracted && extracted.length > 0) {
               const postTitle = username && caption ? `@${username}: ${caption}` : username ? `@${username}` : caption || document.title;
-              return extracted.map(i => ({ ...i, title: postTitle, filename: `${postTitle} ${i.quality || 'HD'}.mp4` }));
+              return extracted.map(i => ({ ...i, title: i.title || postTitle, filename: i.filename || `${postTitle} ${i.quality || 'Media'}.${i.outputFormat || 'mp4'}` }));
             }
           } catch {}
         }
