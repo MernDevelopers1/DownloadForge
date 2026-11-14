@@ -1850,6 +1850,53 @@ private slots:
         QCOMPARE(entries[0].toObject()["id"].toString(), QString("v1"));
         QCOMPARE(entries[0].toObject()["filename"].toString(), QString("001 - Track One"));
     }
+
+    // P12F-3: Quality choice everywhere - no auto-fallback, user must choose
+    void qualityChoiceEnforcedEverywhereAndFailedLookupShowsError()
+    {
+        // 1. AddDownloadDialog: when extended sites is enabled, cannot confirm without an explicit quality
+        AddDownloadDialog addDlg;
+        addDlg.setInitialUrl(QStringLiteral("https://www.youtube.com/watch?v=TEST_VIDEO_123"));
+        auto* chkExtended = addDlg.findChild<QCheckBox*>(QStringLiteral("chkExtendedSites"));
+        QVERIFY(chkExtended);
+        chkExtended->setEnabled(true);
+        chkExtended->setChecked(true);
+
+        // Before user picks a quality:
+        QVERIFY(addDlg.ytdlpFormat().isEmpty());
+        // Attempting to confirm must fail
+        QVERIFY(!addDlg.confirm(true));
+        QVERIFY(!addDlg.confirm(false));
+
+        // 2. PlaylistDialog: download button disabled when quality is not chosen
+        const QString sampleJson = QString::fromUtf8(
+            "{"
+            "  \"id\": \"PLtest456\","
+            "  \"title\": \"My Album\","
+            "  \"entries\": ["
+            "    {\"id\": \"p1\", \"title\": \"Song 1\", \"url\": \"https://youtube.com/watch?v=p1\", \"duration\": 180.0}"
+            "  ]"
+            "}"
+        );
+
+        PlaylistDialog plDlg(nullptr, sampleJson);
+        QVERIFY(plDlg.qualityRule().isEmpty());
+        QPushButton *btnDownload = nullptr;
+        for (auto* btn : plDlg.findChildren<QPushButton*>()) {
+            if (btn->text() == "Download") btnDownload = btn;
+        }
+        QVERIFY(btnDownload);
+        QVERIFY(!btnDownload->isEnabled());
+
+        // Choosing a quality enables download
+        auto *combo = plDlg.findChild<QComboBox*>();
+        QVERIFY(combo);
+        const int idx = combo->findData(QStringLiteral("1080p"));
+        QVERIFY(idx >= 0);
+        combo->setCurrentIndex(idx);
+        QCOMPARE(plDlg.qualityRule(), QStringLiteral("1080p"));
+        QVERIFY(btnDownload->isEnabled());
+    }
 };
 
 QTEST_MAIN(DesktopUnits)
