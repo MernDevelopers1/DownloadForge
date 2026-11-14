@@ -95,3 +95,4 @@ Execute packaging scripts to produce release assets in `packaging/dist/`:
 1. Publish a new GitHub Release with tag `v<version>` (e.g. `v0.1.0`).
 2. Attach the generated `.deb`, `.tar.gz`, `.AppImage`, `.exe`, `.zip`, `.apk`, and `SHA256SUMS`.
 3. Include links to `NOTICES.md` for GPL-3.0 FFmpeg source code offers and `PRIVACY.md`.
+

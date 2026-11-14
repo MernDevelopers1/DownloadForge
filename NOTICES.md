@@ -57,3 +57,4 @@ DownloadForge uses standard Rust crates and C/C++ libraries licensed under permi
 - **Java Native Access (JNA):** Apache-2.0 / LGPL-2.1
 - **AndroidX Jetpack & Jetpack Compose:** Apache-2.0
 - **Google Material Design Icons:** Apache-2.0
+

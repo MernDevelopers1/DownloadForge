@@ -71,3 +71,4 @@ We do not collect, sell, lease, or share personal data or browsing activity. Dat
 If you have questions about this privacy policy or DownloadForge's open-source architecture:
 - Project Repository: [https://github.com/downloadforge/downloadforge](https://github.com/downloadforge/downloadforge)
 - Issue Tracker: [https://github.com/downloadforge/downloadforge/issues](https://github.com/downloadforge/downloadforge/issues)
+
