@@ -48,8 +48,8 @@ Execute packaging scripts to produce release assets in `packaging/dist/`:
    - `DownloadForge-0.1.0-linux-x86_64-portable.tar.gz`: a portable bundle **without** the Qt
      libraries, **not** an AppImage. Without `--portable` the script exits 3 unless `appimagetool`
      is installed; a real AppImage (with `linuxdeploy` to bundle Qt) is Phase 12F work.
-   - `build-deb.sh` rewrites `packaging/linux/debian/DEBIAN/control` in place (Installed-Size,
-     Depends): restore it with `git checkout` after a build.
+   - `build-deb.sh` builds from an isolated temporary staging tree, keeping `packaging/linux/debian/DEBIAN/control`
+     completely unmutated and clean in version control.
 
 2. **Windows Packages:**
    ```bash
@@ -84,13 +84,14 @@ Execute packaging scripts to produce release assets in `packaging/dist/`:
 ## 3. Signing and Integrity
 
 1. **Android Signing:**
-   **CI does not sign anything yet** (there is no release workflow, and the CI workflow has never
-   been run). Sign locally: Gradle signs the release build when `KEYSTORE_FILE`,
-   `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD` are set, e.g.
-   `KEYSTORE_FILE=... KEYSTORE_PASSWORD=... KEY_ALIAS=... KEY_PASSWORD=... ./gradlew assembleRelease`.
-   Without them the outputs are `*-release-unsigned.apk`, which Android will not install. Keep
-   the keystore out of git and use the **same** key for every release, or users cannot update.
-   A tag-triggered CI job that signs from repository secrets is Phase 12F work.
+   - **Local signing:** Gradle signs the release build when `KEYSTORE_FILE`, `KEYSTORE_PASSWORD`,
+     `KEY_ALIAS` and `KEY_PASSWORD` are set, e.g.
+     `KEYSTORE_FILE=... KEYSTORE_PASSWORD=... KEY_ALIAS=... KEY_PASSWORD=... ./gradlew assembleRelease`.
+     Without them the outputs are `*-release-unsigned.apk`, which Android will not install. Keep
+     the keystore out of git and use the **same** key for every release, or users cannot update.
+   - **CI signing:** A tag-triggered release job in `.github/workflows/ci.yml` builds and signs
+     release APKs when repository secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
+     `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are configured.
 
    **Desktop update feed:** the update checker reads the GitHub Releases API of
    `MernDevelopers1/DownloadForge` over HTTPS and accepts only release pages of that repository.
@@ -109,4 +110,14 @@ Execute packaging scripts to produce release assets in `packaging/dist/`:
 1. Publish a new GitHub Release with tag `v<version>` (e.g. `v0.1.0`).
 2. Attach the generated `.deb`, `.tar.gz` (portable bundle), `.exe`, `.zip`, the **signed** `.apk`, and `SHA256SUMS`.
 3. Include links to `NOTICES.md` for GPL-3.0 FFmpeg source code offers and `PRIVACY.md`.
+
+---
+
+## 5. WebExtension Store Listings
+
+Pre-formatted store listing descriptions, category tags, permissions justifications, and privacy links:
+- **Chrome Web Store:** [`docs/store-listings/chrome-web-store.md`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/docs/store-listings/chrome-web-store.md)
+- **Firefox Add-ons (AMO):** [`docs/store-listings/firefox-amo.md`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/docs/store-listings/firefox-amo.md)
+- **Microsoft Edge Add-ons:** [`docs/store-listings/edge-addons.md`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/docs/store-listings/edge-addons.md)
+
 
