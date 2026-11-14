@@ -276,11 +276,62 @@
     return items.length ? items : null;
   }
 
+  function playlistInfo() {
+    if (!/(^|\.)youtube\.com$/.test(location.hostname)) return null;
+    try {
+      const url = new URL(location.href);
+      const listId = url.searchParams.get('list');
+      if (listId && listId !== 'WL' && listId !== 'LL') {
+        const items = document.querySelectorAll('ytd-playlist-video-renderer, ytd-playlist-panel-video-renderer, #contents > ytd-playlist-video-renderer');
+        const count = items.length > 0 ? items.length : null;
+        return { url: location.href, count };
+      }
+      if (/\/channel\/|\/@.*\/videos|\/c\/.*\/videos/i.test(location.pathname)) {
+        const items = document.querySelectorAll('ytd-rich-item-renderer, ytd-grid-video-renderer');
+        const count = items.length > 0 ? items.length : null;
+        return { url: location.href, count };
+      }
+    } catch {}
+    return null;
+  }
+
+  let playlistHost = null;
+  function ensurePlaylistButton() {
+    const pl = playlistInfo();
+    if (!pl || siteDisabled) {
+      if (playlistHost) { playlistHost.remove(); playlistHost = null; }
+      return;
+    }
+    if (document.querySelector('video')) {
+      if (playlistHost) { playlistHost.remove(); playlistHost = null; }
+      return;
+    }
+    if (playlistHost && document.documentElement.contains(playlistHost)) return;
+
+    playlistHost = document.createElement('div');
+    playlistHost.style.cssText = 'position:fixed;top:60px;right:20px;z-index:2147483647;pointer-events:auto';
+    const shadow = playlistHost.attachShadow({mode:'closed'});
+    shadow.innerHTML = '<style>:host{font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#f0f6fc}.btn{font:inherit;font-size:12px;font-weight:600;background:rgba(13,17,23,0.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:#f0f6fc;border:1px solid rgba(0,229,255,0.4);border-radius:6px;cursor:pointer;height:32px;padding:0 14px;display:inline-flex;align-items:center;gap:6px;box-shadow:0 4px 14px rgba(0,0,0,0.6);transition:all .15s ease}.btn:hover{background:rgba(22,27,34,0.98);border-color:#00e5ff;color:#00e5ff;box-shadow:0 0 12px rgba(0,229,255,0.4)}</style><button class="btn" type="button">⚡ Download playlist' + (pl.count ? ' (' + pl.count + ')' : '') + '</button>';
+    const btn = shadow.querySelector('.btn');
+    btn.onclick = async (e) => {
+      e.preventDefault(); e.stopPropagation();
+      btn.disabled = true;
+      btn.textContent = 'Opening DownloadForge…';
+      try {
+        await send({action: 'playlist', url: pl.url});
+      } catch (err) {}
+      btn.disabled = false;
+      btn.textContent = '⚡ Download playlist' + (pl.count ? ' (' + pl.count + ')' : '');
+    };
+    document.documentElement.appendChild(playlistHost);
+  }
+
   function scan() {
     pending = false;
     if(!connected())return;
     ensureInstagramPage();
     ensureFacebookPage();
+    ensurePlaylistButton();
     for (const video of document.querySelectorAll('video')) {
       if (seen.has(video)) continue;
       const initialSrc = video.currentSrc || video.src || '';
@@ -340,6 +391,30 @@
               title: document.title,
             });
             if(!choices.length){hint.textContent='No complete formats detected for this video yet. Play it briefly, then try again.';return;}
+            const pl = playlistInfo();
+            if (pl) {
+              const plRow = document.createElement('button');
+              plRow.className = 'row';
+              plRow.type = 'button';
+              plRow.style.color = '#00e5ff';
+              plRow.style.fontWeight = 'bold';
+              plRow.style.borderBottom = '1px solid rgba(0,229,255,0.2)';
+              plRow.style.marginBottom = '4px';
+              plRow.textContent = pl.count ? `📥 Download playlist (${pl.count})` : '📥 Download playlist';
+              plRow.onclick = async event => {
+                event.preventDefault(); event.stopPropagation(); plRow.disabled = true;
+                hint.textContent = 'Opening playlist in DownloadForge…';
+                try {
+                  const response = await send({action: 'playlist', url: pl.url});
+                  globalThis.awesomeMenuResult(response, {
+                    accepted: () => { chooser.remove(); position(); },
+                    rejected: message => { hint.textContent = friendlyError(message); }
+                  });
+                } catch(error) { hint.textContent = friendlyError(error.message); }
+                plRow.disabled = false;
+              };
+              chooser.append(plRow);
+            }
             choices.forEach((item,index)=>{
               const row=document.createElement('button');row.className='row';row.type='button';row.disabled=item.unsupported;
               row.title=item.reason||'';

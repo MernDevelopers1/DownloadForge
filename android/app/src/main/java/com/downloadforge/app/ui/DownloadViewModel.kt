@@ -75,6 +75,15 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _qualityPrompt = MutableStateFlow<QualityPrompt?>(null)
     val qualityPrompt: StateFlow<QualityPrompt?> = _qualityPrompt.asStateFlow()
 
+    data class PlaylistPrompt(
+        val playlist: com.downloadforge.app.extractor.PlaylistOptions.Playlist,
+        val connections: Int,
+        val isPublicOnly: Boolean,
+        val startImmediately: Boolean,
+    )
+    private val _playlistPrompt = MutableStateFlow<PlaylistPrompt?>(null)
+    val playlistPrompt: StateFlow<PlaylistPrompt?> = _playlistPrompt.asStateFlow()
+
     /** The link being looked up (spinner), or null. */
     private val _lookingUp = MutableStateFlow<String?>(null)
     val lookingUp: StateFlow<String?> = _lookingUp.asStateFlow()
@@ -200,6 +209,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 )
                 if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.Choose) {
                     _qualityPrompt.value = QualityPrompt(outcome.probe, filename?.ifBlank { null }, connections, isPublicOnly, startImmediately)
+                } else if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.ChoosePlaylist) {
+                    _playlistPrompt.value = PlaylistPrompt(outcome.playlist, connections, isPublicOnly, startImmediately)
                 } else {
                     handleOutcome(outcome, startImmediately)
                 }
@@ -231,6 +242,68 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun cancelQuality() {
         _qualityPrompt.value = null
+    }
+
+    fun dismissPlaylist() {
+        _playlistPrompt.value = null
+    }
+
+    fun downloadPlaylist(
+        prompt: PlaylistPrompt,
+        selectedIndices: Set<Int>,
+        qualityRule: String,
+        numberFiles: Boolean,
+        targetDir: String? = null
+    ) {
+        _playlistPrompt.value = null
+        val baseDir = targetDir ?: DownloadStorageManager.getDownloadDirectory(getApplication()).absolutePath
+        val plDir = java.io.File(baseDir, prompt.playlist.title.replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").trim().ifBlank { "Playlist" })
+        if (!plDir.exists()) plDir.mkdirs()
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val total = prompt.playlist.entries.size
+            var downloaded = 0
+            var skipped = 0
+
+            for (i in 0 until total) {
+                val indexOneBased = i + 1
+                if (!selectedIndices.contains(indexOneBased)) continue
+                val entry = prompt.playlist.entries[i]
+                if (!entry.unavailableReason.isNullOrBlank()) {
+                    skipped++
+                    continue
+                }
+
+                val entryName = if (numberFiles) {
+                    com.downloadforge.app.extractor.PlaylistOptions.formatPlaylistFilename(indexOneBased, total, entry.title)
+                } else {
+                    entry.title
+                }
+
+                val probe = com.downloadforge.app.extractor.MediaExtractor.probe(entry.url, getApplication())
+                if (probe == null) {
+                    skipped++
+                    continue
+                }
+                val chosenOpt = com.downloadforge.app.extractor.PlaylistOptions.selectQualityOption(qualityRule, probe.options)
+                if (chosenOpt == null) {
+                    skipped++
+                    continue
+                }
+
+                try {
+                    val outcome = com.downloadforge.app.extractor.DownloadRouter.download(
+                        getApplication(), probe, chosenOpt, entryName, plDir.absolutePath,
+                        prompt.connections.toUInt(), prompt.isPublicOnly
+                    )
+                    handleOutcome(outcome, prompt.startImmediately)
+                    downloaded++
+                } catch (e: Exception) {
+                    skipped++
+                }
+            }
+            _infoMessage.value = "Playlist: $downloaded downloaded, $skipped skipped"
+        }
     }
 
     private fun handleOutcome(outcome: com.downloadforge.app.extractor.DownloadRouter.Outcome, startImmediately: Boolean) {

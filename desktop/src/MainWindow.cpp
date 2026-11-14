@@ -1,6 +1,8 @@
 #include "MainWindow.h"
 #include "UpdateChecker.h"
 #include "BatchDownloadDialog.h"
+#include "PlaylistDialog.h"
+#include <QProgressDialog>
 #include "SiteGrabberWizard.h"
 #include "DropTargetWindow.h"
 #include "ClipboardMonitor.h"
@@ -626,7 +628,12 @@ void MainWindow::onAddUrl()
 {
     AddDownloadDialog dlg(m_engineHandle, this);
     if (dlg.exec() == QDialog::Accepted) {
-        addFromDialog(dlg, QByteArray());
+        const QString u = dlg.url().trimmed();
+        if (PlaylistDialog::isPlaylistUrl(u)) {
+            handlePlaylistUrl(u, QByteArray());
+        } else {
+            addFromDialog(dlg, QByteArray());
+        }
     }
 }
 
@@ -970,6 +977,12 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
         } else if (action == "batch_links") {
             QJsonArray links = obj["links"].toArray();
             showLinkPicker(links);
+        } else if (action == "playlist") {
+            QString url = obj["url"].toString();
+            QJsonObject headers = obj["headers"].toObject();
+            QByteArray headersJson = headers.isEmpty() ? QByteArray() : QJsonDocument(headers).toJson(QJsonDocument::Compact);
+            bringToFront();
+            handlePlaylistUrl(url, headersJson);
         } else if (action == "progress") {
             QString jobId = obj["job_id"].toString();
             TableDownloadEntry entry;
@@ -1480,7 +1493,11 @@ void MainWindow::onImportUrls() {
 void MainWindow::addDroppedUrls(const QStringList& urls)
 {
     for (const QString& u : urls) {
-        submitDownload(m_engineHandle, m_downloadsTable, externalRequest(m_engineHandle, u));
+        if (PlaylistDialog::isPlaylistUrl(u)) {
+            handlePlaylistUrl(u, QByteArray("{}"));
+        } else {
+            submitDownload(m_engineHandle, m_downloadsTable, externalRequest(m_engineHandle, u));
+        }
     }
 }
 
@@ -1607,11 +1624,124 @@ void MainWindow::onClipboardUrlDetected(const QString& url) {
     if (m_trayIcon) {
         m_trayIcon->showMessage(tr("DownloadForge: URL Captured"), tr("Captured from clipboard: %1").arg(url), QSystemTrayIcon::Information, 3000);
     }
+    if (PlaylistDialog::isPlaylistUrl(url)) {
+        handlePlaylistUrl(url, QByteArray("{}"));
+        return;
+    }
     AddDownloadDialog dlg(m_engineHandle, this);
     dlg.setInitialUrl(url);
     if (dlg.exec() == QDialog::Accepted) {
         // Clipboard text can be put there by any web page: public-only (A5.15).
         addFromDialog(dlg, QByteArray("{}"));
+    }
+}
+
+void MainWindow::handlePlaylistUrl(const QString& url, const QByteArray& headersJson)
+{
+    if (PlaylistDialog::isVideoInPlaylistUrl(url)) {
+        QMessageBox msg(this);
+        msg.setWindowTitle(tr("Playlist Detected"));
+        msg.setText(tr("This link contains both a video and a playlist.\n\nWould you like to download:"));
+        auto *btnVideo = msg.addButton(tr("This video"), QMessageBox::ActionRole);
+        auto *btnPlaylist = msg.addButton(tr("The whole playlist"), QMessageBox::ActionRole);
+        auto *btnCancel = msg.addButton(QMessageBox::Cancel);
+        msg.exec();
+        if (msg.clickedButton() == btnCancel) {
+            return;
+        }
+        if (msg.clickedButton() == btnVideo) {
+            AddDownloadDialog dlg(m_engineHandle, this);
+            dlg.setInitialUrl(url);
+            if (dlg.exec() == QDialog::Accepted) {
+                addFromDialog(dlg, headersJson);
+            }
+            return;
+        }
+    }
+
+    auto *progress = new QProgressDialog(tr("Reading playlist with yt-dlp..."), tr("Cancel"), 0, 0, this);
+    progress->setWindowModality(Qt::WindowModal);
+    progress->setMinimumDuration(0);
+    progress->setValue(0);
+    progress->show();
+
+    struct ResolveContext {
+        MainWindow *win;
+        QProgressDialog *progress;
+        QByteArray headersJson;
+        std::atomic<bool> cancelled{false};
+    };
+
+    auto *ctx = new ResolveContext{this, progress, headersJson, {false}};
+    connect(progress, &QProgressDialog::canceled, this, [ctx]() {
+        ctx->cancelled.store(true);
+    });
+
+    auto cb = [](int32_t statusCode, const char *resultJson, void *userData) {
+        auto *c = static_cast<ResolveContext*>(userData);
+        const QString res = resultJson ? QString::fromUtf8(resultJson) : QString();
+        QMetaObject::invokeMethod(c->win, [c, statusCode, res]() {
+            if (!c->cancelled.load()) {
+                c->progress->close();
+                c->win->onPlaylistResolved(statusCode, res, c->headersJson);
+            }
+            c->progress->deleteLater();
+            delete c;
+        }, Qt::QueuedConnection);
+    };
+
+    int rc = df_playlist_resolve(
+        m_engineHandle,
+        url.toUtf8().constData(),
+        headersJson.isEmpty() ? nullptr : headersJson.constData(),
+        cb,
+        ctx
+    );
+    if (rc != DF_OK) {
+        progress->close();
+        progress->deleteLater();
+        delete ctx;
+        QMessageBox::critical(this, tr("Playlist Error"), tr("Failed to start playlist resolver (code %1)").arg(rc));
+    }
+}
+
+void MainWindow::onPlaylistResolved(int statusCode, const QString& resultJson, const QByteArray& headersJson)
+{
+    if (statusCode != DF_OK || resultJson.trimmed().isEmpty()) {
+        QMessageBox::critical(this, tr("Playlist Error"),
+            tr("Failed to read playlist:\n%1").arg(resultJson.isEmpty() ? tr("Unknown error") : resultJson));
+        return;
+    }
+
+    PlaylistDialog dlg(m_engineHandle, resultJson, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        const QByteArray batchJson = dlg.buildBatchJson();
+        char batchIdBuf[64] = {0};
+        int rc = df_download_add_playlist_batch(
+            m_engineHandle,
+            batchJson.constData(),
+            headersJson.isEmpty() ? nullptr : headersJson.constData(),
+            batchIdBuf,
+            sizeof(batchIdBuf)
+        );
+        if (rc != DF_OK) {
+            QMessageBox::critical(this, tr("Playlist Error"), tr("Failed to add playlist batch (code %1)").arg(rc));
+            return;
+        }
+
+        df_job_info_t* jobList = nullptr;
+        uint32_t jobCount = 0;
+        if (df_download_list(m_engineHandle, &jobList, &jobCount) == DF_OK) {
+            for (uint32_t i = 0; i < jobCount; ++i) {
+                m_downloadsTable->upsertDownload(tableEntryFromJobInfo(jobList[i]));
+            }
+            df_download_list_free(jobList, jobCount);
+        }
+        updateStatusBarCounts();
+
+        statusBar()->showMessage(tr("Added playlist: \"%1\" (%2 videos)")
+            .arg(dlg.playlistTitle())
+            .arg(dlg.selectedCount()), 5000);
     }
 }
 

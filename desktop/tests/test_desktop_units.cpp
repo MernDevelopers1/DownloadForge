@@ -27,6 +27,7 @@
 #include "DownloadSubmit.h"
 #include "UpdateChecker.h"
 #include "DownloadsTableView.h"
+#include "PlaylistDialog.h"
 #include "AddDownloadDialog.h"
 #include <algorithm>
 #include <vector>
@@ -1749,6 +1750,106 @@ private slots:
     }
 
 
+
+    
+    void playlistDialogRangeParsingAndNumbering()
+    {
+        // Range string parser
+        QVERIFY(PlaylistDialog::parseRangeString("", 10).isEmpty());
+        QVERIFY(PlaylistDialog::parseRangeString("   ", 10).isEmpty());
+        QCOMPARE(PlaylistDialog::parseRangeString("1-5", 10), (QSet<int>{1, 2, 3, 4, 5}));
+        QCOMPARE(PlaylistDialog::parseRangeString("1-5, 8, 11-13", 12), (QSet<int>{1, 2, 3, 4, 5, 8, 11, 12}));
+        QCOMPARE(PlaylistDialog::parseRangeString("invalid, -2, 0, 99-100", 10), QSet<int>{});
+        QCOMPARE(PlaylistDialog::parseRangeString("1-3, 2-4, 5", 10), (QSet<int>{1, 2, 3, 4, 5}));
+
+        // Numbering
+        QCOMPARE(PlaylistDialog::formatPlaylistFilename(1, 15, "Song"), QString("001 - Song"));
+        QCOMPARE(PlaylistDialog::formatPlaylistFilename(25, 150, "Track"), QString("025 - Track"));
+        QCOMPARE(PlaylistDialog::formatPlaylistFilename(5, 1200, "Clip"), QString("0005 - Clip"));
+
+        // Playlist URL detection
+        QVERIFY(PlaylistDialog::isPlaylistUrl("https://www.youtube.com/playlist?list=PL1234567890"));
+        QVERIFY(PlaylistDialog::isPlaylistUrl("https://www.youtube.com/watch?v=abcd1234efg&list=PL1234567890"));
+        QVERIFY(PlaylistDialog::isPlaylistUrl("https://youtube.com/@ChannelName/videos"));
+        QVERIFY(!PlaylistDialog::isPlaylistUrl("https://www.youtube.com/watch?v=abcd1234efg"));
+        QVERIFY(!PlaylistDialog::isPlaylistUrl("https://example.com/file.zip"));
+
+        // Video in playlist detection
+        QVERIFY(PlaylistDialog::isVideoInPlaylistUrl("https://www.youtube.com/watch?v=abcd1234efg&list=PL1234567890"));
+        QVERIFY(!PlaylistDialog::isVideoInPlaylistUrl("https://www.youtube.com/playlist?list=PL1234567890"));
+        QVERIFY(!PlaylistDialog::isVideoInPlaylistUrl("https://www.youtube.com/watch?v=abcd1234efg"));
+    }
+
+    void playlistDialogUiAndBatchJson()
+    {
+        const QString sampleJson = QString::fromUtf8(
+            "{"
+            "  \"id\": \"PLtest123\","
+            "  \"title\": \"Rock Classics\","
+            "  \"webpage_url\": \"https://www.youtube.com/playlist?list=PLtest123\","
+            "  \"entries\": ["
+            "    {\"id\": \"v1\", \"title\": \"Track One\", \"url\": \"https://youtube.com/watch?v=v1\", \"duration\": 185.0, \"unavailable_reason\": null},"
+            "    {\"id\": \"v2\", \"title\": \"Track Two [Blocked]\", \"url\": \"https://youtube.com/watch?v=v2\", \"duration\": null, \"unavailable_reason\": \"Private video\"},"
+            "    {\"id\": \"v3\", \"title\": \"Track Three\", \"url\": \"https://youtube.com/watch?v=v3\", \"duration\": 210.0, \"unavailable_reason\": null}"
+            "  ]"
+            "}"
+        );
+
+        PlaylistDialog dlg(nullptr, sampleJson);
+        QCOMPARE(dlg.selectedCount(), 2);
+        QCOMPARE(dlg.playlistTitle(), QString("Rock Classics"));
+
+        QPushButton *btnDownload = nullptr;
+        for (auto *b : dlg.findChildren<QPushButton*>()) {
+            if (b->text() == "Download") btnDownload = b;
+        }
+        QVERIFY(btnDownload);
+        QVERIFY(!btnDownload->isEnabled());
+        QVERIFY(dlg.qualityRule().isEmpty());
+
+        auto *combo = dlg.findChild<QComboBox*>();
+        QVERIFY(combo);
+        const int idx720 = combo->findData(QStringLiteral("720p"));
+        QVERIFY(idx720 > 0);
+        combo->setCurrentIndex(idx720);
+        QCOMPARE(dlg.qualityRule(), QString("720p"));
+        QVERIFY(btnDownload->isEnabled());
+
+        for (auto *b : dlg.findChildren<QPushButton*>()) {
+            if (b->text() == "Select None") b->click();
+        }
+        QCOMPARE(dlg.selectedCount(), 0);
+        QVERIFY(!btnDownload->isEnabled());
+
+        for (auto *b : dlg.findChildren<QPushButton*>()) {
+            if (b->text() == "Select All") b->click();
+        }
+        QCOMPARE(dlg.selectedCount(), 2);
+        QVERIFY(btnDownload->isEnabled());
+
+        QLineEdit *editRange = nullptr;
+        for (auto *le : dlg.findChildren<QLineEdit*>()) {
+            if (le->placeholderText().contains("1-10")) editRange = le;
+        }
+        QVERIFY(editRange);
+        editRange->setText("1");
+        for (auto *b : dlg.findChildren<QPushButton*>()) {
+            if (b->text() == "Apply Range") b->click();
+        }
+        QCOMPARE(dlg.selectedCount(), 1);
+
+        const QByteArray batchJson = dlg.buildBatchJson();
+        QJsonDocument doc = QJsonDocument::fromJson(batchJson);
+        QVERIFY(doc.isObject());
+        QJsonObject root = doc.object();
+        QCOMPARE(root["playlist_title"].toString(), QString("Rock Classics"));
+        QCOMPARE(root["quality_rule"].toString(), QString("720p"));
+        QCOMPARE(root["number_files"].toBool(), true);
+        QJsonArray entries = root["entries"].toArray();
+        QCOMPARE(entries.size(), 1);
+        QCOMPARE(entries[0].toObject()["id"].toString(), QString("v1"));
+        QCOMPARE(entries[0].toObject()["filename"].toString(), QString("001 - Track One"));
+    }
 };
 
 QTEST_MAIN(DesktopUnits)

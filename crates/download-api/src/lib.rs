@@ -57,11 +57,12 @@ pub enum ErrorCode {
     FileAlreadyExists,
     RefreshMismatch,
     ChecksumMismatch,
+    Skipped,
 }
 
 impl ErrorCode {
     /// Every variant, for exhaustive tests and catalogue tables.
-    pub const ALL: [ErrorCode; 38] = [
+    pub const ALL: [ErrorCode; 39] = [
         ErrorCode::UrlInvalid,
         ErrorCode::PathInvalid,
         ErrorCode::Network,
@@ -100,6 +101,7 @@ impl ErrorCode {
         ErrorCode::FileAlreadyExists,
         ErrorCode::RefreshMismatch,
         ErrorCode::ChecksumMismatch,
+        ErrorCode::Skipped,
     ];
 
     /// Returns the uppercase screaming-snake-case string identifier for this error code.
@@ -143,6 +145,7 @@ impl ErrorCode {
             ErrorCode::FileAlreadyExists => "FILE_ALREADY_EXISTS",
             ErrorCode::RefreshMismatch => "REFRESH_MISMATCH",
             ErrorCode::ChecksumMismatch => "CHECKSUM_MISMATCH",
+            ErrorCode::Skipped => "SKIPPED",
         }
     }
 
@@ -202,6 +205,7 @@ impl ErrorCode {
             "FILE_ALREADY_EXISTS" => ErrorCode::FileAlreadyExists,
             "REFRESH_MISMATCH" => ErrorCode::RefreshMismatch,
             "CHECKSUM_MISMATCH" => ErrorCode::ChecksumMismatch,
+            "SKIPPED" => ErrorCode::Skipped,
             _ => return None,
         })
     }
@@ -272,6 +276,7 @@ impl ErrorCode {
                 "The refreshed link points to a different file or size and cannot be used."
             }
             ErrorCode::ChecksumMismatch => "The downloaded file failed the checksum verification.",
+            ErrorCode::Skipped => "This entry was skipped (unavailable or does not match requested quality).",
             ErrorCode::Internal => "An unexpected internal error occurred.",
         }
     }

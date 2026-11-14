@@ -268,6 +268,22 @@ void AddDownloadDialog::onBrowseClicked()
 
 void AddDownloadDialog::onUrlChanged(const QString& text)
 {
+    // P12F-6 (Item 8): auto-tick extended sites support for URLs yt-dlp supports.
+    if (m_chkExtendedSites && m_chkExtendedSites->isEnabled() && !m_chkExtendedSites->isChecked()) {
+        const QString lower = text.trimmed().toLower();
+        static const QStringList kYtdlpDomains = {
+            "youtube.com", "youtu.be", "facebook.com", "fb.watch", "instagram.com",
+            "tiktok.com", "twitter.com", "x.com", "vimeo.com", "twitch.tv",
+            "dailymotion.com", "soundcloud.com", "reddit.com", "bilibili.com"
+        };
+        for (const QString& domain : kYtdlpDomains) {
+            if (lower.contains(domain)) {
+                m_chkExtendedSites->setChecked(true);
+                break;
+            }
+        }
+    }
+
     // Follow the URL only while the name is still the one we derived (the user has not edited
     // it) and the browser did not suggest one.
     if (!m_autoIsSuggested && m_editFilename->text().trimmed() == m_autoFilename) {

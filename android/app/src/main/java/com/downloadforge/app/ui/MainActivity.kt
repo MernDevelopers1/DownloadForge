@@ -91,6 +91,7 @@ fun MainScreen(viewModel: DownloadViewModel) {
     val errorMessage by viewModel.errorMessage.collectAsState()
     val infoMessage by viewModel.infoMessage.collectAsState()
     val qualityPrompt by viewModel.qualityPrompt.collectAsState()
+    val playlistPrompt by viewModel.playlistPrompt.collectAsState()
     val lookingUp by viewModel.lookingUp.collectAsState()
     val context = LocalContext.current
 
@@ -337,6 +338,16 @@ fun MainScreen(viewModel: DownloadViewModel) {
                 prompt = prompt,
                 onPick = { viewModel.chooseQuality(it) },
                 onDismiss = { viewModel.cancelQuality() }
+            )
+        }
+
+        playlistPrompt?.let { prompt ->
+            PlaylistDialog(
+                prompt = prompt,
+                onConfirm = { selected, quality, numberFiles ->
+                    viewModel.downloadPlaylist(prompt, selected, quality, numberFiles)
+                },
+                onDismiss = { viewModel.dismissPlaylist() }
             )
         }
 
@@ -869,6 +880,134 @@ fun QualityDialog(
             }
         },
         confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) }
+        },
+        containerColor = DarkSlate
+    )
+}
+
+@Composable
+fun PlaylistDialog(
+    prompt: DownloadViewModel.PlaylistPrompt,
+    onConfirm: (Set<Int>, String, Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val total = prompt.playlist.entries.size
+    var rangeText by remember { mutableStateOf("") }
+    var selectedIndices by remember {
+        mutableStateOf(prompt.playlist.entries.mapIndexedNotNull { i, e ->
+            if (e.unavailableReason.isNullOrBlank()) i + 1 else null
+        }.toSet())
+    }
+    var numberFiles by remember { mutableStateOf(true) }
+    var selectedQuality by remember { mutableStateOf<String?>(null) }
+
+    val qualityRules = listOf("2160p", "1440p", "1080p", "720p", "480p", "360p", "Audio only")
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("Download Playlist", color = NeonCyan, fontWeight = FontWeight.Bold)
+                Text(prompt.playlist.title, color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text("$total videos • ${selectedIndices.size} selected", color = TextSecondary, fontSize = 12.sp)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.heightIn(max = 480.dp)) {
+                // Range & Select buttons
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = rangeText,
+                        onValueChange = {
+                            rangeText = it
+                            val parsed = com.downloadforge.app.extractor.PlaylistOptions.parseRangeString(it, total)
+                            if (parsed.isNotEmpty()) {
+                                selectedIndices = parsed.filter { idx ->
+                                    prompt.playlist.entries.getOrNull(idx - 1)?.unavailableReason.isNullOrBlank()
+                                }.toSet()
+                            }
+                        },
+                        placeholder = { Text("e.g. 1-10, 15", fontSize = 12.sp, color = TextSecondary) },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = NeonCyan,
+                            unfocusedBorderColor = TextSecondary.copy(alpha = 0.5f),
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                    TextButton(onClick = {
+                        selectedIndices = prompt.playlist.entries.mapIndexedNotNull { i, e ->
+                            if (e.unavailableReason.isNullOrBlank()) i + 1 else null
+                        }.toSet()
+                    }) {
+                        Text("All", color = NeonCyan, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { selectedIndices = emptySet() }) {
+                        Text("None", color = TextSecondary, fontSize = 12.sp)
+                    }
+                }
+
+                // Number files checkbox
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { numberFiles = !numberFiles }) {
+                    Checkbox(
+                        checked = numberFiles,
+                        onCheckedChange = { numberFiles = it },
+                        colors = CheckboxDefaults.colors(checkedColor = NeonCyan)
+                    )
+                    Text("Number files (001 - Title)", color = TextPrimary, fontSize = 13.sp)
+                }
+
+                // Quality Rule header
+                Text("Quality rule (applied to all videos):", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+
+                // Quality list
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.heightIn(max = 200.dp)) {
+                    items(qualityRules) { rule ->
+                        val isSelected = selectedQuality == rule
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(
+                                    1.dp,
+                                    if (isSelected) NeonCyan else NeonCyan.copy(alpha = 0.25f),
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .background(if (isSelected) NeonCyan.copy(alpha = 0.15f) else Color.Transparent)
+                                .clickable { selectedQuality = rule }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            RadioButton(
+                                selected = isSelected,
+                                onClick = { selectedQuality = rule },
+                                colors = RadioButtonDefaults.colors(selectedColor = NeonCyan)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(rule, color = if (isSelected) NeonCyan else TextPrimary, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val q = selectedQuality
+                    if (q != null && selectedIndices.isNotEmpty()) {
+                        onConfirm(selectedIndices, q, numberFiles)
+                    }
+                },
+                enabled = selectedQuality != null && selectedIndices.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = DarkNavy)
+            ) {
+                Text("Download (${selectedIndices.size})", fontWeight = FontWeight.Bold)
+            }
+        },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) }
         },

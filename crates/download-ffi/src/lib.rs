@@ -61,7 +61,7 @@ macro_rules! ffi_guard {
 }
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 12;
+pub const DF_ABI_VERSION: u32 = 13;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -978,6 +978,15 @@ fn fail_prepare(shared: &Arc<Shared>, job_id: &str, code: &str, msg: &str) {
         DF_STATUS_ERROR,
         Some((code, msg)),
     );
+    if let Some(queue_name) = shared.scheduler.find_queue_for_job(job_id) {
+        let (next_jobs, _retry, drained) = shared.scheduler.on_job_failed(&queue_name, job_id);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            start_queued(shared, &handle, &queue_name, next_jobs);
+        }
+        if let Some(action) = drained {
+            notify_queue_finished(shared, &queue_name, action);
+        }
+    }
 }
 
 /// Resolves a page with yt-dlp when the job came from one (P7-6). A first resolution turns a
@@ -1064,7 +1073,21 @@ async fn resolve_step(
         std::time::Duration::from_secs(120),
     )
     .await
-    .map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
+    .map_err(|e| {
+        let msg = e.to_string();
+        let lower = msg.to_lowercase();
+        if lower.contains("unavailable")
+            || lower.contains("private")
+            || lower.contains("deleted")
+            || lower.contains("not available")
+            || lower.contains("geo-restricted")
+            || lower.contains("login")
+        {
+            ("SKIPPED".to_string(), format!("Skipped: {msg}"))
+        } else {
+            ("RESOLVE_FAILED".to_string(), msg)
+        }
+    })?;
 
     // yt-dlp's headers plus the browser's; the job's public_only policy covers the media URLs
     // too (checked on every request, A5.15).
@@ -1083,6 +1106,8 @@ async fn resolve_step(
     };
     let name = if spec.filename.trim().is_empty() {
         download_files::sanitize_filename(&format!("{}.{}", r.title, r.ext))
+    } else if Path::new(&spec.filename).extension().is_none() && !r.ext.trim().is_empty() {
+        format!("{}.{}", spec.filename, r.ext)
     } else {
         spec.filename.clone()
     };
@@ -3901,7 +3926,7 @@ fn start_job_internal(shared: &Arc<Shared>, rt: &tokio::runtime::Handle, id: Str
                 entry.start_when_ready = true;
                 Action::Probe
             }
-            Phase::Ready if resolve_again => {
+            Phase::Ready if matches!(entry.kind, JobKind::Resolve(_)) || resolve_again => {
                 entry.phase = Phase::Preparing;
                 entry.start_when_ready = true;
                 Action::Probe
@@ -6740,6 +6765,253 @@ pub unsafe extern "C" fn df_download_add_resolved_with_format(
             job_id.clone(),
         );
         write_job_id(&job_id, out_job_id, out_job_id_size);
+        DF_OK
+    })
+}
+
+pub type DfPlaylistResolveCb = Option<
+    unsafe extern "C" fn(status_code: c_int, result_json: *const c_char, user_data: *mut c_void),
+>;
+
+#[derive(serde::Deserialize)]
+pub struct PlaylistBatchEntryReq {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    pub index: usize,
+}
+
+#[derive(serde::Deserialize)]
+pub struct PlaylistBatchReq {
+    #[serde(default)]
+    pub playlist_title: Option<String>,
+    #[serde(default)]
+    pub queue_name: Option<String>,
+    pub destination_dir: String,
+    #[serde(default)]
+    pub quality_rule: String,
+    #[serde(default = "default_batch_numbering")]
+    pub number_files: bool,
+    pub entries: Vec<PlaylistBatchEntryReq>,
+}
+
+fn default_batch_numbering() -> bool {
+    true
+}
+
+/// Resolves a playlist or channel URL into flat entries asynchronously (P12F-1).
+///
+/// # Safety
+/// String pointers must be NULL or NUL-terminated; handle must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_playlist_resolve(
+    handle: DfEngineHandle,
+    page_url: *const c_char,
+    headers_json: *const c_char,
+    cb: DfPlaylistResolveCb,
+    user_data: *mut c_void,
+) -> c_int {
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || page_url.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let url_str = match req_str(page_url) {
+            Ok(u) => u.trim().to_string(),
+            Err(e) => return e,
+        };
+        if !(url_str.starts_with("http://") || url_str.starts_with("https://")) {
+            return DF_ERR_ENGINE;
+        }
+        let public_only = !headers_json.is_null();
+        let ctx = &*(handle as *const EngineContext);
+        let shared = Arc::clone(&ctx.shared);
+        let user_ptr = user_data as usize;
+
+        ctx.runtime.spawn(async move {
+            if public_only {
+                if let Ok(parsed) = url::Url::parse(&url_str) {
+                    if let Err(e) = shared.http_client.check_public(&parsed).await {
+                        if let Some(callback) = cb {
+                            let err_msg = CString::new(format!("Blocked by policy: {e}")).unwrap();
+                            callback(DF_ERR_ENGINE, err_msg.as_ptr(), user_ptr as *mut c_void);
+                        }
+                        return;
+                    }
+                }
+            }
+            let configured = shared
+                .storage
+                .lock()
+                .ok()
+                .and_then(|s| s.get_setting_or_default("ytdlp.path").ok())
+                .unwrap_or_default();
+            let configured =
+                (!configured.trim().is_empty()).then(|| PathBuf::from(configured.trim()));
+            let Some(bin) = download_ytdlp::find(configured.as_deref()) else {
+                if let Some(callback) = cb {
+                    let err_msg = CString::new("yt-dlp is not installed").unwrap();
+                    callback(DF_ERR_NOT_FOUND, err_msg.as_ptr(), user_ptr as *mut c_void);
+                }
+                return;
+            };
+
+            let proxy = shared.http_client.proxy();
+            let proxy_url = proxy.proxy_url();
+            let res = download_ytdlp::resolve_playlist_with_proxy(
+                &bin,
+                &url_str,
+                proxy_url.as_deref(),
+                Some(5000),
+                std::time::Duration::from_secs(120),
+            )
+            .await;
+
+            if let Some(callback) = cb {
+                match res {
+                    Ok(pl) => {
+                        let json = serde_json::to_string(&pl).unwrap_or_default();
+                        let json_c = CString::new(json).unwrap();
+                        callback(DF_OK, json_c.as_ptr(), user_ptr as *mut c_void);
+                    }
+                    Err(e) => {
+                        let err_c = CString::new(e.to_string()).unwrap();
+                        callback(DF_ERR_ENGINE, err_c.as_ptr(), user_ptr as *mut c_void);
+                    }
+                }
+            }
+        });
+
+        DF_OK
+    })
+}
+
+/// Asynchronously adds a playlist batch of download jobs into a dedicated queue (P12F-1).
+///
+/// # Safety
+/// String pointers must be NULL or NUL-terminated; handle must be valid; out_batch_id writable.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_playlist_batch(
+    handle: DfEngineHandle,
+    batch_json: *const c_char,
+    headers_json: *const c_char,
+    out_batch_id: *mut c_char,
+    out_batch_id_size: u32,
+) -> c_int {
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || batch_json.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let batch_str = match req_str(batch_json) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let req: PlaylistBatchReq = match serde_json::from_str(batch_str) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(
+                    "[download-ffi] Failed to parse playlist batch JSON: {:?}",
+                    e
+                );
+                return DF_ERR_INVALID_UTF8;
+            }
+        };
+        if req.entries.is_empty() {
+            return DF_OK;
+        }
+
+        let ctx = &*(handle as *const EngineContext);
+        let public_only = !headers_json.is_null();
+        let dest_dir = PathBuf::from(&req.destination_dir);
+        let _ = std::fs::create_dir_all(&dest_dir);
+
+        let q_name = req
+            .queue_name
+            .filter(|q| !q.trim().is_empty())
+            .or_else(|| req.playlist_title.clone().filter(|t| !t.trim().is_empty()))
+            .unwrap_or_else(|| "Playlist".to_string());
+
+        // Concurrency limit 1 for playlist queue by default so items download in order
+        ctx.scheduler.create_or_update_queue(&q_name, 1);
+        persist_queue_config(ctx, &q_name);
+
+        let format_selector = download_ytdlp::format_selector_for_quality_rule(&req.quality_rule);
+        let batch_id = Uuid::new_v4().to_string();
+
+        let mut job_ids = Vec::with_capacity(req.entries.len());
+
+        for entry in &req.entries {
+            let entry_id = Uuid::new_v4().to_string();
+            let auth = parse_auth_from_headers_json(&entry.url, headers_json);
+
+            let clean_title = download_files::sanitize_filename(&entry.title);
+            let final_name = if req.number_files {
+                format!("{:03} - {}", entry.index, clean_title)
+            } else if let Some(ref f) = entry.filename {
+                download_files::sanitize_filename(f)
+            } else {
+                clean_title
+            };
+
+            let spec = ResolveSpec {
+                dir: dest_dir.clone(),
+                filename: final_name.clone(),
+                connections: 4,
+                public_only,
+                headers: auth.map(|a| a.custom_headers).unwrap_or_default(),
+                format: Some(format_selector.clone()),
+            };
+
+            let rec = download_storage::DownloadRecord {
+                id: entry_id.clone(),
+                kind: download_storage::DownloadKind::Plain,
+                parent_id: None,
+                url: entry.url.clone(),
+                filename: final_name,
+                directory: dest_dir.to_string_lossy().to_string(),
+                category: if req.quality_rule.to_lowercase().starts_with("audio")
+                    || req.quality_rule.to_lowercase().contains("mp3")
+                    || req.quality_rule.to_lowercase().contains("m4a")
+                {
+                    "Audio".to_string()
+                } else {
+                    "Video".to_string()
+                },
+                connections: 4,
+                total_bytes: None,
+                status: "queued".to_string(),
+                validator: None,
+                ranges: true,
+                safe_headers_json: String::new(),
+                public_only,
+                error_code: None,
+                error_message: None,
+                final_path: None,
+                created_at: iso8601_now(),
+                updated_at: iso8601_now(),
+                completed_at: None,
+                speed_limit: 0,
+                file_exists_policy: None,
+                queue_name: Some(q_name.clone()),
+            };
+
+            if let Ok(storage) = ctx.storage.lock() {
+                let _ = storage.upsert_download(&rec);
+                let _ = storage.set_resolved_source(&entry_id, &entry.url, Some(&format_selector));
+            }
+
+            register(ctx, &entry_id, JobKind::Resolve(spec), Phase::Ready);
+            ctx.scheduler.assign_job(&q_name, &entry_id, false);
+            job_ids.push(entry_id);
+        }
+
+        persist_queue_items(ctx, &q_name);
+
+        let jobs_to_start = ctx.scheduler.start_queue(&q_name);
+        start_queued(&ctx.shared, ctx.runtime.handle(), &q_name, jobs_to_start);
+
+        write_job_id(&batch_id, out_batch_id, out_batch_id_size);
         DF_OK
     })
 }

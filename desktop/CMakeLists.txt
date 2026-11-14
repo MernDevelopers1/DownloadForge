@@ -92,6 +92,7 @@ set(APP_SOURCES
     src/DropTargetWindow.cpp
     src/ClipboardMonitor.cpp
     src/SiteGrabberWizard.cpp
+    src/PlaylistDialog.cpp
 )
 
 set(SOURCES
@@ -122,6 +123,7 @@ set(HEADERS
     include/DownloadSubmit.h
     include/AppTheme.h
     include/UpdateChecker.h
+    include/PlaylistDialog.h
     src/BatchDownloadDialog.h
     src/DropTargetWindow.h
     src/ClipboardMonitor.h

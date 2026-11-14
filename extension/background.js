@@ -272,6 +272,10 @@ function validateBridgeMessage(payload) {
     if (!Array.isArray(payload.links)) {
       throw new Error('BatchLinks message requires a links array');
     }
+  } else if (payload.action === 'playlist') {
+    if (!payload.url || typeof payload.url !== 'string') {
+      throw new Error('Playlist message requires a string url');
+    }
   }
 }
 
@@ -519,6 +523,13 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
     if (message.action === 'batch_links') {
       const links = Array.isArray(message.links) ? message.links : [];
       return nativeSend({action: 'batch_links', links});
+    }
+    if (message.action === 'playlist') {
+      const url = typeof message.url === 'string' ? message.url : '';
+      if (!url) throw new Error('Playlist URL required');
+      const tabId = sender?.tab?.id ?? message.tabId;
+      const headers = tabId ? (requestContext.get(tabId)?.get(url) || {}) : {};
+      return nativeSend({action: 'playlist', url, headers});
     }
     if (message.action === 'bypassNext') {
       altBypassUntil = Date.now() + 3000;

@@ -25,6 +25,15 @@ test('video selection forwards explicit one-click download intent',async()=>{
   await h.request({action:'download',item:{url:'https://example.com/video.mp4'}},sender);
   assert.equal(h.nativeRequests[1].startNow,false);
 });
+test('playlist handoff forwards url and headers to desktop native host',async()=>{
+  const h=harness(),sender={id:'extension-id',tab:{id:9,url:'https://www.youtube.com/playlist?list=PL123'}};
+  const res=await h.request({action:'playlist',url:'https://www.youtube.com/playlist?list=PL123'},sender);
+  assert.equal(res.ok,true);
+  assert.equal(h.nativeRequests.length,1);
+  assert.equal(h.nativeRequests[0].action,'playlist');
+  assert.equal(h.nativeRequests[0].url,'https://www.youtube.com/playlist?list=PL123');
+  assert.ok(typeof h.nativeRequests[0].headers==='object');
+});
 test('YouTube menu uses captured player formats without a desktop discovery request',async()=>{
  const h=harness(),sender={id:'extension-id',tab:{id:7,url:'https://www.youtube.com/watch?v=wLdZWyLOJCI'}};
  const base='https://r1.googlevideo.com/videoplayback?id=asset&expire=9999999999&itag=';

@@ -26,6 +26,7 @@ object DownloadRouter {
         class Failed(message: String) : Outcome(message)
         /** The app never picks a quality itself: the caller shows [probe]'s options, then calls [download]. */
         class Choose(val probe: Probe) : Outcome("Choose a quality")
+        class ChoosePlaylist(val playlist: PlaylistOptions.Playlist) : Outcome("Choose playlist options")
     }
 
     fun route(
@@ -51,6 +52,12 @@ object DownloadRouter {
         // resolve (the user's phone, 2026-11-13); it stays the fallback.
         if (InstagramMedia.shortcode(url) != null) {
             instagramItems(url, directory, connections, isPublicOnly)?.let { return it }
+        }
+        if (PlaylistOptions.isPlaylistUrl(url)) {
+            val pl = MediaExtractor.probePlaylist(url)
+            if (pl != null) {
+                return Outcome.ChoosePlaylist(pl)
+            }
         }
         val probe = MediaExtractor.probe(url, context)
         if (probe == null) {

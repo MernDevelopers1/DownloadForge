@@ -186,8 +186,9 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn abi_version_is_12() {
-    assert_eq!(df_abi_version(), 12);
+fn abi_version_is_13() {
+    assert_eq!(df_abi_version(), 13);
+    assert_eq!(DF_ABI_VERSION, 13);
 }
 
 #[test]
@@ -853,6 +854,7 @@ fn catalogue_covers_every_engine_code() {
         "SESSION_EXPIRED",
         "PROBE_FAILED",
         "ALREADY_RUNNING",
+        "SKIPPED",
     ];
     let mut seen = std::collections::HashSet::new();
     for code in emitted {
