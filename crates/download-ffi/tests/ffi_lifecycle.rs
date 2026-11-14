@@ -1559,6 +1559,7 @@ fn redownload_keeps_the_public_only_policy() {
     f.wait_for(&local, DF_STATUS_QUEUED, Duration::from_secs(5));
     let (rc, copy) = redownload(&f, &local);
     assert_eq!(rc, DF_OK);
+    f.wait_for(&copy, DF_STATUS_QUEUED, Duration::from_secs(5));
     f.call(df_download_start, &copy);
     f.wait_for(&copy, DF_STATUS_COMPLETE, Duration::from_secs(20));
 }
@@ -1841,4 +1842,62 @@ fn test_ffi_guard_catches_panics() {
         panic_rc, DF_ERR_PANIC,
         "panic across FFI boundary must be caught by ffi_guard! and return DF_ERR_PANIC (-5)"
     );
+}
+
+/// P12F-5 (F-7): If the same URL is already actively downloading or preparing, adding it
+/// again returns the existing job ID rather than creating a duplicate.
+#[test]
+fn adding_duplicate_active_url_returns_existing_job_id() {
+    let srv = server(fixture(64 * 1024), Faults::default());
+    let f = Fixture::new("duplicate-active-url");
+    let url = CString::new(srv.url.as_str()).unwrap();
+    let dir = CString::new(f.out.to_str().unwrap()).unwrap();
+    let name = CString::new("test.bin").unwrap();
+
+    let mut id1 = [0 as c_char; 64];
+    let rc1 = unsafe {
+        df_download_add(
+            f.handle,
+            url.as_ptr(),
+            name.as_ptr(),
+            dir.as_ptr(),
+            2,
+            id1.as_mut_ptr(),
+            64,
+        )
+    };
+    assert_eq!(rc1, DF_OK);
+    let job_id1 = unsafe { CStr::from_ptr(id1.as_ptr()) }
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Start job 1
+    f.wait_for(&job_id1, DF_STATUS_QUEUED, Duration::from_secs(5));
+    f.call(df_download_start, &job_id1);
+
+    // While job 1 is active, adding the same URL returns the same ID
+    let mut id2 = [0 as c_char; 64];
+    let rc2 = unsafe {
+        df_download_add(
+            f.handle,
+            url.as_ptr(),
+            name.as_ptr(),
+            dir.as_ptr(),
+            2,
+            id2.as_mut_ptr(),
+            64,
+        )
+    };
+    assert_eq!(rc2, DF_OK);
+    let job_id2 = unsafe { CStr::from_ptr(id2.as_ptr()) }
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        job_id2, job_id1,
+        "duplicate URL must return the existing active job ID"
+    );
+
+    f.wait_for(&job_id1, DF_STATUS_COMPLETE, Duration::from_secs(20));
 }

@@ -1897,6 +1897,47 @@ private slots:
         QCOMPARE(plDlg.qualityRule(), QStringLiteral("1080p"));
         QVERIFY(btnDownload->isEnabled());
     }
+
+    // P12F-5 (F-6): df_download_refresh_adaptive caller verification on adaptive stream job
+    void refreshAdaptiveStreamInDesktop()
+    {
+        TempEngine e;
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        char jobIdBuf[64] = {0};
+        int32_t rc = df_download_add_adaptive(
+            e.h,
+            "http://example.com/video_1080p.mp4",
+            "http://example.com/audio_128k.m4a",
+            "adaptive_clip.mp4",
+            tmp.path().toUtf8().constData(),
+            4,
+            jobIdBuf,
+            sizeof(jobIdBuf)
+        );
+        QCOMPARE(rc, DF_OK);
+        QVERIFY(strlen(jobIdBuf) > 0);
+
+        // Plain refresh fails with DF_ERR_ENGINE on adaptive job
+        int32_t plainRc = df_download_refresh_url(
+            e.h,
+            jobIdBuf,
+            "http://example.com/video_new.mp4",
+            nullptr
+        );
+        QCOMPARE(plainRc, DF_ERR_ENGINE);
+
+        // Adaptive refresh with both video and audio URLs succeeds
+        int32_t adaptiveRc = df_download_refresh_adaptive(
+            e.h,
+            jobIdBuf,
+            "http://example.com/video_new.mp4",
+            "http://example.com/audio_new.m4a",
+            nullptr
+        );
+        QCOMPARE(adaptiveRc, DF_OK);
+    }
 };
 
 QTEST_MAIN(DesktopUnits)

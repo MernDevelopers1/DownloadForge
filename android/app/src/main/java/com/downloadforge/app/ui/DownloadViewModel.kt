@@ -75,6 +75,19 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _qualityPrompt = MutableStateFlow<QualityPrompt?>(null)
     val qualityPrompt: StateFlow<QualityPrompt?> = _qualityPrompt.asStateFlow()
 
+    data class DuplicatePromptState(
+        val title: String,
+        val existingFiles: List<String>,
+        val onOverwrite: () -> Unit,
+        val onRename: () -> Unit
+    )
+    private val _duplicatePrompt = MutableStateFlow<DuplicatePromptState?>(null)
+    val duplicatePrompt: StateFlow<DuplicatePromptState?> = _duplicatePrompt.asStateFlow()
+
+    fun clearDuplicatePrompt() {
+        _duplicatePrompt.value = null
+    }
+
     data class PlaylistPrompt(
         val playlist: com.downloadforge.app.extractor.PlaylistOptions.Playlist,
         val connections: Int,
@@ -139,6 +152,28 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                                 )
                             )
                         }
+                    }
+                }
+                val failedYtdlp = com.downloadforge.app.service.YtDlpDownloadWorker.failedHistory(getApplication())
+                for (f in failedYtdlp) {
+                    val already = list.any { it.id == "ytdlp-failed:" + f.id }
+                    if (!already) {
+                        list.add(
+                            AndroidJobSummary(
+                                id = "ytdlp-failed:" + f.id,
+                                url = f.url,
+                                filename = f.filename,
+                                directory = "",
+                                finalPath = "",
+                                totalBytes = 0uL,
+                                downloadedBytes = 0uL,
+                                status = "error",
+                                category = "Video",
+                                errorCode = "YTDLP_ERROR",
+                                errorMessage = f.error,
+                                isPublicOnly = false
+                            )
+                        )
                     }
                 }
                 _downloads.value = list
@@ -211,6 +246,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     _qualityPrompt.value = QualityPrompt(outcome.probe, filename?.ifBlank { null }, connections, isPublicOnly, startImmediately)
                 } else if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.ChoosePlaylist) {
                     _playlistPrompt.value = PlaylistPrompt(outcome.playlist, connections, isPublicOnly, startImmediately)
+                } else if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.DuplicatePrompt) {
+                    _duplicatePrompt.value = DuplicatePromptState(outcome.title, outcome.existingFiles, outcome.onOverwrite, outcome.onRename)
                 } else {
                     handleOutcome(outcome, startImmediately)
                 }
@@ -338,6 +375,12 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun removeDownload(jobId: String, deleteFile: Boolean) {
         try {
+            if (jobId.startsWith("ytdlp-failed:")) {
+                val id = jobId.removePrefix("ytdlp-failed:")
+                com.downloadforge.app.service.YtDlpDownloadWorker.removeFailed(getApplication(), id)
+                refresh()
+                return
+            }
             if (jobId.startsWith("ytdlp:")) {
                 val path = jobId.removePrefix("ytdlp:")
                 val file = java.io.File(path)

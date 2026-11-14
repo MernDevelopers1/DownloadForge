@@ -92,6 +92,7 @@ fun MainScreen(viewModel: DownloadViewModel) {
     val infoMessage by viewModel.infoMessage.collectAsState()
     val qualityPrompt by viewModel.qualityPrompt.collectAsState()
     val playlistPrompt by viewModel.playlistPrompt.collectAsState()
+    val duplicatePrompt by viewModel.duplicatePrompt.collectAsState()
     val lookingUp by viewModel.lookingUp.collectAsState()
     val context = LocalContext.current
 
@@ -348,6 +349,43 @@ fun MainScreen(viewModel: DownloadViewModel) {
                     viewModel.downloadPlaylist(prompt, selected, quality, numberFiles)
                 },
                 onDismiss = { viewModel.dismissPlaylist() }
+            )
+        }
+
+        duplicatePrompt?.let { prompt ->
+            AlertDialog(
+                onDismissRequest = { viewModel.clearDuplicatePrompt() },
+                title = { Text(prompt.title, color = NeonCyan, fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "The file \"${prompt.existingFiles.firstOrNull().orEmpty()}\" already exists. Would you like to overwrite it, or save a numbered copy?",
+                        color = TextPrimary
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        prompt.onOverwrite()
+                        viewModel.clearDuplicatePrompt()
+                    }) {
+                        Text("Overwrite", color = AlertAmber, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = {
+                            viewModel.clearDuplicatePrompt()
+                        }) {
+                            Text("Cancel", color = TextSecondary)
+                        }
+                        TextButton(onClick = {
+                            prompt.onRename()
+                            viewModel.clearDuplicatePrompt()
+                        }) {
+                            Text("Save Copy", color = NeonCyan, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                },
+                containerColor = DarkSlate
             )
         }
 

@@ -70,6 +70,7 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             }
             val path = response.out.lines().map { it.trim() }.lastOrNull { it.startsWith("/") && File(it).exists() }
             if (path == null) {
+                recordFailure(appContext, processId, url, inputData.getString(KEY_LABEL), "yt-dlp finished without a file")
                 done(nm, notifyId, "Download failed", "yt-dlp finished without a file")
                 return Result.failure()
             }
@@ -81,6 +82,7 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             if (isStopped) YoutubeDL.getInstance().destroyProcessById(processId)
             val msg = MediaExtractor.friendlyErrorFor(e.message)
             android.util.Log.e("YtDlpWorker", "yt-dlp download failed for $url: ${e.message}")
+            recordFailure(appContext, processId, url, inputData.getString(KEY_LABEL), msg)
             done(nm, notifyId, "Download failed", msg)
             Result.failure(workDataOf(KEY_ERROR to msg))
         }
@@ -119,6 +121,39 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         const val TAG = "downloadforge_ytdlp"
         private const val NOTIFICATION_BASE = 12000
         private const val HISTORY = "ytdlp_history"
+        private const val FAILED_HISTORY = "ytdlp_failed_history"
+
+        data class FailedJob(val id: String, val url: String, val filename: String, val error: String)
+
+        fun recordFailure(context: Context, id: String, url: String, label: String?, error: String) {
+            val prefs = context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE)
+            val list = (prefs.getString(FAILED_HISTORY, "") ?: "").split('\n').filter { it.isNotBlank() }.toMutableList()
+            val filename = label?.ifBlank { null } ?: url.substringAfterLast('/').substringBefore('?').ifBlank { "video" }
+            val item = "$id\t$url\t$filename\t$error"
+            list.removeAll { it.startsWith("$id\t") }
+            list.add(0, item)
+            prefs.edit().putString(FAILED_HISTORY, list.take(100).joinToString("\n")).apply()
+        }
+
+        fun failedHistory(context: Context): List<FailedJob> {
+            val prefs = context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE)
+            return (prefs.getString(FAILED_HISTORY, "") ?: "")
+                .split('\n')
+                .filter { it.isNotBlank() }
+                .mapNotNull { line ->
+                    val parts = line.split('\t')
+                    if (parts.size >= 4) FailedJob(parts[0], parts[1], parts[2], parts[3]) else null
+                }
+        }
+
+        fun removeFailed(context: Context, id: String) {
+            val prefs = context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE)
+            val list = (prefs.getString(FAILED_HISTORY, "") ?: "")
+                .split('\n')
+                .filter { it.isNotBlank() && !it.startsWith("$id\t") }
+                .toMutableList()
+            prefs.edit().putString(FAILED_HISTORY, list.joinToString("\n")).apply()
+        }
 
         fun enqueue(context: Context, url: String, height: Int? = null, format: String? = null, label: String? = null) {
             val data = workDataOf(

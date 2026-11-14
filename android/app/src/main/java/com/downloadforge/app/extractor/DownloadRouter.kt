@@ -15,6 +15,7 @@ import com.downloadforge.app.service.YtDlpDownloadWorker
  *  5. the site needs a login → tell the user to sign in (Settings → Sign in to sites);
  *  6. an Instagram post with no video (photos, photo + music, carousels) → its items are read from
  *     Instagram with the sign-in cookies and each one goes to the engine.
+ *  7. TikTok refuses yt-dlp with 403/429 → in-app WebView fallback extracts the chosen quality.
  */
 object DownloadRouter {
     sealed class Outcome(val message: String) {
@@ -27,9 +28,15 @@ object DownloadRouter {
         /** The app never picks a quality itself: the caller shows [probe]'s options, then calls [download]. */
         class Choose(val probe: Probe) : Outcome("Choose a quality")
         class ChoosePlaylist(val playlist: PlaylistOptions.Playlist) : Outcome("Choose playlist options")
+        class DuplicatePrompt(
+            val title: String,
+            val existingFiles: List<String>,
+            val onOverwrite: () -> Unit,
+            val onRename: () -> Unit
+        ) : Outcome("File already exists")
     }
 
-    fun route(
+    suspend fun route(
         context: Context,
         url: String,
         filename: String?,
@@ -65,14 +72,20 @@ object DownloadRouter {
             if (RoutingRules.isNetworkError(err)) {
                 return Outcome.Failed("Could not reach the site (no connection or it timed out). Check the connection and try again.")
             }
+            // P12F-5 (F-5): TikTok in-app WebView fallback on 403/429
+            if (TikTokMedia.isTikTokUrl(url)) {
+                val fallbackProbe = TikTokMedia.probeWithWebView(context, url)
+                if (fallbackProbe != null) {
+                    return Outcome.Choose(fallbackProbe)
+                }
+            }
             return when {
                 RoutingRules.needsLogin(err) -> Outcome.Failed(MediaExtractor.friendlyErrorFor(err))
                 RoutingRules.unsupportedSite(err) && !MediaExtractor.isSupportedVideoUrl(url) -> {
                     val id = engine.addDownloadWithHeaders(url, filename, directory, connections, isPublicOnly, null)
                     Outcome.EngineJob(id, filename ?: url)
                 }
-                // No list of qualities, no download: the app never picks one itself (a yt-dlp run with
-                // the same request fails the same way, e.g. TikTok's 403, 2026-11-13).
+                // No list of qualities, no download: the app never picks one itself
                 else -> Outcome.Failed(MediaExtractor.friendlyErrorFor(err))
             }
         }
@@ -126,6 +139,30 @@ object DownloadRouter {
         }
         val items = InstagramMedia.items(post)
         if (items.isEmpty()) return null
+
+        // P12F-5 (F-7): Do not create duplicate (1) files without asking the user
+        val existing = items.filter { java.io.File(directory, it.filename).exists() }
+        if (existing.isNotEmpty()) {
+            return Outcome.DuplicatePrompt(
+                title = "File Already Exists",
+                existingFiles = existing.map { it.filename },
+                onOverwrite = {
+                    val engine = DownloadForgeApplication.instance.engine
+                    val headers = InstagramMedia.downloadHeadersJson()
+                    for (item in items) {
+                        val f = java.io.File(directory, item.filename)
+                        if (f.exists()) f.delete()
+                    }
+                    items.forEach { engine.addDownloadWithHeaders(it.url, it.filename, directory, connections, isPublicOnly, headers) }
+                },
+                onRename = {
+                    val engine = DownloadForgeApplication.instance.engine
+                    val headers = InstagramMedia.downloadHeadersJson()
+                    items.forEach { engine.addDownloadWithHeaders(it.url, it.filename, directory, connections, isPublicOnly, headers) }
+                }
+            )
+        }
+
         val engine = DownloadForgeApplication.instance.engine
         val headers = InstagramMedia.downloadHeadersJson()
         val ids = items.map { engine.addDownloadWithHeaders(it.url, it.filename, directory, connections, isPublicOnly, headers) }

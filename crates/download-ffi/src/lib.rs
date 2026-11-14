@@ -638,7 +638,16 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             persist_job_overrides(&shared, &job_id);
         }
         match res {
-            Ok(()) if start => spawn_run(shared, &rt2, job_id),
+            Ok(()) if start => {
+                emit_status(
+                    &shared,
+                    &job_id,
+                    &Snapshot::default(),
+                    DF_STATUS_QUEUED,
+                    None,
+                );
+                spawn_run(shared, &rt2, job_id);
+            }
             Ok(()) => emit_status(
                 &shared,
                 &job_id,
@@ -5299,17 +5308,34 @@ pub unsafe extern "C" fn df_download_refresh_adaptive(
             }
         }
 
-        if let Err(_e) =
-            ctx.runtime
+        let mut need_prepare = false;
+        if !v_id.is_empty() {
+            match ctx
+                .runtime
                 .block_on(ctx.engine.refresh_job_url(&v_id, video_url, v_auth.clone()))
-        {
-            return DF_ERR_ENGINE;
+            {
+                Ok(_) => {}
+                Err(download_core::EngineError::NotFound(_)) => {
+                    need_prepare = true;
+                }
+                Err(_) => return DF_ERR_ENGINE,
+            }
+        } else {
+            need_prepare = true;
         }
-        if let Err(_e) =
-            ctx.runtime
+        if !a_id.is_empty() {
+            match ctx
+                .runtime
                 .block_on(ctx.engine.refresh_job_url(&a_id, audio_url, a_auth.clone()))
-        {
-            return DF_ERR_ENGINE;
+            {
+                Ok(_) => {}
+                Err(download_core::EngineError::NotFound(_)) => {
+                    need_prepare = true;
+                }
+                Err(_) => return DF_ERR_ENGINE,
+            }
+        } else {
+            need_prepare = true;
         }
 
         {
@@ -5343,6 +5369,14 @@ pub unsafe extern "C" fn df_download_refresh_adaptive(
                 rec.updated_at = iso8601_now();
                 let _ = storage.upsert_download(&rec);
             }
+        }
+
+        if need_prepare {
+            spawn_prepare(
+                Arc::clone(&ctx.shared),
+                ctx.runtime.handle(),
+                id_str.to_string(),
+            );
         }
 
         emit_status(

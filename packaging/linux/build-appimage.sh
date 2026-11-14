@@ -57,9 +57,9 @@ if [ -f "${PROJECT_ROOT}/assets/branding/app-logo.png" ]; then
     cp "${PROJECT_ROOT}/assets/branding/app-logo.png" "${APP_DIR}/usr/share/icons/hicolor/128x128/apps/downloadforge.png"
 fi
 
-# 4. Copy Release Binaries & Libraries
+# 4. Copy Release Binaries & Libraries (with torrent feature enabled)
 cd "${PROJECT_ROOT}"
-cargo build --release -p download-bridge -p download-ffi
+cargo build --release -p download-bridge -p download-ffi --features download-ffi/torrent
 
 cp "${PROJECT_ROOT}/target/release/downloadforge-bridge" "${APP_DIR}/usr/bin/"
 cp "${PROJECT_ROOT}/target/release/libdownload_ffi.so" "${APP_DIR}/usr/lib/"
