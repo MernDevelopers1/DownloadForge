@@ -36,6 +36,9 @@
   // caller's .catch exists. Always expose a promise and retire the stale script.
   async function send(message) {
     if(!connected())throw new Error('The extension was reloaded. Refresh this page to reconnect.');
+    if (typeof message === 'object' && message && !message.userAgent && typeof navigator !== 'undefined') {
+      message.userAgent = navigator.userAgent;
+    }
     try{return await api.runtime.sendMessage(message);}
     catch(error){if(/extension context invalidated/i.test(error?.message||''))shutdown();throw error;}
   }
@@ -239,6 +242,36 @@
       } catch {}
     }
     if (pageRecord) {
+      if (!pageRecord.author || !pageRecord.caption) {
+        try {
+          const ogTitle = document.querySelector('meta[property="og:title"]')?.content || '';
+          const ogDesc = document.querySelector('meta[property="og:description"]')?.content ||
+                         document.querySelector('meta[name="description"]')?.content || '';
+          if (ogTitle) {
+            const dashIdx = ogTitle.indexOf(' - ');
+            if (dashIdx > 0) {
+              if (!pageRecord.author) pageRecord.author = ogTitle.slice(0, dashIdx).trim();
+              if (!pageRecord.caption) pageRecord.caption = ogTitle.slice(dashIdx + 3).trim();
+            } else if (!pageRecord.author) {
+              pageRecord.author = ogTitle.trim();
+            }
+          }
+          if (ogDesc && !pageRecord.caption) pageRecord.caption = ogDesc.trim();
+          if (!pageRecord.author || !pageRecord.caption) {
+            let docTitle = document.title || '';
+            docTitle = docTitle.replace(/\s*[\u2014|]\s*Facebook$/i, '').trim();
+            if (docTitle) {
+              const dashIdx = docTitle.indexOf(' - ');
+              if (dashIdx > 0) {
+                if (!pageRecord.author) pageRecord.author = docTitle.slice(0, dashIdx).trim();
+                if (!pageRecord.caption) pageRecord.caption = docTitle.slice(dashIdx + 3).trim();
+              } else if (!pageRecord.caption) {
+                pageRecord.caption = docTitle;
+              }
+            }
+          }
+        } catch {}
+      }
       const items = adapter.itemsFromRecord ? adapter.itemsFromRecord(pageRecord) : [];
       if (items && items.length) return items;
     }
@@ -276,15 +309,44 @@
     return items.length ? items : null;
   }
 
+  function parseVideoCountText(text) {
+    if (!text) return null;
+    const m = /(\d[\d,.]*)\s*videos?/i.exec(text);
+    if (m) {
+      const n = parseInt(m[1].replace(/[,.]/g, ''), 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return null;
+  }
+
   function playlistInfo() {
     if (!/(^|\.)youtube\.com$/.test(location.hostname)) return null;
     try {
       const url = new URL(location.href);
       const listId = url.searchParams.get('list');
       if (listId && listId !== 'WL' && listId !== 'LL') {
-        const items = document.querySelectorAll('ytd-playlist-video-renderer, ytd-playlist-panel-video-renderer, #contents > ytd-playlist-video-renderer');
-        const count = items.length > 0 ? items.length : null;
-        return { url: location.href, count };
+        let count = null;
+        const headerStats = document.querySelector('ytd-playlist-header-renderer #stats, ytd-playlist-header-renderer .metadata-stats, ytd-playlist-header-renderer yt-formatted-string, ytd-playlist-panel-renderer #publisher-container, ytd-playlist-panel-renderer .header-description');
+        if (headerStats?.textContent) {
+          count = parseVideoCountText(headerStats.textContent);
+        }
+        if (!count) {
+          const statsTexts = document.querySelectorAll('ytd-playlist-header-renderer span, ytd-playlist-header-renderer yt-formatted-string');
+          for (const el of statsTexts) {
+            count = parseVideoCountText(el.textContent);
+            if (count) break;
+          }
+        }
+        if (!count) {
+          const items = document.querySelectorAll('ytd-playlist-video-renderer, ytd-playlist-panel-video-renderer, #contents > ytd-playlist-video-renderer, ytd-item-section-renderer ytd-playlist-video-renderer');
+          if (items.length > 0) count = items.length;
+        }
+        if (!count && typeof window !== 'undefined' && window.ytInitialData) {
+          const raw = JSON.stringify(window.ytInitialData);
+          const m = /"numVideosText":\s*\{\s*"runs":\s*\[\s*\{\s*"text":\s*"(\d[\d,.]*)"/i.exec(raw);
+          if (m) count = parseInt(m[1].replace(/[,.]/g, ''), 10);
+        }
+        return { url: location.href, count: count || null };
       }
       if (/\/channel\/|\/@.*\/videos|\/c\/.*\/videos/i.test(location.pathname)) {
         const items = document.querySelectorAll('ytd-rich-item-renderer, ytd-grid-video-renderer');
@@ -329,6 +391,138 @@
     document.documentElement.appendChild(playlistHost);
   }
 
+  function attachMedia(video, isImage = false) {
+    if (seen.has(video)) return;
+    const initialSrc = video.currentSrc || video.src || '';
+    if (!isImage && /tiktok_web_login_static/i.test(initialSrc)) return;
+    seen.add(video);
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;z-index:2147483647;display:none;pointer-events:auto';
+    const shadow = host.attachShadow({mode:'closed'});
+    shadow.innerHTML = '<style>:host{font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#f0f6fc}.bar{display:flex;justify-content:flex-end;align-items:stretch;filter:drop-shadow(0 4px 14px rgba(0,0,0,0.6))}.download,.dismiss{font:inherit;font-size:12px;font-weight:600;background:rgba(13,17,23,0.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:#f0f6fc;border:1px solid rgba(0,229,255,0.4);cursor:pointer;height:28px;transition:all .15s ease}.download{border-radius:6px 0 0 6px;padding:0 12px;display:inline-flex;align-items:center;gap:5px}.download:hover{background:rgba(22,27,34,0.98);border-color:#00e5ff;color:#00e5ff;box-shadow:0 0 12px rgba(0,229,255,0.4)}.download:disabled{opacity:.5;cursor:not-allowed}.dismiss{width:26px;padding:0;border-left:0;border-radius:0 6px 6px 0;font-size:15px;line-height:26px;color:#8b949e}.dismiss:hover{background:rgba(22,27,34,0.98);border-color:#ff7b72;color:#ff7b72}.chooser{position:fixed;background:rgba(13,17,23,0.96);backdrop-filter:blur(16px);color:#f0f6fc;padding:6px;border:1px solid rgba(0,229,255,0.45);border-radius:8px;width:min(420px,calc(100vw - 12px));box-shadow:0 8px 30px rgba(0,0,0,0.7),0 0 16px rgba(0,229,255,0.25);max-height:min(340px,55vh);overflow:auto}.chooser p{margin:4px 6px 8px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:#00e5ff}.row{display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:4px;padding:6px 9px;font:12px inherit;color:#f0f6fc;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:all .12s ease}.row:hover:not(:disabled),.row:focus-visible{background:rgba(0,229,255,0.16);color:#00e5ff;outline:none}.row:disabled{color:#484f58}</style><div class="bar"><button class="download" type="button">⚡ DownloadForge ▾</button><button class="dismiss" type="button" title="Hide DownloadForge panel" aria-label="Hide DownloadForge panel">×</button></div>';
+    const button = shadow.querySelector('.download');
+    const dismiss = shadow.querySelector('.dismiss');
+    const record = {video, host, shadow, dismissed:false}; records.add(record);
+    resizeObserver.observe(video);
+    document.documentElement.appendChild(host);
+    const report = () => {
+      const urls = isImage
+        ? [video.currentSrc, video.src].map(direct).filter(Boolean)
+        : [video.currentSrc, video.src, ...Array.from(video.querySelectorAll('source'), source => source.src)].map(direct).filter(Boolean).filter(u => !/tiktok_web_login_static/i.test(u));
+      if (urls.length) send({action:'remember', items: urls.map(url => ({url, title:document.title}))}).catch(() => {});
+    };
+    if (!isImage) {
+      video.addEventListener('loadedmetadata', report, {signal:listeners.signal});
+      record.sourceObserver=new MutationObserver(report);
+      record.sourceObserver.observe(video,{attributes:true,attributeFilter:['src'],subtree:true,childList:true});
+    } else {
+      video.addEventListener('load', report, {signal:listeners.signal});
+    }
+    report();if(stopped)return;
+    dismiss.addEventListener('click',event=>{
+      event.preventDefault();event.stopPropagation();
+      record.dismissed=true;
+      shadow.querySelector('.chooser')?.remove();
+      host.style.display='none';
+    });
+    button.addEventListener('click', async event => {
+      event.preventDefault(); event.stopPropagation();
+      const url = direct(video.currentSrc || video.src || (!isImage ? video.querySelector('source')?.src : ''));
+      {
+        const old = shadow.querySelector('.chooser'); if(old) { old.remove(); position(); return; }
+        closeChoosers(record);
+        const chooser=document.createElement('div'); chooser.className='chooser';
+        const hint=document.createElement('p'); hint.textContent=isImage ? 'Checking available media items…' : 'Checking available video formats…';
+        chooser.append(hint); shadow.append(chooser); position();
+        try {
+          const result=await send({action:'listForFrame'});
+          if(!result?.ok)throw new Error(result?.error||'Could not list media formats.');
+          hint.textContent='Choose a format to download';
+          let candidates=result?.items||[];
+          const ttItems = !isImage ? await inspectTikTok(video).catch(() => null) : null;
+          const igItems = await inspectInstagram(video).catch(() => null);
+          const fbItems = !isImage ? await inspectFacebook(video).catch(() => null) : null;
+          const directSiteItems = ttItems || igItems || fbItems;
+          if (directSiteItems) candidates = directSiteItems;
+          const youtube=/(^|\.)youtube\.com$/.test(location.hostname);
+          if (!directSiteItems && !youtube && url && !/tiktok_web_login_static/i.test(url) && !candidates.some(item => item.url === url)) {
+            candidates.unshift({ url, title: document.title });
+          }
+          if (!candidates.length) { hint.textContent=result.notice || (youtube?'Play the video briefly, then reopen this menu. No complete video with audio has been captured yet.':'No direct media links detected. Play the video and try again.'); return; }
+          const poster = !isImage ? (video.poster || video.getAttribute('poster') || video.closest('article, [role="presentation"]')?.querySelector('img')?.src) : (video.currentSrc || video.src);
+          const choices=directSiteItems||globalThis.mediaChoices(candidates,{
+            url,
+            poster,
+            title: document.title,
+          });
+          if(!choices.length){hint.textContent='No complete formats detected for this media yet.';return;}
+          const pl = !isImage ? playlistInfo() : null;
+          if (pl) {
+            const plRow = document.createElement('button');
+            plRow.className = 'row';
+            plRow.type = 'button';
+            plRow.style.color = '#00e5ff';
+            plRow.style.fontWeight = 'bold';
+            plRow.style.borderBottom = '1px solid rgba(0,229,255,0.2)';
+            plRow.style.marginBottom = '4px';
+            plRow.textContent = pl.count ? `📥 Download playlist (${pl.count})` : '📥 Download playlist';
+            plRow.onclick = async event => {
+              event.preventDefault(); event.stopPropagation(); plRow.disabled = true;
+              hint.textContent = 'Opening playlist in DownloadForge…';
+              try {
+                const response = await send({action: 'playlist', url: pl.url});
+                globalThis.awesomeMenuResult(response, {
+                  accepted: () => { chooser.remove(); position(); },
+                  rejected: message => { hint.textContent = friendlyError(message); }
+                });
+              } catch(error) { hint.textContent = friendlyError(error.message); }
+              plRow.disabled = false;
+            };
+            chooser.append(plRow);
+          }
+          choices.forEach((item,index)=>{
+            const row=document.createElement('button');row.className='row';row.type='button';row.disabled=item.unsupported;
+            row.title=item.reason||'';
+            const format=item.format||(/\.m3u8(?:[?#]|$)/i.test(item.url)?'HLS':/\.(mp4|webm|mp3|m4a|mov|jpg|jpeg|png|webp)(?:[?#]|$)/i.exec(item.url)?.[1]?.toUpperCase()||'Media');
+            const title = item.title || (item.asset ? `Video ${item.asset}` : document.title || 'Media');
+            row.textContent = `${index+1}. ${item.quality || format} · ${format} · ${item.audioState}${item.bitrate ? ' · '+Math.round(item.bitrate/1000)+' kbps' : ''}${item.size ? ' · '+(item.size/1048576).toFixed(1)+' MB' : ''} — ${title}`;
+            row.onclick=async event=>{
+              event.preventDefault();event.stopPropagation();row.disabled=true;
+              hint.textContent='Opening download options…';
+              try{
+                const filename = item.filename || `${(item.title || 'media').replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim()}.${item.outputFormat || (item.audioState === 'Audio only' ? 'm4a' : 'mp4')}`;
+                const response=await send({action:'download',item:{...item,filename,referer:location.href,startNow:false}});
+                globalThis.awesomeMenuResult(response,{
+                  accepted:()=>{chooser.remove();position();},
+                  rejected:message=>{hint.textContent=friendlyError(message);}
+                });
+              }catch(error){hint.textContent=friendlyError(error.message);}
+              row.disabled=!!item.unsupported;
+            };chooser.append(row);
+          });
+          const hideRow=document.createElement('button');
+          hideRow.className='row';hideRow.type='button';
+          hideRow.style.color='#8b949e';hideRow.style.borderTop='1px solid rgba(255,255,255,0.1)';hideRow.style.marginTop='4px';
+          hideRow.textContent='🚫 Hide DownloadForge panel on this site';
+          hideRow.onclick=event=>{
+            event.preventDefault();event.stopPropagation();
+            siteDisabled=true;
+            try {
+              Promise.resolve(api.storage.local.get('hidden_sites')).then(data=>{
+                const current = Array.isArray(data?.hidden_sites) ? data.hidden_sites : [];
+                return api.storage.local.set({hidden_sites: Array.from(new Set([...current, location.hostname]))});
+              }).catch(()=>{});
+            } catch {}
+            for(const rec of records){rec.host.style.display='none';}
+          };
+          chooser.append(hideRow);
+          position();
+        } catch(error) {hint.textContent=error.message;}
+        return;
+      }
+    });
+  }
+
   function scan() {
     pending = false;
     if(!connected())return;
@@ -336,129 +530,22 @@
     ensureFacebookPage();
     ensurePlaylistButton();
     for (const video of document.querySelectorAll('video')) {
-      if (seen.has(video)) continue;
-      const initialSrc = video.currentSrc || video.src || '';
-      if (/tiktok_web_login_static/i.test(initialSrc)) continue;
-      seen.add(video);
-      const host = document.createElement('div');
-      host.style.cssText = 'position:fixed;z-index:2147483647;display:none;pointer-events:auto';
-      const shadow = host.attachShadow({mode:'closed'});
-      shadow.innerHTML = '<style>:host{font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#f0f6fc}.bar{display:flex;justify-content:flex-end;align-items:stretch;filter:drop-shadow(0 4px 14px rgba(0,0,0,0.6))}.download,.dismiss{font:inherit;font-size:12px;font-weight:600;background:rgba(13,17,23,0.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:#f0f6fc;border:1px solid rgba(0,229,255,0.4);cursor:pointer;height:28px;transition:all .15s ease}.download{border-radius:6px 0 0 6px;padding:0 12px;display:inline-flex;align-items:center;gap:5px}.download:hover{background:rgba(22,27,34,0.98);border-color:#00e5ff;color:#00e5ff;box-shadow:0 0 12px rgba(0,229,255,0.4)}.download:disabled{opacity:.5;cursor:not-allowed}.dismiss{width:26px;padding:0;border-left:0;border-radius:0 6px 6px 0;font-size:15px;line-height:26px;color:#8b949e}.dismiss:hover{background:rgba(22,27,34,0.98);border-color:#ff7b72;color:#ff7b72}.chooser{position:fixed;background:rgba(13,17,23,0.96);backdrop-filter:blur(16px);color:#f0f6fc;padding:6px;border:1px solid rgba(0,229,255,0.45);border-radius:8px;width:min(420px,calc(100vw - 12px));box-shadow:0 8px 30px rgba(0,0,0,0.7),0 0 16px rgba(0,229,255,0.25);max-height:min(340px,55vh);overflow:auto}.chooser p{margin:4px 6px 8px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:#00e5ff}.row{display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:4px;padding:6px 9px;font:12px inherit;color:#f0f6fc;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:all .12s ease}.row:hover:not(:disabled),.row:focus-visible{background:rgba(0,229,255,0.16);color:#00e5ff;outline:none}.row:disabled{color:#484f58}</style><div class="bar"><button class="download" type="button">⚡ DownloadForge ▾</button><button class="dismiss" type="button" title="Hide DownloadForge panel" aria-label="Hide DownloadForge panel">×</button></div>';
-      const button = shadow.querySelector('.download');
-      const dismiss = shadow.querySelector('.dismiss');
-      const record = {video, host, shadow, dismissed:false}; records.add(record);
-      resizeObserver.observe(video);
-      document.documentElement.appendChild(host);
-      const report = () => {
-        const urls = [video.currentSrc, video.src, ...Array.from(video.querySelectorAll('source'), source => source.src)].map(direct).filter(Boolean).filter(u => !/tiktok_web_login_static/i.test(u));
-        if (urls.length) send({action:'remember', items: urls.map(url => ({url, title:document.title}))}).catch(() => {});
-      };
-      video.addEventListener('loadedmetadata', report, {signal:listeners.signal});
-      record.sourceObserver=new MutationObserver(report);
-      record.sourceObserver.observe(video,{attributes:true,attributeFilter:['src'],subtree:true,childList:true});
-      report();if(stopped)return;
-      dismiss.addEventListener('click',event=>{
-        event.preventDefault();event.stopPropagation();
-        record.dismissed=true;
-        shadow.querySelector('.chooser')?.remove();
-        host.style.display='none';
-      });
-      button.addEventListener('click', async event => {
-        event.preventDefault(); event.stopPropagation();
-        const url = direct(video.currentSrc || video.src || video.querySelector('source')?.src);
-        {
-          const old = shadow.querySelector('.chooser'); if(old) { old.remove(); position(); return; }
-          closeChoosers(record);
-          const chooser=document.createElement('div'); chooser.className='chooser';
-          const hint=document.createElement('p'); hint.textContent='Checking available video formats…';
-          chooser.append(hint); shadow.append(chooser); position();
-          try {
-            const result=await send({action:'listForFrame'});
-            if(!result?.ok)throw new Error(result?.error||'Could not list video formats.');
-            hint.textContent='Choose a format to download';
-            let candidates=result?.items||[];
-            const ttItems = await inspectTikTok(video).catch(() => null);
-            const igItems = await inspectInstagram(video).catch(() => null);
-            const fbItems = await inspectFacebook(video).catch(() => null);
-            const directSiteItems = ttItems || igItems || fbItems;
-            if (directSiteItems) candidates = directSiteItems;
-            const youtube=/(^|\.)youtube\.com$/.test(location.hostname);
-            if (!directSiteItems && !youtube && url && !/tiktok_web_login_static/i.test(url) && !candidates.some(item => item.url === url)) {
-              candidates.unshift({ url, title: document.title });
-            }
-            if (!candidates.length) { hint.textContent=result.notice || (youtube?'Play the video briefly, then reopen this menu. No complete video with audio has been captured yet.':'No direct media links detected. Play the video and try again.'); return; }
-            const poster = video.poster || video.getAttribute('poster') || video.closest('article, [role="presentation"]')?.querySelector('img')?.src;
-            const choices=directSiteItems||globalThis.mediaChoices(candidates,{
-              url,
-              poster,
-              title: document.title,
-            });
-            if(!choices.length){hint.textContent='No complete formats detected for this video yet. Play it briefly, then try again.';return;}
-            const pl = playlistInfo();
-            if (pl) {
-              const plRow = document.createElement('button');
-              plRow.className = 'row';
-              plRow.type = 'button';
-              plRow.style.color = '#00e5ff';
-              plRow.style.fontWeight = 'bold';
-              plRow.style.borderBottom = '1px solid rgba(0,229,255,0.2)';
-              plRow.style.marginBottom = '4px';
-              plRow.textContent = pl.count ? `📥 Download playlist (${pl.count})` : '📥 Download playlist';
-              plRow.onclick = async event => {
-                event.preventDefault(); event.stopPropagation(); plRow.disabled = true;
-                hint.textContent = 'Opening playlist in DownloadForge…';
-                try {
-                  const response = await send({action: 'playlist', url: pl.url});
-                  globalThis.awesomeMenuResult(response, {
-                    accepted: () => { chooser.remove(); position(); },
-                    rejected: message => { hint.textContent = friendlyError(message); }
-                  });
-                } catch(error) { hint.textContent = friendlyError(error.message); }
-                plRow.disabled = false;
-              };
-              chooser.append(plRow);
-            }
-            choices.forEach((item,index)=>{
-              const row=document.createElement('button');row.className='row';row.type='button';row.disabled=item.unsupported;
-              row.title=item.reason||'';
-              const format=item.format||(/\.m3u8(?:[?#]|$)/i.test(item.url)?'HLS':/\.(mp4|webm|mp3|m4a|mov)(?:[?#]|$)/i.exec(item.url)?.[1]?.toUpperCase()||'Media');
-              const title = item.title || (item.asset ? `Video ${item.asset}` : document.title || 'Video');
-              row.textContent = `${index+1}. ${item.quality || format} · ${format} · ${item.audioState}${item.bitrate ? ' · '+Math.round(item.bitrate/1000)+' kbps' : ''}${item.size ? ' · '+(item.size/1048576).toFixed(1)+' MB' : ''} — ${title}`;
-              row.onclick=async event=>{
-                event.preventDefault();event.stopPropagation();row.disabled=true;
-                hint.textContent='Opening download options…';
-                try{
-                  const filename = item.filename || `${(item.title || 'video').replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim()}.${item.outputFormat || 'mp4'}`;
-                  const response=await send({action:'download',item:{...item,filename,referer:location.href,startNow:false}});
-                  globalThis.awesomeMenuResult(response,{
-                    accepted:()=>{chooser.remove();position();},
-                    rejected:message=>{hint.textContent=friendlyError(message);}
-                  });
-                }catch(error){hint.textContent=friendlyError(error.message);}
-                row.disabled=!!item.unsupported;
-              };chooser.append(row);
-            });
-            const hideRow=document.createElement('button');
-            hideRow.className='row';hideRow.type='button';
-            hideRow.style.color='#8b949e';hideRow.style.borderTop='1px solid rgba(255,255,255,0.1)';hideRow.style.marginTop='4px';
-            hideRow.textContent='🚫 Hide DownloadForge panel on this site';
-            hideRow.onclick=event=>{
-              event.preventDefault();event.stopPropagation();
-              siteDisabled=true;
-              try {
-                Promise.resolve(api.storage.local.get('hidden_sites')).then(data=>{
-                  const current = Array.isArray(data?.hidden_sites) ? data.hidden_sites : [];
-                  return api.storage.local.set({hidden_sites: Array.from(new Set([...current, location.hostname]))});
-                }).catch(()=>{});
-              } catch {}
-              for(const rec of records){rec.host.style.display='none';}
-            };
-            chooser.append(hideRow);
-            position();
-          } catch(error) {hint.textContent=error.message;}
-          return;
+      attachMedia(video, false);
+    }
+    if (/(^|\.)instagram\.com$/.test(location.hostname)) {
+      const containers = document.querySelectorAll('article, main, [role="main"]');
+      for (const container of containers) {
+        if (container.querySelector('video')) continue;
+        const imgs = container.querySelectorAll('img[src*="cdninstagram.com"], img[src*="fbcdn.net"], div._aagv img, div[role="button"] img');
+        for (const img of imgs) {
+          if (seen.has(img)) break;
+          const rect = img.getBoundingClientRect();
+          if (rect.width > 120 && rect.height > 120) {
+            attachMedia(img, true);
+            break;
+          }
         }
-      });
+      }
     }
     position();
   }

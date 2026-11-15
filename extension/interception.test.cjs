@@ -39,7 +39,8 @@ function loadBackground(rulesMock = null, extra = {}) {
       onCreated: event('download'),
       async pause(id) { downloadCalls.push(['pause', id]); if (downloads.has(id)) downloads.get(id).state = 'paused'; },
       async resume(id) { downloadCalls.push(['resume', id]); if (downloads.has(id)) downloads.get(id).state = 'in_progress'; },
-      async cancel(id) { downloadCalls.push(['cancel', id]); downloads.delete(id); }
+      async cancel(id) { downloadCalls.push(['cancel', id]); downloads.delete(id); },
+      async erase(query) { downloadCalls.push(['erase', query.id]); }
     },
     action: {}
   };
@@ -50,6 +51,7 @@ function loadBackground(rulesMock = null, extra = {}) {
     Uint8Array,
     btoa: value => Buffer.from(value, 'binary').toString('base64'),
     youtubeMedia: require('./youtube-media.js'),
+    navigator: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0' },
     module: { exports: {} },
     ...extra
   };
@@ -198,4 +200,109 @@ test('only extension-less downloads with no usable type are probed, and the prob
   assert.deepEqual(probes, [['https://cdn.com/download?id=99', 'HEAD']]);
   assert.ok(downloadCalls.some(([act, id]) => act === 'cancel' && id === 13));
   assert.equal(nativeRequests.filter(r => r.action === 'download').length, 1);
+});
+
+test('downloads.onCreated calls downloads.erase and attaches navigator.userAgent (O-4)', async () => {
+  const { events, downloadCalls, nativeRequests, downloads } = loadBackground({
+    browser_integration: true,
+    monitored_extensions: 'ZIP',
+    min_size_bytes: 1000
+  });
+
+  const dl = { id: 42, url: 'https://cdn.com/archive.zip', filename: 'archive.zip', fileSize: 5000 };
+  downloads.set(42, dl);
+  await events.download(dl);
+
+  // Erase must be called on Chrome's download item
+  assert.ok(downloadCalls.some(([act, id]) => act === 'cancel' && id === 42), 'download must be canceled');
+  assert.ok(downloadCalls.some(([act, id]) => act === 'erase' && id === 42), 'canceled download must be erased');
+
+  // Request to desktop must contain navigator.userAgent
+  const req = nativeRequests.find(r => r.action === 'download');
+  assert.ok(req, 'download request sent to desktop');
+  assert.equal(req.requestHeaders?.['user-agent'], 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0');
+});
+
+test('cross-tab headers lookup when DownloadItem has no tabId (O-4)', async () => {
+  const { events, nativeRequests, downloads } = loadBackground({
+    browser_integration: true,
+    monitored_extensions: 'ZIP',
+    min_size_bytes: 1000
+  });
+
+  // Tab 3 made a request to the protected CDN URL with auth & cookie headers
+  events.requestHeaders({
+    tabId: 3,
+    url: 'https://protected-cdn.com/dataset.zip',
+    requestHeaders: [
+      { name: 'User-Agent', value: 'Custom-Browser-UA/1.0' },
+      { name: 'Authorization', value: 'Bearer secret_cdn_token' },
+      { name: 'Cookie', value: 'session_token=xyz987' }
+    ]
+  });
+
+  // Chrome download created without tabId (tabId undefined or -1)
+  const dl = { id: 77, url: 'https://protected-cdn.com/dataset.zip', filename: 'dataset.zip', fileSize: 5000 };
+  downloads.set(77, dl);
+  await events.download(dl);
+
+  const req = nativeRequests.find(r => r.action === 'download');
+  assert.ok(req);
+  assert.equal(req.requestHeaders?.authorization, 'Bearer secret_cdn_token');
+  assert.equal(req.requestHeaders?.cookie, 'session_token=xyz987');
+  assert.equal(req.requestHeaders?.['user-agent'], 'Custom-Browser-UA/1.0');
+});
+
+test('test server returns 403 unless User-Agent matches the browser UA (O-4)', async () => {
+  const http = require('node:http');
+  const expectedUA = 'DownloadForgeBrowserUA/2026.11';
+  let serverHits = 0;
+  let rejectedHits = 0;
+
+  const server = http.createServer((req, res) => {
+    serverHits++;
+    if (req.headers['user-agent'] === expectedUA) {
+      res.writeHead(200, { 'Content-Type': 'application/zip' });
+      res.end('PKfakezipcontent');
+    } else {
+      rejectedHits++;
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Forbidden: UA mismatch');
+    }
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const targetUrl = `http://127.0.0.1:${port}/bundle.zip`;
+
+  try {
+    const { events, nativeRequests, downloads } = loadBackground({
+      browser_integration: true,
+      monitored_extensions: 'ZIP',
+      min_size_bytes: 0
+    }, {
+      navigator: { userAgent: expectedUA }
+    });
+
+    const dl = { id: 88, url: targetUrl, filename: 'bundle.zip', fileSize: 5000 };
+    downloads.set(88, dl);
+    await events.download(dl);
+
+    const req = nativeRequests.find(r => r.action === 'download');
+    assert.ok(req);
+    assert.equal(req.requestHeaders?.['user-agent'], expectedUA);
+
+    // Verify against the real local HTTP test server
+    const fetchWithUA = await fetch(targetUrl, {
+      headers: { 'User-Agent': req.requestHeaders['user-agent'] }
+    });
+    assert.equal(fetchWithUA.status, 200, 'server returns 200 with matching UA');
+
+    const fetchWithoutUA = await fetch(targetUrl, {
+      headers: { 'User-Agent': 'OtherUA/0.1' }
+    });
+    assert.equal(fetchWithoutUA.status, 403, 'server returns 403 without matching UA');
+  } finally {
+    server.close();
+  }
 });

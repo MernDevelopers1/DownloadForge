@@ -163,6 +163,10 @@ void MainWindow::setupUi()
     connect(m_downloadsTable, &DownloadsTableView::filtersReset, this, [this]() {
         if (m_searchEdit) m_searchEdit->clear();
     });
+    connect(m_downloadsTable, &DownloadsTableView::adaptiveRefreshRequested, this, [this](const QString& jobId, const QString& /*pageUrl*/) {
+        m_pendingRefreshJobId = jobId;
+        statusBar()->showMessage(tr("Waiting for browser download to refresh adaptive streams..."), 15000);
+    });
     m_downloadsTable->setAccessibleName(tr("Downloads"));
     m_categoryTree->setAccessibleName(tr("Categories and queues"));
     tableLayout->addWidget(m_downloadsTable);
@@ -680,6 +684,37 @@ void MainWindow::addFromDialog(AddDownloadDialog& dlg, const QByteArray& headers
     }
 }
 
+bool MainWindow::refreshAdaptiveJob(const QString& jobId, const QString& videoUrl, const QString& audioUrl,
+                                    const QByteArray& headersJson)
+{
+    if (!m_engineHandle || jobId.isEmpty() || videoUrl.isEmpty() || audioUrl.isEmpty()) {
+        return false;
+    }
+    int32_t rc = df_download_refresh_adaptive(
+        m_engineHandle,
+        jobId.toUtf8().constData(),
+        videoUrl.toUtf8().constData(),
+        audioUrl.toUtf8().constData(),
+        headersJson.isEmpty() ? nullptr : headersJson.constData()
+    );
+    if (rc == DF_OK) {
+        if (m_downloadsTable) {
+            const TableDownloadEntry* entry = m_downloadsTable->findEntry(jobId);
+            if (entry) {
+                TableDownloadEntry updated = *entry;
+                updated.description = videoUrl;
+                updated.status = 0; // DF_STATUS_QUEUED
+                m_downloadsTable->sourceModel()->upsertDownload(updated);
+            }
+        }
+        m_pendingRefreshJobId.clear();
+        m_pendingRefreshUrl.clear();
+        statusBar()->showMessage(tr("Adaptive download streams successfully refreshed from browser."), 5000);
+        return true;
+    }
+    return false;
+}
+
 void MainWindow::onResumeSelected()
 {
     QString jobId = m_downloadsTable->selectedJobId();
@@ -971,6 +1006,13 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
             m_pendingOutputFormat = obj["output_format"].toString();
             if (jobId.isEmpty()) {
                 jobId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            }
+
+            if (!m_pendingRefreshJobId.isEmpty() && (!audioUrl.isEmpty() || !sabr.isEmpty())) {
+                const QByteArray headersJson = headers.isEmpty() ? QByteArray() : QJsonDocument(headers).toJson(QJsonDocument::Compact);
+                if (refreshAdaptiveJob(m_pendingRefreshJobId, url, audioUrl, headersJson)) {
+                    return;
+                }
             }
 
             handleIncomingDownload(url, filename, category, audioUrl, headers, sabr, jobId, dashManifest, baseUrl);

@@ -2069,6 +2069,72 @@ private slots:
         );
         QCOMPARE(adaptiveRc, DF_OK);
     }
+
+    // P12Fb-2 (O-1): Desktop Add URL for photo posts
+    void addDownloadDialogPhotoPostErrorState()
+    {
+        AddDownloadDialog dlg;
+        dlg.setInitialUrl(QStringLiteral("https://www.instagram.com/p/DfCzywPB9gC/"));
+        auto* chkExtended = dlg.findChild<QCheckBox*>(QStringLiteral("chkExtendedSites"));
+        QVERIFY(chkExtended);
+        chkExtended->setEnabled(true);
+        chkExtended->setChecked(true);
+
+        auto* btnStart = dlg.findChild<QPushButton*>(QStringLiteral("btnStartNow"));
+        auto* btnLater = dlg.findChild<QPushButton*>(QStringLiteral("btnDownloadLater"));
+        auto* comboQuality = dlg.findChild<QComboBox*>(QStringLiteral("comboQuality"));
+        auto* lblStatus = dlg.findChild<QLabel*>(QStringLiteral("lblProbeStatus"));
+        QVERIFY(btnStart && btnLater && comboQuality && lblStatus);
+
+        // When yt-dlp reports there is no video in this post:
+        dlg.setYtdlpError(QStringLiteral("ERROR: [Instagram] DfCzywPB9gC: There is no video in this post\nnull"));
+
+        QCOMPARE(lblStatus->text(), QStringLiteral("Photo post: sign-in needed, use the browser button"));
+        QCOMPARE(comboQuality->currentText(), QStringLiteral("Photo post: sign-in needed, use the browser button"));
+        QVERIFY(!comboQuality->isEnabled());
+        QVERIFY(!btnStart->isEnabled());
+        QVERIFY(!btnLater->isEnabled());
+        QCOMPARE(btnStart->toolTip(), QStringLiteral("Photo post: sign-in needed, use the browser button"));
+        QCOMPARE(btnLater->toolTip(), QStringLiteral("Photo post: sign-in needed, use the browser button"));
+
+        // Confirming must be rejected
+        QVERIFY(!dlg.confirm(true));
+        QVERIFY(!dlg.confirm(false));
+        QVERIFY(dlg.ytdlpFormat().isEmpty());
+
+        // Changing the URL restores the combo box and clears the photo post error
+        dlg.findChild<QLineEdit*>("editUrl")->setText(QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        QVERIFY(comboQuality->count() > 1);
+        QVERIFY(comboQuality->isEnabled());
+        QVERIFY(!comboQuality->currentText().contains(QStringLiteral("Photo post")));
+    }
+
+    // P12Fb-5 Item 1 (O-3): Adaptive refresh browser caller
+    void adaptiveRefreshFromBrowserCaller()
+    {
+        MainWindow win;
+        df_engine_handle_t h = win.engineHandle();
+        QVERIFY(h != nullptr);
+
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        char jobIdBuf[64] = {0};
+        int32_t rc = df_download_add_adaptive(
+            h,
+            "http://example.com/video_exp.mp4",
+            "http://example.com/audio_exp.m4a",
+            "adaptive_clip.mp4",
+            tmp.path().toUtf8().constData(),
+            4,
+            jobIdBuf,
+            sizeof(jobIdBuf)
+        );
+        QCOMPARE(rc, DF_OK);
+        const QString jobId = QString::fromUtf8(jobIdBuf);
+
+        QVERIFY(win.refreshAdaptiveJob(jobId, "http://example.com/video_refreshed.mp4", "http://example.com/audio_refreshed.m4a"));
+    }
 };
 
 QTEST_MAIN(DesktopUnits)

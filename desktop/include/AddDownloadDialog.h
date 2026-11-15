@@ -51,6 +51,8 @@ public:
     QString ytdlpFormat() const;
     // Output conversion of the chosen row ("mp3" for Audio only), else empty.
     QString ytdlpConversion() const;
+    void setYtdlpError(const QString& error);
+    void resetQualityCombo();
     // The user's answer to the duplicate question (None when it was not asked).
     ExistsChoice existsChoice() const { return m_existsChoice; }
     // "overwrite"/"rename" for df_download_set_file_exists_policy, or empty.

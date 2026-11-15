@@ -9,6 +9,7 @@
 #include <QClipboard>
 #include <QInputDialog>
 #include <QMessageBox>
+#include <QPushButton>
 #include <QKeyEvent>
 #include <QSettings>
 
@@ -339,28 +340,24 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
     );
 
     if (rc == DF_ERR_ENGINE) {
-        // If this is an adaptive stream job (separate video and audio tracks), refresh via df_download_refresh_adaptive
-        bool audioOk = false;
-        QString audioUrl = QInputDialog::getText(
-            this,
-            tr("Refresh Adaptive Audio Stream"),
-            tr("If this is a separate video+audio download, enter the new audio stream URL:"),
-            QLineEdit::Normal,
-            newUrl,
-            &audioOk
-        );
-        if (audioOk && !audioUrl.trimmed().isEmpty()) {
-            int32_t adaptiveRc = df_download_refresh_adaptive(
-                m_engineHandle,
-                jobId.toUtf8().constData(),
-                newUrl.toUtf8().constData(),
-                audioUrl.trimmed().toUtf8().constData(),
-                nullptr
-            );
-            if (adaptiveRc == DF_OK) {
-                rc = DF_OK;
+        // Adaptive stream job (separate video and audio tracks, e.g. YouTube / SABR).
+        // Browser refresh caller (O-3): open the page in browser so the user can re-select from extension.
+        QMessageBox msgBox(this);
+        msgBox.setWindowTitle(tr("Refresh Adaptive Stream"));
+        msgBox.setText(tr("This download contains separate video and audio streams (e.g. YouTube).\n\n"
+                          "To refresh expired stream addresses, open the video page in your browser and select the video from DownloadForge."));
+        QAbstractButton* openBrowserBtn = msgBox.addButton(tr("Open in Browser"), QMessageBox::ActionRole);
+        msgBox.addButton(QMessageBox::Cancel);
+        msgBox.exec();
+
+        if (msgBox.clickedButton() == openBrowserBtn) {
+            const QString pageUrl = entry->description;
+            if (!pageUrl.isEmpty()) {
+                QDesktopServices::openUrl(QUrl(pageUrl));
             }
+            emit adaptiveRefreshRequested(jobId, pageUrl);
         }
+        return;
     }
 
     if (rc == DF_OK) {

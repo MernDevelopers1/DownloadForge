@@ -47,6 +47,7 @@ signals:
     void resumeRequested(const QString& jobId);
     void moveToQueueRequested(const QString& jobId, const QString& queueName);
     void searchShortcutTriggered();
+    void adaptiveRefreshRequested(const QString& jobId, const QString& pageUrl);
     // focusJob() cleared the search/category filter to show a row.
     void filtersReset();
 

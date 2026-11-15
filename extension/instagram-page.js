@@ -134,7 +134,9 @@
             if (c && typeof c === 'object') {
               const hasVersions = Array.isArray(c.video_versions) && c.video_versions.length > 0;
               const hasDash = typeof c.video_dash_manifest === 'string';
-              if (c.code || c.shortcode || hasVersions || hasDash) {
+              const hasImages = Array.isArray(c.image_versions2?.candidates) && c.image_versions2.candidates.length > 0;
+              const hasCarousel = Array.isArray(c.carousel_media) && c.carousel_media.length > 0;
+              if (c.code || c.shortcode || hasVersions || hasDash || hasImages || hasCarousel) {
                 return c;
               }
             }
@@ -234,7 +236,7 @@
       const scripts = document.querySelectorAll('script[type="application/json"]');
       for (const s of scripts) {
         const txt = s.textContent;
-        if (txt && (txt.includes('video_versions') || txt.includes('video_dash_manifest'))) {
+        if (txt && (txt.includes('video_versions') || txt.includes('video_dash_manifest') || txt.includes('image_versions2') || txt.includes('carousel_media') || txt.includes('music_metadata'))) {
           try { processJson(JSON.parse(txt)); } catch {}
         }
       }

@@ -5,7 +5,7 @@ import java.net.URI
 /** Pure decisions behind the download router; no Android types, so JVM tests cover them. */
 object RoutingRules {
     private val FILE_EXT = Regex(
-        "\\.(mp4|m4v|mkv|webm|mov|avi|mp3|m4a|aac|flac|wav|ogg|opus|zip|rar|7z|tar|gz|xz|bz2|apk|exe|msi|dmg|iso|pdf|epub|docx?|xlsx?|pptx?|jpg|jpeg|png|gif|webp|m3u8|mpd|bin|deb|rpm|appimage|torrent)$",
+        "\\.(mp4|m4v|mkv|webm|mov|avi|mp3|m4a|aac|flac|wav|ogg|opus|zip|rar|7z|tar|gz|xz|bz2|apk|exe|msi|dmg|iso|pdf|epub|docx?|xlsx?|pptx?|txt|csv|json|xml|log|rtf|jpg|jpeg|png|gif|webp|m3u8|mpd|bin|deb|rpm|appimage|torrent)$",
         RegexOption.IGNORE_CASE
     )
 

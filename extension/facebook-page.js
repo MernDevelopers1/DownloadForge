@@ -34,18 +34,73 @@
     }
   }
 
-  function createRecordFromNode(node, contextAuthor = '', contextCaption = '') {
+  function extractFacebookDomMeta() {
+    let author = '';
+    let caption = '';
+    try {
+      const ogTitle = document.querySelector('meta[property="og:title"]')?.content || '';
+      const ogDesc = document.querySelector('meta[property="og:description"]')?.content ||
+                     document.querySelector('meta[name="description"]')?.content || '';
+      if (ogTitle) {
+        const dashIdx = ogTitle.indexOf(' - ');
+        if (dashIdx > 0) {
+          author = ogTitle.slice(0, dashIdx).trim();
+          caption = ogTitle.slice(dashIdx + 3).trim();
+        } else {
+          author = ogTitle.trim();
+        }
+      }
+      if (ogDesc && !caption) {
+        caption = ogDesc.trim();
+      }
+      if (!author || !caption) {
+        let docTitle = document.title || '';
+        docTitle = docTitle.replace(/\s*[\u2014|]\s*Facebook$/i, '').trim();
+        if (docTitle) {
+          const dashIdx = docTitle.indexOf(' - ');
+          if (dashIdx > 0) {
+            if (!author) author = docTitle.slice(0, dashIdx).trim();
+            if (!caption) caption = docTitle.slice(dashIdx + 3).trim();
+          } else if (!caption) {
+            caption = docTitle;
+          }
+        }
+      }
+      if (!author) {
+        const authorEl = document.querySelector('a[role="link"][href^="/"] strong, [role="main"] h2 a, [role="main"] h1');
+        if (authorEl && authorEl.textContent) author = authorEl.textContent.trim();
+      }
+      if (!caption) {
+        const captionEl = document.querySelector('[role="main"] div[dir="auto"], [data-ad-preview="message"]');
+        if (captionEl && captionEl.textContent) caption = captionEl.textContent.trim().slice(0, 100);
+      }
+    } catch {}
+    return { author, caption };
+  }
+
+  function createRecordFromNode(node, contextAuthor = '', contextCaption = '', contextId = '') {
     if (!node || typeof node !== 'object') return null;
-    const id = String(node.id || node.video_id || node.videoId || '');
+    const id = String(node.id || node.video_id || node.videoId || contextId || '');
+    const vdr = node.videoDeliveryResponseResult || node.videoDeliveryResponseFragment?.videoDeliveryResponseResult || node.playback_video;
     // facebook.com since 2026: `videoDeliveryResponseResult` has `progressive_urls`
     // ([{progressive_url, metadata: {quality: 'HD' | 'SD'}}]) and inline `dash_manifests`.
     const progressive = quality => {
-      if (!Array.isArray(node.progressive_urls)) return '';
-      const p = node.progressive_urls.find(e => e && !e.failure_reason && e.metadata?.quality === quality);
+      const list = Array.isArray(node.progressive_urls)
+        ? node.progressive_urls
+        : (vdr && Array.isArray(vdr.progressive_urls))
+          ? vdr.progressive_urls
+          : null;
+      if (!list) return '';
+      const p = list.find(e => e && !e.failure_reason && e.metadata?.quality === quality);
       return typeof p?.progressive_url === 'string' ? p.progressive_url : '';
     };
-    const inlineDash = Array.isArray(node.dash_manifests)
-      ? node.dash_manifests.find(d => d && !d.failure_reason && typeof d.manifest_xml === 'string')?.manifest_xml || ''
+    const manifests = Array.isArray(node.dash_manifests)
+      ? node.dash_manifests
+      : (vdr && Array.isArray(vdr.dash_manifests))
+        ? vdr.dash_manifests
+        : null;
+    const inlineDash = manifests
+      ? manifests.find(d => d && !d.failure_reason && typeof d.manifest_xml === 'string')?.manifest_xml || ''
       : '';
     const hdUrl = node.playable_url_quality_hd || node.browser_native_hd_url || node.hd_src || node.hdUrl || progressive('HD');
     const sdUrl = node.playable_url || node.browser_native_sd_url || node.sd_src || node.sdUrl || progressive('SD');
@@ -69,32 +124,46 @@
     };
   }
 
-  function walk(node, depth = 0, currentAuthor = '', currentCaption = '') {
+  function walk(node, depth = 0, currentAuthor = '', currentCaption = '', currentId = '') {
     if (!node || depth > 25) return;
     if (typeof node !== 'object') return;
+
+    const explicitId = (node.id && /^\d+$/.test(String(node.id))) ? String(node.id) : (node.video_id ? String(node.video_id) : (node.videoId ? String(node.videoId) : ''));
+    const id = explicitId || currentId;
 
     const author = node.owner?.name || node.author?.name || node.actors?.[0]?.name || node.user?.name || node.actor?.name || currentAuthor;
     const caption = node.message?.text || node.story?.text || node.caption || node.title || node.savable_description?.text || currentCaption;
 
     if (Array.isArray(node)) {
-      for (const item of node) walk(item, depth + 1, author, caption);
+      for (const item of node) walk(item, depth + 1, author, caption, id);
       return;
     }
 
-    const record = createRecordFromNode(node, author, caption);
+    const record = createRecordFromNode(node, author, caption, id);
     if (record) {
-      if (record.id && !mediaById.has(record.id)) {
-        mediaById.set(record.id, record);
-        orderedMediaList.push(record);
-        if (orderedMediaList.length > 250) orderedMediaList.shift();
+      if (record.id) {
+        if (!mediaById.has(record.id)) {
+          mediaById.set(record.id, record);
+          orderedMediaList.push(record);
+          if (orderedMediaList.length > 250) orderedMediaList.shift();
+        } else {
+          const existing = mediaById.get(record.id);
+          if (!existing.dashManifest && record.dashManifest) existing.dashManifest = record.dashManifest;
+          if (!existing.hdUrl && record.hdUrl) existing.hdUrl = record.hdUrl;
+          if (!existing.sdUrl && record.sdUrl) existing.sdUrl = record.sdUrl;
+          if (!existing.formats && record.formats) existing.formats = record.formats;
+          if (!existing.author && record.author) existing.author = record.author;
+          if (!existing.caption && record.caption) existing.caption = record.caption;
+        }
       }
-      if (record.hdUrl) mediaByUrl.set(cleanUrl(record.hdUrl), record);
-      if (record.sdUrl) mediaByUrl.set(cleanUrl(record.sdUrl), record);
+      const canonicalRecord = record.id ? mediaById.get(record.id) : record;
+      if (record.hdUrl) mediaByUrl.set(cleanUrl(record.hdUrl), canonicalRecord);
+      if (record.sdUrl) mediaByUrl.set(cleanUrl(record.sdUrl), canonicalRecord);
     }
 
     for (const key of Object.keys(node)) {
       if (key !== 'formats' && key !== 'video_versions') {
-        walk(node[key], depth + 1, author, caption);
+        walk(node[key], depth + 1, author, caption, id);
       }
     }
   }
@@ -212,6 +281,16 @@
     if (!record) {
       parseScripts();
       if (id && mediaById.has(id)) record = mediaById.get(id);
+    }
+
+    if (record) {
+      if (!record.author || !record.caption) {
+        try {
+          const domMeta = extractFacebookDomMeta();
+          if (!record.author && domMeta.author) record.author = domMeta.author;
+          if (!record.caption && domMeta.caption) record.caption = domMeta.caption;
+        } catch {}
+      }
     }
 
     window.dispatchEvent(new CustomEvent('df-response-facebook', {

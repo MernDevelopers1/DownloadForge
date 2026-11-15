@@ -25,6 +25,9 @@ class MainWindow : public QMainWindow {
 public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override;
+
+    bool refreshAdaptiveJob(const QString& jobId, const QString& videoUrl, const QString& audioUrl,
+                            const QByteArray& headersJson = QByteArray());
     void quitApplication();
     QLabel* storageWarningBanner() const { return m_storageWarningBanner; }
     df_engine_handle_t engineHandle() const { return m_engineHandle; }
@@ -157,6 +160,8 @@ private:
     void showLinkPicker(const QJsonArray& linksArray);
     // P7-7: format chosen in the browser for the download being handled ("" = none).
     QString m_pendingOutputFormat;
+    QString m_pendingRefreshJobId;
+    QString m_pendingRefreshUrl;
     static QString conversionFor(const QString& outputFormat);
     void addFromDialog(class AddDownloadDialog& dlg, const QByteArray& headersJson,
                        const QString& outputFormat = QString());
