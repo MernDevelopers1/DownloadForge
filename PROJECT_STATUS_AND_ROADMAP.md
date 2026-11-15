@@ -15,15 +15,30 @@
 
 | Suite | Command | Result |
 |---|---|---|
-| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **379 passed, 0 failed, 4 ignored** at the Phase 12 merge (one known flake, `ffi_lifecycle::redownload_keeps_the_public_only_policy`, ~1/40 under load → P12F-6) (`large_256mib_32_connections` and `crash_recovery_50_iterations` pass with `-- --ignored`; two real-keyring tests are run by hand) |
-| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (97.45 s at the Phase 12 review) |
+| Rust workspace (unit + integration, incl. persistence, recovery, and crash tests) | `cargo test --workspace` | **408 passed, 0 failed, 4 ignored** at the Phase 12F merge (the `redownload_keeps_the_public_only_policy` flake is fixed: its cause was the active-duplicate shortcut ignoring `public_only`, 0/96 under load) (`large_256mib_32_connections` and `crash_recovery_50_iterations` pass with `-- --ignored`; two real-keyring tests are run by hand) |
+| Crash recovery stress test (SIGKILL gate) | `cargo test --release --test crash_recovery -- --ignored crash` | **50/50 passed (0 failed)** (98.98 s at the Phase 12F review) |
 | 256 MiB 32-connection throughput | `cargo test --release --test integrity large_256mib_32_connections -- --ignored` | passes in **3.17 s** on this machine |
-| Browser extension (single shared source) | `cd extension && npm test` | **80 passed, 0 failed** |
-| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **3/3 passed** (c_abi, desktop_units, packaging_linux); `desktop_units` Totals: 60 passed (offscreen, `HOME` sandboxed) |
-| Android | `packaging/android/build-apk.sh`; `cd android && ./gradlew testDebugUnitTest`; on the user's phone over adb | APK built; **29 passed** (routing, quality popup, Instagram media, fallback format); Phase 12 device run: signed release APK starts (after F-A), YouTube 360p/144p merged, Instagram reel/photo/carousel, Facebook 540p merged, release update keeps jobs ([PHASE_12_REPORT §9.4](docs/reviews/PHASE_12_REPORT.md)); Phase 11 device run: YouTube/Facebook via the engine, TikTok via the yt-dlp fallback ([PHASE_11_REPORT §10](docs/reviews/PHASE_11_REPORT.md)); device run: downloads SHA-256-checked, pause/resume, process death resumes, share is public-only ([PHASE_10_REPORT §10.3](docs/reviews/PHASE_10_REPORT.md)) |
+| Browser extension (single shared source) | `cd extension && npm test` | **87 passed, 0 failed** |
+| Desktop Qt unit tests + C++ ABI test | `ctest --test-dir desktop/build` | **3/3 passed** (c_abi, desktop_units, packaging_linux); `desktop_units` Totals: 68 passed (offscreen, `HOME` sandboxed) |
+| Android | `packaging/android/build-apk.sh`; `cd android && ./gradlew testDebugUnitTest`; on the user's phone over adb | APK built; **48 passed** (routing, quality popup, Instagram media, fallback format, playlists, TikTok WebView, type folders); Phase 12F device run: playlist at 720p with `kill -9` mid-batch, "This video" vs whole playlist, TikTok 576p via the WebView with a forced 403, type folders ([PHASE_12F_REPORT §9](docs/reviews/PHASE_12F_REPORT.md)); Phase 12 device run: signed release APK starts (after F-A), YouTube 360p/144p merged, Instagram reel/photo/carousel, Facebook 540p merged, release update keeps jobs ([PHASE_12_REPORT §9.4](docs/reviews/PHASE_12_REPORT.md)); Phase 11 device run: YouTube/Facebook via the engine, TikTok via the yt-dlp fallback ([PHASE_11_REPORT §10](docs/reviews/PHASE_11_REPORT.md)); device run: downloads SHA-256-checked, pause/resume, process death resumes, share is public-only ([PHASE_10_REPORT §10.3](docs/reviews/PHASE_10_REPORT.md)) |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings` (also `--features torrent`, and `--target x86_64-pc-windows-gnu -p download-core -p download-bridge -p download-ffi`), `cargo fmt --all -- --check` | clean, run with the exact commands shown |
 
-Before the Phase 12 review the counts were 373 Rust, 79 extension and 59 `desktop_units` (the review added 6, 1 and 1; Android 27 → 29). Before the Phase 10 review the counts were 352 Rust tests (the review added 2); before Phase 10 they were 340 Rust tests and 54 QtTest results (Phase 10 added 12 Rust tests and 11 QtTest results, bringing totals to 352 Rust and 65 QtTest); before the Phase 9 review the counts were 332 Rust tests and 65 extension tests (the review added 8 and 1); before the Phase 8 review they were 305 Rust tests and 50 QtTest results (the review added 22 and 2); before the Phase 7 review the counts were 263 Rust tests and 44 QtTest results; before Phase 7 they were 180 Rust tests, 58 extension tests and 40 QtTest results; before the Phase 6 review the counts were 179 Rust tests, 50 extension tests and 38 QtTest results; before Phase 6 they were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review reports: [PHASE_7_REPORT.md](docs/reviews/PHASE_7_REPORT.md), [PHASE_8_REPORT.md](docs/reviews/PHASE_8_REPORT.md), [PHASE_9_REPORT.md](docs/reviews/PHASE_9_REPORT.md), [PHASE_10_REPORT.md](docs/reviews/PHASE_10_REPORT.md), [PHASE_11_REPORT.md](docs/reviews/PHASE_11_REPORT.md), [PHASE_12_REPORT.md](docs/reviews/PHASE_12_REPORT.md). DF_ABI_VERSION is 12.
+Before the Phase 12F review the counts were 399 Rust, 85 extension, 64 `desktop_units` and 39 Android (the review added 9, 2, 4 and 9). Before the Phase 12 review the counts were 373 Rust, 79 extension and 59 `desktop_units` (the review added 6, 1 and 1; Android 27 → 29). Before the Phase 10 review the counts were 352 Rust tests (the review added 2); before Phase 10 they were 340 Rust tests and 54 QtTest results (Phase 10 added 12 Rust tests and 11 QtTest results, bringing totals to 352 Rust and 65 QtTest); before the Phase 9 review the counts were 332 Rust tests and 65 extension tests (the review added 8 and 1); before the Phase 8 review they were 305 Rust tests and 50 QtTest results (the review added 22 and 2); before the Phase 7 review the counts were 263 Rust tests and 44 QtTest results; before Phase 7 they were 180 Rust tests, 58 extension tests and 40 QtTest results; before the Phase 6 review the counts were 179 Rust tests, 50 extension tests and 38 QtTest results; before Phase 6 they were 174 Rust tests; before the Phase 5 review the counts were 165 Rust tests (the review added 9); before Phase 5 they were 156 Rust tests; before Phase 4 they were 148 Rust tests; before Phase 3 they were 109 Rust tests; before Phase 2 they were 92 Rust tests; before Phase 1 they were 72 Rust tests; before Phase 0 they were 26 Rust tests. Full phase review reports: [PHASE_7_REPORT.md](docs/reviews/PHASE_7_REPORT.md), [PHASE_8_REPORT.md](docs/reviews/PHASE_8_REPORT.md), [PHASE_9_REPORT.md](docs/reviews/PHASE_9_REPORT.md), [PHASE_10_REPORT.md](docs/reviews/PHASE_10_REPORT.md), [PHASE_11_REPORT.md](docs/reviews/PHASE_11_REPORT.md), [PHASE_12_REPORT.md](docs/reviews/PHASE_12_REPORT.md), [PHASE_12F_REPORT.md](docs/reviews/PHASE_12F_REPORT.md). DF_ABI_VERSION is 13.
+
+### Phase 12F task status (functionality completion; merged 2026-11-15 as `bf89da7`)
+
+Antigravity implemented it on `phase-12f-functionality`; the review (phone, Chrome, desktop) fixed 19 findings and left 9 open ([PHASE_12F_REPORT.md §9](docs/reviews/PHASE_12F_REPORT.md)). The extension's playlist button never reached the desktop (no bridge action) and never showed; batches did not survive a crash on desktop or Android; the TikTok WebView fallback never ran on the phone; the long-standing redownload flake was a real `public_only` bug. Added at the user's request: IDM-style type folders (desktop, Android), GNOME's "Open with" chooser, working Open/Open folder in the Download complete window.
+
+| Task | Status |
+|---|---|
+| P12F-1 Playlists | ✅ desktop, Android, extension (device/Chrome runs) |
+| P12F-2 Photo posts (desktop, extension) | ❌ open (O-1): no extension button on photo-only posts; desktop needs an Instagram session |
+| P12F-3 Quality choice everywhere | ✅ (🟡 photo posts) |
+| P12F-4 Windows | 🟡 not run on Windows |
+| P12F-5 TikTok WebView, sounds | ✅ (phone) |
+| P12F-5 torrents in packages | ✅ scripts; 🟡 CI never run |
+| P12F-5 adaptive refresh, duplicate Ask, F-9 parity | 🟡 |
+| P12F-6 | item 1 ✅ (flake fixed), 6, 7, 8 ✅; 2, 3, 4, 5 🟡 (user decisions/CI/Windows); 9 🟡 (Facebook rows only on the watch page); 10 🟡 |
 
 ### Phase 12 task status (CI, packaging and release; merged 2026-11-14 as `871c529`)
 
@@ -44,7 +59,7 @@ Antigravity implemented it on `phase-12-release`; the review fixed 12 findings (
 | P12-7 Device tests | ✅ |
 | Store listings | ❌ → Phase 12F |
 
-Open items: Phase 12F, P12F-6 in the master plan.
+Open items: PHASE_12F_REPORT.md §9.2 (O-1…O-9).
 
 ### Phase 10 task status (Phase 9 carry-overs, Android)
 
