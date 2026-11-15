@@ -1,5 +1,6 @@
 #include "PlaylistDialog.h"
 #include "AppPaths.h"
+#include "EngineSettings.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -128,21 +129,41 @@ QString PlaylistDialog::formatPlaylistFilename(int index, int totalCount, const 
     return QStringLiteral("%1 - %2").arg(index, pad, 10, QLatin1Char('0')).arg(title);
 }
 
+namespace {
+// YouTube only: other sites' links are never routed to the playlist flow by their query string.
+bool isYoutubeHost(const QString& host)
+{
+    return host == QLatin1String("youtube.com") || host.endsWith(QLatin1String(".youtube.com"))
+        || host == QLatin1String("youtu.be");
+}
+}
+
 bool PlaylistDialog::isPlaylistUrl(const QString& url)
 {
-    const QString u = url.trimmed().toLower();
-    if (u.contains("list=")) return true;
-    if (u.contains("youtube.com/playlist") || u.contains("youtu.be/playlist")) return true;
-    if (u.contains("youtube.com/") && (u.contains("/videos") || u.contains("/shorts"))) return true;
-    return false;
+    const QUrl u(url.trimmed());
+    const QString host = u.host().toLower();
+    if (!isYoutubeHost(host)) return false;
+    if (!QUrlQuery(u).queryItemValue(QStringLiteral("list")).isEmpty()) return true;
+    // A channel's tab (/@name/videos, /channel/ID/shorts, ...), not a single /shorts/ID.
+    static const QRegularExpression channelTab(
+        QStringLiteral("^/(@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+)/(videos|shorts|streams)/?$"),
+        QRegularExpression::CaseInsensitiveOption);
+    return channelTab.match(u.path()).hasMatch();
 }
 
 bool PlaylistDialog::isVideoInPlaylistUrl(const QString& url)
 {
-    const QString u = url.trimmed().toLower();
-    const bool hasList = u.contains("list=");
-    const bool hasVideo = u.contains("v=") || u.contains("watch?") || u.contains("youtu.be/");
-    return hasList && hasVideo;
+    const QUrl u(url.trimmed());
+    const QString host = u.host().toLower();
+    const QUrlQuery q(u);
+    if (!isYoutubeHost(host) || q.queryItemValue(QStringLiteral("list")).isEmpty()) return false;
+    if (host == QLatin1String("youtu.be")) return u.path().size() > 1;
+    return !q.queryItemValue(QStringLiteral("v")).isEmpty();
+}
+
+QByteArray PlaylistDialog::browserHeadersJson(const QJsonObject& headers)
+{
+    return headers.isEmpty() ? QByteArray("{}") : QJsonDocument(headers).toJson(QJsonDocument::Compact);
 }
 
 void PlaylistDialog::setupUi()
@@ -205,8 +226,9 @@ void PlaylistDialog::setupUi()
     // Destination Directory
     auto *dirLayout = new QHBoxLayout();
     m_editDestDir = new QLineEdit(this);
-    const QString subDir = sanitizeFolderName(m_playlistTitle);
-    m_editDestDir->setText(QDir(AppPaths::downloadsDir()).filePath(subDir));
+    // Video/<playlist> (Music/<playlist> for audio only), like IDM's category folders.
+    m_autoDestDir = autoDestination(false);
+    m_editDestDir->setText(m_autoDestDir);
     m_btnBrowse = new QPushButton(tr("Browse..."), this);
     dirLayout->addWidget(m_editDestDir);
     dirLayout->addWidget(m_btnBrowse);
@@ -248,9 +270,19 @@ void PlaylistDialog::setupUi()
     connect(m_btnSelectNone, &QPushButton::clicked, this, &PlaylistDialog::onSelectNone);
     connect(m_btnApplyRange, &QPushButton::clicked, this, &PlaylistDialog::onApplyRange);
     connect(m_editRange, &QLineEdit::returnPressed, this, &PlaylistDialog::onApplyRange);
+    // The range applies as it is typed: "1-3" then Download (no Enter) queued every video.
+    connect(m_editRange, &QLineEdit::textChanged, this, [this](const QString& text) {
+        if (!text.trimmed().isEmpty()) onApplyRange();
+    });
     connect(m_btnBrowse, &QPushButton::clicked, this, &PlaylistDialog::onBrowseDirectory);
     connect(m_tableEntries, &QTableWidget::itemChanged, this, &PlaylistDialog::onTableItemChanged);
     connect(m_comboQuality, &QComboBox::currentIndexChanged, this, &PlaylistDialog::updateButtons);
+    connect(m_comboQuality, &QComboBox::currentIndexChanged, this, [this]() {
+        // Follow the quality while the folder is still the one we suggested.
+        if (m_editDestDir->text() != m_autoDestDir) return;
+        m_autoDestDir = autoDestination(qualityRule().startsWith(QLatin1String("audio")));
+        m_editDestDir->setText(m_autoDestDir);
+    });
     connect(m_btnDownload, &QPushButton::clicked, this, &QDialog::accept);
     connect(m_btnCancel, &QPushButton::clicked, this, &QDialog::reject);
 }
@@ -358,6 +390,14 @@ void PlaylistDialog::updateButtons()
     const bool hasQuality = !qualityRule().isEmpty();
     const bool hasSelected = selectedCount() > 0;
     m_btnDownload->setEnabled(hasQuality && hasSelected);
+}
+
+QString PlaylistDialog::autoDestination(bool audioOnly) const
+{
+    const QString base = m_engineHandle
+        ? EngineSettings::destinationFor(m_engineHandle, audioOnly ? QStringLiteral("Music") : QStringLiteral("Video"))
+        : QDir(AppPaths::downloadsDir()).filePath(audioOnly ? QStringLiteral("Music") : QStringLiteral("Video"));
+    return QDir(base).filePath(sanitizeFolderName(m_playlistTitle));
 }
 
 QString PlaylistDialog::destinationDirectory() const

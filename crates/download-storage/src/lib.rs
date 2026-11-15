@@ -182,7 +182,7 @@ impl Storage {
                 ?21, ?22, ?23
             ) ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
-                parent_id = excluded.parent_id,
+                parent_id = COALESCE(excluded.parent_id, downloads.parent_id),
                 url = excluded.url,
                 filename = excluded.filename,
                 directory = excluded.directory,
@@ -355,6 +355,15 @@ impl Storage {
     }
 
     /// Deletes all child download records of a given parent ID.
+    /// True when any record names `parent_id` as its parent (e.g. a carousel's other items).
+    pub fn has_children(&self, parent_id: &str) -> Result<bool, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM downloads WHERE parent_id = ?1);",
+            [parent_id],
+            |r| r.get::<_, bool>(0),
+        )?)
+    }
+
     pub fn delete_children_of(&self, parent_id: &str) -> Result<usize, StorageError> {
         let affected = self.conn.execute(
             "DELETE FROM downloads WHERE parent_id = ?1;",

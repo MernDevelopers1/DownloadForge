@@ -4,6 +4,7 @@
 #include "Categories.h"
 
 #include <QByteArray>
+#include <QDir>
 #include <QStringList>
 
 namespace EngineSettings {
@@ -61,8 +62,15 @@ QString folderForCategory(df_engine_handle_t engine, const QString& category)
     const QString custom = CategoryManager::instance().defaultFolderForCategory(category).trimmed();
     if (!custom.isEmpty()) return custom;
     const QString key = builtInKey(category);
-    if (key.isEmpty()) return QString();
-    return get(engine, key.toUtf8().constData()).trimmed();
+    // Like IDM (user request 2026-11-15): with no folder set, each type has its own folder under
+    // the download folder (Video, Music, Documents, Compressed, Programs); the rest go to General.
+    if (key.isEmpty()) return QDir(defaultDirectory(engine)).filePath(QStringLiteral("General"));
+    const QString set = get(engine, key.toUtf8().constData()).trimmed();
+    if (!set.isEmpty()) return set;
+    for (const QString& c : kBuiltInCategories) {
+        if (c.compare(category, Qt::CaseInsensitive) == 0) return QDir(defaultDirectory(engine)).filePath(c);
+    }
+    return QString();
 }
 
 QString destinationFor(df_engine_handle_t engine, const QString& category)

@@ -339,3 +339,107 @@ fn instagram_login_required_reports_friendly_error() {
         ev.msg
     );
 }
+
+/// Review fix (Phase 12F): a carousel whose first item failed is resolved again when the user
+/// retries it (P7-9). Every resolution used to add the other items again, so each retry left
+/// one more copy of item 2 in the list and on disk.
+#[test]
+fn retrying_a_failed_carousel_does_not_add_its_items_again() {
+    let rt = rt();
+    let env = Env::new("carousel-retry");
+    setup_failing_ytdlp(&env.root);
+    env.set("connection.max_retries", "1");
+    let broken = rt.block_on(MockServer::start(
+        fixture(1000),
+        Faults {
+            fail_status: Some(404),
+            ..Default::default()
+        },
+    ));
+    let item2 = fixture(90_000);
+    let srv2 = rt.block_on(MockServer::start(item2.clone(), Faults::default()));
+    let ig_json = format!(
+        r#"{{"items": [{{"code": "CAROUSEL3", "user": {{"username": "eve"}}, "carousel_media": [
+            {{"image_versions2": {{"candidates": [{{"url": "{}/r1.jpg?stp=dst-jpg", "width": 1080, "height": 1080}}]}}}},
+            {{"image_versions2": {{"candidates": [{{"url": "{}/r2.jpg?stp=dst-jpg", "width": 1080, "height": 1080}}]}}}}
+        ]}}]}}"#,
+        broken.url, srv2.url
+    );
+    let ig_srv = rt.block_on(MockServer::start(ig_json.into_bytes(), Faults::default()));
+    env.set("instagram.api_base", &ig_srv.url);
+    let out_dir = env.root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let post_url = CString::new("https://www.instagram.com/p/CAROUSEL3/").unwrap();
+    let dest_dir = CString::new(out_dir.to_str().unwrap()).unwrap();
+    let mut job_id = vec![0u8; 64];
+    assert_eq!(
+        unsafe {
+            df_download_add_resolved_with_format(
+                env.h,
+                post_url.as_ptr(),
+                std::ptr::null(),
+                dest_dir.as_ptr(),
+                4,
+                std::ptr::null(),
+                std::ptr::null(),
+                job_id.as_mut_ptr() as *mut c_char,
+                job_id.len() as u32,
+            )
+        },
+        DF_OK
+    );
+    let id = unsafe { CStr::from_ptr(job_id.as_ptr() as *const c_char) }
+        .to_str()
+        .unwrap()
+        .to_string();
+    let errors_of_parent = || {
+        env.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.job == id && e.status == DF_STATUS_ERROR)
+            .count()
+    };
+    let completes = || {
+        env.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.status == DF_STATUS_COMPLETE)
+            .count()
+    };
+    for attempt in 1..=2 {
+        unsafe { df_download_start(env.h, job_id.as_ptr() as *const c_char) };
+        let t = Instant::now();
+        while errors_of_parent() < attempt || completes() < 1 {
+            assert!(t.elapsed() < Duration::from_secs(15), "attempt {attempt}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut completed_jobs: Vec<String> = env
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.status == DF_STATUS_COMPLETE)
+        .map(|e| e.job.clone())
+        .collect();
+    completed_jobs.sort();
+    completed_jobs.dedup();
+    assert_eq!(completed_jobs.len(), 1, "item 2 was added again on retry");
+    let files: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        files,
+        vec!["002 - eve_CAROUSEL3.jpg".to_string()],
+        "{files:?}"
+    );
+    assert_eq!(
+        sha256_hex(&std::fs::read(out_dir.join("002 - eve_CAROUSEL3.jpg")).unwrap()),
+        sha256_hex(&item2)
+    );
+}

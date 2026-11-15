@@ -94,6 +94,28 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         val isPublicOnly: Boolean,
         val startImmediately: Boolean,
     )
+    /** A `v=…&list=…` link: the user picks "This video" or "The whole playlist" first. */
+    data class VideoOrPlaylist(val url: String, val filename: String?, val playlist: PlaylistPrompt)
+    private val _videoOrPlaylist = MutableStateFlow<VideoOrPlaylist?>(null)
+    val videoOrPlaylist: StateFlow<VideoOrPlaylist?> = _videoOrPlaylist.asStateFlow()
+
+    fun chooseThisVideo(choice: VideoOrPlaylist) {
+        _videoOrPlaylist.value = null
+        addDownload(
+            com.downloadforge.app.extractor.PlaylistOptions.withoutPlaylist(choice.url), choice.filename,
+            choice.playlist.connections, choice.playlist.isPublicOnly, choice.playlist.startImmediately
+        )
+    }
+
+    fun chooseWholePlaylist(choice: VideoOrPlaylist) {
+        _videoOrPlaylist.value = null
+        _playlistPrompt.value = choice.playlist
+    }
+
+    fun dismissVideoOrPlaylist() {
+        _videoOrPlaylist.value = null
+    }
+
     private val _playlistPrompt = MutableStateFlow<PlaylistPrompt?>(null)
     val playlistPrompt: StateFlow<PlaylistPrompt?> = _playlistPrompt.asStateFlow()
 
@@ -245,7 +267,12 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.Choose) {
                     _qualityPrompt.value = QualityPrompt(outcome.probe, filename?.ifBlank { null }, connections, isPublicOnly, startImmediately)
                 } else if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.ChoosePlaylist) {
-                    _playlistPrompt.value = PlaylistPrompt(outcome.playlist, connections, isPublicOnly, startImmediately)
+                    val prompt = PlaylistPrompt(outcome.playlist, connections, isPublicOnly, startImmediately)
+                    if (com.downloadforge.app.extractor.PlaylistOptions.isVideoInPlaylistUrl(url)) {
+                        _videoOrPlaylist.value = VideoOrPlaylist(url, filename?.ifBlank { null }, prompt)
+                    } else {
+                        _playlistPrompt.value = prompt
+                    }
                 } else if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.DuplicatePrompt) {
                     _duplicatePrompt.value = DuplicatePromptState(outcome.title, outcome.existingFiles, outcome.onOverwrite, outcome.onRename)
                 } else {
@@ -294,53 +321,27 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     ) {
         _playlistPrompt.value = null
         val baseDir = targetDir ?: DownloadStorageManager.getDownloadDirectory(getApplication()).absolutePath
-        val plDir = java.io.File(baseDir, prompt.playlist.title.replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").trim().ifBlank { "Playlist" })
-        if (!plDir.exists()) plDir.mkdirs()
-
-        viewModelScope.launch(Dispatchers.IO) {
-            val total = prompt.playlist.entries.size
-            var downloaded = 0
-            var skipped = 0
-
-            for (i in 0 until total) {
-                val indexOneBased = i + 1
-                if (!selectedIndices.contains(indexOneBased)) continue
-                val entry = prompt.playlist.entries[i]
-                if (!entry.unavailableReason.isNullOrBlank()) {
-                    skipped++
-                    continue
-                }
-
-                val entryName = if (numberFiles) {
-                    com.downloadforge.app.extractor.PlaylistOptions.formatPlaylistFilename(indexOneBased, total, entry.title)
-                } else {
-                    entry.title
-                }
-
-                val probe = com.downloadforge.app.extractor.MediaExtractor.probe(entry.url, getApplication())
-                if (probe == null) {
-                    skipped++
-                    continue
-                }
-                val chosenOpt = com.downloadforge.app.extractor.PlaylistOptions.selectQualityOption(qualityRule, probe.options)
-                if (chosenOpt == null) {
-                    skipped++
-                    continue
-                }
-
-                try {
-                    val outcome = com.downloadforge.app.extractor.DownloadRouter.download(
-                        getApplication(), probe, chosenOpt, entryName, plDir.absolutePath,
-                        prompt.connections.toUInt(), prompt.isPublicOnly
-                    )
-                    handleOutcome(outcome, prompt.startImmediately)
-                    downloaded++
-                } catch (e: Exception) {
-                    skipped++
-                }
-            }
-            _infoMessage.value = "Playlist: $downloaded downloaded, $skipped skipped"
+        // IDM-style folders: Video/<playlist>, or Music/<playlist> for an audio-only rule.
+        val typeDir = java.io.File(baseDir, if (qualityRule.startsWith("audio", ignoreCase = true) || qualityRule.equals("mp3", true) || qualityRule.equals("m4a", true)) "Music" else "Video")
+        val plDir = java.io.File(typeDir, prompt.playlist.title.replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").trim().ifBlank { "Playlist" })
+        val total = prompt.playlist.entries.size
+        val items = prompt.playlist.entries.mapIndexedNotNull { i, entry ->
+            if (!selectedIndices.contains(i + 1)) return@mapIndexedNotNull null
+            val name = if (numberFiles) {
+                com.downloadforge.app.extractor.PlaylistOptions.formatPlaylistFilename(i + 1, total, entry.title)
+            } else entry.title
+            com.downloadforge.app.extractor.PlaylistBatch.Item(entry.url, name, entry.unavailableReason?.ifBlank { null })
         }
+        // Review fix (Phase 12F): the batch runs in WorkManager with a saved cursor, so it survives
+        // process death; it used to be a loop in this ViewModel's memory.
+        com.downloadforge.app.service.PlaylistBatchWorker.enqueue(
+            getApplication(),
+            com.downloadforge.app.extractor.PlaylistBatch(
+                prompt.playlist.title, plDir.absolutePath, qualityRule, prompt.connections,
+                prompt.isPublicOnly, prompt.startImmediately, items
+            )
+        )
+        _infoMessage.value = "Playlist \"${prompt.playlist.title}\": ${items.size} videos queued"
     }
 
     private fun handleOutcome(outcome: com.downloadforge.app.extractor.DownloadRouter.Outcome, startImmediately: Boolean) {

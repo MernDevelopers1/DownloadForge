@@ -266,22 +266,29 @@ void AddDownloadDialog::onBrowseClicked()
     }
 }
 
+bool AddDownloadDialog::isExtendedSiteUrl(const QString& url)
+{
+    // The host must be the site or one of its subdomains: a substring match took
+    // "dropbox.com" and "netflix.com" for "x.com".
+    const QString host = QUrl(url.trimmed()).host().toLower();
+    if (host.isEmpty()) return false;
+    static const QStringList kYtdlpDomains = {
+        "youtube.com", "youtu.be", "facebook.com", "fb.watch", "instagram.com",
+        "tiktok.com", "twitter.com", "x.com", "vimeo.com", "twitch.tv",
+        "dailymotion.com", "soundcloud.com", "reddit.com", "bilibili.com"
+    };
+    for (const QString& domain : kYtdlpDomains) {
+        if (host == domain || host.endsWith(QLatin1Char('.') + domain)) return true;
+    }
+    return false;
+}
+
 void AddDownloadDialog::onUrlChanged(const QString& text)
 {
     // P12F-6 (Item 8): auto-tick extended sites support for URLs yt-dlp supports.
-    if (m_chkExtendedSites && m_chkExtendedSites->isEnabled() && !m_chkExtendedSites->isChecked()) {
-        const QString lower = text.trimmed().toLower();
-        static const QStringList kYtdlpDomains = {
-            "youtube.com", "youtu.be", "facebook.com", "fb.watch", "instagram.com",
-            "tiktok.com", "twitter.com", "x.com", "vimeo.com", "twitch.tv",
-            "dailymotion.com", "soundcloud.com", "reddit.com", "bilibili.com"
-        };
-        for (const QString& domain : kYtdlpDomains) {
-            if (lower.contains(domain)) {
-                m_chkExtendedSites->setChecked(true);
-                break;
-            }
-        }
+    if (m_chkExtendedSites && m_chkExtendedSites->isEnabled() && !m_chkExtendedSites->isChecked()
+        && isExtendedSiteUrl(text)) {
+        m_chkExtendedSites->setChecked(true);
     }
 
     // Follow the URL only while the name is still the one we derived (the user has not edited

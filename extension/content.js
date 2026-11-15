@@ -302,7 +302,10 @@
       if (playlistHost) { playlistHost.remove(); playlistHost = null; }
       return;
     }
-    if (document.querySelector('video')) {
+    // A playing video gets its own menu (with a playlist row). YouTube's playlist page keeps a
+    // hidden 0x0 <video> for hover previews: that one must not hide the button.
+    const playingVideo = [...document.querySelectorAll('video')].some(v => (v.currentSrc || v.src) && v.offsetWidth > 0 && v.offsetHeight > 0);
+    if (playingVideo) {
       if (playlistHost) { playlistHost.remove(); playlistHost = null; }
       return;
     }

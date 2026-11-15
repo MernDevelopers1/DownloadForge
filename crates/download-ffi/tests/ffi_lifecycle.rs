@@ -1901,3 +1901,52 @@ fn adding_duplicate_active_url_returns_existing_job_id() {
 
     f.wait_for(&job_id1, DF_STATUS_COMPLETE, Duration::from_secs(20));
 }
+
+/// Review fix (Phase 12F): the root cause of the `redownload_keeps_the_public_only_policy` flake
+/// (since Phase 9). Adding a URL that an active job already downloads returned that job (P3-4),
+/// whatever its public_only policy: under load a hand-added job came back as the browser's
+/// public-only copy and was blocked. Only a job with the same policy is reused.
+#[test]
+fn an_active_duplicate_is_reused_only_with_the_same_public_only_policy() {
+    let srv = server(
+        fixture(512 * 1024),
+        Faults {
+            throttle_per_64k: Some(Duration::from_millis(300)),
+            ..Default::default()
+        },
+    );
+    let f = Fixture::new("duplicate-policy");
+    let manual = f.add(&srv.url, 1);
+    f.wait_for(&manual, DF_STATUS_QUEUED, Duration::from_secs(5));
+    f.call(df_download_start, &manual);
+    f.wait_for(&manual, DF_STATUS_DOWNLOADING, Duration::from_secs(5));
+
+    // The same URL from a page (headers given: public-only) is a job of its own.
+    let url = CString::new(srv.url.as_str()).unwrap();
+    let dir = CString::new(f.out.to_str().unwrap()).unwrap();
+    let headers = CString::new("{}").unwrap();
+    let mut id = [0 as c_char; 64];
+    let rc = unsafe {
+        df_download_add_with_headers(
+            f.handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            dir.as_ptr(),
+            1,
+            headers.as_ptr(),
+            id.as_mut_ptr(),
+            64,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let from_page = unsafe { CStr::from_ptr(id.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(
+        from_page, manual,
+        "a page's request reused a job that is not public-only"
+    );
+
+    // Another hand-added copy of the same URL still reuses the running job (P3-4).
+    assert_eq!(f.add(&srv.url, 1), manual);
+}

@@ -29,6 +29,8 @@ private slots:
 
 private:
     void setupUi();
+    // Linux: the desktop portal's "Open with" chooser; false when there is no portal.
+    static bool openWithPortal(const QString& path);
     QString formatBytes(quint64 bytes) const;
 
     df_engine_handle_t m_engineHandle{nullptr};

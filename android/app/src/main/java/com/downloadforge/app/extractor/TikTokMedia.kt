@@ -24,6 +24,13 @@ import kotlin.coroutines.resume
  */
 object TikTokMedia {
 
+    /**
+     * The WebView loads TikTok as desktop Chrome: the mobile page ("reflow") carries no video data
+     * (seen on the phone 2026-11-15). The CDN download then sends this same User-Agent.
+     */
+    const val WEBVIEW_USER_AGENT =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
     const val DEFAULT_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36"
 
@@ -47,6 +54,14 @@ object TikTokMedia {
         val userAgent: String?
     )
 
+    /** A yt-dlp refusal (403/429) of a TikTok link: the in-app WebView takes over (F-5). */
+    fun fallbackApplies(url: String, error: String?): Boolean =
+        isTikTokUrl(url) && error != null && Regex("HTTP Error (403|429)").containsMatchIn(error)
+
+    /** The WebView's option with the label the user chose ("576p"); never another quality. */
+    fun sameQuality(options: List<QualityOptions.Option>, chosenLabel: String?): QualityOptions.Option? =
+        chosenLabel?.let { label -> options.firstOrNull { it.direct != null && it.label == label } }
+
     fun isTikTokUrl(url: String): Boolean {
         val uri = try { URI(url) } catch (_: Exception) { return false }
         val host = uri.host?.lowercase() ?: return false
@@ -56,6 +71,16 @@ object TikTokMedia {
     /**
      * Pure parser: extracts video details and available resolutions from TikTok HTML or JSON state.
      */
+    /**
+     * Parses what `WebView.evaluateJavascript` returned for the page's data script: a JSON string
+     * literal whose content is the page JSON. Decoding it as JSON keeps every escape right.
+     */
+    fun parseWebViewResult(result: String?, cookies: String?): VideoPost? {
+        if (result.isNullOrBlank() || result == "null") return null
+        val text = (JsonParser(result).parse() as? JsonValue.Str)?.value ?: return null
+        return parseHtmlOrJson(text, cookies, WEBVIEW_USER_AGENT)
+    }
+
     fun parseHtmlOrJson(
         content: String,
         cookies: String? = null,
@@ -86,7 +111,8 @@ object TikTokMedia {
         var itemStruct: JsonValue.Obj? = null
         val defaultScope = root.obj("__DEFAULT_SCOPE__")
         if (defaultScope != null) {
-            val videoDetail = defaultScope.obj("webapp.videoDetail")
+            // The live page uses "webapp.video-detail" (as yt-dlp reads it); keep the older key too.
+            val videoDetail = defaultScope.obj("webapp.video-detail") ?: defaultScope.obj("webapp.videoDetail")
             itemStruct = videoDetail?.obj("itemInfo")?.obj("itemStruct")
         }
 
@@ -245,6 +271,7 @@ object TikTokMedia {
 
                 val timeoutRunnable = Runnable {
                     if (!finished) {
+                        android.util.Log.w("DFTikTok", "WebView timed out")
                         finished = true
                         cleanup()
                         if (continuation.isActive) continuation.resume(null)
@@ -263,29 +290,36 @@ object TikTokMedia {
                     val settings = view.settings
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    settings.userAgentString = DEFAULT_USER_AGENT
+                    settings.userAgentString = WEBVIEW_USER_AGENT
 
                     view.webViewClient = object : WebViewClient() {
+                        // TikTok's mobile page tries to open its app (snssdk1233://): stay on the page.
+                        override fun shouldOverrideUrlLoading(v: WebView?, request: android.webkit.WebResourceRequest?): Boolean {
+                            val scheme = request?.url?.scheme?.lowercase()
+                            return scheme != "http" && scheme != "https"
+                        }
                         override fun onPageFinished(v: WebView?, pageUrl: String?) {
+                            android.util.Log.i("DFTikTok", "WebView page finished: $pageUrl")
                             if (finished) return
                             val js = "(function(){ return document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__')?.textContent || document.getElementById('SIGI_STATE')?.textContent || ''; })();"
-                            view.evaluateJavascript(js) { result ->
+                            if (pageUrl?.startsWith("http") != true) return
+                            lateinit var poll: Runnable
+                            poll = Runnable { view.evaluateJavascript(js) { result ->
+                                android.util.Log.i("DFTikTok", "WebView data length: ${result?.length ?: -1}")
                                 if (finished) return@evaluateJavascript
+                                if (result == null || result == "null" || result.length <= 20) {
+                                    handler.postDelayed(poll, 1000)
+                                    return@evaluateJavascript
+                                }
                                 if (result != null && result != "null" && result.length > 20) {
                                     finished = true
                                     handler.removeCallbacks(timeoutRunnable)
-                                    val unquoted = try {
-                                        if (result.startsWith("\"") && result.endsWith("\"")) {
-                                            result.substring(1, result.length - 1)
-                                                .replace("\\\"", "\"")
-                                                .replace("\\n", "\n")
-                                                .replace("\\\\", "\\")
-                                        } else result
-                                    } catch (_: Exception) {
-                                        result
-                                    }
                                     val cookie = CookieManager.getInstance().getCookie(pageUrl ?: url)
-                                    val post = parseHtmlOrJson(unquoted, cookie, DEFAULT_USER_AGENT)
+                                    val post = parseWebViewResult(result, cookie)
+                                    if (post == null && (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                                        try { java.io.File(context.filesDir, "tiktok_webview_debug.txt").writeText(result) } catch (_: Exception) {}
+                                    }
+                                    android.util.Log.i("DFTikTok", "WebView parse: ${post?.formats?.size ?: "failed"}")
                                     cleanup()
                                     if (post != null) {
                                         val options = QualityOptions.build(toQualityFormats(post))
@@ -296,7 +330,8 @@ object TikTokMedia {
                                     }
                                     if (continuation.isActive) continuation.resume(null)
                                 }
-                            }
+                            } }
+                            handler.post(poll)
                         }
                     }
                     view.loadUrl(url)

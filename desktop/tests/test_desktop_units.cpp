@@ -55,6 +55,8 @@
 #include <QSpinBox>
 #include <QTcpServer>
 #include <QTimer>
+#include <QDesktopServices>
+#include <QPointer>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -65,6 +67,17 @@
 namespace {
 
 // RAII engine in a temporary directory (a real engine: settings, probing, downloads).
+// Records QDesktopServices::openUrl calls and whether the dialog was still visible then.
+class UrlRecorder : public QObject {
+    Q_OBJECT
+public:
+    QList<QUrl> urls;
+    QPointer<QWidget> dialog;
+    bool dialogVisibleAtOpen = true;
+public slots:
+    void record(const QUrl& url) { urls << url; dialogVisibleAtOpen = dialog && dialog->isVisible(); }
+};
+
 struct TempEngine {
     QTemporaryDir dir;
     df_engine_handle_t h{nullptr};
@@ -1752,6 +1765,124 @@ private slots:
 
 
     
+    // Review fixes (Phase 12F): link detection matches hosts, not substrings, and a playlist
+    // from the browser always keeps public_only.
+    // Review fix (Phase 12F): in the user's run "1-3" was typed and Download clicked without
+    // pressing Enter, and all 6 videos were queued. The typed range applies as it is typed.
+    // User request 2026-11-15: like IDM, each type goes to its own folder under Downloads.
+    void builtInCategoriesHaveIdmStyleFolders()
+    {
+        TempEngine e;
+        const QString base = e.dir.filePath("dl");
+        QCOMPARE(EngineSettings::set(e.h, "downloads.default_directory", base), DF_OK);
+        QCOMPARE(EngineSettings::destinationFor(e.h, "Video"), QDir(base).filePath("Video"));
+        QCOMPARE(EngineSettings::destinationFor(e.h, "Programs"), QDir(base).filePath("Programs"));
+        QCOMPARE(EngineSettings::destinationFor(e.h, "Compressed"), QDir(base).filePath("Compressed"));
+        QCOMPARE(EngineSettings::destinationFor(e.h, "Music"), QDir(base).filePath("Music"));
+        QCOMPARE(EngineSettings::destinationFor(e.h, "Documents"), QDir(base).filePath("Documents"));
+        QCOMPARE(EngineSettings::destinationFor(e.h, "Other"), QDir(base).filePath("General"));
+        // A folder the user set for a category still wins.
+        QCOMPARE(EngineSettings::set(e.h, "paths.category.video", e.dir.filePath("vids")), DF_OK);
+        QCOMPARE(EngineSettings::destinationFor(e.h, "Video"), e.dir.filePath("vids"));
+
+        // A playlist goes into Video/<playlist>, an audio-only one into Music/<playlist>.
+        const QString json = QString::fromUtf8(
+            "{\"id\":\"PL1\",\"title\":\"Mix\",\"entries\":[{\"id\":\"a\",\"title\":\"A\",\"url\":\"https://youtube.com/watch?v=a\"}]}");
+        QCOMPARE(EngineSettings::set(e.h, "paths.category.video", ""), DF_OK);
+        PlaylistDialog dlg(e.h, json);
+        QCOMPARE(dlg.destinationDirectory(), QDir(QDir(base).filePath("Video")).filePath("Mix"));
+        auto* combo = dlg.findChild<QComboBox*>();
+        combo->setCurrentIndex(combo->findData(QStringLiteral("audio_mp3")));
+        QCOMPARE(dlg.destinationDirectory(), QDir(QDir(base).filePath("Music")).filePath("Mix"));
+    }
+
+    // User report 2026-11-15: in the "Download complete" window, Open and Open folder showed a
+    // busy cursor and nothing opened. On Wayland Qt asks for an activation token for the focused
+    // window and launches only when it arrives; the dialog closed in the same moment, so the
+    // token never came. The dialog now closes first and the file opens afterwards.
+    void downloadCompleteDialogOpensAfterItHasClosed()
+    {
+        QTemporaryDir dir;
+        const QString file = dir.filePath("clip.mp4");
+        { QFile f(file); QVERIFY(f.open(QIODevice::WriteOnly)); f.write("x"); }
+        QWidget parent;
+        UrlRecorder rec;
+        QDesktopServices::setUrlHandler("file", &rec, "record");
+        for (const char* button : {"Open", "Open folder"}) {
+            rec.urls.clear(); rec.dialogVisibleAtOpen = true;
+            auto* dlg = new DownloadCompleteDialog(nullptr, file, "clip.mp4", 1, &parent);
+            dlg->setAttribute(Qt::WA_DeleteOnClose);
+            dlg->show();
+            rec.dialog = dlg;
+            QPushButton* b = nullptr;
+            for (auto* x : dlg->findChildren<QPushButton*>()) if (x->text() == button) b = x;
+            QVERIFY(b);
+            b->click();
+            QTRY_COMPARE_WITH_TIMEOUT(rec.urls.size(), 1, 3000);
+            QVERIFY2(!rec.dialogVisibleAtOpen, button);
+        }
+        QCOMPARE(rec.urls.first(), QUrl::fromLocalFile(dir.path()));
+        QDesktopServices::unsetUrlHandler("file");
+    }
+
+    void playlistRangeAppliesWithoutPressingEnter()
+    {
+        const QString json = QString::fromUtf8(
+            "{\"id\":\"PL1\",\"title\":\"Six\",\"entries\":["
+            "{\"id\":\"a\",\"title\":\"A\",\"url\":\"https://youtube.com/watch?v=a\",\"duration\":1},"
+            "{\"id\":\"b\",\"title\":\"B\",\"url\":\"https://youtube.com/watch?v=b\",\"duration\":1},"
+            "{\"id\":\"c\",\"title\":\"C\",\"url\":\"https://youtube.com/watch?v=c\",\"duration\":1},"
+            "{\"id\":\"d\",\"title\":\"D\",\"url\":\"https://youtube.com/watch?v=d\",\"duration\":1}]}");
+        PlaylistDialog dlg(nullptr, json);
+        QCOMPARE(dlg.selectedCount(), 4);
+        QLineEdit* range = nullptr;
+        for (auto* e : dlg.findChildren<QLineEdit*>()) {
+            if (e->placeholderText().contains("1-10")) range = e;
+        }
+        QVERIFY(range);
+        range->setText("1-3"); // typed, no Enter
+        QCOMPARE(dlg.selectedCount(), 3);
+        const QJsonArray entries = QJsonDocument::fromJson(dlg.buildBatchJson()).object()["entries"].toArray();
+        QCOMPARE(entries.size(), 3);
+        QCOMPARE(entries.last().toObject()["id"].toString(), QString("c"));
+        range->clear(); // an emptied field leaves the selection alone
+        QCOMPARE(dlg.selectedCount(), 3);
+    }
+
+    void playlistAndYtdlpLinkDetectionMatchHostsNotSubstrings()
+    {
+        // "x.com" is inside "dropbox.com" and "netflix.com": a file link there is not a yt-dlp page.
+        QVERIFY(!AddDownloadDialog::isExtendedSiteUrl("https://www.dropbox.com/s/abc/setup.zip?dl=1"));
+        QVERIFY(!AddDownloadDialog::isExtendedSiteUrl("https://cdn.netflix.com/app.exe"));
+        QVERIFY(!AddDownloadDialog::isExtendedSiteUrl("https://example.com/?u=youtube.com"));
+        QVERIFY(AddDownloadDialog::isExtendedSiteUrl("https://x.com/user/status/1"));
+        QVERIFY(AddDownloadDialog::isExtendedSiteUrl("https://m.youtube.com/watch?v=abc"));
+        QVERIFY(AddDownloadDialog::isExtendedSiteUrl("https://youtu.be/abc"));
+        {
+            AddDownloadDialog dlg;
+            auto* chk = dlg.findChild<QCheckBox*>(QStringLiteral("chkExtendedSites"));
+            QVERIFY(chk);
+            chk->setEnabled(true);
+            dlg.findChild<QLineEdit*>("editUrl")->setText("https://www.dropbox.com/s/abc/setup.zip?dl=1");
+            QVERIFY(!chk->isChecked());
+        }
+
+        // Any "list=" used to open the playlist flow, and a single Short counted as a channel tab.
+        QVERIFY(!PlaylistDialog::isPlaylistUrl("https://files.example/get?checklist=1"));
+        QVERIFY(!PlaylistDialog::isPlaylistUrl("https://files.example/get?id=3&list=all"));
+        QVERIFY(!PlaylistDialog::isPlaylistUrl("https://www.youtube.com/shorts/abcd1234efg"));
+        QVERIFY(PlaylistDialog::isPlaylistUrl("https://youtu.be/abcd1234efg?list=PL1234567890"));
+        QVERIFY(PlaylistDialog::isPlaylistUrl("https://music.youtube.com/playlist?list=PL1234567890"));
+        QVERIFY(PlaylistDialog::isPlaylistUrl("https://www.youtube.com/@ChannelName/shorts"));
+        QVERIFY(PlaylistDialog::isVideoInPlaylistUrl("https://youtu.be/abcd1234efg?list=PL1234567890"));
+        QVERIFY(!PlaylistDialog::isVideoInPlaylistUrl("https://www.youtube.com/playlist?list=PL1&dev=1"));
+
+        // NULL headers mean "not from a page" to the engine (public_only off): never for the browser.
+        QCOMPARE(PlaylistDialog::browserHeadersJson(QJsonObject()), QByteArray("{}"));
+        QCOMPARE(PlaylistDialog::browserHeadersJson(QJsonObject{{"cookie", "a=1"}}),
+                 QByteArray(R"({"cookie":"a=1"})"));
+    }
+
     void playlistDialogRangeParsingAndNumbering()
     {
         // Range string parser

@@ -16,19 +16,48 @@ object PlaylistOptions {
         val entries: List<Entry>,
     )
 
+    private fun uri(url: String): java.net.URI? =
+        try { java.net.URI(url.trim()) } catch (e: Exception) { null }
+
+    // YouTube only: other sites' links are never routed to the playlist flow by their query string.
+    private fun isYoutubeHost(host: String?): Boolean {
+        val h = host?.lowercase() ?: return false
+        return h == "youtube.com" || h.endsWith(".youtube.com") || h == "youtu.be"
+    }
+
+    private fun queryParams(u: java.net.URI): List<Pair<String, String>> =
+        (u.rawQuery ?: "").split('&').filter { it.isNotEmpty() }.map {
+            val k = it.substringBefore('=')
+            val v = if (it.contains('=')) it.substringAfter('=') else ""
+            k to v
+        }
+
+    private val channelTab = Regex("^/(@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+)/(videos|shorts|streams)/?$", RegexOption.IGNORE_CASE)
+
     fun isPlaylistUrl(url: String): Boolean {
-        val u = url.trim().lowercase()
-        if (u.contains("list=")) return true
-        if (u.contains("youtube.com/playlist") || u.contains("youtu.be/playlist")) return true
-        if (u.contains("youtube.com/") && (u.contains("/videos") || u.contains("/shorts"))) return true
-        return false
+        val u = uri(url) ?: return false
+        if (!isYoutubeHost(u.host)) return false
+        if (queryParams(u).any { it.first == "list" && it.second.isNotEmpty() }) return true
+        // A channel's tab (/@name/videos, ...), not a single /shorts/ID.
+        return channelTab.matches(u.path ?: "")
     }
 
     fun isVideoInPlaylistUrl(url: String): Boolean {
-        val u = url.trim().lowercase()
-        val hasList = u.contains("list=")
-        val hasVideo = u.contains("v=") || u.contains("watch?") || u.contains("youtu.be/")
-        return hasList && hasVideo
+        val u = uri(url) ?: return false
+        if (!isYoutubeHost(u.host)) return false
+        val q = queryParams(u)
+        if (q.none { it.first == "list" && it.second.isNotEmpty() }) return false
+        if (u.host.lowercase() == "youtu.be") return (u.path ?: "").length > 1
+        return q.any { it.first == "v" && it.second.isNotEmpty() }
+    }
+
+    /** "This video": the same link without its playlist parameters (list, index, start_radio). */
+    fun withoutPlaylist(url: String): String {
+        val u = uri(url) ?: return url
+        val kept = queryParams(u).filter { it.first !in setOf("list", "index", "start_radio", "pp") }
+        val query = kept.joinToString("&") { if (it.second.isEmpty()) it.first else "${it.first}=${it.second}" }
+        val base = url.trim().substringBefore('?').substringBefore('#')
+        return if (query.isEmpty()) base else "$base?$query"
     }
 
     fun parseRangeString(range: String, maxIndex: Int): Set<Int> {

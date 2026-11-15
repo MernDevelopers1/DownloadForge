@@ -35,6 +35,8 @@ public:
     static QString formatPlaylistFilename(int index, int totalCount, const QString& title);
     static bool isPlaylistUrl(const QString& url);
     static bool isVideoInPlaylistUrl(const QString& url);
+    // Headers for a playlist the browser sent: never NULL (NULL turns public_only off, A5.15).
+    static QByteArray browserHeadersJson(const class QJsonObject& headers);
 
     QString destinationDirectory() const;
     QString qualityRule() const;
@@ -76,6 +78,8 @@ private:
     QComboBox *m_comboQuality{nullptr};
     QPushButton *m_btnDownload{nullptr};
     QPushButton *m_btnCancel{nullptr};
+    QString autoDestination(bool audioOnly) const;
+    QString m_autoDestDir;
 };
 
 #endif // PLAYLISTDIALOG_H

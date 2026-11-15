@@ -998,6 +998,15 @@ fn fail_prepare(shared: &Arc<Shared>, job_id: &str, code: &str, msg: &str) {
     }
 }
 
+/// True when `name` ends in a real file extension ("clip.mkv"), not in the tail of a title with
+/// a dot ("001 - Ep. 1 Pilot", whose `Path::extension()` is " 1 Pilot").
+fn has_media_extension(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| (1..=5).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
 async fn resolve_instagram_media(
     http_client: &HttpClient,
     page: &str,
@@ -1213,7 +1222,15 @@ async fn resolve_step(
                             "https://www.instagram.com/".to_string(),
                         );
 
-                        if ig_post.items.len() > 1 {
+                        // A retry resolves the post again (P7-9): its other items already
+                        // exist as jobs and must not be added a second time.
+                        let siblings_exist = shared
+                            .storage
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.has_children(job_id).ok())
+                            .unwrap_or(false);
+                        if ig_post.items.len() > 1 && !siblings_exist {
                             for item in ig_post.items.iter().skip(1) {
                                 let sibling_id = Uuid::new_v4().to_string();
                                 let sibling_rec = download_storage::DownloadRecord {
@@ -1350,7 +1367,7 @@ async fn resolve_step(
     };
     let name = if spec.filename.trim().is_empty() {
         download_files::sanitize_filename(&format!("{}.{}", r.title, r.ext))
-    } else if Path::new(&spec.filename).extension().is_none() && !r.ext.trim().is_empty() {
+    } else if !has_media_extension(&spec.filename) && !r.ext.trim().is_empty() {
         format!("{}.{}", spec.filename, r.ext)
     } else {
         spec.filename.clone()
@@ -2895,9 +2912,13 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             }
 
             let scheduler = QueueScheduler::new();
+            let mut were_running: Vec<String> = Vec::new();
             if let Ok(st) = storage.lock() {
                 if let Ok(saved_queues) = st.load_queues() {
                     for q in saved_queues {
+                        if q.is_running {
+                            were_running.push(q.name.clone());
+                        }
                         scheduler.create_or_update_queue(&q.name, q.max_simultaneous as usize);
                         let schedule_type = match q.schedule_type {
                             1 => download_core::scheduler::ScheduleType::Once,
@@ -3027,15 +3048,28 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                 }
             });
 
+            // Queues that were running when the app stopped (or crashed) continue where they were.
+            for name in &were_running {
+                let jobs = shared.scheduler.start_queue(name);
+                start_queued(&shared, runtime.handle(), name, jobs);
+            }
+
             // 1-second background queue scheduler tick task (P5-2)
             let tick_shared = Arc::clone(&shared);
             let tick_rt = runtime.handle().clone();
             runtime.spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
                 interval.tick().await; // Initial tick fires immediately, consume it
+                let mut saved_running: HashMap<String, bool> = HashMap::new();
                 loop {
                     interval.tick().await;
                     let events = tick_shared.scheduler.tick();
+                    for q in tick_shared.scheduler.list_queues() {
+                        if saved_running.insert(q.name.clone(), q.is_running) != Some(q.is_running)
+                        {
+                            persist_queue_config(&tick_shared, &q.name);
+                        }
+                    }
                     for ev in events {
                         // Stop time reached: pause what was running (it waits at the queue's front).
                         pause_jobs(&tick_shared, &ev.stopped_jobs);
@@ -3460,15 +3494,23 @@ pub unsafe extern "C" fn df_download_add_with_headers(
         }
 
         // P3-4 & P4-2: If same URL is already actively downloading or preparing, return its existing ID
+        // ... but only a job with the same public_only policy (A5.15): a page's request must not
+        // come back as a hand-added job, nor a hand-added one as a page's public-only job (the
+        // cause of the redownload_keeps_the_public_only_policy flake, Phase 12F review).
         {
+            let public_only = !headers_json.is_null();
             let active = safe_lock(&ctx.active_jobs);
             let jobs = safe_lock(&ctx.jobs);
             for (id, entry) in jobs.iter() {
                 let is_active = active.contains_key(id) || entry.start_when_ready;
                 if is_active {
+                    let policy_of =
+                        |a: &Option<RequestAuth>| a.as_ref().is_some_and(|a| a.public_only);
                     let matches_url = match &entry.kind {
-                        JobKind::Plain(s) => s.url == url_str,
-                        JobKind::Adaptive { video, .. } => video.url == url_str,
+                        JobKind::Plain(s) => s.url == url_str && policy_of(&s.auth) == public_only,
+                        JobKind::Adaptive { video, .. } => {
+                            video.url == url_str && policy_of(&video.auth) == public_only
+                        }
                         _ => false,
                     };
                     if matches_url {
@@ -4243,7 +4285,9 @@ fn persist_queue_config(shared: &Shared, name: &str) {
         power_action: c.power_action.to_u32() as i32,
         is_sync: q.is_sync_queue(),
         sync_interval_secs: c.sync_interval_secs,
-        is_running: false,
+        // Saved so a queue that was running (a playlist batch, "Start now") resumes after a
+        // restart or a crash.
+        is_running: q.is_running,
     };
     if let Ok(st) = shared.storage.lock() {
         let _ = st.save_queue(&rec);
@@ -5871,6 +5915,7 @@ pub unsafe extern "C" fn df_queue_start(
         };
         let ctx = &*(handle as *const EngineContext);
         let jobs_to_start = ctx.scheduler.start_queue(queue_name_str);
+        persist_queue_config(ctx, queue_name_str);
         start_queued(
             &ctx.shared,
             ctx.runtime.handle(),
@@ -5901,6 +5946,7 @@ pub unsafe extern "C" fn df_queue_stop(handle: DfEngineHandle, queue_name: *cons
         let running = ctx.scheduler.stop_queue(queue_name_str);
         pause_jobs(ctx, &running);
         persist_queue_items(ctx, queue_name_str);
+        persist_queue_config(ctx, queue_name_str);
         DF_OK
     })
 }
@@ -7189,6 +7235,10 @@ pub unsafe extern "C" fn df_download_add_playlist_batch(
         if req.entries.is_empty() {
             return DF_OK;
         }
+        // The app never picks a quality on its own (2026-11-13): no rule, no batch.
+        if req.quality_rule.trim().is_empty() {
+            return DF_ERR_ENGINE;
+        }
 
         let ctx = &*(handle as *const EngineContext);
         let public_only = !headers_json.is_null();
@@ -7201,11 +7251,22 @@ pub unsafe extern "C" fn df_download_add_playlist_batch(
             .or_else(|| req.playlist_title.clone().filter(|t| !t.trim().is_empty()))
             .unwrap_or_else(|| "Playlist".to_string());
 
-        // Concurrency limit 1 for playlist queue by default so items download in order
-        ctx.scheduler.create_or_update_queue(&q_name, 1);
-        persist_queue_config(ctx, &q_name);
+        // A new playlist queue runs one entry at a time, in order; a queue the user already has
+        // keeps its own limit.
+        if ctx.scheduler.get_queue(&q_name).is_none() {
+            ctx.scheduler.create_or_update_queue(&q_name, 1);
+            persist_queue_config(ctx, &q_name);
+        }
 
         let format_selector = download_ytdlp::format_selector_for_quality_rule(&req.quality_rule);
+        // "Audio only (MP3)": yt-dlp has no MP3 to offer, so each entry is converted when it
+        // completes (P7-7; stored, so it survives a restart).
+        let mp3 = {
+            let r = req.quality_rule.trim();
+            (r.eq_ignore_ascii_case("audio_mp3") || r.eq_ignore_ascii_case("mp3"))
+                .then(|| download_core::convert::ConvertTarget::parse("mp3", 0))
+                .flatten()
+        };
         let batch_id = Uuid::new_v4().to_string();
 
         let mut job_ids = Vec::with_capacity(req.entries.len());
@@ -7268,6 +7329,18 @@ pub unsafe extern "C" fn df_download_add_playlist_batch(
             if let Ok(storage) = ctx.storage.lock() {
                 let _ = storage.upsert_download(&rec);
                 let _ = storage.set_resolved_source(&entry_id, &entry.url, Some(&format_selector));
+                if let Some(target) = &mp3 {
+                    let (f, k) = target.as_setting();
+                    let _ = storage.set_conversion(&entry_id, Some((&f, k, Some(&entry.title))));
+                }
+            }
+            if let Some(target) = &mp3 {
+                if let Ok(mut m) = ctx.conversions.lock() {
+                    m.insert(
+                        entry_id.clone(),
+                        (target.clone(), Some(entry.title.clone())),
+                    );
+                }
             }
 
             register(ctx, &entry_id, JobKind::Resolve(spec), Phase::Ready);
@@ -7278,6 +7351,7 @@ pub unsafe extern "C" fn df_download_add_playlist_batch(
         persist_queue_items(ctx, &q_name);
 
         let jobs_to_start = ctx.scheduler.start_queue(&q_name);
+        persist_queue_config(ctx, &q_name);
         start_queued(&ctx.shared, ctx.runtime.handle(), &q_name, jobs_to_start);
 
         write_job_id(&batch_id, out_batch_id, out_batch_id_size);

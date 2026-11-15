@@ -187,3 +187,86 @@ Per project rules (*"No new crate, Gradle dependency or tool without asking the 
 2. **AppImage Tooling (P12F-6 Item 3):**
    - *Question:* Would you like to approve adding `appimagetool` and `linuxdeploy` (with Qt plugin) to package self-contained AppImages on Linux?
    - *Recommendation:* Approve in Phase 13 for automated release builds; the current portable `.tar.gz` bundle and `.deb` cover Linux distribution targets cleanly for Phase 12F.
+
+---
+
+## 9. Reviewer findings (Claude Code, 2026-11-15)
+
+Review on the branch as delivered (uncommitted report edit included), then on the user's phone (Galaxy S21 Ultra, adb), in the user's Chrome and on the desktop. §3 passed as delivered (Rust 399/0/4, extension 85, `desktop_units` 64, Android 39), but most of P12F-1, P12F-2 and P12F-5 did not work on a real device: the tests used mocks of the very pieces that were broken (a mocked native host, a hand-called `df_queue_start`, an invented TikTok fixture key). §7 of this report says the device was never used, yet the tasks were marked ✅.
+
+### 9.1 Findings fixed in this review
+
+| # | Severity | Finding | Fix | Proving test (fails with the fix reverted) |
+|---|---|---|---|---|
+| R-1 | Critical | The extension's "Download playlist" could never reach the desktop: the bridge's `NativeRequest` has no `playlist` action, so it rejected the message. The extension test passed against a mocked native host. | `NativeRequest::Playlist` forwards url + page headers to the desktop (`bridge/src/protocol.rs`, `main.rs`). | `bridge_ipc_test::test_bridge_forwards_a_playlist_request_to_the_desktop` |
+| R-2 | High | The "Download playlist" button never appeared on a YouTube playlist page: it hid whenever any `<video>` existed, and YouTube keeps a hidden 0×0 preview video there. | Only a visible video with a source hides it (`content.js`). Live in the user's Chrome. | `playlist-button.test.cjs` (2 tests) |
+| R-3 | High (A5.15) | A playlist from the browser with empty headers reached the engine as NULL headers, i.e. not public-only. | `PlaylistDialog::browserHeadersJson` never returns NULL for the browser. | `desktop_units::playlistAndYtdlpLinkDetectionMatchHostsNotSubstrings` |
+| R-4 | High | A batch interrupted by a crash or restart never continued: `persist_queue_config` always saved `is_running = false`, so the queue stayed stopped with its entries "queued" (seen live after `kill -9`). The cited restart test called `df_queue_start` by hand and closed the engine cleanly. | The running state is saved on start/stop/batch and by the scheduler tick; queues that were running start again when the engine opens. Live: `kill -9` after entry 1 of "NASA+ Series Trailers" → restart → entries 2-4 finished, entry 1 untouched. | `playlist_ffi::playlist_batch_continues_after_a_restart_without_user_action` |
+| R-5 | High | Android ran the batch as a loop in the ViewModel's memory: process death lost the rest; merged-quality entries (yt-dlp worker) ignored the numbered name and the playlist folder; no queue. | `PlaylistBatchWorker` (WorkManager, existing dependency) with a cursor saved after each entry; the yt-dlp worker takes a folder and a name. Live: `kill -9` mid-batch → WorkManager resumed it, 4/4 files at 720p, none twice. | `PlaylistBatchTest::batchResumesAfterAKillWithoutRedoingFinishedEntries`, `batchRoundTripsThroughItsFile` |
+| R-6 | Medium | Android had no "This video / The whole playlist (N)" choice for a `v=&list=` link (the helper existed, nothing called it). | Dialog in `MainActivity`; "This video" strips `list`/`index`. Live: picked entry 2 (the `v=` video), not entry 1. | `PlaylistBatchTest::thisVideoDropsOnlyThePlaylistParameters` |
+| R-7 | Medium | Desktop range field applied only on Enter: "1-3" then Download queued all 6 videos (live). | Applies as it is typed. | `desktop_units::playlistRangeAppliesWithoutPressingEnter` |
+| R-8 | Medium | Titles with a dot ("Ep. 1 Pilot") were saved without an extension (`Path::extension()` = " 1 Pilot"). | `has_media_extension` (1-5 alphanumerics). | `playlist_ffi::playlist_entry_titles_with_dots_keep_the_media_extension` |
+| R-9 | Medium (rule 2026-11-13) | An empty quality rule became yt-dlp's `bv*+ba/b` (best), i.e. the app picked a quality. | Refused (`DF_ERR_ENGINE`), no job created. | `playlist_ffi::playlist_batch_without_a_quality_is_refused` |
+| R-10 | Medium | "Audio only (MP3)" downloaded whatever audio yt-dlp had (m4a/webm). | Each entry gets the engine's P7-7 MP3 conversion (stored, survives a restart). | `playlist_ffi::playlist_batch_audio_mp3_entries_are_converted_to_mp3` |
+| R-11 | Low | A batch reset an existing queue's limit to 1. | Only a new queue is created with limit 1. | `playlist_ffi::playlist_batch_keeps_an_existing_queue_limit` |
+| R-12 | Medium | Link detection by substring: "x.com" matched dropbox.com/netflix.com (yt-dlp box ticked for a file link); any `list=` on any site opened the playlist flow; a single `/shorts/ID` counted as a channel tab. Desktop and Android. | Host-based matching (`isExtendedSiteUrl`, `isPlaylistUrl`, `isVideoInPlaylistUrl`). | `desktop_units::playlistAndYtdlpLinkDetectionMatchHostsNotSubstrings`, `PlaylistBatchTest::playlistLinksAreDetectedByHostNotBySubstring` |
+| R-13 | Medium (A5.11) | Retrying a failed carousel added its other items again (one more copy per retry): the engine's upsert wrote `parent_id = NULL` over the stored parent, and nothing checked for existing items. | `parent_id = COALESCE(excluded, stored)`; `Storage::has_children` guard. | `instagram_ffi::retrying_a_failed_carousel_does_not_add_its_items_again` |
+| R-14 | High (F-5) | The TikTok WebView fallback ran only when the *lookup* failed; on the phone TikTok refuses the *download* (403), so it never ran. When forced, it found nothing: the WebView followed TikTok's app link (`snssdk1233://`), the mobile page carries no video data, the hand-written unquoting broke `\uXXXX`, and the parser read `webapp.videoDetail` (the live page and yt-dlp use `webapp.video-detail`; the "recorded" fixture used the invented key). | Fallback also on the worker's 403/429, same label only; app links blocked; data polled; desktop UA (the CDN gets the same UA); result decoded as JSON; both keys. Live with a forced 403 (debug-only marker file): 576p, 1024×576, 86.7 s, byte-identical size to yt-dlp's file. | `TikTokFallbackTest` (3 tests) |
+| R-15 | Low | After a restart the Android summary counted only the entries after it ("3 downloaded" for 4). | Counts saved with the cursor. | `PlaylistBatchTest::batchResumesAfterAKillWithoutRedoingFinishedEntries` |
+| R-16 | High | P12F-6 item 1 was not fixed: `ffi_lifecycle::redownload_keeps_the_public_only_policy` failed in the first §3 run and 4/48 under parallel load. Root cause (since Phase 9): the active-duplicate shortcut (P3-4) returned any active job with the same URL, whatever its public_only policy; a hand-added job came back as the browser's public-only copy. | Reused only with the same policy. After: 0/96 under the same load. | `ffi_lifecycle::an_active_duplicate_is_reused_only_with_the_same_public_only_policy` |
+| R-17 | Medium (user report) | "Download complete" → Open / Open folder: busy cursor, nothing opened (Wayland: Qt waits for an activation token for the dialog, which closed at once). | The dialog closes first; the URL opens from the main window 200 ms later. Live: Open folder works. | `desktop_units::downloadCompleteDialogOpensAfterItHasClosed` |
+| R-18 | Medium (user report) | "Open with…" on Linux showed a file browser of `/usr/bin`. | xdg-desktop-portal `OpenURI.OpenFile` with `ask=true` (GNOME's chooser); file picker only without a portal. **Qt6::DBus linked (approved by the user 2026-11-15; part of the installed Qt, no new package).** Live: chooser appeared. | build + live (no portal in the test session) |
+| R-19 | Feature (user request 2026-11-15) | IDM-style folders: downloads land in `Downloads/{Video,Music,Documents,Compressed,Programs,General}` (a folder set per category still wins); playlists in `Video/<playlist>` (`Music/<playlist>` for audio only). Desktop and Android. | `EngineSettings::folderForCategory`, `PlaylistDialog::autoDestination`, Android `FileCategories`. Live: desktop `Documents/lgpl-3.0.txt`; phone `Programs/7zr.exe`, `Video/…[360p].mp4`. | `desktop_units::builtInCategoriesHaveIdmStyleFolders`, `FileCategoriesTest` (2) |
+
+### 9.2 Open findings (not fixed; for Antigravity)
+
+| # | Finding |
+|---|---|
+| O-1 | **P12F-2 does not work (❌).** Extension: the scan only attaches to `<video>`, so a photo-only Instagram post shows no DownloadForge button (seen in the user's Chrome on `DfCzywPB9gC`). Desktop Add URL: yt-dlp finds no video, so no quality list, so "Start download" does nothing (the dialog requires a quality); and Instagram's media API answers 302 → login without a session, so the engine's fallback cannot work from the desktop at all. Needed: a photo/carousel button in the extension built from the page's own JSON (`image_versions2`/`carousel_media` are in the page; the adapter already parses them) sent with the browser's cookies; a desktop dialog state "Photo post: sign-in needed, use the browser button" instead of a dead button. |
+| O-2 | Facebook (P12F-6 item 9, 🟡): height rows appear only on the video's own page (`/watch/?v=`); in the feed/profile the menu offers "SD" only. On the watch page the title is "Facebook video" (the caption is found in the feed). Labels use the long side ("1920p" for a vertical 1080×1920 video). |
+| O-3 | F-6 adaptive refresh (🟡): the "production caller" is a text box asking the user to type a new audio URL; no SABR/browser refresh. |
+| O-4 | The extension's direct-link handoff loses the browser's User-Agent: `background.js:547` looks headers up by `DownloadItem.tabId`, which Chrome does not have, so a CDN that binds links to the UA (e.g. vkplus) answers 403 to the engine's fixed `Chrome/131`. Chrome's entry is also left as "Canceled" (no `downloads.erase`). Suggested: send `navigator.userAgent`, look the request up by URL across tabs, erase the entry; optionally intercept link clicks like IDM. |
+| O-5 | Android: a plain `.txt` link opens a "Choose quality: 0 / UNKNOWN_VIDEO" sheet (yt-dlp's generic extractor). Older routing, seen during this review. |
+| O-6 | `download_ytdlp::parse` now returns a playlist's first playable entry instead of refusing: an Instagram video carousel downloads only item 1. |
+| O-7 | The report cites `playlist_batch_downloads_sequentially_and_survives_restart`, which does not exist; P12F-1/2/5 were ✅ without a device run. |
+| O-8 | The extension's "Download playlist (N)" count is empty (its row selector matches nothing on today's YouTube). |
+| O-9 | Still on the user: P12F-4 Windows; P12F-6 items 2 (signature crate), 3 (appimagetool/linuxdeploy), 4 (a GitHub CI run and APK keystore secrets), 5 (Windows). |
+
+### 9.3 Task status after the review
+
+| Task | Status | Evidence |
+|---|---|---|
+| P12F-1 Playlists | ✅ desktop, Android, extension | Desktop (via the extension's button): "NASA+ Series Trailers" 1-4 at 720p, `kill -9` after entry 1, restart: 4/4 H.264 720p, durations 44.2/42.8/34.0/42.7 s vs 45/43/34/43. Phone: "Eugene Cernan" 1-4 at 720p, `kill -9` mid-batch: 4/4 H.264 720p, 90.7/51.3/64.6/80.1 s vs 91/52/65/80. `v=&list=`: "This video" = entry 2 on the phone. 480p rule on a video without 480p → 360p (correct: best ≤ 480). |
+| P12F-2 Photo posts | ❌ | O-1. |
+| P12F-3 Quality choice | ✅ (playlists, Add URL, Android) / 🟡 (photo posts, O-1) | Empty rule refused (R-9). |
+| P12F-4 Windows | 🟡 | Not run on Windows. |
+| P12F-5 TikTok WebView | ✅ | R-14, forced 403 on the phone. |
+| P12F-5 torrents in packages | ✅ build scripts / 🟡 CI | `build-deb.sh`, `build-appimage.sh` build with `--features download-ffi/torrent`; `ci.yml` runs `torrent_ffi`; CI never run. |
+| P12F-5 adaptive refresh, duplicate "Ask", F-9 parity | 🟡 | O-3; "Ask" only for Instagram items on Android; F-9 not re-run. |
+| P12F-5 sounds | ✅ | WAV assets found by `SoundManager` via `AppPaths::assetFile`. |
+| P12F-6 | 1 ✅ (R-16), 7 ✅, 8 ✅ (R-12), 6 ✅ texts; 2, 3, 4, 5 🟡 (user decisions/CI/Windows); 9 🟡 (O-2); 10 🟡 (rows not checked on the phone) | |
+
+## 10. Verification after the review fixes
+
+On the fixed tree (`phase-12f-functionality` + review fixes), 2026-11-15:
+
+```text
+cargo fmt --all -- --check                                   clean
+cargo clippy --workspace --all-targets -- -D warnings        clean
+cargo clippy -p download-ffi --features torrent --all-targets -- -D warnings   clean
+cargo clippy --target x86_64-pc-windows-gnu -p download-core -p download-bridge -p download-ffi -- -D warnings   clean
+cargo test --workspace                                       408 passed, 0 failed, 4 ignored   (delivered: 399/0/4; first run as delivered FAILED on the known flake, R-16)
+cargo test -p download-ffi --features torrent --test torrent_ffi   1 passed
+cargo test --release -p download-core --test crash_recovery -- --ignored   1 passed (50/50), 98.98 s
+cd extension && npm test                                     87 passed, 0 failed  (delivered: 85)
+ctest --test-dir desktop/build                               3/3 passed; desktop_units Totals: 68 passed (delivered: 64)
+cd android && ./gradlew testDebugUnitTest                    48 tests, 0 failures (delivered: 39); APK builds
+grep -rnE "/run/media|/tmp/downloadforge|/home/mern-developer" crates desktop/src include   (nothing)
+~/.config/google-chrome/NativeMessagingHosts                 unchanged since 2026-11-11
+flake check: ffi_lifecycle redownload_keeps_the_public_only_policy, 8 parallel copies x 12 rounds
+                                                             before R-16: 4/48 failed; after: 0/96
+```
+
+**Mutation check** (each fix reverted alone, its test run, file restored from memory and touched; Gradle with `--no-watch-fs`, since its file watching missed changes on this USB-mounted drive): **22/22 killed**: R-1, R-8, R-9, R-10, R-11, R-13 (guard and `COALESCE` separately), R-4, R-16, R-12 (desktop host match, playlist host, Android host), R-3, R-7, R-19 (desktop folders, Android categories), R-17, R-2, R-15, R-14 (JSON decoding, page key, same quality).
+
+**New tool or dependency:** Qt6::DBus linked by the desktop (R-18), approved by the user on 2026-11-15. No crate and no Gradle dependency added (`git diff main -- Cargo.lock android/app/build.gradle.kts` is empty). The debug build of the Android app reads a marker file `files/force_tiktok_403` to force TikTok's 403 for testing and saves the WebView's page data to `files/tiktok_webview_debug.txt` when parsing fails (debuggable builds only).

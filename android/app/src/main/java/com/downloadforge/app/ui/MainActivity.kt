@@ -92,6 +92,7 @@ fun MainScreen(viewModel: DownloadViewModel) {
     val infoMessage by viewModel.infoMessage.collectAsState()
     val qualityPrompt by viewModel.qualityPrompt.collectAsState()
     val playlistPrompt by viewModel.playlistPrompt.collectAsState()
+    val videoOrPlaylist by viewModel.videoOrPlaylist.collectAsState()
     val duplicatePrompt by viewModel.duplicatePrompt.collectAsState()
     val lookingUp by viewModel.lookingUp.collectAsState()
     val context = LocalContext.current
@@ -339,6 +340,22 @@ fun MainScreen(viewModel: DownloadViewModel) {
                 prompt = prompt,
                 onPick = { viewModel.chooseQuality(it) },
                 onDismiss = { viewModel.cancelQuality() }
+            )
+        }
+
+        videoOrPlaylist?.let { choice ->
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissVideoOrPlaylist() },
+                title = { Text("Playlist link") },
+                text = { Text("This link contains a video and a playlist. What do you want to download?") },
+                confirmButton = {
+                    TextButton(onClick = { viewModel.chooseWholePlaylist(choice) }) {
+                        Text("The whole playlist (${choice.playlist.playlist.entries.size} videos)")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.chooseThisVideo(choice) }) { Text("This video") }
+                }
             )
         }
 

@@ -52,6 +52,14 @@ pub enum NativeRequest {
         protocol_version: Option<u32>,
         links: Vec<BatchLinkItem>,
     },
+    /// P12F-1: "Download playlist" on a playlist page; the desktop opens its playlist dialog.
+    Playlist {
+        #[serde(rename = "protocolVersion", default)]
+        protocol_version: Option<u32>,
+        url: String,
+        #[serde(default)]
+        headers: Option<HashMap<String, String>>,
+    },
 }
 
 impl NativeRequest {
@@ -66,6 +74,9 @@ impl NativeRequest {
                 protocol_version, ..
             }
             | Self::BatchLinks {
+                protocol_version, ..
+            }
+            | Self::Playlist {
                 protocol_version, ..
             } => *protocol_version,
         }

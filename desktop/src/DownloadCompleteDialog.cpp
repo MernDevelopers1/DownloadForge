@@ -9,6 +9,16 @@
 #include <QProcess>
 #include <QDir>
 #include <QFileDialog>
+#include <QTimer>
+#include <QApplication>
+#include <QFile>
+#if defined(HAVE_QT_DBUS)
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusUnixFileDescriptor>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 DownloadCompleteDialog::DownloadCompleteDialog(
     df_engine_handle_t engineHandle,
@@ -95,12 +105,44 @@ void DownloadCompleteDialog::setupUi()
     mainLayout->addLayout(btnLayout);
 }
 
+namespace {
+// Opens `url` once this dialog has closed. On Wayland Qt first asks the compositor for an
+// activation token for the focused window and only then launches the program; opening while
+// this dialog closes lost the token, so nothing opened (user report 2026-11-15). The main
+// window (the parent) is focused again by the time this runs.
+void openAfterClosing(QWidget* dialog, const QUrl& url)
+{
+    QObject* context = dialog->parentWidget() ? static_cast<QObject*>(dialog->parentWidget()) : qApp;
+    QTimer::singleShot(200, context, [url]() { QDesktopServices::openUrl(url); });
+}
+}
+
+bool DownloadCompleteDialog::openWithPortal(const QString& path)
+{
+#if defined(HAVE_QT_DBUS)
+    // org.freedesktop.portal.OpenURI.OpenFile with ask=true shows the system's application
+    // chooser. The file goes as a descriptor (the portal's API for local files).
+    const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.portal.Desktop"), QStringLiteral("/org/freedesktop/portal/desktop"),
+        QStringLiteral("org.freedesktop.portal.OpenURI"), QStringLiteral("OpenFile"));
+    msg << QString() << QVariant::fromValue(QDBusUnixFileDescriptor(fd))
+        << QVariantMap{{QStringLiteral("ask"), true}};
+    ::close(fd); // QDBusUnixFileDescriptor holds its own copy
+    const QDBusMessage reply = QDBusConnection::sessionBus().call(msg, QDBus::Block, 3000);
+    return reply.type() == QDBusMessage::ReplyMessage;
+#else
+    Q_UNUSED(path);
+    return false;
+#endif
+}
+
 void DownloadCompleteDialog::onOpenClicked()
 {
-    if (!m_filePath.isEmpty()) {
-        QDesktopServices::openUrl(QUrl::fromLocalFile(m_filePath));
-    }
+    const QString path = m_filePath;
     onCloseClicked();
+    if (!path.isEmpty()) openAfterClosing(this, QUrl::fromLocalFile(path));
 }
 
 void DownloadCompleteDialog::onOpenWithClicked()
@@ -110,7 +152,12 @@ void DownloadCompleteDialog::onOpenWithClicked()
         // The system "Open with" chooser; arguments are passed as a list, never through a shell.
         QProcess::startDetached("rundll32.exe", {"shell32.dll,OpenAs_RunDLL", QDir::toNativeSeparators(m_filePath)});
 #else
-        // There is no portable "Open with" chooser on Linux: let the user pick the program.
+        // GNOME/KDE's own "Open with" chooser (xdg-desktop-portal), like Files' "Open With".
+        if (openWithPortal(m_filePath)) {
+            onCloseClicked();
+            return;
+        }
+        // No portal: let the user pick the program.
         const QString app = QFileDialog::getOpenFileName(this, tr("Open with..."),
             QStringLiteral("/usr/bin"));
         if (app.isEmpty()) return; // keep the dialog open
@@ -122,11 +169,9 @@ void DownloadCompleteDialog::onOpenWithClicked()
 
 void DownloadCompleteDialog::onOpenFolderClicked()
 {
-    if (!m_filePath.isEmpty()) {
-        QString dir = QFileInfo(m_filePath).absolutePath();
-        QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
-    }
+    const QString path = m_filePath;
     onCloseClicked();
+    if (!path.isEmpty()) openAfterClosing(this, QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
 }
 
 void DownloadCompleteDialog::onCloseClicked()

@@ -980,7 +980,7 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
         } else if (action == "playlist") {
             QString url = obj["url"].toString();
             QJsonObject headers = obj["headers"].toObject();
-            QByteArray headersJson = headers.isEmpty() ? QByteArray() : QJsonDocument(headers).toJson(QJsonDocument::Compact);
+            const QByteArray headersJson = PlaylistDialog::browserHeadersJson(headers);
             bringToFront();
             handlePlaylistUrl(url, headersJson);
         } else if (action == "progress") {
