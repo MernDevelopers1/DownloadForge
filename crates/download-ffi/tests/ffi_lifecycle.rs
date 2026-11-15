@@ -186,8 +186,9 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn abi_version_is_12() {
-    assert_eq!(df_abi_version(), 12);
+fn abi_version_is_13() {
+    assert_eq!(df_abi_version(), 13);
+    assert_eq!(DF_ABI_VERSION, 13);
 }
 
 #[test]
@@ -853,6 +854,7 @@ fn catalogue_covers_every_engine_code() {
         "SESSION_EXPIRED",
         "PROBE_FAILED",
         "ALREADY_RUNNING",
+        "SKIPPED",
     ];
     let mut seen = std::collections::HashSet::new();
     for code in emitted {
@@ -1557,6 +1559,7 @@ fn redownload_keeps_the_public_only_policy() {
     f.wait_for(&local, DF_STATUS_QUEUED, Duration::from_secs(5));
     let (rc, copy) = redownload(&f, &local);
     assert_eq!(rc, DF_OK);
+    f.wait_for(&copy, DF_STATUS_QUEUED, Duration::from_secs(5));
     f.call(df_download_start, &copy);
     f.wait_for(&copy, DF_STATUS_COMPLETE, Duration::from_secs(20));
 }
@@ -1839,4 +1842,111 @@ fn test_ffi_guard_catches_panics() {
         panic_rc, DF_ERR_PANIC,
         "panic across FFI boundary must be caught by ffi_guard! and return DF_ERR_PANIC (-5)"
     );
+}
+
+/// P12F-5 (F-7): If the same URL is already actively downloading or preparing, adding it
+/// again returns the existing job ID rather than creating a duplicate.
+#[test]
+fn adding_duplicate_active_url_returns_existing_job_id() {
+    let srv = server(fixture(64 * 1024), Faults::default());
+    let f = Fixture::new("duplicate-active-url");
+    let url = CString::new(srv.url.as_str()).unwrap();
+    let dir = CString::new(f.out.to_str().unwrap()).unwrap();
+    let name = CString::new("test.bin").unwrap();
+
+    let mut id1 = [0 as c_char; 64];
+    let rc1 = unsafe {
+        df_download_add(
+            f.handle,
+            url.as_ptr(),
+            name.as_ptr(),
+            dir.as_ptr(),
+            2,
+            id1.as_mut_ptr(),
+            64,
+        )
+    };
+    assert_eq!(rc1, DF_OK);
+    let job_id1 = unsafe { CStr::from_ptr(id1.as_ptr()) }
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Start job 1
+    f.wait_for(&job_id1, DF_STATUS_QUEUED, Duration::from_secs(5));
+    f.call(df_download_start, &job_id1);
+
+    // While job 1 is active, adding the same URL returns the same ID
+    let mut id2 = [0 as c_char; 64];
+    let rc2 = unsafe {
+        df_download_add(
+            f.handle,
+            url.as_ptr(),
+            name.as_ptr(),
+            dir.as_ptr(),
+            2,
+            id2.as_mut_ptr(),
+            64,
+        )
+    };
+    assert_eq!(rc2, DF_OK);
+    let job_id2 = unsafe { CStr::from_ptr(id2.as_ptr()) }
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        job_id2, job_id1,
+        "duplicate URL must return the existing active job ID"
+    );
+
+    f.wait_for(&job_id1, DF_STATUS_COMPLETE, Duration::from_secs(20));
+}
+
+/// Review fix (Phase 12F): the root cause of the `redownload_keeps_the_public_only_policy` flake
+/// (since Phase 9). Adding a URL that an active job already downloads returned that job (P3-4),
+/// whatever its public_only policy: under load a hand-added job came back as the browser's
+/// public-only copy and was blocked. Only a job with the same policy is reused.
+#[test]
+fn an_active_duplicate_is_reused_only_with_the_same_public_only_policy() {
+    let srv = server(
+        fixture(512 * 1024),
+        Faults {
+            throttle_per_64k: Some(Duration::from_millis(300)),
+            ..Default::default()
+        },
+    );
+    let f = Fixture::new("duplicate-policy");
+    let manual = f.add(&srv.url, 1);
+    f.wait_for(&manual, DF_STATUS_QUEUED, Duration::from_secs(5));
+    f.call(df_download_start, &manual);
+    f.wait_for(&manual, DF_STATUS_DOWNLOADING, Duration::from_secs(5));
+
+    // The same URL from a page (headers given: public-only) is a job of its own.
+    let url = CString::new(srv.url.as_str()).unwrap();
+    let dir = CString::new(f.out.to_str().unwrap()).unwrap();
+    let headers = CString::new("{}").unwrap();
+    let mut id = [0 as c_char; 64];
+    let rc = unsafe {
+        df_download_add_with_headers(
+            f.handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            dir.as_ptr(),
+            1,
+            headers.as_ptr(),
+            id.as_mut_ptr(),
+            64,
+        )
+    };
+    assert_eq!(rc, DF_OK);
+    let from_page = unsafe { CStr::from_ptr(id.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(
+        from_page, manual,
+        "a page's request reused a job that is not public-only"
+    );
+
+    // Another hand-added copy of the same URL still reuses the running job (P3-4).
+    assert_eq!(f.add(&srv.url, 1), manual);
 }

@@ -111,6 +111,43 @@ object MediaExtractor {
         }
     }
 
+    fun probePlaylist(url: String): PlaylistOptions.Playlist? {
+        lastError = null
+        return try {
+            val request = YoutubeDLRequest(url).apply {
+                addOption("--flat-playlist")
+                addOption("--dump-single-json")
+                cookiesOption(this)
+            }
+            val root = org.json.JSONObject(YoutubeDL.getInstance().execute(request).out.trim())
+            val plId = root.optString("id", "")
+            val title = root.optString("title", "Playlist").replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").trim().take(80).ifBlank { "Playlist" }
+            val webUrl = root.optString("webpage_url", url)
+            val entriesArr = root.optJSONArray("entries")
+            val entries = mutableListOf<PlaylistOptions.Entry>()
+            if (entriesArr != null) {
+                for (i in 0 until minOf(entriesArr.length(), 5000)) {
+                    val obj = entriesArr.optJSONObject(i) ?: continue
+                    val eId = obj.optString("id", "")
+                    val eTitle = obj.optString("title", "Video $i").replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").trim().take(80)
+                    val eUrl = obj.optString("url", "").ifBlank { "https://www.youtube.com/watch?v=$eId" }
+                    val dur = if (obj.has("duration") && !obj.isNull("duration")) obj.optDouble("duration") else null
+                    val unavail = if (obj.has("unavailable_reason") && !obj.isNull("unavailable_reason")) obj.optString("unavailable_reason") else null
+                    entries.add(PlaylistOptions.Entry(eId, eTitle, eUrl, dur, unavail))
+                }
+            }
+            if (entries.isEmpty()) {
+                lastError = "No entries found in playlist"
+                return null
+            }
+            PlaylistOptions.Playlist(plId, title, webUrl, entries)
+        } catch (e: Exception) {
+            lastError = e.message
+            android.util.Log.e("DFExtract", "yt-dlp playlist probe failed for $url: ${e.message}", e)
+            null
+        }
+    }
+
     private fun formatOf(f: org.json.JSONObject, root: org.json.JSONObject): QualityOptions.Format? {
         val url = f.optString("url")
         if (url.isBlank()) return null

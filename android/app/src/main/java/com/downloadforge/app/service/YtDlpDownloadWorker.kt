@@ -38,7 +38,10 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         val url = inputData.getString(KEY_URL) ?: return Result.failure()
         val notifyId = NOTIFICATION_BASE + (id.hashCode() and 0xFFF)
         setForeground(foregroundInfo(notifyId, "Downloading with yt-dlp…", 0))
-        val dir = DownloadStorageManager.getDownloadDirectory(appContext)
+        // A playlist entry names its file ("001 - Title") and folder; other downloads use the default.
+        val dir = inputData.getString(KEY_DIR)?.let { File(it).apply { mkdirs() } }
+            ?: File(DownloadStorageManager.getDownloadDirectory(appContext), "Video").apply { mkdirs() }
+        val fixedName = inputData.getString(KEY_NAME)?.replace(Regex("[\\/:*?\"<>|%]"), "_")?.ifBlank { null }
         val processId = id.toString()
         val request = YoutubeDLRequest(url).apply {
             addOption("--no-playlist")
@@ -48,7 +51,7 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             addOption("--merge-output-format", "mp4")
             // "Title [720p].mp4" like the engine's files when the user picked a quality; else the video id.
             val tag = inputData.getString(KEY_LABEL)?.filter { it.isLetterOrDigit() || it == ' ' }?.ifBlank { null } ?: "%(id)s"
-            addOption("-o", File(dir, "%(title).80B [$tag].%(ext)s").absolutePath)
+            addOption("-o", File(dir, if (fixedName != null) "$fixedName.%(ext)s" else "%(title).80B [$tag].%(ext)s").absolutePath)
             addOption("--no-mtime")
             addOption("--newline")
             addOption("--print", "after_move:filepath")
@@ -59,6 +62,12 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         var lastPct = -1
         return try {
+            // Debug builds only: a marker file forces TikTok's 403 so the reviewer can exercise
+            // the WebView fallback on a device (P12F-5 acceptance: "with the 403 forced first").
+            if ((appContext.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                File(appContext.filesDir, "force_tiktok_403").exists() &&
+                com.downloadforge.app.extractor.TikTokMedia.isTikTokUrl(url)
+            ) throw IllegalStateException("ERROR: [TikTok] HTTP Error 403: Forbidden (forced for testing)")
             val response = withContext(Dispatchers.IO) {
                 YoutubeDL.getInstance().execute(request, processId) { progress, eta, _ ->
                     val pct = progress.toInt().coerceIn(0, 100)
@@ -70,6 +79,7 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             }
             val path = response.out.lines().map { it.trim() }.lastOrNull { it.startsWith("/") && File(it).exists() }
             if (path == null) {
+                recordFailure(appContext, processId, url, inputData.getString(KEY_LABEL), "yt-dlp finished without a file")
                 done(nm, notifyId, "Download failed", "yt-dlp finished without a file")
                 return Result.failure()
             }
@@ -79,11 +89,37 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             Result.success(workDataOf(KEY_PATH to path))
         } catch (e: Exception) {
             if (isStopped) YoutubeDL.getInstance().destroyProcessById(processId)
+            // F-5 (2026-11-14): TikTok refused yt-dlp's download. Read the post in the in-app WebView
+            // and let the engine download the same quality with the browser's cookies.
+            if (com.downloadforge.app.extractor.TikTokMedia.fallbackApplies(url, e.message)) {
+                val handedOver = tikTokWebViewFallback(url, dir.absolutePath, fixedName)
+                if (handedOver != null) {
+                    done(nm, notifyId, "Continued in the in-app browser", handedOver)
+                    return Result.success()
+                }
+            }
             val msg = MediaExtractor.friendlyErrorFor(e.message)
             android.util.Log.e("YtDlpWorker", "yt-dlp download failed for $url: ${e.message}")
+            recordFailure(appContext, processId, url, inputData.getString(KEY_LABEL), msg)
             done(nm, notifyId, "Download failed", msg)
             Result.failure(workDataOf(KEY_ERROR to msg))
         }
+    }
+
+    /** The engine job's file name, or null when the WebView did not offer the chosen quality. */
+    private suspend fun tikTokWebViewFallback(url: String, directory: String, fixedName: String?): String? {
+        val label = inputData.getString(KEY_LABEL)
+        val probe = com.downloadforge.app.extractor.TikTokMedia.probeWithWebView(appContext, url) ?: return null
+        val option = com.downloadforge.app.extractor.TikTokMedia.sameQuality(probe.options, label) ?: return null
+        val direct = option.direct ?: return null
+        val name = fixedName?.let { "$it.mp4" } ?: com.downloadforge.app.extractor.QualityOptions.fileName(probe.title, option)
+        android.util.Log.i("YtDlpWorker", "TikTok refused yt-dlp; WebView fallback at ${option.label}")
+        // Shared links are public-only (A5.15).
+        val id = com.downloadforge.app.DownloadForgeApplication.instance.engine.addDownloadWithHeaders(
+            direct.url, name, directory, 4u, true, direct.headersJson
+        )
+        DownloadForegroundService.start(appContext, id)
+        return name
     }
 
     private fun done(nm: NotificationManager, notifyId: Int, title: String, text: String) {
@@ -114,18 +150,58 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         const val KEY_HEIGHT = "height"
         const val KEY_FORMAT = "format"
         const val KEY_LABEL = "label"
+        const val KEY_DIR = "dir"
+        const val KEY_NAME = "name"
         const val KEY_PATH = "path"
         const val KEY_ERROR = "error"
         const val TAG = "downloadforge_ytdlp"
         private const val NOTIFICATION_BASE = 12000
         private const val HISTORY = "ytdlp_history"
+        private const val FAILED_HISTORY = "ytdlp_failed_history"
 
-        fun enqueue(context: Context, url: String, height: Int? = null, format: String? = null, label: String? = null) {
+        data class FailedJob(val id: String, val url: String, val filename: String, val error: String)
+
+        fun recordFailure(context: Context, id: String, url: String, label: String?, error: String) {
+            val prefs = context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE)
+            val list = (prefs.getString(FAILED_HISTORY, "") ?: "").split('\n').filter { it.isNotBlank() }.toMutableList()
+            val filename = label?.ifBlank { null } ?: url.substringAfterLast('/').substringBefore('?').ifBlank { "video" }
+            val item = "$id\t$url\t$filename\t$error"
+            list.removeAll { it.startsWith("$id\t") }
+            list.add(0, item)
+            prefs.edit().putString(FAILED_HISTORY, list.take(100).joinToString("\n")).apply()
+        }
+
+        fun failedHistory(context: Context): List<FailedJob> {
+            val prefs = context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE)
+            return (prefs.getString(FAILED_HISTORY, "") ?: "")
+                .split('\n')
+                .filter { it.isNotBlank() }
+                .mapNotNull { line ->
+                    val parts = line.split('\t')
+                    if (parts.size >= 4) FailedJob(parts[0], parts[1], parts[2], parts[3]) else null
+                }
+        }
+
+        fun removeFailed(context: Context, id: String) {
+            val prefs = context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE)
+            val list = (prefs.getString(FAILED_HISTORY, "") ?: "")
+                .split('\n')
+                .filter { it.isNotBlank() && !it.startsWith("$id\t") }
+                .toMutableList()
+            prefs.edit().putString(FAILED_HISTORY, list.joinToString("\n")).apply()
+        }
+
+        fun enqueue(
+            context: Context, url: String, height: Int? = null, format: String? = null, label: String? = null,
+            directory: String? = null, name: String? = null,
+        ) {
             val data = workDataOf(
                 KEY_URL to url,
                 KEY_HEIGHT to (height ?: 0),
                 KEY_FORMAT to format,
-                KEY_LABEL to label
+                KEY_LABEL to label,
+                KEY_DIR to directory,
+                KEY_NAME to name
             )
             val request = OneTimeWorkRequestBuilder<YtDlpDownloadWorker>()
                 .setInputData(data)

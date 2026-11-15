@@ -23,6 +23,14 @@ if (Qt6_FOUND)
         message(WARNING "Qt6 Multimedia not found: event sounds are silent on this build. "
                         "Install it (Ubuntu/Debian: qt6-multimedia-dev) and re-run CMake.")
     endif()
+    # Linux "Open with...": the desktop portal's application chooser (approved 2026-11-15).
+    if (UNIX AND NOT APPLE)
+        find_package(Qt6 COMPONENTS DBus QUIET)
+        if (TARGET Qt6::DBus)
+            add_compile_definitions(HAVE_QT_DBUS)
+            list(APPEND QT_LIBRARIES Qt6::DBus)
+        endif()
+    endif()
 else()
     find_package(Qt5 COMPONENTS Widgets Core Gui Network QUIET)
     if (Qt5_FOUND)
@@ -92,6 +100,7 @@ set(APP_SOURCES
     src/DropTargetWindow.cpp
     src/ClipboardMonitor.cpp
     src/SiteGrabberWizard.cpp
+    src/PlaylistDialog.cpp
 )
 
 set(SOURCES
@@ -122,6 +131,7 @@ set(HEADERS
     include/DownloadSubmit.h
     include/AppTheme.h
     include/UpdateChecker.h
+    include/PlaylistDialog.h
     src/BatchDownloadDialog.h
     src/DropTargetWindow.h
     src/ClipboardMonitor.h

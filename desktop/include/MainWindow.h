@@ -148,6 +148,8 @@ private:
     // Re-applies the settings the desktop itself consumes (download folder, start on login,
     // limiter button) after start-up and after the Options dialog saved.
     void applyUiSettings();
+    void handlePlaylistUrl(const QString& url, const QByteArray& headersJson = QByteArray());
+    void onPlaylistResolved(int statusCode, const QString& resultJson, const QByteArray& headersJson);
     // Opens the Download File Info dialog for a browser click (general.show_file_info_dialog).
     // `outputFormat` is the browser's MP3/M4A/SRT choice, carried to the dialog's accept.
     void showFileInfoForBrowser(const QString& url, const QString& filename, const QString& category,

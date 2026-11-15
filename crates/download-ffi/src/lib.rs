@@ -61,7 +61,7 @@ macro_rules! ffi_guard {
 }
 
 /// Incremented whenever a struct layout or function contract in `downloadforge.h` changes.
-pub const DF_ABI_VERSION: u32 = 12;
+pub const DF_ABI_VERSION: u32 = 13;
 
 // --- Status codes (must match df_download_status_t) ---
 pub const DF_STATUS_QUEUED: c_int = 0;
@@ -638,7 +638,16 @@ fn spawn_prepare(shared: Arc<Shared>, rt: &tokio::runtime::Handle, job_id: Strin
             persist_job_overrides(&shared, &job_id);
         }
         match res {
-            Ok(()) if start => spawn_run(shared, &rt2, job_id),
+            Ok(()) if start => {
+                emit_status(
+                    &shared,
+                    &job_id,
+                    &Snapshot::default(),
+                    DF_STATUS_QUEUED,
+                    None,
+                );
+                spawn_run(shared, &rt2, job_id);
+            }
             Ok(()) => emit_status(
                 &shared,
                 &job_id,
@@ -978,6 +987,110 @@ fn fail_prepare(shared: &Arc<Shared>, job_id: &str, code: &str, msg: &str) {
         DF_STATUS_ERROR,
         Some((code, msg)),
     );
+    if let Some(queue_name) = shared.scheduler.find_queue_for_job(job_id) {
+        let (next_jobs, _retry, drained) = shared.scheduler.on_job_failed(&queue_name, job_id);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            start_queued(shared, &handle, &queue_name, next_jobs);
+        }
+        if let Some(action) = drained {
+            notify_queue_finished(shared, &queue_name, action);
+        }
+    }
+}
+
+/// True when `name` ends in a real file extension ("clip.mkv"), not in the tail of a title with
+/// a dot ("001 - Ep. 1 Pilot", whose `Path::extension()` is " 1 Pilot").
+fn has_media_extension(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| (1..=5).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+async fn resolve_instagram_media(
+    http_client: &HttpClient,
+    page: &str,
+    base_url: &str,
+    headers: &HashMap<String, String>,
+    public_only: bool,
+) -> Result<download_ytdlp::instagram::InstagramPost, (String, String)> {
+    let code = download_ytdlp::instagram::shortcode(page).ok_or_else(|| {
+        (
+            "RESOLVE_FAILED".to_string(),
+            "Invalid Instagram URL".to_string(),
+        )
+    })?;
+    let mid = download_ytdlp::instagram::media_id(code).ok_or_else(|| {
+        (
+            "RESOLVE_FAILED".to_string(),
+            "Invalid Instagram shortcode".to_string(),
+        )
+    })?;
+    let api_url = format!("{base_url}/api/v1/media/{mid}/info/");
+    let parsed =
+        url::Url::parse(&api_url).map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
+    if public_only {
+        http_client
+            .check_public(&parsed)
+            .await
+            .map_err(|e| ("POLICY_BLOCKED".to_string(), e.to_string()))?;
+    }
+    let client = http_client.raw_client(public_only);
+    let mut req = client
+        .get(parsed)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36",
+        )
+        .header("X-IG-App-ID", "936619743392459")
+        .header("Accept", "application/json")
+        .header("Referer", format!("https://www.instagram.com/p/{code}/"))
+        .timeout(std::time::Duration::from_secs(25));
+
+    if let Some(cookie) = headers.get("Cookie").or_else(|| headers.get("cookie")) {
+        req = req.header("Cookie", cookie);
+        if let Some(pos) = cookie.find("csrftoken=") {
+            let sub = &cookie[pos + 10..];
+            let token = sub.split(';').next().unwrap_or("").trim();
+            if !token.is_empty() {
+                req = req.header("X-CSRFToken", token);
+            }
+        }
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        (
+            "RESOLVE_FAILED".to_string(),
+            format!("Instagram request failed: {e}"),
+        )
+    })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err((
+                "LOGIN_REQUIRED".to_string(),
+                format!(
+                    "Instagram login required (HTTP {}). Use --cookies or Site Logins",
+                    status.as_u16()
+                ),
+            ));
+        }
+        return Err((
+            "RESOLVE_FAILED".to_string(),
+            format!("Instagram API returned HTTP {}", status.as_u16()),
+        ));
+    }
+
+    let text = resp.text().await.map_err(|e| {
+        (
+            "RESOLVE_FAILED".to_string(),
+            format!("Failed to read Instagram response: {e}"),
+        )
+    })?;
+
+    download_ytdlp::instagram::parse_media_info(&text, code)
+        .map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))
 }
 
 /// Resolves a page with yt-dlp when the job came from one (P7-6). A first resolution turns a
@@ -1056,15 +1169,186 @@ async fn resolve_step(
             "the manual proxy setting is not usable; fix it in Options > Proxy".to_string(),
         ));
     }
-    let r = download_ytdlp::resolve_with_proxy(
+    let ytdlp_res = download_ytdlp::resolve_with_proxy(
         &bin,
         &page,
         spec.format.as_deref(),
         proxy_url.as_deref(),
         std::time::Duration::from_secs(120),
     )
-    .await
-    .map_err(|e| ("RESOLVE_FAILED".to_string(), e.to_string()))?;
+    .await;
+
+    let r = match ytdlp_res {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = e.to_string();
+            let is_instagram = download_ytdlp::instagram::shortcode(&page).is_some();
+            if is_instagram
+                && (msg
+                    .to_lowercase()
+                    .contains("there is no video in this post")
+                    || msg.to_lowercase().contains("no video"))
+            {
+                let base = shared
+                    .storage
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.get_setting_or_default("instagram.api_base").ok())
+                    .unwrap_or_default();
+                let base_url = if base.trim().is_empty() {
+                    std::env::var("DOWNLOADFORGE_INSTAGRAM_API_BASE")
+                        .unwrap_or_else(|_| "https://www.instagram.com".to_string())
+                } else {
+                    base.trim().to_string()
+                };
+                match resolve_instagram_media(
+                    &shared.http_client,
+                    &page,
+                    &base_url,
+                    &spec.headers,
+                    spec.public_only,
+                )
+                .await
+                {
+                    Ok(ig_post) => {
+                        let item0 = &ig_post.items[0];
+                        let mut ig_headers = HashMap::new();
+                        ig_headers.insert(
+                            "User-Agent".to_string(),
+                            "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36".to_string(),
+                        );
+                        ig_headers.insert(
+                            "Referer".to_string(),
+                            "https://www.instagram.com/".to_string(),
+                        );
+
+                        // A retry resolves the post again (P7-9): its other items already
+                        // exist as jobs and must not be added a second time.
+                        let siblings_exist = shared
+                            .storage
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.has_children(job_id).ok())
+                            .unwrap_or(false);
+                        if ig_post.items.len() > 1 && !siblings_exist {
+                            for item in ig_post.items.iter().skip(1) {
+                                let sibling_id = Uuid::new_v4().to_string();
+                                let sibling_rec = download_storage::DownloadRecord {
+                                    id: sibling_id.clone(),
+                                    kind: download_storage::DownloadKind::Plain,
+                                    parent_id: Some(job_id.to_string()),
+                                    url: item.url.clone(),
+                                    filename: item.filename.clone(),
+                                    directory: spec.dir.to_string_lossy().to_string(),
+                                    category: match item.kind {
+                                        download_ytdlp::instagram::InstagramItemKind::Audio => {
+                                            "Music".to_string()
+                                        }
+                                        download_ytdlp::instagram::InstagramItemKind::Video => {
+                                            "Video".to_string()
+                                        }
+                                        download_ytdlp::instagram::InstagramItemKind::Photo => {
+                                            "Other".to_string()
+                                        }
+                                    },
+                                    connections: spec.connections as u32,
+                                    total_bytes: None,
+                                    status: "queued".to_string(),
+                                    validator: None,
+                                    ranges: true,
+                                    safe_headers_json: String::new(),
+                                    public_only: spec.public_only,
+                                    error_code: None,
+                                    error_message: None,
+                                    final_path: None,
+                                    created_at: iso8601_now(),
+                                    updated_at: iso8601_now(),
+                                    completed_at: None,
+                                    speed_limit: 0,
+                                    file_exists_policy: None,
+                                    queue_name: None,
+                                };
+                                if let Ok(storage) = shared.storage.lock() {
+                                    let _ = storage.upsert_download(&sibling_rec);
+                                }
+                                let sibling_auth = Some(RequestAuth {
+                                    custom_headers: ig_headers.clone(),
+                                    public_only: spec.public_only,
+                                    ..Default::default()
+                                });
+                                let sibling_spec = PlainSpec {
+                                    url: item.url.clone(),
+                                    filename: item.filename.clone(),
+                                    dir: spec.dir.clone(),
+                                    connections: spec.connections,
+                                    auth: sibling_auth,
+                                };
+                                safe_lock(&shared.jobs).insert(
+                                    sibling_id.clone(),
+                                    JobEntry {
+                                        kind: JobKind::Plain(sibling_spec),
+                                        phase: Phase::Preparing,
+                                        start_when_ready: true,
+                                        speed_limit: None,
+                                        file_exists_policy: None,
+                                    },
+                                );
+                                spawn_prepare(
+                                    Arc::clone(shared),
+                                    &tokio::runtime::Handle::current(),
+                                    sibling_id,
+                                );
+                            }
+                        }
+
+                        let ext = download_ytdlp::instagram::extension_of(
+                            &item0.url,
+                            if item0.kind == download_ytdlp::instagram::InstagramItemKind::Video {
+                                "mp4"
+                            } else {
+                                "jpg"
+                            },
+                        );
+                        let title = if ig_post.items.len() > 1 {
+                            item0
+                                .filename
+                                .strip_suffix(&format!(".{ext}"))
+                                .unwrap_or(&item0.filename)
+                                .to_string()
+                        } else {
+                            ig_post.title.clone()
+                        };
+
+                        download_ytdlp::Resolved {
+                            title,
+                            ext: ext.clone(),
+                            video: download_ytdlp::Track {
+                                url: item0.url.clone(),
+                                headers: ig_headers,
+                                ext,
+                                filesize: None,
+                            },
+                            audio: None,
+                        }
+                    }
+                    Err(ig_err) => return Err(ig_err),
+                }
+            } else {
+                let lower = msg.to_lowercase();
+                if lower.contains("unavailable")
+                    || lower.contains("private")
+                    || lower.contains("deleted")
+                    || lower.contains("not available")
+                    || lower.contains("geo-restricted")
+                    || lower.contains("login")
+                {
+                    return Err(("SKIPPED".to_string(), format!("Skipped: {msg}")));
+                } else {
+                    return Err(("RESOLVE_FAILED".to_string(), msg));
+                }
+            }
+        }
+    };
 
     // yt-dlp's headers plus the browser's; the job's public_only policy covers the media URLs
     // too (checked on every request, A5.15).
@@ -1083,6 +1367,8 @@ async fn resolve_step(
     };
     let name = if spec.filename.trim().is_empty() {
         download_files::sanitize_filename(&format!("{}.{}", r.title, r.ext))
+    } else if !has_media_extension(&spec.filename) && !r.ext.trim().is_empty() {
+        format!("{}.{}", spec.filename, r.ext)
     } else {
         spec.filename.clone()
     };
@@ -2626,9 +2912,13 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
             }
 
             let scheduler = QueueScheduler::new();
+            let mut were_running: Vec<String> = Vec::new();
             if let Ok(st) = storage.lock() {
                 if let Ok(saved_queues) = st.load_queues() {
                     for q in saved_queues {
+                        if q.is_running {
+                            were_running.push(q.name.clone());
+                        }
                         scheduler.create_or_update_queue(&q.name, q.max_simultaneous as usize);
                         let schedule_type = match q.schedule_type {
                             1 => download_core::scheduler::ScheduleType::Once,
@@ -2758,15 +3048,28 @@ pub unsafe extern "C" fn df_engine_create(parts_dir: *const c_char) -> DfEngineH
                 }
             });
 
+            // Queues that were running when the app stopped (or crashed) continue where they were.
+            for name in &were_running {
+                let jobs = shared.scheduler.start_queue(name);
+                start_queued(&shared, runtime.handle(), name, jobs);
+            }
+
             // 1-second background queue scheduler tick task (P5-2)
             let tick_shared = Arc::clone(&shared);
             let tick_rt = runtime.handle().clone();
             runtime.spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
                 interval.tick().await; // Initial tick fires immediately, consume it
+                let mut saved_running: HashMap<String, bool> = HashMap::new();
                 loop {
                     interval.tick().await;
                     let events = tick_shared.scheduler.tick();
+                    for q in tick_shared.scheduler.list_queues() {
+                        if saved_running.insert(q.name.clone(), q.is_running) != Some(q.is_running)
+                        {
+                            persist_queue_config(&tick_shared, &q.name);
+                        }
+                    }
                     for ev in events {
                         // Stop time reached: pause what was running (it waits at the queue's front).
                         pause_jobs(&tick_shared, &ev.stopped_jobs);
@@ -3191,15 +3494,23 @@ pub unsafe extern "C" fn df_download_add_with_headers(
         }
 
         // P3-4 & P4-2: If same URL is already actively downloading or preparing, return its existing ID
+        // ... but only a job with the same public_only policy (A5.15): a page's request must not
+        // come back as a hand-added job, nor a hand-added one as a page's public-only job (the
+        // cause of the redownload_keeps_the_public_only_policy flake, Phase 12F review).
         {
+            let public_only = !headers_json.is_null();
             let active = safe_lock(&ctx.active_jobs);
             let jobs = safe_lock(&ctx.jobs);
             for (id, entry) in jobs.iter() {
                 let is_active = active.contains_key(id) || entry.start_when_ready;
                 if is_active {
+                    let policy_of =
+                        |a: &Option<RequestAuth>| a.as_ref().is_some_and(|a| a.public_only);
                     let matches_url = match &entry.kind {
-                        JobKind::Plain(s) => s.url == url_str,
-                        JobKind::Adaptive { video, .. } => video.url == url_str,
+                        JobKind::Plain(s) => s.url == url_str && policy_of(&s.auth) == public_only,
+                        JobKind::Adaptive { video, .. } => {
+                            video.url == url_str && policy_of(&video.auth) == public_only
+                        }
                         _ => false,
                     };
                     if matches_url {
@@ -3901,7 +4212,7 @@ fn start_job_internal(shared: &Arc<Shared>, rt: &tokio::runtime::Handle, id: Str
                 entry.start_when_ready = true;
                 Action::Probe
             }
-            Phase::Ready if resolve_again => {
+            Phase::Ready if matches!(entry.kind, JobKind::Resolve(_)) || resolve_again => {
                 entry.phase = Phase::Preparing;
                 entry.start_when_ready = true;
                 Action::Probe
@@ -3974,7 +4285,9 @@ fn persist_queue_config(shared: &Shared, name: &str) {
         power_action: c.power_action.to_u32() as i32,
         is_sync: q.is_sync_queue(),
         sync_interval_secs: c.sync_interval_secs,
-        is_running: false,
+        // Saved so a queue that was running (a playlist batch, "Start now") resumes after a
+        // restart or a crash.
+        is_running: q.is_running,
     };
     if let Ok(st) = shared.storage.lock() {
         let _ = st.save_queue(&rec);
@@ -5039,17 +5352,34 @@ pub unsafe extern "C" fn df_download_refresh_adaptive(
             }
         }
 
-        if let Err(_e) =
-            ctx.runtime
+        let mut need_prepare = false;
+        if !v_id.is_empty() {
+            match ctx
+                .runtime
                 .block_on(ctx.engine.refresh_job_url(&v_id, video_url, v_auth.clone()))
-        {
-            return DF_ERR_ENGINE;
+            {
+                Ok(_) => {}
+                Err(download_core::EngineError::NotFound(_)) => {
+                    need_prepare = true;
+                }
+                Err(_) => return DF_ERR_ENGINE,
+            }
+        } else {
+            need_prepare = true;
         }
-        if let Err(_e) =
-            ctx.runtime
+        if !a_id.is_empty() {
+            match ctx
+                .runtime
                 .block_on(ctx.engine.refresh_job_url(&a_id, audio_url, a_auth.clone()))
-        {
-            return DF_ERR_ENGINE;
+            {
+                Ok(_) => {}
+                Err(download_core::EngineError::NotFound(_)) => {
+                    need_prepare = true;
+                }
+                Err(_) => return DF_ERR_ENGINE,
+            }
+        } else {
+            need_prepare = true;
         }
 
         {
@@ -5083,6 +5413,14 @@ pub unsafe extern "C" fn df_download_refresh_adaptive(
                 rec.updated_at = iso8601_now();
                 let _ = storage.upsert_download(&rec);
             }
+        }
+
+        if need_prepare {
+            spawn_prepare(
+                Arc::clone(&ctx.shared),
+                ctx.runtime.handle(),
+                id_str.to_string(),
+            );
         }
 
         emit_status(
@@ -5577,6 +5915,7 @@ pub unsafe extern "C" fn df_queue_start(
         };
         let ctx = &*(handle as *const EngineContext);
         let jobs_to_start = ctx.scheduler.start_queue(queue_name_str);
+        persist_queue_config(ctx, queue_name_str);
         start_queued(
             &ctx.shared,
             ctx.runtime.handle(),
@@ -5607,6 +5946,7 @@ pub unsafe extern "C" fn df_queue_stop(handle: DfEngineHandle, queue_name: *cons
         let running = ctx.scheduler.stop_queue(queue_name_str);
         pause_jobs(ctx, &running);
         persist_queue_items(ctx, queue_name_str);
+        persist_queue_config(ctx, queue_name_str);
         DF_OK
     })
 }
@@ -6740,6 +7080,281 @@ pub unsafe extern "C" fn df_download_add_resolved_with_format(
             job_id.clone(),
         );
         write_job_id(&job_id, out_job_id, out_job_id_size);
+        DF_OK
+    })
+}
+
+pub type DfPlaylistResolveCb = Option<
+    unsafe extern "C" fn(status_code: c_int, result_json: *const c_char, user_data: *mut c_void),
+>;
+
+#[derive(serde::Deserialize)]
+pub struct PlaylistBatchEntryReq {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    pub index: usize,
+}
+
+#[derive(serde::Deserialize)]
+pub struct PlaylistBatchReq {
+    #[serde(default)]
+    pub playlist_title: Option<String>,
+    #[serde(default)]
+    pub queue_name: Option<String>,
+    pub destination_dir: String,
+    #[serde(default)]
+    pub quality_rule: String,
+    #[serde(default = "default_batch_numbering")]
+    pub number_files: bool,
+    pub entries: Vec<PlaylistBatchEntryReq>,
+}
+
+fn default_batch_numbering() -> bool {
+    true
+}
+
+/// Resolves a playlist or channel URL into flat entries asynchronously (P12F-1).
+///
+/// # Safety
+/// String pointers must be NULL or NUL-terminated; handle must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn df_playlist_resolve(
+    handle: DfEngineHandle,
+    page_url: *const c_char,
+    headers_json: *const c_char,
+    cb: DfPlaylistResolveCb,
+    user_data: *mut c_void,
+) -> c_int {
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || page_url.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let url_str = match req_str(page_url) {
+            Ok(u) => u.trim().to_string(),
+            Err(e) => return e,
+        };
+        if !(url_str.starts_with("http://") || url_str.starts_with("https://")) {
+            return DF_ERR_ENGINE;
+        }
+        let public_only = !headers_json.is_null();
+        let ctx = &*(handle as *const EngineContext);
+        let shared = Arc::clone(&ctx.shared);
+        let user_ptr = user_data as usize;
+
+        ctx.runtime.spawn(async move {
+            if public_only {
+                if let Ok(parsed) = url::Url::parse(&url_str) {
+                    if let Err(e) = shared.http_client.check_public(&parsed).await {
+                        if let Some(callback) = cb {
+                            let err_msg = CString::new(format!("Blocked by policy: {e}")).unwrap();
+                            callback(DF_ERR_ENGINE, err_msg.as_ptr(), user_ptr as *mut c_void);
+                        }
+                        return;
+                    }
+                }
+            }
+            let configured = shared
+                .storage
+                .lock()
+                .ok()
+                .and_then(|s| s.get_setting_or_default("ytdlp.path").ok())
+                .unwrap_or_default();
+            let configured =
+                (!configured.trim().is_empty()).then(|| PathBuf::from(configured.trim()));
+            let Some(bin) = download_ytdlp::find(configured.as_deref()) else {
+                if let Some(callback) = cb {
+                    let err_msg = CString::new("yt-dlp is not installed").unwrap();
+                    callback(DF_ERR_NOT_FOUND, err_msg.as_ptr(), user_ptr as *mut c_void);
+                }
+                return;
+            };
+
+            let proxy = shared.http_client.proxy();
+            let proxy_url = proxy.proxy_url();
+            let res = download_ytdlp::resolve_playlist_with_proxy(
+                &bin,
+                &url_str,
+                proxy_url.as_deref(),
+                Some(5000),
+                std::time::Duration::from_secs(120),
+            )
+            .await;
+
+            if let Some(callback) = cb {
+                match res {
+                    Ok(pl) => {
+                        let json = serde_json::to_string(&pl).unwrap_or_default();
+                        let json_c = CString::new(json).unwrap();
+                        callback(DF_OK, json_c.as_ptr(), user_ptr as *mut c_void);
+                    }
+                    Err(e) => {
+                        let err_c = CString::new(e.to_string()).unwrap();
+                        callback(DF_ERR_ENGINE, err_c.as_ptr(), user_ptr as *mut c_void);
+                    }
+                }
+            }
+        });
+
+        DF_OK
+    })
+}
+
+/// Asynchronously adds a playlist batch of download jobs into a dedicated queue (P12F-1).
+///
+/// # Safety
+/// String pointers must be NULL or NUL-terminated; handle must be valid; out_batch_id writable.
+#[no_mangle]
+pub unsafe extern "C" fn df_download_add_playlist_batch(
+    handle: DfEngineHandle,
+    batch_json: *const c_char,
+    headers_json: *const c_char,
+    out_batch_id: *mut c_char,
+    out_batch_id_size: u32,
+) -> c_int {
+    ffi_guard!(DF_ERR_PANIC, {
+        if handle.is_null() || batch_json.is_null() {
+            return DF_ERR_NULL_PTR;
+        }
+        let batch_str = match req_str(batch_json) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let req: PlaylistBatchReq = match serde_json::from_str(batch_str) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(
+                    "[download-ffi] Failed to parse playlist batch JSON: {:?}",
+                    e
+                );
+                return DF_ERR_INVALID_UTF8;
+            }
+        };
+        if req.entries.is_empty() {
+            return DF_OK;
+        }
+        // The app never picks a quality on its own (2026-11-13): no rule, no batch.
+        if req.quality_rule.trim().is_empty() {
+            return DF_ERR_ENGINE;
+        }
+
+        let ctx = &*(handle as *const EngineContext);
+        let public_only = !headers_json.is_null();
+        let dest_dir = PathBuf::from(&req.destination_dir);
+        let _ = std::fs::create_dir_all(&dest_dir);
+
+        let q_name = req
+            .queue_name
+            .filter(|q| !q.trim().is_empty())
+            .or_else(|| req.playlist_title.clone().filter(|t| !t.trim().is_empty()))
+            .unwrap_or_else(|| "Playlist".to_string());
+
+        // A new playlist queue runs one entry at a time, in order; a queue the user already has
+        // keeps its own limit.
+        if ctx.scheduler.get_queue(&q_name).is_none() {
+            ctx.scheduler.create_or_update_queue(&q_name, 1);
+            persist_queue_config(ctx, &q_name);
+        }
+
+        let format_selector = download_ytdlp::format_selector_for_quality_rule(&req.quality_rule);
+        // "Audio only (MP3)": yt-dlp has no MP3 to offer, so each entry is converted when it
+        // completes (P7-7; stored, so it survives a restart).
+        let mp3 = {
+            let r = req.quality_rule.trim();
+            (r.eq_ignore_ascii_case("audio_mp3") || r.eq_ignore_ascii_case("mp3"))
+                .then(|| download_core::convert::ConvertTarget::parse("mp3", 0))
+                .flatten()
+        };
+        let batch_id = Uuid::new_v4().to_string();
+
+        let mut job_ids = Vec::with_capacity(req.entries.len());
+
+        for entry in &req.entries {
+            let entry_id = Uuid::new_v4().to_string();
+            let auth = parse_auth_from_headers_json(&entry.url, headers_json);
+
+            let clean_title = download_files::sanitize_filename(&entry.title);
+            let final_name = if req.number_files {
+                format!("{:03} - {}", entry.index, clean_title)
+            } else if let Some(ref f) = entry.filename {
+                download_files::sanitize_filename(f)
+            } else {
+                clean_title
+            };
+
+            let spec = ResolveSpec {
+                dir: dest_dir.clone(),
+                filename: final_name.clone(),
+                connections: 4,
+                public_only,
+                headers: auth.map(|a| a.custom_headers).unwrap_or_default(),
+                format: Some(format_selector.clone()),
+            };
+
+            let rec = download_storage::DownloadRecord {
+                id: entry_id.clone(),
+                kind: download_storage::DownloadKind::Plain,
+                parent_id: None,
+                url: entry.url.clone(),
+                filename: final_name,
+                directory: dest_dir.to_string_lossy().to_string(),
+                category: if req.quality_rule.to_lowercase().starts_with("audio")
+                    || req.quality_rule.to_lowercase().contains("mp3")
+                    || req.quality_rule.to_lowercase().contains("m4a")
+                {
+                    "Audio".to_string()
+                } else {
+                    "Video".to_string()
+                },
+                connections: 4,
+                total_bytes: None,
+                status: "queued".to_string(),
+                validator: None,
+                ranges: true,
+                safe_headers_json: String::new(),
+                public_only,
+                error_code: None,
+                error_message: None,
+                final_path: None,
+                created_at: iso8601_now(),
+                updated_at: iso8601_now(),
+                completed_at: None,
+                speed_limit: 0,
+                file_exists_policy: None,
+                queue_name: Some(q_name.clone()),
+            };
+
+            if let Ok(storage) = ctx.storage.lock() {
+                let _ = storage.upsert_download(&rec);
+                let _ = storage.set_resolved_source(&entry_id, &entry.url, Some(&format_selector));
+                if let Some(target) = &mp3 {
+                    let (f, k) = target.as_setting();
+                    let _ = storage.set_conversion(&entry_id, Some((&f, k, Some(&entry.title))));
+                }
+            }
+            if let Some(target) = &mp3 {
+                if let Ok(mut m) = ctx.conversions.lock() {
+                    m.insert(
+                        entry_id.clone(),
+                        (target.clone(), Some(entry.title.clone())),
+                    );
+                }
+            }
+
+            register(ctx, &entry_id, JobKind::Resolve(spec), Phase::Ready);
+            ctx.scheduler.assign_job(&q_name, &entry_id, false);
+            job_ids.push(entry_id);
+        }
+
+        persist_queue_items(ctx, &q_name);
+
+        let jobs_to_start = ctx.scheduler.start_queue(&q_name);
+        persist_queue_config(ctx, &q_name);
+        start_queued(&ctx.shared, ctx.runtime.handle(), &q_name, jobs_to_start);
+
+        write_job_id(&batch_id, out_batch_id, out_batch_id_size);
         DF_OK
     })
 }

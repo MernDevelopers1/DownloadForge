@@ -45,6 +45,8 @@ public:
     bool startImmediately() const;
     // P7-6: resolve the page with yt-dlp ("extended site support").
     bool useExtendedSites() const;
+    // True when the link's host is (a subdomain of) a site yt-dlp handles; ticks the box.
+    static bool isExtendedSiteUrl(const QString& url);
     // Format selector for yt-dlp of the row the user chose; empty when none is chosen.
     QString ytdlpFormat() const;
     // Output conversion of the chosen row ("mp3" for Audio only), else empty.

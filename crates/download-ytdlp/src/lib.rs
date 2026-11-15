@@ -14,6 +14,8 @@ use serde::Deserialize;
 use thiserror::Error;
 use tokio::process::Command;
 
+pub mod instagram;
+
 #[derive(Debug, Error)]
 pub enum YtdlpError {
     #[error(
@@ -50,6 +52,76 @@ pub struct Resolved {
     pub audio: Option<Track>,
 }
 
+/// One entry in a playlist.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PlaylistEntry {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub duration: Option<f64>,
+    /// If unavailable (e.g. private, deleted, geo-blocked), reason why. None if available.
+    pub unavailable_reason: Option<String>,
+}
+
+/// A parsed playlist or multi-video page.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Playlist {
+    pub id: String,
+    pub title: String,
+    pub entries: Vec<PlaylistEntry>,
+    pub webpage_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum QualityError {
+    #[error("{0}")]
+    NoFormatMatching(String),
+}
+
+/// Evaluates a target max height (e.g. 720) against available heights.
+/// Returns the highest available height <= max_height, or an error if none match.
+pub fn select_quality_height(
+    available_heights: &[u32],
+    max_height: u32,
+) -> Result<u32, QualityError> {
+    let mut best: Option<u32> = None;
+    for &h in available_heights {
+        if h <= max_height {
+            if let Some(curr) = best {
+                if h > curr {
+                    best = Some(h);
+                }
+            } else {
+                best = Some(h);
+            }
+        }
+    }
+    best.ok_or_else(|| {
+        QualityError::NoFormatMatching(format!("Skipped: no format \u{2264} {max_height}p"))
+    })
+}
+
+/// Constructs a yt-dlp format selector for a given quality rule (e.g. "720p", "audio_m4a").
+pub fn format_selector_for_quality_rule(rule: &str) -> String {
+    let trimmed = rule.trim();
+    if let Some(stripped) = trimmed.strip_suffix('p') {
+        if let Ok(h) = stripped.parse::<u32>() {
+            return format!("bestvideo[height<={h}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]");
+        }
+    }
+    if trimmed.eq_ignore_ascii_case("audio_m4a") || trimmed.eq_ignore_ascii_case("m4a") {
+        return "bestaudio[ext=m4a]/bestaudio/ba".into();
+    }
+    if trimmed.eq_ignore_ascii_case("audio_mp3") || trimmed.eq_ignore_ascii_case("mp3") {
+        return "bestaudio/ba".into();
+    }
+    if trimmed.is_empty() {
+        "bv*+ba/b".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[derive(Deserialize)]
 struct RawFormat {
     url: Option<String>,
@@ -74,15 +146,29 @@ struct RawInfo {
     requested_formats: Option<Vec<RawFormat>>,
     #[serde(rename = "_type")]
     kind: Option<String>,
+    #[serde(default)]
+    entries: Option<Vec<serde_json::Value>>,
 }
 
 /// Parses `yt-dlp --dump-single-json` output.
 pub fn parse(json: &str) -> Result<Resolved, YtdlpError> {
     let info: RawInfo =
         serde_json::from_str(json).map_err(|e| YtdlpError::BadOutput(e.to_string()))?;
-    if info.kind.as_deref() == Some("playlist") {
+    if info.kind.as_deref() == Some("playlist")
+        && info.url.is_none()
+        && info.requested_formats.is_none()
+    {
+        if let Some(entries) = &info.entries {
+            for entry in entries {
+                let entry_str = serde_json::to_string(entry)
+                    .map_err(|e| YtdlpError::BadOutput(e.to_string()))?;
+                if let Ok(res) = parse(&entry_str) {
+                    return Ok(res);
+                }
+            }
+        }
         return Err(YtdlpError::Failed(
-            "this is a playlist; open a single video".into(),
+            "empty playlist or no playable entries".into(),
         ));
     }
     let title = info.title.unwrap_or_else(|| "video".into());
@@ -137,6 +223,112 @@ pub fn parse(json: &str) -> Result<Resolved, YtdlpError> {
         ext,
         video,
         audio: None,
+    })
+}
+
+fn collect_entries(
+    val: &serde_json::Value,
+    out: &mut Vec<PlaylistEntry>,
+    max_entries: usize,
+) -> Result<(), YtdlpError> {
+    if let Some(entries_arr) = val.get("entries").and_then(|e| e.as_array()) {
+        if out.len() + entries_arr.len() > max_entries {
+            return Err(YtdlpError::Failed(format!(
+                "playlist exceeds limit of {max_entries} entries"
+            )));
+        }
+        for item in entries_arr {
+            let kind = item.get("_type").and_then(|k| k.as_str()).unwrap_or("");
+            if kind == "playlist" || item.get("entries").and_then(|e| e.as_array()).is_some() {
+                collect_entries(item, out, max_entries)?;
+            } else {
+                if out.len() >= max_entries {
+                    return Err(YtdlpError::Failed(format!(
+                        "playlist exceeds limit of {max_entries} entries"
+                    )));
+                }
+                let id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("video")
+                    .to_string();
+                let url_str = item
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.get("webpage_url").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                let full_url = if url_str.starts_with("http://") || url_str.starts_with("https://")
+                {
+                    url_str.to_string()
+                } else if !id.is_empty() {
+                    format!("https://www.youtube.com/watch?v={id}")
+                } else {
+                    url_str.to_string()
+                };
+                let duration = item.get("duration").and_then(|v| v.as_f64());
+
+                let mut unavailable = None;
+                if let Some(avail) = item.get("availability").and_then(|v| v.as_str()) {
+                    if avail == "private" || avail == "needs_auth" || avail == "subscriber_only" {
+                        unavailable = Some(avail.to_string());
+                    }
+                }
+                if unavailable.is_none() {
+                    let lower = title.to_lowercase();
+                    if (lower.starts_with('[') && lower.ends_with(']'))
+                        && (lower.contains("private")
+                            || lower.contains("deleted")
+                            || lower.contains("unavailable"))
+                    {
+                        unavailable =
+                            Some(title.trim_matches(|c| c == '[' || c == ']').to_string());
+                    }
+                }
+
+                out.push(PlaylistEntry {
+                    id,
+                    title,
+                    url: full_url,
+                    duration,
+                    unavailable_reason: unavailable,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses `yt-dlp --flat-playlist --dump-single-json` output.
+/// Refuses playlists with more than `max_entries` (default: 5,000) and never allocates before the bound.
+pub fn parse_playlist(json: &str, max_entries: usize) -> Result<Playlist, YtdlpError> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| YtdlpError::BadOutput(e.to_string()))?;
+    let id = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("playlist")
+        .to_string();
+    let webpage_url = val
+        .get("webpage_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut entries = Vec::new();
+    collect_entries(&val, &mut entries, max_entries)?;
+    Ok(Playlist {
+        id,
+        title,
+        entries,
+        webpage_url,
     })
 }
 
@@ -251,6 +443,68 @@ pub async fn resolve_with_proxy(
         return Err(YtdlpError::Failed(line.trim().chars().take(300).collect()));
     }
     parse(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Resolves a playlist URL with `--flat-playlist --dump-single-json`.
+pub async fn resolve_playlist(
+    bin: &Path,
+    page_url: &str,
+    max_entries: Option<usize>,
+    timeout: Duration,
+) -> Result<Playlist, YtdlpError> {
+    resolve_playlist_with_proxy(bin, page_url, None, max_entries, timeout).await
+}
+
+/// Resolves a playlist URL with `--flat-playlist --dump-single-json` and an optional proxy.
+pub async fn resolve_playlist_with_proxy(
+    bin: &Path,
+    page_url: &str,
+    proxy: Option<&str>,
+    max_entries: Option<usize>,
+    timeout: Duration,
+) -> Result<Playlist, YtdlpError> {
+    if !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
+        return Err(YtdlpError::Failed(
+            "only http(s) pages can be resolved".into(),
+        ));
+    }
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "--ignore-config",
+        "--dump-single-json",
+        "--flat-playlist",
+        "--no-warnings",
+        "--no-progress",
+    ]);
+    let mut _secret_cfg = None;
+    if let Some(p) = proxy.filter(|p| !p.trim().is_empty()) {
+        if p.contains('@') {
+            let cfg = PrivateConfig::write(&format!("--proxy {p}\n"))?;
+            cmd.arg("--config-locations").arg(&cfg.0);
+            _secret_cfg = Some(cfg);
+        } else {
+            cmd.args(["--proxy", p]);
+        }
+    }
+    cmd.args(["--", page_url])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| YtdlpError::Timeout(timeout.as_secs()))??;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("unknown error");
+        return Err(YtdlpError::Failed(line.trim().chars().take(300).collect()));
+    }
+    parse_playlist(
+        &String::from_utf8_lossy(&out.stdout),
+        max_entries.unwrap_or(5000),
+    )
 }
 
 /// A yt-dlp config file readable only by this user, deleted on drop.

@@ -357,3 +357,70 @@ async fn test_bridge_forwards_the_chosen_output_format() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Review fix (Phase 12F): the extension's "Download playlist" sends `{action: "playlist"}`.
+/// The bridge must hand it to the desktop (which opens the playlist dialog) with the page's
+/// headers, so the desktop keeps public_only; a non-HTTP URL is refused before any IPC.
+#[tokio::test]
+async fn test_bridge_forwards_a_playlist_request_to_the_desktop() {
+    use tokio::io::AsyncBufReadExt;
+    let dir = std::env::temp_dir().join(format!("df-bridge-pl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let refused = bridge_request(
+        &dir,
+        br#"{"action":"playlist","protocolVersion":2,"url":"file:///etc/passwd","headers":{}}"#,
+    )
+    .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+
+    let sock = dir.join("desktop.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let info = dir.join("ipc.json");
+    std::fs::write(
+        &info,
+        serde_json::json!({"socket": sock, "token": "tok"}).to_string(),
+    )
+    .unwrap();
+    let msg = serde_json::json!({"action": "playlist", "protocolVersion": 2,
+        "url": "https://www.youtube.com/playlist?list=PL123",
+        "headers": {"cookie": "SID=1", "user-agent": "UA/1"}})
+    .to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_downloadforge-bridge"))
+        .arg("chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/")
+        .env("DOWNLOADFORGE_IPC_INFO", &info)
+        .env("XDG_DATA_HOME", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(&(msg.len() as u32).to_le_bytes())
+        .await
+        .unwrap();
+    stdin.write_all(msg.as_bytes()).await.unwrap();
+    stdin.flush().await.unwrap();
+    let (conn, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the bridge never contacted the desktop")
+        .unwrap();
+    let mut line = String::new();
+    tokio::io::BufReader::new(conn)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(payload["action"], "playlist");
+    assert_eq!(
+        payload["url"],
+        "https://www.youtube.com/playlist?list=PL123"
+    );
+    assert_eq!(payload["headers"]["cookie"], "SID=1");
+    assert_eq!(payload["headers"]["user-agent"], "UA/1");
+    drop(stdin);
+    let _ = child.wait().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

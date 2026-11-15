@@ -338,6 +338,31 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
         nullptr
     );
 
+    if (rc == DF_ERR_ENGINE) {
+        // If this is an adaptive stream job (separate video and audio tracks), refresh via df_download_refresh_adaptive
+        bool audioOk = false;
+        QString audioUrl = QInputDialog::getText(
+            this,
+            tr("Refresh Adaptive Audio Stream"),
+            tr("If this is a separate video+audio download, enter the new audio stream URL:"),
+            QLineEdit::Normal,
+            newUrl,
+            &audioOk
+        );
+        if (audioOk && !audioUrl.trimmed().isEmpty()) {
+            int32_t adaptiveRc = df_download_refresh_adaptive(
+                m_engineHandle,
+                jobId.toUtf8().constData(),
+                newUrl.toUtf8().constData(),
+                audioUrl.trimmed().toUtf8().constData(),
+                nullptr
+            );
+            if (adaptiveRc == DF_OK) {
+                rc = DF_OK;
+            }
+        }
+    }
+
     if (rc == DF_OK) {
         // Keep the table's address in step with the engine's.
         TableDownloadEntry updated = *entry;

@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [ main, "phase-**" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ main ]
 
@@ -155,4 +156,87 @@ jobs:
         run: |
           cd android
           ./gradlew testDebugUnitTest
+
+  release:
+    name: Build & Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [rust-check, windows-cross-check, desktop-ctest, extension-tests, packaging-smoke, android-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt6 and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev qt6-multimedia-dev libqt6multimedia6 cmake ninja-build libsqlite3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk || true
+
+      - name: Build Desktop application
+        run: |
+          cmake -S desktop -B desktop/build -GNinja -DCMAKE_BUILD_TYPE=Release
+          cmake --build desktop/build
+
+      - name: Build Linux packaging (.deb & portable bundle)
+        run: |
+          ./packaging/linux/build-deb.sh
+          ./packaging/linux/build-appimage.sh --portable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build WebExtension packages
+        run: |
+          node extension/build.mjs
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Build and sign Android release APKs
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd android
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
+            KEYSTORE_FILE="$(pwd)/release.keystore" ./gradlew assembleRelease
+            rm -f release.keystore
+          else
+            ./gradlew assembleRelease
+          fi
+
+      - name: Stage release artifacts & compute SHA256SUMS
+        run: |
+          mkdir -p release-dist
+          cp packaging/dist/*.deb release-dist/ 2>/dev/null || true
+          cp packaging/dist/*.tar.gz release-dist/ 2>/dev/null || true
+          cp extension/dist/*.zip release-dist/ 2>/dev/null || true
+          cp android/app/build/outputs/apk/release/*.apk release-dist/ 2>/dev/null || true
+          cd release-dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release and Upload Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-dist/*
+          generate_release_notes: true
+
 

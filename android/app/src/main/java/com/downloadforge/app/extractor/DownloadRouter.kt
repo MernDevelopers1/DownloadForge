@@ -15,6 +15,7 @@ import com.downloadforge.app.service.YtDlpDownloadWorker
  *  5. the site needs a login → tell the user to sign in (Settings → Sign in to sites);
  *  6. an Instagram post with no video (photos, photo + music, carousels) → its items are read from
  *     Instagram with the sign-in cookies and each one goes to the engine.
+ *  7. TikTok refuses yt-dlp with 403/429 → in-app WebView fallback extracts the chosen quality.
  */
 object DownloadRouter {
     sealed class Outcome(val message: String) {
@@ -26,9 +27,16 @@ object DownloadRouter {
         class Failed(message: String) : Outcome(message)
         /** The app never picks a quality itself: the caller shows [probe]'s options, then calls [download]. */
         class Choose(val probe: Probe) : Outcome("Choose a quality")
+        class ChoosePlaylist(val playlist: PlaylistOptions.Playlist) : Outcome("Choose playlist options")
+        class DuplicatePrompt(
+            val title: String,
+            val existingFiles: List<String>,
+            val onOverwrite: () -> Unit,
+            val onRename: () -> Unit
+        ) : Outcome("File already exists")
     }
 
-    fun route(
+    suspend fun route(
         context: Context,
         url: String,
         filename: String?,
@@ -38,12 +46,12 @@ object DownloadRouter {
     ): Outcome {
         val engine = DownloadForgeApplication.instance.engine
         if (RoutingRules.isDirectFile(url)) {
-            val id = engine.addDownloadWithHeaders(url, filename, directory, connections, isPublicOnly, null)
+            val id = engine.addDownloadWithHeaders(url, filename, FileCategories.dirFor(directory, filename, url), connections, isPublicOnly, null)
             return Outcome.EngineJob(id, filename ?: url.substringAfterLast('/').substringBefore('?'))
         }
         if (isPublicOnly && RoutingRules.isPrivateHost(url)) {
             // The engine refuses it with PolicyBlocked; yt-dlp must never see it.
-            val id = engine.addDownloadWithHeaders(url, filename, directory, connections, true, null)
+            val id = engine.addDownloadWithHeaders(url, filename, FileCategories.dirFor(directory, filename, url), connections, true, null)
             return Outcome.EngineJob(id, filename ?: url)
         }
         // Instagram: the app's own request first (www.instagram.com covers videos, photos and
@@ -52,20 +60,32 @@ object DownloadRouter {
         if (InstagramMedia.shortcode(url) != null) {
             instagramItems(url, directory, connections, isPublicOnly)?.let { return it }
         }
+        if (PlaylistOptions.isPlaylistUrl(url)) {
+            val pl = MediaExtractor.probePlaylist(url)
+            if (pl != null) {
+                return Outcome.ChoosePlaylist(pl)
+            }
+        }
         val probe = MediaExtractor.probe(url, context)
         if (probe == null) {
             val err = MediaExtractor.lastError
             if (RoutingRules.isNetworkError(err)) {
                 return Outcome.Failed("Could not reach the site (no connection or it timed out). Check the connection and try again.")
             }
+            // P12F-5 (F-5): TikTok in-app WebView fallback on 403/429
+            if (TikTokMedia.isTikTokUrl(url)) {
+                val fallbackProbe = TikTokMedia.probeWithWebView(context, url)
+                if (fallbackProbe != null) {
+                    return Outcome.Choose(fallbackProbe)
+                }
+            }
             return when {
                 RoutingRules.needsLogin(err) -> Outcome.Failed(MediaExtractor.friendlyErrorFor(err))
                 RoutingRules.unsupportedSite(err) && !MediaExtractor.isSupportedVideoUrl(url) -> {
-                    val id = engine.addDownloadWithHeaders(url, filename, directory, connections, isPublicOnly, null)
+                    val id = engine.addDownloadWithHeaders(url, filename, FileCategories.dirFor(directory, filename, url), connections, isPublicOnly, null)
                     Outcome.EngineJob(id, filename ?: url)
                 }
-                // No list of qualities, no download: the app never picks one itself (a yt-dlp run with
-                // the same request fails the same way, e.g. TikTok's 403, 2026-11-13).
+                // No list of qualities, no download: the app never picks one itself
                 else -> Outcome.Failed(MediaExtractor.friendlyErrorFor(err))
             }
         }
@@ -81,16 +101,24 @@ object DownloadRouter {
         directory: String,
         connections: UInt,
         isPublicOnly: Boolean,
+        // False for a playlist entry: [directory] is already its Video/<playlist> folder.
+        sortByType: Boolean = true,
     ): Outcome {
         val direct = option.direct
+        // IDM-style folders: a single video goes to Video (Music for audio only).
+        val mediaDir = if (sortByType) java.io.File(directory, if (option.audioOnly) "Music" else "Video").path else directory
         if (direct == null) {
-            YtDlpDownloadWorker.enqueue(context, probe.url, height = option.mergeHeight, label = option.label)
+            // A playlist entry passes its numbered name and the playlist's folder.
+            YtDlpDownloadWorker.enqueue(
+                context, probe.url, height = option.mergeHeight, label = option.label,
+                directory = mediaDir, name = filename
+            )
             return Outcome.YtDlp(probe.url)
         }
         val name = filename ?: QualityOptions.fileName(probe.title, option)
         return try {
             val id = DownloadForgeApplication.instance.engine.addDownloadWithHeaders(
-                direct.url, name, directory, connections, isPublicOnly, direct.headersJson
+                direct.url, name, mediaDir, connections, isPublicOnly, direct.headersJson
             )
             Outcome.EngineJob(id, name)
         } catch (e: Exception) {
@@ -98,7 +126,8 @@ object DownloadRouter {
             // The CDN is bound to yt-dlp's session (TikTok): yt-dlp downloads the same format.
             val format = QualityOptions.fallbackFormat(option) ?: throw e
             YtDlpDownloadWorker.enqueue(context, probe.url, height = direct.height, format = format,
-                label = if (option.audioOnly) null else option.label)
+                label = if (option.audioOnly) null else option.label, directory = mediaDir,
+                name = if (sortByType) null else filename)
             Outcome.YtDlp(probe.url)
         }
     }
@@ -119,9 +148,33 @@ object DownloadRouter {
         }
         val items = InstagramMedia.items(post)
         if (items.isEmpty()) return null
+
+        // P12F-5 (F-7): Do not create duplicate (1) files without asking the user
+        val existing = items.filter { java.io.File(FileCategories.dirFor(directory, it.filename, null), it.filename).exists() }
+        if (existing.isNotEmpty()) {
+            return Outcome.DuplicatePrompt(
+                title = "File Already Exists",
+                existingFiles = existing.map { it.filename },
+                onOverwrite = {
+                    val engine = DownloadForgeApplication.instance.engine
+                    val headers = InstagramMedia.downloadHeadersJson()
+                    for (item in items) {
+                        val f = java.io.File(FileCategories.dirFor(directory, item.filename, null), item.filename)
+                        if (f.exists()) f.delete()
+                    }
+                    items.forEach { engine.addDownloadWithHeaders(it.url, it.filename, FileCategories.dirFor(directory, it.filename, null), connections, isPublicOnly, headers) }
+                },
+                onRename = {
+                    val engine = DownloadForgeApplication.instance.engine
+                    val headers = InstagramMedia.downloadHeadersJson()
+                    items.forEach { engine.addDownloadWithHeaders(it.url, it.filename, FileCategories.dirFor(directory, it.filename, null), connections, isPublicOnly, headers) }
+                }
+            )
+        }
+
         val engine = DownloadForgeApplication.instance.engine
         val headers = InstagramMedia.downloadHeadersJson()
-        val ids = items.map { engine.addDownloadWithHeaders(it.url, it.filename, directory, connections, isPublicOnly, headers) }
+        val ids = items.map { engine.addDownloadWithHeaders(it.url, it.filename, FileCategories.dirFor(directory, it.filename, null), connections, isPublicOnly, headers) }
         val name = if (items.size == 1) items[0].filename else "${items.size} items from this post"
         return Outcome.EngineJob(ids, name)
     }

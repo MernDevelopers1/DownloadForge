@@ -6,10 +6,9 @@ Architecture: amd64
 Depends: ffmpeg
 Maintainer: DownloadForge Developers <dev@downloadforge.internal>
 Description: High-performance native multi-connection download accelerator and video grabber
- DownloadForge is a native C++/Rust redevelopment of Internet Download
- Manager (IDM). Features include dynamic chunk re-splitting, multi-connection
- acceleration, YouTube SABR and HLS video stream capture, token-bucket speed
- throttling, SQLite state persistence, and native browser messaging integration
- with Chrome, Brave, Edge, and Firefox.
+ DownloadForge is a native C++/Rust download accelerator and media grabber.
+ Features include dynamic chunk re-splitting, multi-connection acceleration,
+ YouTube SABR, HLS and DASH stream capture, token-bucket speed throttling,
+ BitTorrent/magnet downloads, SQLite state persistence, and native browser
+ messaging integration with Chrome, Brave, Edge, and Firefox.
 Homepage: https://github.com/downloadforge/downloadforge
-Installed-Size: 23016

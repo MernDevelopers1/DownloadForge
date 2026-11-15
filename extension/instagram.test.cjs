@@ -73,3 +73,74 @@ test('itemsFromRecord deduplicates by quality and formats output cleanly', () =>
   assert.match(items[0].filename, /^photography_hub - Sunset over the cliffs/);
   assert.doesNotMatch(items[0].url, /bytestart|byteend/);
 });
+
+test('photo post: returns full size photo candidate with detected format', () => {
+  const record = {
+    shortcode: 'PHOTO123',
+    user: 'alice',
+    caption: 'Lovely flowers in bloom',
+    photos: [
+      { url: 'https://cdn.example/thumb.jpg?stp=dst-jpg', width: 320, height: 320 },
+      { url: 'https://cdn.example/full.jpg?stp=dst-jpg', width: 1080, height: 1080 }
+    ]
+  };
+
+  const items = adapter.itemsFromRecord(record);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].format, 'JPG');
+  assert.equal(items[0].outputFormat, 'jpg');
+  assert.equal(items[0].audioState, 'Photo');
+  assert.equal(items[0].url, 'https://cdn.example/full.jpg?stp=dst-jpg');
+  assert.equal(items[0].quality, '1080x1080');
+  assert.match(items[0].filename, /^alice - Lovely flowers/);
+});
+
+test('carousel post: every item numbered with correct extensions', () => {
+  const record = {
+    shortcode: 'CAROUSEL4',
+    user: 'bob',
+    caption: 'Vacation photo dump',
+    carouselItems: [
+      { url: 'https://cdn.example/p1.jpg?stp=dst-jpg', isVideo: false, quality: '1080x1080' },
+      { url: 'https://cdn.example/v2.mp4', isVideo: true, quality: '1080p' },
+      { url: 'https://cdn.example/p3.webp?stp=dst-webp', isVideo: false, quality: '1080x1080' },
+      { url: 'https://cdn.example/p4.png', isVideo: false, quality: '1080x1080' }
+    ]
+  };
+
+  const items = adapter.itemsFromRecord(record);
+  assert.equal(items.length, 4);
+  assert.match(items[0].filename, /^001 - bob - Vacation photo dump.*\.jpg$/);
+  assert.equal(items[0].audioState, 'Photo');
+
+  assert.match(items[1].filename, /^002 - bob - Vacation photo dump.*\.mp4$/);
+  assert.equal(items[1].audioState, 'Video + audio');
+
+  assert.match(items[2].filename, /^003 - bob - Vacation photo dump.*\.webp$/);
+  assert.equal(items[2].audioState, 'Photo');
+
+  assert.match(items[3].filename, /^004 - bob - Vacation photo dump.*\.png$/);
+  assert.equal(items[3].audioState, 'Photo');
+});
+
+test('photo with music post: returns photo and audio track', () => {
+  const record = {
+    shortcode: 'PHOTOMUSIC',
+    user: 'claire',
+    caption: 'City lights with background tune',
+    photos: [
+      { url: 'https://cdn.example/city.jpg?stp=dst-jpg', width: 1080, height: 1350 }
+    ],
+    musicUrl: 'https://cdn.example/tune.m4a'
+  };
+
+  const items = adapter.itemsFromRecord(record);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].format, 'JPG');
+  assert.equal(items[0].audioState, 'Photo');
+
+  assert.equal(items[1].format, 'M4A');
+  assert.equal(items[1].audioState, 'Audio only');
+  assert.match(items[1].filename, /Audio\.m4a$/);
+});
+

@@ -59,7 +59,7 @@
     if (!record) return [];
     const author = record.author || record.owner || record.user || '';
     const desc = clean(record.caption || record.title || '').slice(0, 80);
-    const title = author ? `${author}: ${desc || 'Facebook video'}` : desc || 'Facebook video';
+    const title = author && desc ? `${author}: ${desc}` : (author ? `${author}'s video` : (desc || 'Facebook video'));
     const base = clean(`${author ? author + ' - ' : ''}${desc || 'Facebook video'}`).slice(0, 90);
     const id = record.id || record.videoId || '';
 
@@ -78,24 +78,65 @@
       const h = Number(f.height) || 0;
       candidates.push({ url, quality: h ? `${h}p` : (f.quality || 'HD'), priority: h || 720 });
     }
+
+    // P12F-6 (Item 9): offer inline DASH manifest heights (1080p/720p/540p...) as rows next to HD/SD
+    const dashManifest = record.dashManifest || record.dash_manifest;
+    if (dashManifest && typeof dashManifest === 'string') {
+      const repRegex = /<Representation\b([^>]+)>/gi;
+      let match;
+      const heights = new Set();
+      while ((match = repRegex.exec(dashManifest)) !== null) {
+        const attrs = match[1];
+        if (/mimeType=["']audio/i.test(attrs)) continue;
+        const hMatch = /\bheight=["'](\d+)["']/i.exec(attrs);
+        const qLabelMatch = /\bFBQualityLabel=["'](\d+)p?["']/i.exec(attrs);
+        const h = hMatch ? parseInt(hMatch[1], 10) : (qLabelMatch ? parseInt(qLabelMatch[1], 10) : 0);
+        if (h && h >= 240 && h <= 4320) {
+          heights.add(h);
+        }
+      }
+      for (const h of Array.from(heights).sort((a, b) => b - a)) {
+        candidates.push({
+          dashManifest,
+          quality: `${h}p`,
+          priority: h
+        });
+      }
+    }
+
     candidates.sort((a, b) => b.priority - a.priority);
 
     const seenUrl = new Set(), seenQ = new Set(), out = [];
     for (const c of candidates) {
-      if (seenUrl.has(c.url) || seenQ.has(c.quality)) continue;
-      seenUrl.add(c.url); seenQ.add(c.quality);
-      out.push({
-        url: c.url,
-        format: 'MP4',
-        outputFormat: 'mp4',
-        quality: c.quality,
-        audioState: 'Video + audio',
-        codecs: 'avc1,mp4a',
-        title,
-        filename: `${base}${id ? ' [' + id + ']' : ''} ${c.quality}.mp4`
-      });
+      const dedupKey = c.url || (c.dashManifest ? `dash-${c.quality}` : '');
+      if (seenUrl.has(dedupKey) || seenQ.has(c.quality)) continue;
+      if (dedupKey) seenUrl.add(dedupKey);
+      seenQ.add(c.quality);
+
+      if (c.dashManifest) {
+        out.push({
+          format: 'MP4',
+          outputFormat: 'mp4',
+          dashManifest: c.dashManifest,
+          quality: c.quality,
+          audioState: 'Video + audio',
+          title,
+          filename: `${base}${id ? ' [' + id + ']' : ''} ${c.quality}.mp4`
+        });
+      } else {
+        out.push({
+          url: c.url,
+          format: 'MP4',
+          outputFormat: 'mp4',
+          quality: c.quality,
+          audioState: 'Video + audio',
+          codecs: 'avc1,mp4a',
+          title,
+          filename: `${base}${id ? ' [' + id + ']' : ''} ${c.quality}.mp4`
+        });
+      }
     }
-    const dashManifest = record.dashManifest || record.dash_manifest;
+
     if (!out.length && dashManifest) {
       out.push({
         format: 'MP4',

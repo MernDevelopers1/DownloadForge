@@ -222,6 +222,23 @@ async fn handle(request: NativeRequest) -> NativeResponse {
             }
             NativeResponse::success_ping()
         }
+        NativeRequest::Playlist { url, headers, .. } => {
+            if let Err(e) = validate_url(&url) {
+                return NativeResponse::error(e);
+            }
+            // The page's headers go along so the desktop keeps public_only (A5.15).
+            let payload = serde_json::json!({
+                "action": "playlist",
+                "url": url,
+                "headers": headers.unwrap_or_default(),
+            });
+            if !ipc::deliver(&payload).await {
+                return NativeResponse::error(
+                    "Could not reach the DownloadForge desktop application.",
+                );
+            }
+            NativeResponse::success_ping()
+        }
     }
 }
 

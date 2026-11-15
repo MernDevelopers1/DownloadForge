@@ -75,6 +75,50 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _qualityPrompt = MutableStateFlow<QualityPrompt?>(null)
     val qualityPrompt: StateFlow<QualityPrompt?> = _qualityPrompt.asStateFlow()
 
+    data class DuplicatePromptState(
+        val title: String,
+        val existingFiles: List<String>,
+        val onOverwrite: () -> Unit,
+        val onRename: () -> Unit
+    )
+    private val _duplicatePrompt = MutableStateFlow<DuplicatePromptState?>(null)
+    val duplicatePrompt: StateFlow<DuplicatePromptState?> = _duplicatePrompt.asStateFlow()
+
+    fun clearDuplicatePrompt() {
+        _duplicatePrompt.value = null
+    }
+
+    data class PlaylistPrompt(
+        val playlist: com.downloadforge.app.extractor.PlaylistOptions.Playlist,
+        val connections: Int,
+        val isPublicOnly: Boolean,
+        val startImmediately: Boolean,
+    )
+    /** A `v=…&list=…` link: the user picks "This video" or "The whole playlist" first. */
+    data class VideoOrPlaylist(val url: String, val filename: String?, val playlist: PlaylistPrompt)
+    private val _videoOrPlaylist = MutableStateFlow<VideoOrPlaylist?>(null)
+    val videoOrPlaylist: StateFlow<VideoOrPlaylist?> = _videoOrPlaylist.asStateFlow()
+
+    fun chooseThisVideo(choice: VideoOrPlaylist) {
+        _videoOrPlaylist.value = null
+        addDownload(
+            com.downloadforge.app.extractor.PlaylistOptions.withoutPlaylist(choice.url), choice.filename,
+            choice.playlist.connections, choice.playlist.isPublicOnly, choice.playlist.startImmediately
+        )
+    }
+
+    fun chooseWholePlaylist(choice: VideoOrPlaylist) {
+        _videoOrPlaylist.value = null
+        _playlistPrompt.value = choice.playlist
+    }
+
+    fun dismissVideoOrPlaylist() {
+        _videoOrPlaylist.value = null
+    }
+
+    private val _playlistPrompt = MutableStateFlow<PlaylistPrompt?>(null)
+    val playlistPrompt: StateFlow<PlaylistPrompt?> = _playlistPrompt.asStateFlow()
+
     /** The link being looked up (spinner), or null. */
     private val _lookingUp = MutableStateFlow<String?>(null)
     val lookingUp: StateFlow<String?> = _lookingUp.asStateFlow()
@@ -130,6 +174,28 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                                 )
                             )
                         }
+                    }
+                }
+                val failedYtdlp = com.downloadforge.app.service.YtDlpDownloadWorker.failedHistory(getApplication())
+                for (f in failedYtdlp) {
+                    val already = list.any { it.id == "ytdlp-failed:" + f.id }
+                    if (!already) {
+                        list.add(
+                            AndroidJobSummary(
+                                id = "ytdlp-failed:" + f.id,
+                                url = f.url,
+                                filename = f.filename,
+                                directory = "",
+                                finalPath = "",
+                                totalBytes = 0uL,
+                                downloadedBytes = 0uL,
+                                status = "error",
+                                category = "Video",
+                                errorCode = "YTDLP_ERROR",
+                                errorMessage = f.error,
+                                isPublicOnly = false
+                            )
+                        )
                     }
                 }
                 _downloads.value = list
@@ -200,6 +266,15 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 )
                 if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.Choose) {
                     _qualityPrompt.value = QualityPrompt(outcome.probe, filename?.ifBlank { null }, connections, isPublicOnly, startImmediately)
+                } else if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.ChoosePlaylist) {
+                    val prompt = PlaylistPrompt(outcome.playlist, connections, isPublicOnly, startImmediately)
+                    if (com.downloadforge.app.extractor.PlaylistOptions.isVideoInPlaylistUrl(url)) {
+                        _videoOrPlaylist.value = VideoOrPlaylist(url, filename?.ifBlank { null }, prompt)
+                    } else {
+                        _playlistPrompt.value = prompt
+                    }
+                } else if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.DuplicatePrompt) {
+                    _duplicatePrompt.value = DuplicatePromptState(outcome.title, outcome.existingFiles, outcome.onOverwrite, outcome.onRename)
                 } else {
                     handleOutcome(outcome, startImmediately)
                 }
@@ -231,6 +306,42 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun cancelQuality() {
         _qualityPrompt.value = null
+    }
+
+    fun dismissPlaylist() {
+        _playlistPrompt.value = null
+    }
+
+    fun downloadPlaylist(
+        prompt: PlaylistPrompt,
+        selectedIndices: Set<Int>,
+        qualityRule: String,
+        numberFiles: Boolean,
+        targetDir: String? = null
+    ) {
+        _playlistPrompt.value = null
+        val baseDir = targetDir ?: DownloadStorageManager.getDownloadDirectory(getApplication()).absolutePath
+        // IDM-style folders: Video/<playlist>, or Music/<playlist> for an audio-only rule.
+        val typeDir = java.io.File(baseDir, if (qualityRule.startsWith("audio", ignoreCase = true) || qualityRule.equals("mp3", true) || qualityRule.equals("m4a", true)) "Music" else "Video")
+        val plDir = java.io.File(typeDir, prompt.playlist.title.replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").trim().ifBlank { "Playlist" })
+        val total = prompt.playlist.entries.size
+        val items = prompt.playlist.entries.mapIndexedNotNull { i, entry ->
+            if (!selectedIndices.contains(i + 1)) return@mapIndexedNotNull null
+            val name = if (numberFiles) {
+                com.downloadforge.app.extractor.PlaylistOptions.formatPlaylistFilename(i + 1, total, entry.title)
+            } else entry.title
+            com.downloadforge.app.extractor.PlaylistBatch.Item(entry.url, name, entry.unavailableReason?.ifBlank { null })
+        }
+        // Review fix (Phase 12F): the batch runs in WorkManager with a saved cursor, so it survives
+        // process death; it used to be a loop in this ViewModel's memory.
+        com.downloadforge.app.service.PlaylistBatchWorker.enqueue(
+            getApplication(),
+            com.downloadforge.app.extractor.PlaylistBatch(
+                prompt.playlist.title, plDir.absolutePath, qualityRule, prompt.connections,
+                prompt.isPublicOnly, prompt.startImmediately, items
+            )
+        )
+        _infoMessage.value = "Playlist \"${prompt.playlist.title}\": ${items.size} videos queued"
     }
 
     private fun handleOutcome(outcome: com.downloadforge.app.extractor.DownloadRouter.Outcome, startImmediately: Boolean) {
@@ -265,6 +376,12 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun removeDownload(jobId: String, deleteFile: Boolean) {
         try {
+            if (jobId.startsWith("ytdlp-failed:")) {
+                val id = jobId.removePrefix("ytdlp-failed:")
+                com.downloadforge.app.service.YtDlpDownloadWorker.removeFailed(getApplication(), id)
+                refresh()
+                return
+            }
             if (jobId.startsWith("ytdlp:")) {
                 val path = jobId.removePrefix("ytdlp:")
                 val file = java.io.File(path)

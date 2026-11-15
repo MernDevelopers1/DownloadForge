@@ -59,14 +59,60 @@
       dashManifest = node.video_dash_manifest;
     }
 
-    if (progressiveUrls.length === 0 && !dashManifest) return null;
+    let photos = [];
+    if (Array.isArray(node.image_versions2?.candidates) && node.image_versions2.candidates.length > 0) {
+      photos = node.image_versions2.candidates.map(c => ({
+        url: stripByteRanges(c.url),
+        width: c.width,
+        height: c.height
+      }));
+    }
+
+    let carouselItems = [];
+    if (Array.isArray(node.carousel_media) && node.carousel_media.length > 0) {
+      for (const item of node.carousel_media) {
+        if (Array.isArray(item.video_versions) && item.video_versions.length > 0) {
+          const best = [...item.video_versions].sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0))[0];
+          if (best?.url) {
+            carouselItems.push({
+              url: stripByteRanges(best.url),
+              width: best.width,
+              height: best.height,
+              isVideo: true,
+              quality: best.height ? `${Math.min(best.width || best.height, best.height)}p` : 'HD'
+            });
+            continue;
+          }
+        }
+        if (Array.isArray(item.image_versions2?.candidates) && item.image_versions2.candidates.length > 0) {
+          const best = [...item.image_versions2.candidates].sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0))[0];
+          if (best?.url) {
+            carouselItems.push({
+              url: stripByteRanges(best.url),
+              width: best.width,
+              height: best.height,
+              isVideo: false,
+              quality: best.width ? `${best.width}x${best.height}` : 'Photo'
+            });
+          }
+        }
+      }
+    }
+
+    const musicUrl = node.music_metadata?.music_info?.music_asset_info?.progressive_download_url ||
+                     node.clips_metadata?.music_info?.music_asset_info?.progressive_download_url || '';
+
+    if (progressiveUrls.length === 0 && !dashManifest && photos.length === 0 && carouselItems.length === 0) return null;
 
     return {
       shortcode,
       user,
       caption: caption.replace(/\s+/g, ' ').slice(0, 100),
       progressiveUrls,
-      dashManifest
+      dashManifest,
+      photos,
+      carouselItems,
+      musicUrl: musicUrl ? stripByteRanges(musicUrl) : ''
     };
   }
 
@@ -118,6 +164,12 @@
       }
       for (const p of record.progressiveUrls) {
         if (p.url) mediaByUrl.set(cleanUrl(p.url), record);
+      }
+      for (const p of (record.photos || [])) {
+        if (p.url) mediaByUrl.set(cleanUrl(p.url), record);
+      }
+      for (const c of (record.carouselItems || [])) {
+        if (c.url) mediaByUrl.set(cleanUrl(c.url), record);
       }
     }
 

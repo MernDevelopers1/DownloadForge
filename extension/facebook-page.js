@@ -34,7 +34,7 @@
     }
   }
 
-  function createRecordFromNode(node) {
+  function createRecordFromNode(node, contextAuthor = '', contextCaption = '') {
     if (!node || typeof node !== 'object') return null;
     const id = String(node.id || node.video_id || node.videoId || '');
     // facebook.com since 2026: `videoDeliveryResponseResult` has `progressive_urls`
@@ -55,8 +55,8 @@
       return null;
     }
 
-    const author = node.owner?.name || node.author?.name || node.actors?.[0]?.name || node.user?.name || '';
-    const caption = node.message?.text || node.story?.text || node.caption || node.title || '';
+    const author = node.owner?.name || node.author?.name || node.actors?.[0]?.name || node.user?.name || node.actor?.name || contextAuthor || '';
+    const caption = node.message?.text || node.story?.text || node.caption || node.title || node.savable_description?.text || contextCaption || '';
 
     return {
       id,
@@ -69,16 +69,19 @@
     };
   }
 
-  function walk(node, depth = 0) {
+  function walk(node, depth = 0, currentAuthor = '', currentCaption = '') {
     if (!node || depth > 25) return;
     if (typeof node !== 'object') return;
 
+    const author = node.owner?.name || node.author?.name || node.actors?.[0]?.name || node.user?.name || node.actor?.name || currentAuthor;
+    const caption = node.message?.text || node.story?.text || node.caption || node.title || node.savable_description?.text || currentCaption;
+
     if (Array.isArray(node)) {
-      for (const item of node) walk(item, depth + 1);
+      for (const item of node) walk(item, depth + 1, author, caption);
       return;
     }
 
-    const record = createRecordFromNode(node);
+    const record = createRecordFromNode(node, author, caption);
     if (record) {
       if (record.id && !mediaById.has(record.id)) {
         mediaById.set(record.id, record);
@@ -91,7 +94,7 @@
 
     for (const key of Object.keys(node)) {
       if (key !== 'formats' && key !== 'video_versions') {
-        walk(node[key], depth + 1);
+        walk(node[key], depth + 1, author, caption);
       }
     }
   }

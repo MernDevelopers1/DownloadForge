@@ -51,9 +51,9 @@ extern "C" {
 
 /**
  * Version of this C contract; compare with df_abi_version() at startup.
- * v12 (Phase 12): yt-dlp format selection on resolved downloads (df_download_add_resolved_with_format).
+ * v13 (Phase 12F): playlist batch downloads and flat playlist extraction (df_download_add_playlist_batch, df_playlist_resolve).
  */
-#define DF_ABI_VERSION         12
+#define DF_ABI_VERSION         13
 
 /* --- Download Job State Codes --- */
 typedef enum df_download_status {
@@ -1077,6 +1077,55 @@ DF_API int32_t df_download_add_resolved_with_format(
     const char* format,
     char* out_job_id,
     uint32_t out_job_id_size
+);
+
+/**
+ * @brief Callback for asynchronous playlist flat-listing (df_playlist_resolve).
+ *
+ * @param status_code DF_OK on success, or a negative error code.
+ * @param result_json UTF-8 JSON string of Playlist on success, or error details on failure.
+ * @param user_data User-provided context pointer.
+ */
+typedef void (*df_playlist_resolve_cb_t)(
+    int32_t status_code,
+    const char* result_json,
+    void* user_data
+);
+
+/**
+ * @brief Resolves a playlist or channel URL into flat entries asynchronously (P12F-1).
+ *
+ * Runs yt-dlp with --flat-playlist --dump-single-json in the engine runtime.
+ * Invokes cb on an engine worker thread when extraction finishes.
+ * If headers_json is provided (non-NULL), public_only is enforced.
+ */
+DF_API int32_t df_playlist_resolve(
+    df_engine_handle_t handle,
+    const char* page_url,
+    const char* headers_json,
+    df_playlist_resolve_cb_t cb,
+    void* user_data
+);
+
+/**
+ * @brief Asynchronously adds a playlist batch of download jobs into a dedicated queue (P12F-1).
+ *
+ * Each entry job stores its source page URL and the quality rule format selector in the DB.
+ * Jobs start in playlist order within their queue.
+ *
+ * @param handle Engine handle.
+ * @param batch_json JSON describing the playlist batch (see PlaylistBatchRequest).
+ * @param headers_json Non-NULL for browser-originated requests (enforces public_only on each entry).
+ * @param out_batch_id Buffer to receive generated batch ID or first job ID.
+ * @param out_batch_id_size Size of out_batch_id buffer.
+ * @return DF_OK on success, negative error code on failure.
+ */
+DF_API int32_t df_download_add_playlist_batch(
+    df_engine_handle_t handle,
+    const char* batch_json,
+    const char* headers_json,
+    char* out_batch_id,
+    uint32_t out_batch_id_size
 );
 
 /**
