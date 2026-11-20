@@ -71,7 +71,9 @@ Section "MainSection" SEC01
   File "${RUST_OUT}\downloadforge-bridge.exe"
   File "${RUST_OUT}\download_ffi.dll"
   File "${DESKTOP_OUT}\downloadforge.exe"
-  ; Qt runtime next to the app (windeployqt output in DESKTOP_OUT): not bundled yet, see P10-0.
+  ; Qt runtime next to the app: the Qt DLLs and plugin folders windeployqt put in DESKTOP_OUT
+  ; (CI: packaging\dist\win64). Without that step nothing more is found here.
+  File /r /x downloadforge.exe /x download_ffi.dll /x downloadforge-bridge.exe "${DESKTOP_OUT}\*.*"
 
   ; Assets
   SetOutPath "$INSTDIR\assets"
@@ -117,6 +119,18 @@ Function un.onUninstSuccess
   MessageBox MB_ICONINFORMATION|MB_OK "$(^Name) was successfully removed from your computer."
 FunctionEnd
 
+!macro RemoveQtDirs
+  RMDir /r "$INSTDIR\platforms"
+  RMDir /r "$INSTDIR\styles"
+  RMDir /r "$INSTDIR\imageformats"
+  RMDir /r "$INSTDIR\iconengines"
+  RMDir /r "$INSTDIR\generic"
+  RMDir /r "$INSTDIR\networkinformation"
+  RMDir /r "$INSTDIR\tls"
+  RMDir /r "$INSTDIR\multimedia"
+  RMDir /r "$INSTDIR\translations"
+!macroend
+
 Section Uninstall
   ; Remove Registry Keys
   DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.downloadforge.nativehost"
@@ -130,6 +144,8 @@ Section Uninstall
   Delete "$DESKTOP\DownloadForge.lnk"
 
   RMDir /r "$INSTDIR\assets"
+  ; Qt plugin folders written by windeployqt.
+  !insertmacro RemoveQtDirs
   Delete "$INSTDIR\*.*"
   RMDir "$INSTDIR"
 

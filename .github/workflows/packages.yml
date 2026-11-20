@@ -1,0 +1,189 @@
+# Builds the three install packages on every push to main (and by hand), so a push is all it
+# takes: the .deb (Linux), the APKs (Android) and the Setup .exe + portable zip (Windows).
+# Each job uploads its files as a workflow artifact; a v* tag also attaches them to a release.
+name: Packages
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deb:
+    name: Linux .deb
+    # Ubuntu 24.04: the .deb then needs glibc >= 2.39 / Qt 6.4+, i.e. Ubuntu 24.04 or newer.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt 6 and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev qt6-multimedia-dev libqt6multimedia6 \
+            libsqlite3-dev cmake ninja-build dpkg-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the desktop app
+        run: |
+          cmake -S desktop -B desktop/build -GNinja -DCMAKE_BUILD_TYPE=Release -DDF_BUILD_TESTS=OFF \
+            -DDF_RUST_PROFILE=release -DDF_RUST_FEATURES=download-ffi/torrent
+          cmake --build desktop/build --target downloadforge-desktop
+
+      - name: Build the .deb
+        run: ./packaging/linux/build-deb.sh
+
+      - name: Check the .deb
+        run: |
+          dpkg-deb -I packaging/dist/*.deb
+          dpkg-deb -c packaging/dist/*.deb | grep -E "usr/bin/downloadforge$|libdownload_ffi.so"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: downloadforge-linux-deb
+          path: packaging/dist/*.deb
+          if-no-files-found: error
+
+  apk:
+    name: Android APKs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Install the NDK the app is pinned to, and cargo-ndk
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
+          cargo install --locked cargo-ndk
+
+      # Release APKs are signed when the four ANDROID_* repository secrets exist (see
+      # docs/RELEASING.md); without them they are built unsigned and only the debug APK installs.
+      - name: Build the release APKs
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          GRADLE_OPTS: -Dorg.gradle.vfs.watch=false
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            export KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
+          fi
+          ./packaging/android/build-apk.sh --release
+          rm -f "$RUNNER_TEMP/release.keystore"
+
+      - name: Build the debug APKs
+        run: cd android && ./gradlew --no-watch-fs assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: downloadforge-android-apk
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+  exe:
+    name: Windows Setup .exe
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Approved by the user 2026-11-20: Qt for Windows through install-qt-action (CI only).
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          arch: win64_msvc2022_64
+          modules: qtmultimedia
+          cache: true
+
+      - name: Build the engine library and the browser bridge
+        run: cargo build --release -p download-bridge -p download-ffi --features download-ffi/torrent
+
+      - name: Build the desktop app
+        run: |
+          cmake -S desktop -B desktop/build -G "Visual Studio 17 2022" -A x64 -DDF_RUST_PROFILE=release -DDF_RUST_FEATURES=download-ffi/torrent -DDF_BUILD_TESTS=OFF
+          cmake --build desktop/build --config Release --target downloadforge-desktop
+
+      - name: Stage the app with its Qt runtime
+        shell: pwsh
+        run: |
+          $stage = "packaging/dist/win64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item desktop/build/Release/downloadforge.exe $stage
+          Copy-Item target/release/download_ffi.dll $stage
+          Copy-Item target/release/downloadforge-bridge.exe $stage
+          windeployqt --release --no-translations --compiler-runtime "$stage/downloadforge.exe"
+          foreach ($f in "downloadforge.exe", "download_ffi.dll", "downloadforge-bridge.exe", "Qt6Core.dll", "Qt6Widgets.dll", "Qt6Network.dll", "platforms/qwindows.dll") {
+            if (-not (Test-Path "$stage/$f")) { throw "missing in the package: $f" }
+          }
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) { $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+            $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          }
+          & $makensis /DRUST_OUT=..\..\target\release /DDESKTOP_OUT=..\dist\win64 packaging\windows\installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse assets packaging/dist/win64/assets
+          Compress-Archive -Path packaging/dist/win64/* -DestinationPath packaging/dist/DownloadForge-0.1.0-windows-x64-portable.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: downloadforge-windows-exe
+          path: |
+            packaging/dist/DownloadForge-Setup-*.exe
+            packaging/dist/DownloadForge-*-windows-x64-portable.zip
+          if-no-files-found: error
+
+  release:
+    name: Attach to the GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ deb, apk, exe ]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: SHA256SUMS
+        run: |
+          cd release-dist
+          find . -type f -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-dist/**
+          generate_release_notes: true

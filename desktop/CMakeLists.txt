@@ -148,15 +148,36 @@ add_executable(downloadforge-desktop
     resources.qrc
 )
 
-# Link Rust C-ABI engine library
-set(DOWNLOADFORGE_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../target/debug")
+# Link Rust C-ABI engine library. Local builds use the debug library; release packages (the
+# Windows CI job) pass -DDF_RUST_PROFILE=release and the package features (F-10: torrent).
+set(DF_RUST_PROFILE "debug" CACHE STRING "Cargo profile of the download-ffi library (debug or release)")
+set(DF_RUST_FEATURES "" CACHE STRING "Cargo features for download-ffi, e.g. download-ffi/torrent")
+option(DF_BUILD_TESTS "Build the desktop tests (they use POSIX APIs)" ON)
+set(DOWNLOADFORGE_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../target/${DF_RUST_PROFILE}")
+set(DF_CARGO_ARGS build -p download-ffi)
+if (DF_RUST_PROFILE STREQUAL "release")
+    list(APPEND DF_CARGO_ARGS --release)
+endif()
+if (DF_RUST_FEATURES)
+    list(APPEND DF_CARGO_ARGS --features ${DF_RUST_FEATURES})
+endif()
+if (WIN32)
+    # MSVC: link the cdylib's import library. Plain "download_ffi" would pick the staticlib
+    # (download_ffi.lib), which does not match the header's dllimport declarations.
+    set(DF_ENGINE_LIBS "${DOWNLOADFORGE_LIB_DIR}/download_ffi.dll.lib")
+else()
+    set(DF_ENGINE_LIBS download_ffi pthread dl m)
+endif()
+if (MSVC)
+    add_compile_options(/utf-8)
+endif()
 
 # Always (re)build the Rust cdylib first. `cargo test` does not refresh libdownload_ffi.so, so
 # without this the desktop and the ABI test could link a stale library (found at the Phase 2
 # review: header said ABI 4, the loaded library said 3). Cargo is a no-op when nothing changed.
 find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
 add_custom_target(download_ffi_rust ALL
-    COMMAND ${CARGO_EXECUTABLE} build -p download-ffi
+    COMMAND ${CARGO_EXECUTABLE} ${DF_CARGO_ARGS}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
     COMMENT "Building Rust engine library (download-ffi)"
     USES_TERMINAL
@@ -165,11 +186,12 @@ add_dependencies(downloadforge-desktop download_ffi_rust)
 target_link_directories(downloadforge-desktop PRIVATE ${DOWNLOADFORGE_LIB_DIR})
 target_link_libraries(downloadforge-desktop PRIVATE
     ${QT_LIBRARIES}
-    download_ffi
-    pthread
-    dl
-    m
+    ${DF_ENGINE_LIBS}
 )
+if (WIN32)
+    # The installer and its shortcuts start "downloadforge.exe"; no console window.
+    set_target_properties(downloadforge-desktop PROPERTIES OUTPUT_NAME downloadforge WIN32_EXECUTABLE TRUE)
+endif()
 
 # Configure runtime RPATH so the executable locates libdownload_ffi.so
 set_target_properties(downloadforge-desktop PROPERTIES
@@ -178,6 +200,9 @@ set_target_properties(downloadforge-desktop PROPERTIES
 )
 
 # --- Tests (ctest --test-dir desktop/build) ---
+if (NOT DF_BUILD_TESTS)
+    return()
+endif()
 enable_testing()
 add_executable(test_c_abi ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_c_abi.cpp)
 target_link_directories(test_c_abi PRIVATE ${DOWNLOADFORGE_LIB_DIR})
