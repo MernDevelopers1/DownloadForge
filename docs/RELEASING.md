@@ -4,6 +4,31 @@ This document outlines the end-to-end checklist and release workflow for Downloa
 
 ---
 
+## 0. Packages from GitHub Actions (the normal way, 2026-11-20)
+
+Every push to `main` runs `.github/workflows/packages.yml`, which builds all three packages:
+
+| Job | Runner | Output (artifact) |
+|---|---|---|
+| `deb` | Ubuntu 24.04 | `downloadforge-linux-deb`: `downloadforge_0.1.0_amd64.deb` (Ubuntu 24.04 or newer) |
+| `apk` | Ubuntu 24.04 | `downloadforge-android-apk`: release APKs (signed when the secrets below exist, else `*-release-unsigned.apk`) + debug APKs |
+| `exe` | Windows Server 2022 (MSVC, Qt 6.8.3 via `jurplel/install-qt-action`, NSIS) | `downloadforge-windows-exe`: `DownloadForge-Setup-0.1.0-x64.exe` + portable zip |
+
+Download them from the run's page (Actions → Packages → the run → Artifacts). A `v*` tag also
+creates a GitHub Release with all files and `SHA256SUMS`. The run can also be started by hand
+(Actions → Packages → Run workflow). `ci.yml` keeps running the tests on every push.
+
+One-time setup on GitHub:
+1. Repository → Settings → Actions → General: allow actions (including third-party actions
+   `dtolnay/rust-toolchain`, `jurplel/install-qt-action`, `softprops/action-gh-release`) and give
+   the workflow token "Read and write permissions" (needed for releases on a tag).
+2. Optional, for installable release APKs: Settings → Secrets and variables → Actions → add
+   `ANDROID_KEYSTORE_BASE64` (`base64 -w0 release.keystore`), `ANDROID_KEYSTORE_PASSWORD`,
+   `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`. Keep the keystore itself out of git and use the
+   same key for every release.
+
+---
+
 ## 1. Pre-Flight Verification
 
 Before creating a release tag or building distribution artifacts:
@@ -89,8 +114,8 @@ Execute packaging scripts to produce release assets in `packaging/dist/`:
      `KEYSTORE_FILE=... KEYSTORE_PASSWORD=... KEY_ALIAS=... KEY_PASSWORD=... ./gradlew assembleRelease`.
      Without them the outputs are `*-release-unsigned.apk`, which Android will not install. Keep
      the keystore out of git and use the **same** key for every release, or users cannot update.
-   - **CI signing:** A tag-triggered release job in `.github/workflows/ci.yml` builds and signs
-     release APKs when repository secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
+   - **CI signing:** the `apk` job in `.github/workflows/packages.yml` signs the release APKs
+     on every run when repository secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
      `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are configured.
 
    **Desktop update feed:** the update checker reads the GitHub Releases API of
