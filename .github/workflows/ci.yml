@@ -25,7 +25,8 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev
+          # ffmpeg/ffprobe: the muxer and conversion tests run the real tools.
+          sudo apt-get install -y libsqlite3-dev ffmpeg
 
       - name: Check code formatting (cargo fmt)
         run: cargo fmt --all -- --check
@@ -34,7 +35,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests (cargo test)
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Run torrent feature test
         run: cargo test -p download-ffi --features torrent --test torrent_ffi
@@ -60,6 +61,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
+
+      - name: Install the MinGW C compiler (ring builds C code)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
 
       - name: Check Windows compilation
         run: cargo check --target x86_64-pc-windows-gnu -p download-core -p download-bridge -p download-ffi
@@ -126,12 +132,22 @@ jobs:
         with:
           targets: aarch64-linux-android, x86_64-linux-android
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk || true
+      # The UniFFI Kotlin bindings and the JNI libraries are generated (not in git):
+      # build-apk.sh makes both, as in packages.yml.
+      - name: Install the NDK the app is pinned to, and cargo-ndk
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
+          cargo install --locked cargo-ndk
+
+      - name: Generate the bindings and build the debug APK
+        env:
+          GRADLE_OPTS: -Dorg.gradle.vfs.watch=false
+        run: ./packaging/android/build-apk.sh
 
       - name: Run Android unit tests
         run: |
           cd android
-          ./gradlew testDebugUnitTest
+          ./gradlew --no-watch-fs testDebugUnitTest
 
   # Packages (.deb, .apk, Setup .exe) and releases: .github/workflows/packages.yml
