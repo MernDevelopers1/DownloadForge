@@ -1,0 +1,52 @@
+{
+ "recorded": "instagram.com/p/Dfmz93XygN0/ inline JSON, 2026-11-16: no music_metadata on a direct load",
+ "script": {
+  "require": [
+   [
+    "ScheduledServerJS",
+    "handle",
+    null,
+    [
+     {
+      "__bbox": {
+       "result": {
+        "data": {
+         "xdt_api__v1__media__shortcode__web_info": {
+          "items": [
+           {
+            "pk": "3770000000000000001",
+            "id": "3770000000000000001_100",
+            "code": "Dfmz93XygN0",
+            "media_type": 1,
+            "user": {
+             "username": "ms._shehzadi_"
+            },
+            "caption": {
+             "text": "Us Now One Day Together Forever"
+            },
+            "image_versions2": {
+             "candidates": [
+              {
+               "width": 1080,
+               "height": 1440,
+               "url": "https://instagram.example.invalid/v/t51.82787-15/photo_n.webp?stp=dst-webp_s1080x1440"
+              },
+              {
+               "width": 720,
+               "height": 960,
+               "url": "https://instagram.example.invalid/v/t51.82787-15/photo_n.webp?stp=dst-webp_s720x960"
+              }
+             ]
+            }
+           }
+          ]
+         }
+        }
+       }
+      }
+     }
+    ]
+   ]
+  ]
+ }
+}

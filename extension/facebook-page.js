@@ -7,6 +7,18 @@
 
   const mediaById = new Map();
   const mediaByUrl = new Map();
+  // Author/caption seen next to (not above) a video id: the watch page keeps the caption in
+  // data.creation_story, the feed in node.comet_sections.content.story (facebook.com, 2026-11-16).
+  const metaById = new Map();
+
+  // Facebook text fields are strings or {text: ...} objects (e.g. a watch page's `title`).
+  const textOf = value => (typeof value === 'string' ? value : (typeof value?.text === 'string' ? value.text : '')).trim();
+
+  // The tab title says "(20+) Video | Facebook" when nothing better is known: not a caption.
+  function usableTitle(value) {
+    const t = String(value || '').replace(/^\(\d+\+?\)\s*/, '').replace(/\s*[\u2014|]\s*Facebook$/i, '').trim();
+    return /^(video|videos|watch|reels?|facebook|home|feed)?$/i.test(t) ? '' : t;
+  }
   const orderedMediaList = [];
 
   function cleanUrl(u) {
@@ -34,18 +46,72 @@
     }
   }
 
-  function createRecordFromNode(node, contextAuthor = '', contextCaption = '') {
+  function extractFacebookDomMeta() {
+    let author = '';
+    let caption = '';
+    try {
+      const ogTitle = usableTitle(document.querySelector('meta[property="og:title"]')?.content || '');
+      const ogDesc = document.querySelector('meta[property="og:description"]')?.content ||
+                     document.querySelector('meta[name="description"]')?.content || '';
+      if (ogTitle) {
+        const dashIdx = ogTitle.indexOf(' - ');
+        if (dashIdx > 0) {
+          author = ogTitle.slice(0, dashIdx).trim();
+          caption = ogTitle.slice(dashIdx + 3).trim();
+        } else {
+          author = ogTitle.trim();
+        }
+      }
+      if (ogDesc && !caption) {
+        caption = ogDesc.trim();
+      }
+      if (!author || !caption) {
+        const docTitle = usableTitle(document.title || '');
+        if (docTitle) {
+          const dashIdx = docTitle.indexOf(' - ');
+          if (dashIdx > 0) {
+            if (!author) author = docTitle.slice(0, dashIdx).trim();
+            if (!caption) caption = docTitle.slice(dashIdx + 3).trim();
+          } else if (!caption) {
+            caption = docTitle;
+          }
+        }
+      }
+      if (!author) {
+        const authorEl = document.querySelector('a[role="link"][href^="/"] strong, [role="main"] h2 a, [role="main"] h1');
+        if (authorEl && authorEl.textContent) author = authorEl.textContent.trim();
+      }
+      if (!caption) {
+        const captionEl = document.querySelector('[role="main"] div[dir="auto"], [data-ad-preview="message"]');
+        if (captionEl && captionEl.textContent) caption = captionEl.textContent.trim().slice(0, 100);
+      }
+    } catch {}
+    return { author, caption };
+  }
+
+  function createRecordFromNode(node, contextAuthor = '', contextCaption = '', contextId = '') {
     if (!node || typeof node !== 'object') return null;
-    const id = String(node.id || node.video_id || node.videoId || '');
+    const id = String(node.id || node.video_id || node.videoId || contextId || '');
+    const vdr = node.videoDeliveryResponseResult || node.videoDeliveryResponseFragment?.videoDeliveryResponseResult || node.playback_video;
     // facebook.com since 2026: `videoDeliveryResponseResult` has `progressive_urls`
     // ([{progressive_url, metadata: {quality: 'HD' | 'SD'}}]) and inline `dash_manifests`.
     const progressive = quality => {
-      if (!Array.isArray(node.progressive_urls)) return '';
-      const p = node.progressive_urls.find(e => e && !e.failure_reason && e.metadata?.quality === quality);
+      const list = Array.isArray(node.progressive_urls)
+        ? node.progressive_urls
+        : (vdr && Array.isArray(vdr.progressive_urls))
+          ? vdr.progressive_urls
+          : null;
+      if (!list) return '';
+      const p = list.find(e => e && !e.failure_reason && e.metadata?.quality === quality);
       return typeof p?.progressive_url === 'string' ? p.progressive_url : '';
     };
-    const inlineDash = Array.isArray(node.dash_manifests)
-      ? node.dash_manifests.find(d => d && !d.failure_reason && typeof d.manifest_xml === 'string')?.manifest_xml || ''
+    const manifests = Array.isArray(node.dash_manifests)
+      ? node.dash_manifests
+      : (vdr && Array.isArray(vdr.dash_manifests))
+        ? vdr.dash_manifests
+        : null;
+    const inlineDash = manifests
+      ? manifests.find(d => d && !d.failure_reason && typeof d.manifest_xml === 'string')?.manifest_xml || ''
       : '';
     const hdUrl = node.playable_url_quality_hd || node.browser_native_hd_url || node.hd_src || node.hdUrl || progressive('HD');
     const sdUrl = node.playable_url || node.browser_native_sd_url || node.sd_src || node.sdUrl || progressive('SD');
@@ -55,10 +121,11 @@
       return null;
     }
 
-    const author = node.owner?.name || node.author?.name || node.actors?.[0]?.name || node.user?.name || node.actor?.name || contextAuthor || '';
-    const caption = node.message?.text || node.story?.text || node.caption || node.title || node.savable_description?.text || contextCaption || '';
+    const ownAuthor = textOf(node.owner?.name) || textOf(node.author?.name) || textOf(node.actors?.[0]?.name) || textOf(node.user?.name) || textOf(node.actor?.name);
+    const author = ownAuthor || contextAuthor || '';
+    const caption = textOf(node.message) || textOf(node.story?.message) || textOf(node.caption) || textOf(node.title) || textOf(node.savable_description) || contextCaption || '';
 
-    return {
+    const record = {
       id,
       author,
       caption: String(caption).slice(0, 100),
@@ -67,35 +134,77 @@
       dashManifest,
       formats: Array.isArray(node.formats) ? node.formats : undefined
     };
+    // An author taken from an enclosing node (e.g. a comment that links to this video) is only a
+    // guess: the video's own owner replaces it (R-8). Not enumerable: never sent to the extension.
+    Object.defineProperty(record, 'authorInherited', { value: !ownAuthor && !!author, writable: true });
+    return record;
   }
 
-  function walk(node, depth = 0, currentAuthor = '', currentCaption = '') {
+  function walk(node, depth = 0, currentAuthor = '', currentCaption = '', currentId = '') {
     if (!node || depth > 25) return;
     if (typeof node !== 'object') return;
 
-    const author = node.owner?.name || node.author?.name || node.actors?.[0]?.name || node.user?.name || node.actor?.name || currentAuthor;
-    const caption = node.message?.text || node.story?.text || node.caption || node.title || node.savable_description?.text || currentCaption;
+    const explicitId = (node.id && /^\d+$/.test(String(node.id))) ? String(node.id) : (node.video_id ? String(node.video_id) : (node.videoId ? String(node.videoId) : ''));
+    const id = explicitId || currentId;
+
+    const ownAuthor = textOf(node.owner?.name) || textOf(node.author?.name) || textOf(node.actors?.[0]?.name) || textOf(node.user?.name) || textOf(node.actor?.name);
+    const ownCaption = textOf(node.message) || textOf(node.creation_story?.message) ||
+      textOf(node.comet_sections?.content?.story?.message) || textOf(node.story?.message) ||
+      textOf(node.story) || textOf(node.caption) || textOf(node.title) || textOf(node.savable_description);
+    const author = ownAuthor || currentAuthor;
+    const caption = ownCaption || currentCaption;
+    if (explicitId && (ownAuthor || ownCaption)) {
+      const meta = metaById.get(explicitId) || {};
+      if (!meta.author && ownAuthor) meta.author = ownAuthor;
+      if (!meta.caption && ownCaption) meta.caption = ownCaption;
+      metaById.set(explicitId, meta);
+    }
 
     if (Array.isArray(node)) {
-      for (const item of node) walk(item, depth + 1, author, caption);
+      for (const item of node) walk(item, depth + 1, author, caption, id);
       return;
     }
 
-    const record = createRecordFromNode(node, author, caption);
+    const record = createRecordFromNode(node, author, caption, id);
     if (record) {
-      if (record.id && !mediaById.has(record.id)) {
-        mediaById.set(record.id, record);
-        orderedMediaList.push(record);
-        if (orderedMediaList.length > 250) orderedMediaList.shift();
+      if (record.id) {
+        if (!mediaById.has(record.id)) {
+          mediaById.set(record.id, record);
+          orderedMediaList.push(record);
+          if (orderedMediaList.length > 250) orderedMediaList.shift();
+        } else {
+          const existing = mediaById.get(record.id);
+          if (!existing.dashManifest && record.dashManifest) existing.dashManifest = record.dashManifest;
+          if (!existing.hdUrl && record.hdUrl) existing.hdUrl = record.hdUrl;
+          if (!existing.sdUrl && record.sdUrl) existing.sdUrl = record.sdUrl;
+          if (!existing.formats && record.formats) existing.formats = record.formats;
+          if (!existing.author && record.author) {
+            existing.author = record.author;
+            existing.authorInherited = record.authorInherited;
+          }
+          if (!existing.caption && record.caption) existing.caption = record.caption;
+        }
       }
-      if (record.hdUrl) mediaByUrl.set(cleanUrl(record.hdUrl), record);
-      if (record.sdUrl) mediaByUrl.set(cleanUrl(record.sdUrl), record);
+      const canonicalRecord = record.id ? mediaById.get(record.id) : record;
+      if (record.hdUrl) mediaByUrl.set(cleanUrl(record.hdUrl), canonicalRecord);
+      if (record.sdUrl) mediaByUrl.set(cleanUrl(record.sdUrl), canonicalRecord);
     }
 
     for (const key of Object.keys(node)) {
       if (key !== 'formats' && key !== 'video_versions') {
-        walk(node[key], depth + 1, author, caption);
+        walk(node[key], depth + 1, author, caption, id);
       }
+    }
+  }
+
+  // GraphQL replies hold one JSON document per line (CometNewsFeed streams 8-24 of them).
+  function processBody(text) {
+    if (typeof text !== 'string' || !text) return;
+    try { processJson(JSON.parse(text)); return; } catch {}
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try { processJson(JSON.parse(trimmed)); } catch {}
     }
   }
 
@@ -127,7 +236,7 @@
         if (isFacebookApi(url)) {
           p.then(r => {
             if (!r.ok) return;
-            r.clone().json().then(processJson).catch(() => {});
+            r.clone().text().then(processBody).catch(() => {});
           }).catch(() => {});
         }
       } catch {}
@@ -142,8 +251,8 @@
       if (isFacebookApi(url)) {
         this.addEventListener('load', () => {
           try {
-            const body = this.responseType === 'json' ? this.response : (this.responseType === '' || this.responseType === 'text') ? JSON.parse(this.responseText) : null;
-            if (body) processJson(body);
+            if (this.responseType === 'json') processJson(this.response);
+            else if (this.responseType === '' || this.responseType === 'text') processBody(this.responseText);
           } catch {}
         });
       }
@@ -156,7 +265,7 @@
       const scripts = document.querySelectorAll('script[type="application/json"]');
       for (const s of scripts) {
         const txt = s.textContent;
-        if (txt && (txt.includes('playable_url') || txt.includes('progressive_url') || txt.includes('dash_manifest') || txt.includes('browser_native_hd_url'))) {
+        if (txt && (txt.includes('playable_url') || txt.includes('progressive_url') || txt.includes('dash_manifest') || txt.includes('browser_native_hd_url') || txt.includes('creation_story'))) {
           try { processJson(JSON.parse(txt)); } catch {}
         }
       }
@@ -212,6 +321,24 @@
     if (!record) {
       parseScripts();
       if (id && mediaById.has(id)) record = mediaById.get(id);
+    }
+
+    if (record && record.id && metaById.has(String(record.id))) {
+      const meta = metaById.get(String(record.id));
+      if (meta.author && (!record.author || record.authorInherited)) {
+        record.author = meta.author;
+        record.authorInherited = false;
+      }
+      if (!record.caption && meta.caption) record.caption = meta.caption;
+    }
+    if (record) {
+      if (!record.author || !record.caption) {
+        try {
+          const domMeta = extractFacebookDomMeta();
+          if (!record.author && domMeta.author) record.author = domMeta.author;
+          if (!record.caption && domMeta.caption) record.caption = domMeta.caption;
+        } catch {}
+      }
     }
 
     window.dispatchEvent(new CustomEvent('df-response-facebook', {

@@ -127,10 +127,14 @@ async fn handle(request: NativeRequest) -> NativeResponse {
             audio_url,
             sabr,
             dash_manifest,
+            dash_height,
             base_url,
             output_format,
             ..
         } => {
+            let dash_height = dash_height
+                .filter(|h| (144..=4320).contains(h))
+                .filter(|_| dash_manifest.is_some());
             // P7-7: the chosen output (MP3/M4A conversion, remux, SRT subtitles); anything else
             // is dropped rather than passed to the desktop.
             let output_format = output_format
@@ -187,6 +191,7 @@ async fn handle(request: NativeRequest) -> NativeResponse {
                 "audio_url": audio_url,
                 "sabr": sabr,
                 "dash_manifest": dash_manifest,
+                "dash_height": dash_height,
                 "base_url": base_url,
                 "headers": headers,
                 "category": if is_media { "Video" } else { "" },

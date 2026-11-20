@@ -3684,7 +3684,11 @@ pub unsafe extern "C" fn df_download_add_adaptive_with_headers(
             status: "probing".to_string(),
             validator: None,
             ranges: true,
-            safe_headers_json: String::new(),
+            // Referer/User-Agent (never cookies): the desktop's browser refresh opens this page (O-3).
+            safe_headers_json: extract_safe_headers_and_public_only(
+                parse_auth_from_headers_json(v_url, headers_json).as_ref(),
+            )
+            .0,
             // Browser jobs (headers given) are public_only like their tracks; refresh reads this (A5.15).
             public_only: !headers_json.is_null(),
             error_code: None,

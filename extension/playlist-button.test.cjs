@@ -41,3 +41,35 @@ test('a playing video on the page keeps its own menu instead of the floating pla
   await new Promise(r=>setTimeout(r,50));
   assert.equal(playlistButtons(hosts).length,0);
 });
+
+test('playlist button extracts video count from playlist header stats (O-8)',async()=>{
+  const hidden={currentSrc:'',src:'',offsetWidth:0,offsetHeight:0,querySelectorAll(){return[];},addEventListener(){},isConnected:true,
+    getBoundingClientRect(){return {top:0,bottom:0,left:0,right:0,width:0,height:0};}};
+  const hosts=[],noop=()=>{};
+  class Observer{observe(){}unobserve(){}disconnect(){}}
+  const runtime={id:'test-extension',sendMessage(){return Promise.resolve({ok:true});},onMessage:{addListener:noop,removeListener:noop}};
+  const headerElem={textContent:'4 videos • 12,345 views • Updated today'};
+  const document={title:'Eugene Cernan - YouTube',
+    documentElement:{appendChild(host){host.parentNode=this;hosts.push(host);},contains(h){return hosts.includes(h);}},
+    querySelector(s){
+      if(s==='video')return hidden;
+      if(s.includes('ytd-playlist-header-renderer'))return headerElem;
+      return null;
+    },
+    querySelectorAll(s){
+      if(s==='video')return [hidden];
+      if(s.includes('ytd-playlist-header-renderer'))return [headerElem];
+      return [];
+    },addEventListener:noop,
+    createElement(){const host={style:{},getBoundingClientRect(){return {top:0,bottom:32,left:0,right:120,width:120,height:32};},remove(){const i=hosts.indexOf(host);if(i>=0)hosts.splice(i,1);},
+      attachShadow(){const root={set innerHTML(v){host.html=v;},querySelector(){return {addEventListener:noop,style:{},getBoundingClientRect(){return {width:120,height:32};}};}};return root;}};return host;}};
+  const url='https://www.youtube.com/playlist?list=PL2aBZuCeDwlRYKXmU8JIMsYuNNuheAm6H';
+  const context={chrome:{runtime},document,location:{href:url,hostname:'www.youtube.com',pathname:'/playlist',origin:'https://www.youtube.com'},
+    window:{},URL,AbortController,ResizeObserver:Observer,MutationObserver:Observer,addEventListener:noop,removeEventListener:noop,
+    requestAnimationFrame(fn){return 1;},cancelAnimationFrame:noop,setTimeout,clearTimeout,dispatchEvent:noop,Event,innerHeight:800,innerWidth:1200,getComputedStyle(){return {};}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'content.js'),'utf8'),context);
+  await new Promise(r=>setTimeout(r,50));
+  const buttons=playlistButtons(hosts);
+  assert.equal(buttons.length,1);
+  assert.match(buttons[0].html,/Download playlist \(4\)/);
+});

@@ -9,6 +9,8 @@
 #include <QClipboard>
 #include <QInputDialog>
 #include <QMessageBox>
+#include <QPushButton>
+#include "JobOrigin.h"
 #include <QKeyEvent>
 #include <QSettings>
 
@@ -313,6 +315,31 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
         return;
     }
 
+    // Separate video/audio (or SABR) streams expire together and are only valid for the browser
+    // session that requested them: they are refreshed from the video's page, never typed (O-3).
+    const JobOrigin origin = jobOrigin(m_engineHandle, jobId);
+    if (needsBrowserRefresh(origin)) {
+        QMessageBox msgBox(this);
+        msgBox.setWindowTitle(tr("Refresh from the browser"));
+        const bool canOpen = isOpenablePage(origin.pageUrl);
+        msgBox.setText(canOpen
+            ? tr("This download has separate video and audio streams, which expire.\n\n"
+                 "DownloadForge opens the video's page. Choose the same quality from the "
+                 "DownloadForge menu there and this download continues with the new streams.")
+            : tr("This download has separate video and audio streams, which expire.\n\n"
+                 "Open the video's page in your browser and choose the same quality from the "
+                 "DownloadForge menu there; this download continues with the new streams."));
+        QAbstractButton* go = msgBox.addButton(canOpen ? tr("Open page") : tr("Wait for the browser"),
+                                               QMessageBox::AcceptRole);
+        msgBox.addButton(QMessageBox::Cancel);
+        msgBox.exec();
+        if (msgBox.clickedButton() == go) {
+            if (canOpen) QDesktopServices::openUrl(QUrl(origin.pageUrl));
+            emit browserRefreshRequested(jobId);
+        }
+        return;
+    }
+
     bool ok = false;
     QString newUrl = QInputDialog::getText(
         this,
@@ -337,31 +364,6 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
         newUrl.toUtf8().constData(),
         nullptr
     );
-
-    if (rc == DF_ERR_ENGINE) {
-        // If this is an adaptive stream job (separate video and audio tracks), refresh via df_download_refresh_adaptive
-        bool audioOk = false;
-        QString audioUrl = QInputDialog::getText(
-            this,
-            tr("Refresh Adaptive Audio Stream"),
-            tr("If this is a separate video+audio download, enter the new audio stream URL:"),
-            QLineEdit::Normal,
-            newUrl,
-            &audioOk
-        );
-        if (audioOk && !audioUrl.trimmed().isEmpty()) {
-            int32_t adaptiveRc = df_download_refresh_adaptive(
-                m_engineHandle,
-                jobId.toUtf8().constData(),
-                newUrl.toUtf8().constData(),
-                audioUrl.trimmed().toUtf8().constData(),
-                nullptr
-            );
-            if (adaptiveRc == DF_OK) {
-                rc = DF_OK;
-            }
-        }
-    }
 
     if (rc == DF_OK) {
         // Keep the table's address in step with the engine's.

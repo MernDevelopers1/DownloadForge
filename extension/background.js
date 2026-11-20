@@ -265,7 +265,9 @@ function validateBridgeMessage(payload) {
     throw new Error('Bridge message requires a valid action');
   }
   if (payload.action === 'download') {
-    if (!payload.url || typeof payload.url !== 'string') {
+    // An inline DASH manifest (Facebook height rows) has no url of its own.
+    const inlineDash = typeof payload.dashManifest === 'string' && payload.dashManifest.length > 0;
+    if (typeof payload.url !== 'string' || (!payload.url && !inlineDash)) {
       throw new Error('Download message requires a string url');
     }
   } else if (payload.action === 'batch_links') {
@@ -345,7 +347,9 @@ async function enqueue(item, tabId) {
   const rawUrl = sabr?.serverAbrStreamingUrl || item.url || (dashManifest ? (baseUrl || '') : '');
   const url = rawUrl ? httpUrl(normalizeMediaUrl(rawUrl)) : '';
   if (!url && !dashManifest) throw new Error('Only direct HTTP and HTTPS links are supported.');
-  let requestHeaders = url ? (requestContext.get(tabId)?.get(url) || requestContext.get(tabId)?.get(rawUrl)) : undefined;
+  let requestHeaders = (tabId !== undefined && tabId !== null && tabId >= 0)
+    ? (url ? (requestContext.get(tabId)?.get(url) || requestContext.get(tabId)?.get(rawUrl)) : undefined)
+    : undefined;
   if (!requestHeaders && tabId >= 0) {
     const tabContext = requestContext.get(tabId);
     if (tabContext && tabContext.size > 0) {
@@ -356,6 +360,24 @@ async function enqueue(item, tabId) {
         }
       }
     }
+  }
+  // Lookup across all tabs when tabId is missing (e.g. Chrome's DownloadItem has no tabId)
+  if (!requestHeaders && (tabId === undefined || tabId === null || tabId < 0)) {
+    for (const [, tabMap] of requestContext) {
+      if (url && tabMap.has(url)) {
+        requestHeaders = { ...tabMap.get(url) };
+        break;
+      }
+      if (rawUrl && tabMap.has(rawUrl)) {
+        requestHeaders = { ...tabMap.get(rawUrl) };
+        break;
+      }
+    }
+  }
+  const ua = item.userAgent || (typeof navigator !== 'undefined' ? navigator.userAgent : '');
+  if (ua) {
+    if (!requestHeaders) requestHeaders = {};
+    if (!requestHeaders['user-agent']) requestHeaders['user-agent'] = ua;
   }
   if ((!requestHeaders || !requestHeaders.cookie) && api.cookies?.getAll && url) {
     try {
@@ -384,7 +406,8 @@ async function enqueue(item, tabId) {
       try { requestHeaders.origin = new URL(effectiveReferer).origin; } catch {}
     }
   }
-  return nativeSend({action: 'download', url: url || '', dashManifest, baseUrl, youtubeFormat:item.youtubeFormat, sabr, startNow:item.startNow===true, audioUrl:httpUrl(item.audioUrl)||undefined, outputFormat:item.outputFormat, filename: item.filename, referer: effectiveReferer, requestHeaders});
+  const dashHeight = dashManifest && Number.isInteger(item.dashHeight) && item.dashHeight >= 144 && item.dashHeight <= 4320 ? item.dashHeight : undefined;
+  return nativeSend({action: 'download', url: url || '', dashManifest, dashHeight, baseUrl, youtubeFormat:item.youtubeFormat, sabr, startNow:item.startNow===true, audioUrl:httpUrl(item.audioUrl)||undefined, outputFormat:item.outputFormat, filename: item.filename, referer: effectiveReferer, requestHeaders});
 }
 function updateSession(key,change) {
   const next = serial.then(async () => {
@@ -528,7 +551,18 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
       const url = typeof message.url === 'string' ? message.url : '';
       if (!url) throw new Error('Playlist URL required');
       const tabId = sender?.tab?.id ?? message.tabId;
-      const headers = tabId ? (requestContext.get(tabId)?.get(url) || {}) : {};
+      let headers = tabId ? (requestContext.get(tabId)?.get(url) || {}) : {};
+      if (!headers['user-agent']) {
+        for (const [, tabMap] of requestContext) {
+          if (tabMap.has(url)) {
+            headers = { ...tabMap.get(url) };
+            break;
+          }
+        }
+      }
+      if (!headers['user-agent']) {
+        headers['user-agent'] = message.userAgent || (typeof navigator !== 'undefined' ? navigator.userAgent : '');
+      }
       return nativeSend({action: 'playlist', url, headers});
     }
     if (message.action === 'bypassNext') {
@@ -544,7 +578,8 @@ const pendingHandoffs=new Map();
 function sharedHandoff(url,item){
   const key=JSON.stringify([item.tabId,item.referrer||'',url]);
   let pending=pendingHandoffs.get(key);if(pending)return pending;
-  pending=enqueue({url,filename:item.filename?.split(/[\\/]/).pop(),referer:item.referrer},item.tabId).finally(()=>pendingHandoffs.delete(key));
+  const userAgent = (typeof navigator !== 'undefined' ? navigator.userAgent : '');
+  pending=enqueue({url,filename:item.filename?.split(/[\\/]/).pop(),referer:item.referrer,userAgent},item.tabId).finally(()=>pendingHandoffs.delete(key));
   pendingHandoffs.set(key,pending);pending.catch(()=>{});return pending;
 }
 api.downloads.onCreated.addListener(async item => {
@@ -590,6 +625,9 @@ api.downloads.onCreated.addListener(async item => {
     await api.downloads.pause(item.id); paused=true;
     await sharedHandoff(url,item);accepted=true;
     await api.downloads.cancel(item.id);
+    if (typeof api.downloads.erase === 'function') {
+      await api.downloads.erase({ id: item.id }).catch(() => {});
+    }
   } catch (e) {
     if(paused&&!accepted)await api.downloads.resume(item.id).catch(()=>{});
     await api.storage.local.set({lastError:accepted?`The browser download could not be canceled; DownloadForge continues the transfer: ${e.message}`:`Browser download was kept: ${e.message}`});

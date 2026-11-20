@@ -144,7 +144,7 @@ fn playlist_entries_exceeding_bound_are_refused() {
 }
 
 #[test]
-fn single_video_parse_no_longer_refuses_playlist_kind() {
+fn parse_refuses_playlist_json_instead_of_silently_picking_first_entry() {
     let json_with_entry = r#"{
         "_type": "playlist",
         "title": "Single In Playlist",
@@ -156,10 +156,17 @@ fn single_video_parse_no_longer_refuses_playlist_kind() {
             }
         ]
     }"#;
-    let r = parse(json_with_entry).expect("parse should extract video from playlist type");
-    assert_eq!(r.title, "Single Video");
-    assert_eq!(r.ext, "mp4");
-    assert_eq!(r.video.url, "https://video.example/file.mp4");
+    let err = parse(json_with_entry).expect_err("parse must refuse playlist type");
+    match err {
+        YtdlpError::Failed(msg) => {
+            assert!(msg.contains("several items"), "{msg}");
+            assert!(
+                !msg.contains("parse_playlist"),
+                "no internal names shown to the user: {msg}"
+            );
+        }
+        other => panic!("expected YtdlpError::Failed, got {other:?}"),
+    }
 }
 
 #[test]

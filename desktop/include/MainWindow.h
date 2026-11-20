@@ -19,12 +19,21 @@
 #include "DownloadStatusDialog.h"
 #include "IpcProtocol.h"
 
+struct JobOrigin;
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 
 public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override;
+
+    bool refreshAdaptiveJob(const QString& jobId, const QString& videoUrl, const QString& audioUrl,
+                            const QByteArray& headersJson = QByteArray());
+    // O-3 browser refresh: wait (10 minutes) for a handoff from this job's page.
+    void beginBrowserRefresh(const QString& jobId, const JobOrigin& origin);
+    // Called for every browser download handoff: true when it refreshed the waiting job.
+    bool tryBrowserRefresh(const QJsonObject& download);
     void quitApplication();
     QLabel* storageWarningBanner() const { return m_storageWarningBanner; }
     df_engine_handle_t engineHandle() const { return m_engineHandle; }
@@ -157,6 +166,10 @@ private:
     void showLinkPicker(const QJsonArray& linksArray);
     // P7-7: format chosen in the browser for the download being handled ("" = none).
     QString m_pendingOutputFormat;
+    QString m_pendingRefreshJobId;
+    QString m_pendingRefreshPage;
+    QString m_pendingRefreshKind;
+    qint64 m_pendingRefreshUntilMs = 0;
     static QString conversionFor(const QString& outputFormat);
     void addFromDialog(class AddDownloadDialog& dlg, const QByteArray& headersJson,
                        const QString& outputFormat = QString());

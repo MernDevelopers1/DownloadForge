@@ -75,11 +75,14 @@
     for (const f of record.formats || []) {
       const url = stripByteRanges(f.url);
       if (!/^https?:/i.test(url)) continue;
+      const w = Number(f.width) || 0;
       const h = Number(f.height) || 0;
-      candidates.push({ url, quality: h ? `${h}p` : (f.quality || 'HD'), priority: h || 720 });
+      const res = (w && h) ? Math.min(w, h) : h;
+      candidates.push({ url, quality: res ? `${res}p` : (f.quality || 'HD'), priority: res || 720 });
     }
 
-    // P12F-6 (Item 9): offer inline DASH manifest heights (1080p/720p/540p...) as rows next to HD/SD
+    // P12F-6 (Item 9) & P12Fb-4 (O-2): offer inline DASH manifest heights (1080p/720p/540p...)
+    // labeled by the short side (e.g. 1080p for 1080x1920 vertical video) as rows next to HD/SD
     const dashManifest = record.dashManifest || record.dash_manifest;
     if (dashManifest && typeof dashManifest === 'string') {
       const repRegex = /<Representation\b([^>]+)>/gi;
@@ -89,17 +92,21 @@
         const attrs = match[1];
         if (/mimeType=["']audio/i.test(attrs)) continue;
         const hMatch = /\bheight=["'](\d+)["']/i.exec(attrs);
+        const wMatch = /\bwidth=["'](\d+)["']/i.exec(attrs);
         const qLabelMatch = /\bFBQualityLabel=["'](\d+)p?["']/i.exec(attrs);
-        const h = hMatch ? parseInt(hMatch[1], 10) : (qLabelMatch ? parseInt(qLabelMatch[1], 10) : 0);
-        if (h && h >= 240 && h <= 4320) {
-          heights.add(h);
+        const h = hMatch ? parseInt(hMatch[1], 10) : 0;
+        const w = wMatch ? parseInt(wMatch[1], 10) : 0;
+        const ql = qLabelMatch ? parseInt(qLabelMatch[1], 10) : 0;
+        const res = (w && h) ? Math.min(w, h) : (ql || h);
+        if (res && res >= 144 && res <= 4320) {
+          heights.add(res);
         }
       }
-      for (const h of Array.from(heights).sort((a, b) => b - a)) {
+      for (const res of Array.from(heights).sort((a, b) => b - a)) {
         candidates.push({
           dashManifest,
-          quality: `${h}p`,
-          priority: h
+          quality: `${res}p`,
+          priority: res
         });
       }
     }
@@ -118,6 +125,8 @@
           format: 'MP4',
           outputFormat: 'mp4',
           dashManifest: c.dashManifest,
+          // The desktop keeps only the video Representations with this short side (R-4).
+          dashHeight: c.priority,
           quality: c.quality,
           audioState: 'Video + audio',
           title,

@@ -17,6 +17,7 @@
 #include <QGroupBox>
 #include <QPointer>
 #include <QCoreApplication>
+#include <QProcess>
 
 namespace {
 // Item data of a quality row: the output conversion it implies ("mp3"), if any.
@@ -56,6 +57,8 @@ void AddDownloadDialog::setupUi()
         "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnStartNow { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnStartNow:hover { background-color: #33EBFF; }"
+        // A disabled button must look disabled (R-11): photo post, or no quality chosen yet.
+        "QPushButton:disabled, QPushButton#btnStartNow:disabled { background-color: #161B22; color: #6E7681; border: 1px solid #30363D; }"
     );
 
     auto *mainLayout = new QVBoxLayout(this);
@@ -285,6 +288,13 @@ bool AddDownloadDialog::isExtendedSiteUrl(const QString& url)
 
 void AddDownloadDialog::onUrlChanged(const QString& text)
 {
+    if (m_comboQuality && m_comboQuality->count() <= 1 && !m_comboQuality->isEnabled()) {
+        resetQualityCombo();
+        if (m_lblProbeStatus) {
+            m_lblProbeStatus->setStyleSheet(QStringLiteral("color: #8B949E; font-style: italic;"));
+        }
+    }
+
     // P12F-6 (Item 8): auto-tick extended sites support for URLs yt-dlp supports.
     if (m_chkExtendedSites && m_chkExtendedSites->isEnabled() && !m_chkExtendedSites->isChecked()
         && isExtendedSiteUrl(text)) {
@@ -319,10 +329,40 @@ void AddDownloadDialog::triggerProbe()
 {
     const QString url = m_editUrl->text().trimmed();
     if (m_chkExtendedSites && m_chkExtendedSites->isChecked()) {
-        ++*m_probeGen; // discard a running HTTP probe of the page itself
+        const int curGen = ++*m_probeGen; // discard a running HTTP probe of the page itself
         m_lblFileSize->setText(tr("Known after resolving"));
         m_lblResumable->setText(tr("Known after resolving"));
         m_lblProbeStatus->setText(tr("The page is resolved with yt-dlp when the download starts."));
+
+        QStringList args;
+        const QString proxyMode = EngineSettings::get(m_engineHandle, "proxy.mode", "system");
+        char ytdlpPathBuf[1024] = {0};
+        if (m_engineHandle && photoProbeArgs(url, proxyMode, &args)
+            && df_ytdlp_find(m_engineHandle, ytdlpPathBuf, sizeof(ytdlpPathBuf)) == DF_OK && ytdlpPathBuf[0]) {
+            const QString ytdlpPath = QString::fromUtf8(ytdlpPathBuf);
+            std::shared_ptr<std::atomic<int>> gen = m_probeGen;
+            QPointer<AddDownloadDialog> guard(this);
+            m_lblProbeStatus->setText(tr("Checking the Instagram post with yt-dlp..."));
+            QThread* thread = QThread::create([ytdlpPath, args, url, curGen, gen, guard]() {
+                QProcess proc;
+                proc.start(ytdlpPath, args);
+                if (!proc.waitForFinished(kPhotoProbeTimeoutMs)) {
+                    proc.kill();
+                    proc.waitForFinished(1000);
+                }
+                const QString stdErr = QString::fromUtf8(proc.readAllStandardError());
+                QMetaObject::invokeMethod(qApp, [guard, curGen, gen, stdErr, url]() {
+                    if (!guard || *gen != curGen) return;
+                    if (isInstagramPhotoPost(url, stdErr)) {
+                        guard->setYtdlpError(stdErr);
+                    } else {
+                        guard->m_lblProbeStatus->setText(tr("The page is resolved with yt-dlp when the download starts."));
+                    }
+                });
+            });
+            connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+            thread->start();
+        }
         return;
     }
     // P7-3: FTP has no separate probe; the download itself checks size and resume support.
@@ -557,13 +597,95 @@ QString AddDownloadDialog::ytdlpConversion() const
     return m_comboQuality->currentData(kConversionRole).toString();
 }
 
+bool AddDownloadDialog::isInstagramPhotoPost(const QString& url, const QString& ytdlpError)
+{
+    const QUrl u(url.trimmed());
+    const QString host = u.host().toLower();
+    if (!(host == QLatin1String("instagram.com") || host.endsWith(QLatin1String(".instagram.com")))) return false;
+    if (!u.path().startsWith(QLatin1String("/p/"))) return false;
+    return ytdlpError.contains(QLatin1String("There is no video in this post"), Qt::CaseInsensitive)
+           || ytdlpError.contains(QLatin1String("No video formats found"), Qt::CaseInsensitive);
+}
+
+bool AddDownloadDialog::photoProbeArgs(const QString& url, const QString& proxyMode, QStringList* args)
+{
+    if (!args || proxyMode == QLatin1String("manual")) return false;
+    const QUrl u(url.trimmed());
+    const QString host = u.host().toLower();
+    if (u.scheme() != QLatin1String("https") || !u.path().startsWith(QLatin1String("/p/"))
+        || !(host == QLatin1String("instagram.com") || host.endsWith(QLatin1String(".instagram.com")))) {
+        return false;
+    }
+    *args = {QStringLiteral("--ignore-config"), QStringLiteral("--simulate"), QStringLiteral("--no-warnings"),
+             QStringLiteral("--"), u.toString()};
+    return true;
+}
+
+void AddDownloadDialog::setYtdlpError(const QString& error)
+{
+    if (error.contains(QStringLiteral("There is no video in this post"), Qt::CaseInsensitive)
+        || error.contains(QStringLiteral("No video formats found"), Qt::CaseInsensitive)) {
+        if (m_lblProbeStatus) {
+            m_lblProbeStatus->setText(tr("Photo post: sign-in needed, use the browser button"));
+            m_lblProbeStatus->setStyleSheet(QStringLiteral("color: #FF7B72; font-weight: bold;"));
+        }
+        if (m_lblFileSize) {
+            m_lblFileSize->setText(tr("Photo / Carousel"));
+        }
+        if (m_lblResumable) {
+            m_lblResumable->setText(tr("Browser session required"));
+        }
+        if (m_comboQuality) {
+            m_comboQuality->clear();
+            m_comboQuality->addItem(tr("Photo post: sign-in needed, use the browser button"), QVariant());
+            m_comboQuality->setEnabled(false);
+            m_comboQuality->setToolTip(tr("Photo post: sign-in needed, use the browser button"));
+        }
+        if (m_btnDownloadNow) {
+            m_btnDownloadNow->setEnabled(false);
+            m_btnDownloadNow->setToolTip(tr("Photo post: sign-in needed, use the browser button"));
+        }
+        if (m_btnDownloadLater) {
+            m_btnDownloadLater->setEnabled(false);
+            m_btnDownloadLater->setToolTip(tr("Photo post: sign-in needed, use the browser button"));
+        }
+    }
+}
+
+void AddDownloadDialog::resetQualityCombo()
+{
+    if (!m_comboQuality) return;
+    m_comboQuality->clear();
+    m_comboQuality->addItem(tr("Choose a quality..."), QVariant());
+    m_comboQuality->addItem(tr("Best available"), QStringLiteral("bv*+ba/b"));
+    for (const int h : {1080, 720, 480, 360}) {
+        m_comboQuality->addItem(
+            tr("%1p").arg(h),
+            QStringLiteral("bv*[height<=%1][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=%1]+ba/b[height<=%1]").arg(h));
+    }
+    m_comboQuality->addItem(tr("Audio only (MP3)"), QStringLiteral("ba[ext=m4a]/ba/b"));
+    m_comboQuality->setItemData(m_comboQuality->count() - 1, QStringLiteral("mp3"), kConversionRole);
+    m_comboQuality->setEnabled(m_chkExtendedSites && m_chkExtendedSites->isChecked());
+    m_comboQuality->setToolTip(QString());
+}
+
 void AddDownloadDialog::updateConfirmButtons()
 {
     // Extended site support needs a quality the user chose; a plain download needs none.
     const bool ok = !useExtendedSites() || !ytdlpFormat().isEmpty();
-    if (m_btnDownloadNow) m_btnDownloadNow->setEnabled(ok);
-    if (m_btnDownloadLater) m_btnDownloadLater->setEnabled(ok);
+    if (m_btnDownloadNow) {
+        m_btnDownloadNow->setEnabled(ok);
+        if (ok) m_btnDownloadNow->setToolTip(QString());
+    }
+    if (m_btnDownloadLater) {
+        m_btnDownloadLater->setEnabled(ok);
+        if (ok) m_btnDownloadLater->setToolTip(tr("Add to queue without starting"));
+    }
     if (m_comboQuality) {
-        m_comboQuality->setToolTip(ok ? QString() : tr("Choose a quality to download"));
+        if (m_comboQuality->count() == 1 && m_comboQuality->itemText(0).contains(QStringLiteral("Photo post"))) {
+            m_comboQuality->setToolTip(tr("Photo post: sign-in needed, use the browser button"));
+        } else {
+            m_comboQuality->setToolTip(ok ? QString() : tr("Choose a quality to download"));
+        }
     }
 }

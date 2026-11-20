@@ -11,6 +11,8 @@ class RoutingRulesTest {
     fun directFilesGoStraightToTheEngine() {
         assertTrue(RoutingRules.isDirectFile("https://example.com/files/setup.zip"))
         assertTrue(RoutingRules.isDirectFile("https://cdn.example.com/a/b/clip.MP4?token=1"))
+        assertTrue(RoutingRules.isDirectFile("https://example.com/notes.txt"))
+        assertTrue(RoutingRules.isDirectFile("https://example.com/data.csv"))
         assertFalse(RoutingRules.isDirectFile("https://www.tiktok.com/@a/video/123"))
         assertFalse(RoutingRules.isDirectFile("https://vimeo.com/76979871"))
         assertFalse(RoutingRules.isDirectFile("not a url"))

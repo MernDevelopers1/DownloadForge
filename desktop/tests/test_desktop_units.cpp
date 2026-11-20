@@ -40,6 +40,8 @@
 #include "BrowserIntegration.h"
 #include "SiteManagerDialog.h"
 #include "LinkPickerDialog.h"
+#include "DashSelect.h"
+#include "JobOrigin.h"
 #include <QTimeEdit>
 #include "MainWindow.h"
 #include <downloadforge.h>
@@ -2068,6 +2070,210 @@ private slots:
             nullptr
         );
         QCOMPARE(adaptiveRc, DF_OK);
+    }
+
+    // P12Fb-2 (O-1): Desktop Add URL for photo posts
+    void addDownloadDialogPhotoPostErrorState()
+    {
+        AddDownloadDialog dlg;
+        dlg.setInitialUrl(QStringLiteral("https://www.instagram.com/p/DfCzywPB9gC/"));
+        auto* chkExtended = dlg.findChild<QCheckBox*>(QStringLiteral("chkExtendedSites"));
+        QVERIFY(chkExtended);
+        chkExtended->setEnabled(true);
+        chkExtended->setChecked(true);
+
+        auto* btnStart = dlg.findChild<QPushButton*>(QStringLiteral("btnStartNow"));
+        auto* btnLater = dlg.findChild<QPushButton*>(QStringLiteral("btnDownloadLater"));
+        auto* comboQuality = dlg.findChild<QComboBox*>(QStringLiteral("comboQuality"));
+        auto* lblStatus = dlg.findChild<QLabel*>(QStringLiteral("lblProbeStatus"));
+        QVERIFY(btnStart && btnLater && comboQuality && lblStatus);
+
+        // When yt-dlp reports there is no video in this post:
+        dlg.setYtdlpError(QStringLiteral("ERROR: [Instagram] DfCzywPB9gC: There is no video in this post\nnull"));
+
+        QCOMPARE(lblStatus->text(), QStringLiteral("Photo post: sign-in needed, use the browser button"));
+        QCOMPARE(comboQuality->currentText(), QStringLiteral("Photo post: sign-in needed, use the browser button"));
+        QVERIFY(!comboQuality->isEnabled());
+        QVERIFY(!btnStart->isEnabled());
+        QVERIFY(!btnLater->isEnabled());
+        QCOMPARE(btnStart->toolTip(), QStringLiteral("Photo post: sign-in needed, use the browser button"));
+        QCOMPARE(btnLater->toolTip(), QStringLiteral("Photo post: sign-in needed, use the browser button"));
+
+        // Confirming must be rejected
+        QVERIFY(!dlg.confirm(true));
+        QVERIFY(!dlg.confirm(false));
+        QVERIFY(dlg.ytdlpFormat().isEmpty());
+
+        // Changing the URL restores the combo box and clears the photo post error
+        dlg.findChild<QLineEdit*>("editUrl")->setText(QStringLiteral("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        QVERIFY(comboQuality->count() > 1);
+        QVERIFY(comboQuality->isEnabled());
+        QVERIFY(!comboQuality->currentText().contains(QStringLiteral("Photo post")));
+    }
+
+    // P12Fb-5 Item 1 (O-3): Adaptive refresh browser caller
+    void adaptiveRefreshFromBrowserCaller()
+    {
+        MainWindow win;
+        df_engine_handle_t h = win.engineHandle();
+        QVERIFY(h != nullptr);
+
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        char jobIdBuf[64] = {0};
+        int32_t rc = df_download_add_adaptive(
+            h,
+            "http://example.com/video_exp.mp4",
+            "http://example.com/audio_exp.m4a",
+            "adaptive_clip.mp4",
+            tmp.path().toUtf8().constData(),
+            4,
+            jobIdBuf,
+            sizeof(jobIdBuf)
+        );
+        QCOMPARE(rc, DF_OK);
+        const QString jobId = QString::fromUtf8(jobIdBuf);
+
+        QVERIFY(win.refreshAdaptiveJob(jobId, "http://example.com/video_refreshed.mp4", "http://example.com/audio_refreshed.m4a"));
+    }
+
+    // Phase 12F-b review R-5: a Facebook height row keeps only the video Representations with
+    // that short side (the engine then takes the best of those), plus the audio. Shape recorded
+    // from facebook.com/watch/?v=1881844386526344 on 2026-11-16 (8 AV1 rows, one AAC).
+    void dashManifestKeepsOnlyTheChosenShortSide()
+    {
+        const QString mpd = QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT14S\"><Period id=\"0\">"
+            "<AdaptationSet id=\"0\" contentType=\"video\" par=\"9:16\">"
+            "<Representation id=\"v223054\" bandwidth=\"223054\" mimeType=\"video/mp4\" width=\"540\" height=\"960\" FBQualityLabel=\"240p\"><BaseURL>https://v.example.invalid/a.mp4</BaseURL><SegmentBase indexRange=\"0-1\"><Initialization range=\"0-1\"/></SegmentBase></Representation>"
+            "<Representation id=\"v683794\" bandwidth=\"683794\" mimeType=\"video/mp4\" width=\"720\" height=\"1280\" FBQualityLabel=\"540p\"><BaseURL>https://v.example.invalid/b.mp4</BaseURL></Representation>"
+            "<Representation id=\"v1250889\" bandwidth=\"1250889\" mimeType=\"video/mp4\" width=\"720\" height=\"1280\" FBQualityLabel=\"720p\"><BaseURL>https://v.example.invalid/c.mp4</BaseURL></Representation>"
+            "<Representation id=\"v1636230\" bandwidth=\"1636230\" mimeType=\"video/mp4\" width=\"1080\" height=\"1920\" FBQualityLabel=\"1080p\"><BaseURL>https://v.example.invalid/d.mp4</BaseURL></Representation>"
+            "</AdaptationSet>"
+            "<AdaptationSet id=\"1\" contentType=\"audio\"><Representation id=\"a51581\" bandwidth=\"51581\" mimeType=\"audio/mp4\"><BaseURL>https://v.example.invalid/e.mp4</BaseURL></Representation></AdaptationSet>"
+            "</Period></MPD>");
+
+        const QString at720 = DashSelect::keepShortSide(mpd, 720);
+        QVERIFY(at720.contains("v683794"));
+        QVERIFY(at720.contains("v1250889"));
+        QVERIFY(!at720.contains("v223054"));
+        QVERIFY(!at720.contains("v1636230"));
+        QVERIFY(at720.contains("a51581"));
+        QVERIFY(at720.contains("urn:mpeg:dash:schema:mpd:2011"));
+        QVERIFY(at720.contains("<SegmentBase") == false || at720.indexOf("<SegmentBase") > at720.indexOf("v683794"));
+
+        const QString at540 = DashSelect::keepShortSide(mpd, 540);
+        QVERIFY(at540.contains("v223054"));
+        QVERIFY(at540.contains("<Initialization range=\"0-1\"/>"));
+        QVERIFY(!at540.contains("v1250889"));
+
+        // A row that is not in the manifest is an error, never "the best one instead".
+        QVERIFY(DashSelect::keepShortSide(mpd, 480).isEmpty());
+        QVERIFY(DashSelect::keepShortSide(QStringLiteral("not xml"), 720).isEmpty());
+    }
+
+    // Phase 12F-b review R-6 (O-3): an adaptive job's browser refresh opens the job's page and
+    // only a handoff from that page refreshes it; another page's video is a new download.
+    void browserRefreshOfAnAdaptiveJobMatchesItsOwnPage()
+    {
+        MainWindow win;
+        df_engine_handle_t h = win.engineHandle();
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QByteArray headers = R"({"Referer":"https://www.youtube.com/watch?v=page1&t=3"})";
+        char jobIdBuf[64] = {0};
+        QCOMPARE(df_download_add_adaptive_with_headers(h, "https://rr1.googlevideo.com/videoplayback?itag=137&expire=1",
+                     "https://rr1.googlevideo.com/videoplayback?itag=140&expire=1", "clip.mp4",
+                     tmp.path().toUtf8().constData(), 4, headers.constData(), jobIdBuf, sizeof(jobIdBuf)),
+                 DF_OK);
+        const QString jobId = QString::fromUtf8(jobIdBuf);
+
+        const JobOrigin origin = jobOrigin(h, jobId);
+        QVERIFY(origin.found);
+        QCOMPARE(origin.kind, QStringLiteral("adaptive"));
+        QCOMPARE(origin.pageUrl, QStringLiteral("https://www.youtube.com/watch?v=page1&t=3"));
+
+        win.beginBrowserRefresh(jobId, origin);
+        QJsonObject other{{"url", "https://rr2.googlevideo.com/videoplayback?itag=137&other"},
+                          {"audio_url", "https://rr2.googlevideo.com/videoplayback?itag=140&other"},
+                          {"headers", QJsonObject{{"Referer", "https://www.youtube.com/watch?v=other"}}}};
+        QVERIFY(!win.tryBrowserRefresh(other));
+
+        QJsonObject same{{"url", "https://rr3.googlevideo.com/videoplayback?itag=137&fresh"},
+                         {"audio_url", "https://rr3.googlevideo.com/videoplayback?itag=140&fresh"},
+                         {"headers", QJsonObject{{"Referer", "https://www.youtube.com/watch?v=page1"}}}};
+        QVERIFY(win.tryBrowserRefresh(same));
+        // Used once: the next handoff from that page is an ordinary download again.
+        QVERIFY(!win.tryBrowserRefresh(same));
+        QVERIFY(jobOrigin(h, jobId).found);
+
+        // A plain job is not offered the browser refresh (its address box and mismatch message stay).
+        char plainBuf[64] = {0};
+        QCOMPARE(df_download_add(h, "https://example.com/file.zip", "file.zip", tmp.path().toUtf8().constData(), 2,
+                                 plainBuf, sizeof(plainBuf)), DF_OK);
+        QVERIFY(!needsBrowserRefresh(jobOrigin(h, QString::fromUtf8(plainBuf))));
+        QVERIFY(needsBrowserRefresh(origin));
+        // The page to open is the job's page, never an expired stream address.
+        QVERIFY(!isOpenablePage(QStringLiteral("https://rr1.googlevideo.com/videoplayback?itag=137")));
+        QVERIFY(isOpenablePage(origin.pageUrl));
+    }
+
+    // Phase 12F-b review R-7: yt-dlp says "No video formats found!" for a photo carousel; the
+    // dialog must treat it as a photo post too, and only for Instagram links.
+    void instagramPhotoPostErrorsAreRecognised()
+    {
+        QVERIFY(AddDownloadDialog::isInstagramPhotoPost(QStringLiteral("https://www.instagram.com/p/DfCzywPB9gC/"),
+                    QStringLiteral("ERROR: [Instagram] DfCzywPB9gC: There is no video in this post")));
+        QVERIFY(AddDownloadDialog::isInstagramPhotoPost(QStringLiteral("https://www.instagram.com/p/DfkkknjD6vm/"),
+                    QStringLiteral("ERROR: [Instagram] DfkkeGVPHic: No video formats found!; please report this issue")));
+        QVERIFY(!AddDownloadDialog::isInstagramPhotoPost(QStringLiteral("https://vimeo.com/1"),
+                    QStringLiteral("ERROR: No video formats found!")));
+        QVERIFY(!AddDownloadDialog::isInstagramPhotoPost(QStringLiteral("https://www.instagram.com/p/x/"),
+                    QStringLiteral("ERROR: HTTP Error 429")));
+        // The probe runs yt-dlp itself: never outside a manual proxy, never with the user's
+        // yt-dlp config, and the URL can never be read as an option.
+        QStringList args;
+        QVERIFY(AddDownloadDialog::photoProbeArgs(QStringLiteral("https://www.instagram.com/p/x/"), QStringLiteral("none"), &args));
+        QCOMPARE(args.first(), QStringLiteral("--ignore-config"));
+        QCOMPARE(args.at(args.size() - 2), QStringLiteral("--"));
+        QCOMPARE(args.last(), QStringLiteral("https://www.instagram.com/p/x/"));
+        QVERIFY(!AddDownloadDialog::photoProbeArgs(QStringLiteral("https://www.instagram.com/p/x/"), QStringLiteral("manual"), &args));
+        QVERIFY(!AddDownloadDialog::photoProbeArgs(QStringLiteral("https://www.youtube.com/watch?v=x"), QStringLiteral("none"), &args));
+    }
+
+    // Phase 12F-b review R-10: on the real post DfkkknjD6vm yt-dlp needs ~25 s before it prints
+    // "No video formats found!" (measured 2026-11-20); a 15 s cap killed it first, so the
+    // photo-post state never appeared. The probe must outlast that with room to spare.
+    void instagramPhotoProbeOutlastsTheRealLookup()
+    {
+        QVERIFY2(AddDownloadDialog::kPhotoProbeTimeoutMs >= 45000,
+                 "the photo-post check is killed before yt-dlp answers for a real carousel");
+    }
+
+    // Phase 12F-b review R-11: the dialog stylesheet had no :disabled rule, so a disabled
+    // "Start Download" (photo post, or no quality chosen) kept the cyan accent and looked
+    // clickable. The rendered button must change when it is disabled.
+    void addDownloadDialogDisabledStartLooksDisabled()
+    {
+        AddDownloadDialog dlg;
+        dlg.resize(640, 520);
+        dlg.show();
+        auto* btnStart = dlg.findChild<QPushButton*>(QStringLiteral("btnStartNow"));
+        QVERIFY(btnStart);
+        const auto centre = [btnStart]() {
+            QApplication::processEvents();
+            const QImage img = btnStart->grab().toImage();
+            // A pixel inside the button but off the label text.
+            return img.pixelColor(4, img.height() / 2);
+        };
+        btnStart->setEnabled(true);
+        const QColor enabled = centre();
+        btnStart->setEnabled(false);
+        const QColor disabled = centre();
+        QCOMPARE(enabled, QColor(QStringLiteral("#00E5FF")));
+        QVERIFY2(disabled != enabled, "a disabled Start Download looks exactly like an enabled one");
     }
 };
 

@@ -1,0 +1,44 @@
+{
+ "recorded": "instagram.com /api/v1/media/<pk>/info/ for Dfmz93XygN0, reviewer's Chrome, 2026-11-16; URL queries and ids replaced",
+ "items": [
+  {
+   "pk": "3770000000000000001",
+   "id": "3770000000000000001_100",
+   "code": "Dfmz93XygN0",
+   "media_type": 1,
+   "user": {
+    "username": "ms._shehzadi_"
+   },
+   "caption": {
+    "text": "Us Now One Day Together Forever"
+   },
+   "image_versions2": {
+    "candidates": [
+     {
+      "width": 1080,
+      "height": 1440,
+      "url": "https://instagram.example.invalid/v/t51.82787-15/photo_n.webp?stp=dst-webp_s1080x1440"
+     },
+     {
+      "width": 720,
+      "height": 960,
+      "url": "https://instagram.example.invalid/v/t51.82787-15/photo_n.webp?stp=dst-webp_s720x960"
+     }
+    ]
+   },
+   "music_metadata": {
+    "audio_type": "licensed_music",
+    "music_canonical_id": "M",
+    "pinned_media_ids": null,
+    "original_sound_info": null,
+    "music_info": {
+     "music_asset_info": {
+      "title": "O Sahiba O Sahiba",
+      "display_artist": "Nadeem-Shravan",
+      "progressive_download_url": "https://audio.example.invalid/o1/v/t2/f2/m69/track.mp4?efg=x"
+     }
+    }
+   }
+  }
+ ]
+}

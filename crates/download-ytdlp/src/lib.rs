@@ -154,21 +154,13 @@ struct RawInfo {
 pub fn parse(json: &str) -> Result<Resolved, YtdlpError> {
     let info: RawInfo =
         serde_json::from_str(json).map_err(|e| YtdlpError::BadOutput(e.to_string()))?;
-    if info.kind.as_deref() == Some("playlist")
+    if (info.kind.as_deref() == Some("playlist") || info.entries.is_some())
         && info.url.is_none()
         && info.requested_formats.is_none()
     {
-        if let Some(entries) = &info.entries {
-            for entry in entries {
-                let entry_str = serde_json::to_string(entry)
-                    .map_err(|e| YtdlpError::BadOutput(e.to_string()))?;
-                if let Ok(res) = parse(&entry_str) {
-                    return Ok(res);
-                }
-            }
-        }
         return Err(YtdlpError::Failed(
-            "empty playlist or no playable entries".into(),
+            "This link has several items (a playlist or a multi-video post): use the playlist download to choose them."
+                .into(),
         ));
     }
     let title = info.title.unwrap_or_else(|| "video".into());

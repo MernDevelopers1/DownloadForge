@@ -101,7 +101,7 @@ test('facebook-page helper intercepts fetch and responds to queries', async () =
   global.window = {
     fetch: async () => ({
       ok: true,
-      clone: () => ({ json: async () => fakeGraphqlBody })
+      clone: () => ({ json: async () => fakeGraphqlBody, text: async () => JSON.stringify(fakeGraphqlBody) })
     }),
     addEventListener: (n, f) => { listeners[n] = f; },
     dispatchEvent: e => dispatched.push(e),
@@ -230,5 +230,163 @@ test('Facebook DASH manifest with inline Representations yields explicit resolut
   };
   const authorItems = adapter.itemsFromRecord(authorOnlyRecord);
   assert.equal(authorItems[0].title, "SpaceX's video");
+});
+
+test('vertical Facebook video labels quality by short side (1080p for 1080x1920) (O-2)', () => {
+  const verticalDashXml = `<MPD>
+    <Period>
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="v1080" bandwidth="4500000" width="1080" height="1920"/>
+        <Representation id="v720" bandwidth="2200000" width="720" height="1280"/>
+      </AdaptationSet>
+      <AdaptationSet mimeType="audio/mp4">
+        <Representation id="audio" bandwidth="128000"/>
+      </AdaptationSet>
+    </Period>
+  </MPD>`;
+
+  const verticalRecord = {
+    id: '1122334455',
+    author: 'Creator',
+    caption: 'Reel vertical video',
+    dashManifest: verticalDashXml,
+    formats: [
+      { width: 1080, height: 1920, url: 'https://video.xx.fbcdn.net/reel_1080.mp4' }
+    ]
+  };
+
+  const items = adapter.itemsFromRecord(verticalRecord);
+  const qualities = items.map(i => i.quality);
+  assert.ok(qualities.includes('1080p'), 'vertical video must be labeled 1080p by short side');
+  assert.ok(!qualities.includes('1920p'), 'vertical video must NOT be labeled 1920p by long side');
+});
+
+test('Facebook feed & profile pages extract height rows via nested videoDeliveryResponseResult (O-2)', async () => {
+  const listeners = {};
+  const dispatched = [];
+  // Feed/profile shape: outer story has id and basic SD url, child attachment has videoDeliveryResponseResult with DASH manifest
+  const feedJson = {
+    data: {
+      node: {
+        id: '9988776655',
+        owner: { name: 'Science Channel' },
+        message: { text: 'Deep ocean exploration' },
+        playable_url: 'https://video.xx.fbcdn.net/feed_sd.mp4',
+        attachments: [
+          {
+            media: {
+              id: '9988776655',
+              videoDeliveryResponseResult: {
+                dash_manifests: [
+                  {
+                    manifest_xml: `<MPD>
+                      <Period>
+                        <AdaptationSet mimeType="video/mp4">
+                          <Representation id="1080" bandwidth="4000000" width="1920" height="1080"/>
+                          <Representation id="720" bandwidth="2000000" width="1280" height="720"/>
+                        </AdaptationSet>
+                      </Period>
+                    </MPD>`,
+                    failure_reason: null
+                  }
+                ],
+                progressive_urls: [
+                  { progressive_url: 'https://video.xx.fbcdn.net/feed_hd.mp4', metadata: { quality: 'HD' } }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  };
+
+  global.window = {
+    fetch: async () => ({
+      ok: true,
+      clone: () => ({ json: async () => feedJson, text: async () => JSON.stringify(feedJson) })
+    }),
+    addEventListener: (n, f) => { listeners[n] = f; },
+    dispatchEvent: e => dispatched.push(e),
+  };
+  global.document = { querySelectorAll: () => [], querySelector: () => null, addEventListener: () => {} };
+  global.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init.detail; } };
+
+  delete require.cache[require.resolve('./facebook-page.js')];
+  require('./facebook-page.js');
+
+  await window.fetch('https://www.facebook.com/api/graphql/');
+  await new Promise(r => setTimeout(r, 10));
+
+  listeners['df-query-facebook']({ detail: { requestId: 'req_feed', id: '9988776655' } });
+  const record = dispatched.at(-1)?.detail?.record;
+  assert.ok(record, 'record must be found for feed post');
+  assert.equal(record.id, '9988776655');
+  assert.ok(record.dashManifest, 'feed record must have dashManifest merged from nested videoDeliveryResponseResult');
+
+  const items = adapter.itemsFromRecord(record);
+  const qualities = items.map(i => i.quality);
+  assert.ok(qualities.includes('1080p'), 'feed menu must include 1080p height row');
+  assert.ok(qualities.includes('720p'), 'feed menu must include 720p height row');
+  assert.ok(qualities.includes('HD'), 'feed menu must include HD');
+  assert.ok(qualities.includes('SD'), 'feed menu must include SD');
+
+  delete global.window;
+  delete global.document;
+  delete global.CustomEvent;
+});
+
+test('Facebook watch page extracts real title from DOM/meta when JSON lacks author/caption (O-2)', async () => {
+  const listeners = {};
+  const dispatched = [];
+  const watchJson = {
+    data: {
+      video: {
+        id: '4455667788',
+        playable_url: 'https://video.xx.fbcdn.net/watch_sd.mp4'
+      }
+    }
+  };
+
+  global.window = {
+    fetch: async () => ({
+      ok: true,
+      clone: () => ({ json: async () => watchJson, text: async () => JSON.stringify(watchJson) })
+    }),
+    addEventListener: (n, f) => { listeners[n] = f; },
+    dispatchEvent: e => dispatched.push(e),
+  };
+  global.document = {
+    querySelectorAll: () => [],
+    querySelector: sel => {
+      if (sel.includes('meta[property="og:title"]')) {
+        return { content: 'NASA - Artemis SLS Test Flight' };
+      }
+      return null;
+    },
+    title: 'NASA - Artemis SLS Test Flight | Facebook',
+    addEventListener: () => {}
+  };
+  global.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init.detail; } };
+
+  delete require.cache[require.resolve('./facebook-page.js')];
+  require('./facebook-page.js');
+
+  await window.fetch('https://www.facebook.com/api/graphql/');
+  await new Promise(r => setTimeout(r, 10));
+
+  listeners['df-query-facebook']({ detail: { requestId: 'req_watch', id: '4455667788' } });
+  const record = dispatched.at(-1)?.detail?.record;
+  assert.ok(record, 'watch record must be found');
+  assert.equal(record.author, 'NASA');
+  assert.equal(record.caption, 'Artemis SLS Test Flight');
+
+  const items = adapter.itemsFromRecord(record);
+  assert.equal(items[0].title, 'NASA: Artemis SLS Test Flight');
+  assert.notEqual(items[0].title, 'Facebook video');
+
+  delete global.window;
+  delete global.document;
+  delete global.CustomEvent;
 });
 
