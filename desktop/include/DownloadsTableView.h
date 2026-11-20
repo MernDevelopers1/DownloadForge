@@ -47,7 +47,8 @@ signals:
     void resumeRequested(const QString& jobId);
     void moveToQueueRequested(const QString& jobId, const QString& queueName);
     void searchShortcutTriggered();
-    void adaptiveRefreshRequested(const QString& jobId, const QString& pageUrl);
+    // An expired adaptive/SABR job: its page was opened; the next handoff from it refreshes the job.
+    void browserRefreshRequested(const QString& jobId);
     // focusJob() cleared the search/category filter to show a row.
     void filtersReset();
 

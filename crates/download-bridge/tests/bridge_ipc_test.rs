@@ -355,6 +355,54 @@ async fn test_bridge_forwards_the_chosen_output_format() {
         let _ = child.wait().await;
     }
 
+    // Phase 12F-b review R-4: the Facebook height row's short side reaches the desktop
+    // (a value outside 144..=4320 is dropped).
+    for (sent, expected) in [
+        (serde_json::json!(540), serde_json::json!(540)),
+        (serde_json::json!(99999), serde_json::Value::Null),
+    ] {
+        let manifest_xml = "<MPD><Period><AdaptationSet contentType=\"video\"><Representation id=\"v\" bandwidth=\"1\" width=\"540\" height=\"960\"><BaseURL>https://video.example.com/v.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>";
+        let msg = serde_json::json!({
+            "action": "download",
+            "protocolVersion": 2,
+            "url": "",
+            "dashManifest": manifest_xml,
+            "dashHeight": sent,
+            "filename": "reel 540p.mp4"
+        })
+        .to_string();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_downloadforge-bridge"))
+            .arg("chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/")
+            .env("DOWNLOADFORGE_IPC_INFO", &info)
+            .env("XDG_DATA_HOME", &dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(&(msg.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        stdin.write_all(msg.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+        let (conn, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(conn)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(payload["dash_manifest"], manifest_xml);
+        assert_eq!(payload["dash_height"], expected, "{sent}");
+        drop(stdin);
+        let _ = child.wait().await;
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

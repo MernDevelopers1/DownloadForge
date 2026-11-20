@@ -38,6 +38,10 @@ pub enum NativeRequest {
         sabr: Option<serde_json::Value>,
         #[serde(rename = "dashManifest", default)]
         dash_manifest: Option<String>,
+        /// Short side of the video row the user chose (Facebook height rows); the desktop keeps
+        /// only those Representations.
+        #[serde(rename = "dashHeight", default)]
+        dash_height: Option<u32>,
         #[serde(rename = "baseUrl", default)]
         base_url: Option<String>,
     },

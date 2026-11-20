@@ -141,7 +141,8 @@
 
     // Attached music audio track (photo + music)
     if (record.musicUrl) {
-      const ext = extensionOf(record.musicUrl, 'm4a');
+      // Instagram serves the track as audio-only MP4: save it as .m4a so it is filed as music.
+      const ext = extensionOf(record.musicUrl, 'm4a') === 'mp4' ? 'm4a' : extensionOf(record.musicUrl, 'm4a');
       const filename = `${base}${id ? ' [' + id + ']' : ''} - Audio.${ext}`;
       out.push({
         url: stripByteRanges(record.musicUrl),

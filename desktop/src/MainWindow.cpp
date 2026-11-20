@@ -1,4 +1,6 @@
 #include "MainWindow.h"
+#include "JobOrigin.h"
+#include "DashSelect.h"
 #include "UpdateChecker.h"
 #include "BatchDownloadDialog.h"
 #include "PlaylistDialog.h"
@@ -163,9 +165,8 @@ void MainWindow::setupUi()
     connect(m_downloadsTable, &DownloadsTableView::filtersReset, this, [this]() {
         if (m_searchEdit) m_searchEdit->clear();
     });
-    connect(m_downloadsTable, &DownloadsTableView::adaptiveRefreshRequested, this, [this](const QString& jobId, const QString& /*pageUrl*/) {
-        m_pendingRefreshJobId = jobId;
-        statusBar()->showMessage(tr("Waiting for browser download to refresh adaptive streams..."), 15000);
+    connect(m_downloadsTable, &DownloadsTableView::browserRefreshRequested, this, [this](const QString& jobId) {
+        beginBrowserRefresh(jobId, jobOrigin(m_engineHandle, jobId));
     });
     m_downloadsTable->setAccessibleName(tr("Downloads"));
     m_categoryTree->setAccessibleName(tr("Categories and queues"));
@@ -707,12 +708,56 @@ bool MainWindow::refreshAdaptiveJob(const QString& jobId, const QString& videoUr
                 m_downloadsTable->sourceModel()->upsertDownload(updated);
             }
         }
-        m_pendingRefreshJobId.clear();
-        m_pendingRefreshUrl.clear();
         statusBar()->showMessage(tr("Adaptive download streams successfully refreshed from browser."), 5000);
         return true;
     }
     return false;
+}
+
+void MainWindow::beginBrowserRefresh(const QString& jobId, const JobOrigin& origin)
+{
+    if (!needsBrowserRefresh(origin)) return;
+    m_pendingRefreshJobId = jobId;
+    m_pendingRefreshPage = origin.pageUrl;
+    m_pendingRefreshKind = origin.kind;
+    m_pendingRefreshUntilMs = QDateTime::currentMSecsSinceEpoch() + 10 * 60 * 1000;
+    statusBar()->showMessage(tr("Waiting for the video's page: choose the same quality in the DownloadForge menu."), 30000);
+}
+
+bool MainWindow::tryBrowserRefresh(const QJsonObject& download)
+{
+    if (m_pendingRefreshJobId.isEmpty()) return false;
+    if (QDateTime::currentMSecsSinceEpoch() > m_pendingRefreshUntilMs) {
+        m_pendingRefreshJobId.clear();
+        return false;
+    }
+    const QJsonObject headers = download.value(QStringLiteral("headers")).toObject();
+    QString referer;
+    for (auto it = headers.begin(); it != headers.end(); ++it) {
+        if (it.key().compare(QLatin1String("referer"), Qt::CaseInsensitive) == 0) referer = it.value().toString();
+    }
+    // Only the job's own page may refresh it; a job saved without its page accepts none.
+    if (m_pendingRefreshPage.isEmpty() || !samePage(referer, m_pendingRefreshPage)) return false;
+
+    const QString jobId = m_pendingRefreshJobId;
+    const QByteArray headersJson = headers.isEmpty() ? QByteArray() : QJsonDocument(headers).toJson(QJsonDocument::Compact);
+    bool refreshed = false;
+    if (m_pendingRefreshKind == QLatin1String("sabr")) {
+        const QJsonObject sabr = download.value(QStringLiteral("sabr")).toObject();
+        if (!sabr.isEmpty() && m_engineHandle) {
+            const QByteArray sabrJson = QJsonDocument(sabr).toJson(QJsonDocument::Compact);
+            refreshed = df_download_refresh_sabr(m_engineHandle, jobId.toUtf8().constData(), sabrJson.constData(),
+                                                 headersJson.isEmpty() ? nullptr : headersJson.constData()) == DF_OK;
+        }
+    } else {
+        refreshed = refreshAdaptiveJob(jobId, download.value(QStringLiteral("url")).toString(),
+                                       download.value(QStringLiteral("audio_url")).toString(), headersJson);
+    }
+    if (!refreshed) return false;
+    m_pendingRefreshJobId.clear();
+    m_pendingRefreshPage.clear();
+    statusBar()->showMessage(tr("Download refreshed from the browser: resume it to continue."), 8000);
+    return true;
 }
 
 void MainWindow::onResumeSelected()
@@ -999,6 +1044,17 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
             QString audioUrl = obj["audio_url"].toString();
             QJsonObject sabr = obj["sabr"].toObject();
             QString dashManifest = obj["dash_manifest"].toString();
+            // R-5: a Facebook height row keeps only that short side's video Representations.
+            const int dashHeight = obj["dash_height"].toInt(0);
+            if (!dashManifest.isEmpty() && dashHeight > 0) {
+                dashManifest = DashSelect::keepShortSide(dashManifest, dashHeight);
+                if (dashManifest.isEmpty()) {
+                    const QString msg = tr("The chosen quality (%1p) is not in this video's stream list. Reopen the menu and choose again.").arg(dashHeight);
+                    statusBar()->showMessage(msg, 15000);
+                    if (m_trayIcon) m_trayIcon->showMessage(tr("Download not added"), msg, QSystemTrayIcon::Warning, 7000);
+                    return;
+                }
+            }
             QString baseUrl = obj["base_url"].toString();
             QJsonObject headers = obj["headers"].toObject();
             QString jobId = obj["job_id"].toString();
@@ -1008,11 +1064,8 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
                 jobId = QUuid::createUuid().toString(QUuid::WithoutBraces);
             }
 
-            if (!m_pendingRefreshJobId.isEmpty() && (!audioUrl.isEmpty() || !sabr.isEmpty())) {
-                const QByteArray headersJson = headers.isEmpty() ? QByteArray() : QJsonDocument(headers).toJson(QJsonDocument::Compact);
-                if (refreshAdaptiveJob(m_pendingRefreshJobId, url, audioUrl, headersJson)) {
-                    return;
-                }
+            if (tryBrowserRefresh(obj)) {
+                return;
             }
 
             handleIncomingDownload(url, filename, category, audioUrl, headers, sabr, jobId, dashManifest, baseUrl);

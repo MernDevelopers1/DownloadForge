@@ -159,7 +159,8 @@ pub fn parse(json: &str) -> Result<Resolved, YtdlpError> {
         && info.requested_formats.is_none()
     {
         return Err(YtdlpError::Failed(
-            "playlist response cannot be parsed as a single video: use parse_playlist".into(),
+            "This link has several items (a playlist or a multi-video post): use the playlist download to choose them."
+                .into(),
         ));
     }
     let title = info.title.unwrap_or_else(|| "video".into());

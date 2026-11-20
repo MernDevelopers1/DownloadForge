@@ -11,7 +11,8 @@ const path = require('node:path');
 
 const instagramAdapter = require('./siteAdapters/instagram.js');
 
-function setupInstagramContentTest(pageUrl, postHtml, scriptsJson) {
+function setupInstagramContentTest(pageUrl, postHtml, scriptsJson, pageResponder = null) {
+  const windowListeners = {};
   const hosts = [];
   const noop = () => {};
   let buttonClickListener = null;
@@ -172,9 +173,19 @@ function setupInstagramContentTest(pageUrl, postHtml, scriptsJson) {
     },
     navigator: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0' },
     window: {
-      addEventListener: noop,
-      removeEventListener: noop,
-      dispatchEvent: noop
+      addEventListener(name, fn) { (windowListeners[name] ||= []).push(fn); },
+      removeEventListener(name, fn) { windowListeners[name] = (windowListeners[name] || []).filter(f => f !== fn); },
+      // A fake instagram-page.js: answers a query after `delayMs`, as the real one does after a
+      // network lookup of a photo post's music.
+      dispatchEvent(event) {
+        if (!pageResponder || event.type !== 'df-query-instagram-media') return;
+        const { record, delayMs } = pageResponder(event.detail);
+        setTimeout(() => {
+          for (const fn of windowListeners['df-response-instagram-media'] || []) {
+            fn({ detail: { requestId: event.detail.requestId, record } });
+          }
+        }, delayMs);
+      }
     },
     URL,
     AbortController,
@@ -363,4 +374,23 @@ test('Instagram photo with music post Dfmz93XygN0 provides photo and audio track
   assert.equal(items[1].audioState, 'Audio only');
   assert.equal(items[1].outputFormat, 'm4a');
   assert.match(items[1].filename, /^artist - New album cover.*\[Dfmz93XygN0\] - Audio\.m4a$/);
+});
+
+test('review R-1: the menu waits for the page helper while it loads a photo post\'s music', async () => {
+  const { hosts, clickDownloadButton } = setupInstagramContentTest(
+    'https://www.instagram.com/p/Dfmz93XygN0/', '', [],
+    () => ({
+      delayMs: 400,
+      record: {
+        shortcode: 'Dfmz93XygN0', user: 'ms._shehzadi_', caption: 'Us Now', progressiveUrls: [], carouselItems: [],
+        photos: [{ url: 'https://instagram.example.invalid/p.webp?stp=dst-webp', width: 1080, height: 1440 }],
+        musicUrl: 'https://audio.example.invalid/track.mp4'
+      }
+    })
+  );
+  assert.equal(hosts.length, 1);
+  await clickDownloadButton();
+  const rows = (hosts[0].appended?.children || []).filter(c => c.className === 'row').map(r => r.textContent);
+  assert.ok(rows.some(t => /Audio only/.test(t)), `rows: ${JSON.stringify(rows)}`);
+  assert.ok(rows.some(t => /1080x1440/.test(t)), `rows: ${JSON.stringify(rows)}`);
 });

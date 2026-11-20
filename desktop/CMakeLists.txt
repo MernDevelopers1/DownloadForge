@@ -66,6 +66,8 @@ set(CORE_SOURCES
     src/Autostart.cpp
     src/BrowserIntegration.cpp
     src/UpdateChecker.cpp
+    src/DashSelect.cpp
+    src/JobOrigin.cpp
 )
 
 set(CORE_HEADERS
@@ -78,6 +80,8 @@ set(CORE_HEADERS
     include/Autostart.h
     include/BrowserIntegration.h
     include/UpdateChecker.h
+    include/DashSelect.h
+    include/JobOrigin.h
 )
 
 set(APP_SOURCES

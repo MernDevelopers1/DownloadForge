@@ -7,6 +7,18 @@
 
   const mediaById = new Map();
   const mediaByUrl = new Map();
+  // Author/caption seen next to (not above) a video id: the watch page keeps the caption in
+  // data.creation_story, the feed in node.comet_sections.content.story (facebook.com, 2026-11-16).
+  const metaById = new Map();
+
+  // Facebook text fields are strings or {text: ...} objects (e.g. a watch page's `title`).
+  const textOf = value => (typeof value === 'string' ? value : (typeof value?.text === 'string' ? value.text : '')).trim();
+
+  // The tab title says "(20+) Video | Facebook" when nothing better is known: not a caption.
+  function usableTitle(value) {
+    const t = String(value || '').replace(/^\(\d+\+?\)\s*/, '').replace(/\s*[\u2014|]\s*Facebook$/i, '').trim();
+    return /^(video|videos|watch|reels?|facebook|home|feed)?$/i.test(t) ? '' : t;
+  }
   const orderedMediaList = [];
 
   function cleanUrl(u) {
@@ -38,7 +50,7 @@
     let author = '';
     let caption = '';
     try {
-      const ogTitle = document.querySelector('meta[property="og:title"]')?.content || '';
+      const ogTitle = usableTitle(document.querySelector('meta[property="og:title"]')?.content || '');
       const ogDesc = document.querySelector('meta[property="og:description"]')?.content ||
                      document.querySelector('meta[name="description"]')?.content || '';
       if (ogTitle) {
@@ -54,8 +66,7 @@
         caption = ogDesc.trim();
       }
       if (!author || !caption) {
-        let docTitle = document.title || '';
-        docTitle = docTitle.replace(/\s*[\u2014|]\s*Facebook$/i, '').trim();
+        const docTitle = usableTitle(document.title || '');
         if (docTitle) {
           const dashIdx = docTitle.indexOf(' - ');
           if (dashIdx > 0) {
@@ -110,10 +121,11 @@
       return null;
     }
 
-    const author = node.owner?.name || node.author?.name || node.actors?.[0]?.name || node.user?.name || node.actor?.name || contextAuthor || '';
-    const caption = node.message?.text || node.story?.text || node.caption || node.title || node.savable_description?.text || contextCaption || '';
+    const ownAuthor = textOf(node.owner?.name) || textOf(node.author?.name) || textOf(node.actors?.[0]?.name) || textOf(node.user?.name) || textOf(node.actor?.name);
+    const author = ownAuthor || contextAuthor || '';
+    const caption = textOf(node.message) || textOf(node.story?.message) || textOf(node.caption) || textOf(node.title) || textOf(node.savable_description) || contextCaption || '';
 
-    return {
+    const record = {
       id,
       author,
       caption: String(caption).slice(0, 100),
@@ -122,6 +134,10 @@
       dashManifest,
       formats: Array.isArray(node.formats) ? node.formats : undefined
     };
+    // An author taken from an enclosing node (e.g. a comment that links to this video) is only a
+    // guess: the video's own owner replaces it (R-8). Not enumerable: never sent to the extension.
+    Object.defineProperty(record, 'authorInherited', { value: !ownAuthor && !!author, writable: true });
+    return record;
   }
 
   function walk(node, depth = 0, currentAuthor = '', currentCaption = '', currentId = '') {
@@ -131,8 +147,18 @@
     const explicitId = (node.id && /^\d+$/.test(String(node.id))) ? String(node.id) : (node.video_id ? String(node.video_id) : (node.videoId ? String(node.videoId) : ''));
     const id = explicitId || currentId;
 
-    const author = node.owner?.name || node.author?.name || node.actors?.[0]?.name || node.user?.name || node.actor?.name || currentAuthor;
-    const caption = node.message?.text || node.story?.text || node.caption || node.title || node.savable_description?.text || currentCaption;
+    const ownAuthor = textOf(node.owner?.name) || textOf(node.author?.name) || textOf(node.actors?.[0]?.name) || textOf(node.user?.name) || textOf(node.actor?.name);
+    const ownCaption = textOf(node.message) || textOf(node.creation_story?.message) ||
+      textOf(node.comet_sections?.content?.story?.message) || textOf(node.story?.message) ||
+      textOf(node.story) || textOf(node.caption) || textOf(node.title) || textOf(node.savable_description);
+    const author = ownAuthor || currentAuthor;
+    const caption = ownCaption || currentCaption;
+    if (explicitId && (ownAuthor || ownCaption)) {
+      const meta = metaById.get(explicitId) || {};
+      if (!meta.author && ownAuthor) meta.author = ownAuthor;
+      if (!meta.caption && ownCaption) meta.caption = ownCaption;
+      metaById.set(explicitId, meta);
+    }
 
     if (Array.isArray(node)) {
       for (const item of node) walk(item, depth + 1, author, caption, id);
@@ -152,7 +178,10 @@
           if (!existing.hdUrl && record.hdUrl) existing.hdUrl = record.hdUrl;
           if (!existing.sdUrl && record.sdUrl) existing.sdUrl = record.sdUrl;
           if (!existing.formats && record.formats) existing.formats = record.formats;
-          if (!existing.author && record.author) existing.author = record.author;
+          if (!existing.author && record.author) {
+            existing.author = record.author;
+            existing.authorInherited = record.authorInherited;
+          }
           if (!existing.caption && record.caption) existing.caption = record.caption;
         }
       }
@@ -165,6 +194,17 @@
       if (key !== 'formats' && key !== 'video_versions') {
         walk(node[key], depth + 1, author, caption, id);
       }
+    }
+  }
+
+  // GraphQL replies hold one JSON document per line (CometNewsFeed streams 8-24 of them).
+  function processBody(text) {
+    if (typeof text !== 'string' || !text) return;
+    try { processJson(JSON.parse(text)); return; } catch {}
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try { processJson(JSON.parse(trimmed)); } catch {}
     }
   }
 
@@ -196,7 +236,7 @@
         if (isFacebookApi(url)) {
           p.then(r => {
             if (!r.ok) return;
-            r.clone().json().then(processJson).catch(() => {});
+            r.clone().text().then(processBody).catch(() => {});
           }).catch(() => {});
         }
       } catch {}
@@ -211,8 +251,8 @@
       if (isFacebookApi(url)) {
         this.addEventListener('load', () => {
           try {
-            const body = this.responseType === 'json' ? this.response : (this.responseType === '' || this.responseType === 'text') ? JSON.parse(this.responseText) : null;
-            if (body) processJson(body);
+            if (this.responseType === 'json') processJson(this.response);
+            else if (this.responseType === '' || this.responseType === 'text') processBody(this.responseText);
           } catch {}
         });
       }
@@ -225,7 +265,7 @@
       const scripts = document.querySelectorAll('script[type="application/json"]');
       for (const s of scripts) {
         const txt = s.textContent;
-        if (txt && (txt.includes('playable_url') || txt.includes('progressive_url') || txt.includes('dash_manifest') || txt.includes('browser_native_hd_url'))) {
+        if (txt && (txt.includes('playable_url') || txt.includes('progressive_url') || txt.includes('dash_manifest') || txt.includes('browser_native_hd_url') || txt.includes('creation_story'))) {
           try { processJson(JSON.parse(txt)); } catch {}
         }
       }
@@ -283,6 +323,14 @@
       if (id && mediaById.has(id)) record = mediaById.get(id);
     }
 
+    if (record && record.id && metaById.has(String(record.id))) {
+      const meta = metaById.get(String(record.id));
+      if (meta.author && (!record.author || record.authorInherited)) {
+        record.author = meta.author;
+        record.authorInherited = false;
+      }
+      if (!record.caption && meta.caption) record.caption = meta.caption;
+    }
     if (record) {
       if (!record.author || !record.caption) {
         try {

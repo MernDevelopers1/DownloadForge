@@ -101,7 +101,7 @@ test('facebook-page helper intercepts fetch and responds to queries', async () =
   global.window = {
     fetch: async () => ({
       ok: true,
-      clone: () => ({ json: async () => fakeGraphqlBody })
+      clone: () => ({ json: async () => fakeGraphqlBody, text: async () => JSON.stringify(fakeGraphqlBody) })
     }),
     addEventListener: (n, f) => { listeners[n] = f; },
     dispatchEvent: e => dispatched.push(e),
@@ -304,7 +304,7 @@ test('Facebook feed & profile pages extract height rows via nested videoDelivery
   global.window = {
     fetch: async () => ({
       ok: true,
-      clone: () => ({ json: async () => feedJson })
+      clone: () => ({ json: async () => feedJson, text: async () => JSON.stringify(feedJson) })
     }),
     addEventListener: (n, f) => { listeners[n] = f; },
     dispatchEvent: e => dispatched.push(e),
@@ -351,7 +351,7 @@ test('Facebook watch page extracts real title from DOM/meta when JSON lacks auth
   global.window = {
     fetch: async () => ({
       ok: true,
-      clone: () => ({ json: async () => watchJson })
+      clone: () => ({ json: async () => watchJson, text: async () => JSON.stringify(watchJson) })
     }),
     addEventListener: (n, f) => { listeners[n] = f; },
     dispatchEvent: e => dispatched.push(e),

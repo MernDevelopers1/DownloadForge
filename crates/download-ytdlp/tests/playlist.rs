@@ -159,7 +159,11 @@ fn parse_refuses_playlist_json_instead_of_silently_picking_first_entry() {
     let err = parse(json_with_entry).expect_err("parse must refuse playlist type");
     match err {
         YtdlpError::Failed(msg) => {
-            assert!(msg.contains("playlist response cannot be parsed as a single video"));
+            assert!(msg.contains("several items"), "{msg}");
+            assert!(
+                !msg.contains("parse_playlist"),
+                "no internal names shown to the user: {msg}"
+            );
         }
         other => panic!("expected YtdlpError::Failed, got {other:?}"),
     }

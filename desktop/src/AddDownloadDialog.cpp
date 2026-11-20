@@ -57,6 +57,8 @@ void AddDownloadDialog::setupUi()
         "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnStartNow { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnStartNow:hover { background-color: #33EBFF; }"
+        // A disabled button must look disabled (R-11): photo post, or no quality chosen yet.
+        "QPushButton:disabled, QPushButton#btnStartNow:disabled { background-color: #161B22; color: #6E7681; border: 1px solid #30363D; }"
     );
 
     auto *mainLayout = new QVBoxLayout(this);
@@ -332,20 +334,29 @@ void AddDownloadDialog::triggerProbe()
         m_lblResumable->setText(tr("Known after resolving"));
         m_lblProbeStatus->setText(tr("The page is resolved with yt-dlp when the download starts."));
 
+        QStringList args;
+        const QString proxyMode = EngineSettings::get(m_engineHandle, "proxy.mode", "system");
         char ytdlpPathBuf[1024] = {0};
-        if (m_engineHandle && df_ytdlp_find(m_engineHandle, ytdlpPathBuf, sizeof(ytdlpPathBuf)) == DF_OK && ytdlpPathBuf[0]) {
+        if (m_engineHandle && photoProbeArgs(url, proxyMode, &args)
+            && df_ytdlp_find(m_engineHandle, ytdlpPathBuf, sizeof(ytdlpPathBuf)) == DF_OK && ytdlpPathBuf[0]) {
             const QString ytdlpPath = QString::fromUtf8(ytdlpPathBuf);
             std::shared_ptr<std::atomic<int>> gen = m_probeGen;
             QPointer<AddDownloadDialog> guard(this);
-            QThread* thread = QThread::create([ytdlpPath, url, curGen, gen, guard]() {
+            m_lblProbeStatus->setText(tr("Checking the Instagram post with yt-dlp..."));
+            QThread* thread = QThread::create([ytdlpPath, args, url, curGen, gen, guard]() {
                 QProcess proc;
-                proc.start(ytdlpPath, QStringList() << QStringLiteral("--no-playlist") << QStringLiteral("--simulate") << url);
-                proc.waitForFinished(8000);
+                proc.start(ytdlpPath, args);
+                if (!proc.waitForFinished(kPhotoProbeTimeoutMs)) {
+                    proc.kill();
+                    proc.waitForFinished(1000);
+                }
                 const QString stdErr = QString::fromUtf8(proc.readAllStandardError());
-                QMetaObject::invokeMethod(qApp, [guard, curGen, gen, stdErr]() {
+                QMetaObject::invokeMethod(qApp, [guard, curGen, gen, stdErr, url]() {
                     if (!guard || *gen != curGen) return;
-                    if (stdErr.contains(QStringLiteral("There is no video in this post"), Qt::CaseInsensitive)) {
+                    if (isInstagramPhotoPost(url, stdErr)) {
                         guard->setYtdlpError(stdErr);
+                    } else {
+                        guard->m_lblProbeStatus->setText(tr("The page is resolved with yt-dlp when the download starts."));
                     }
                 });
             });
@@ -586,9 +597,34 @@ QString AddDownloadDialog::ytdlpConversion() const
     return m_comboQuality->currentData(kConversionRole).toString();
 }
 
+bool AddDownloadDialog::isInstagramPhotoPost(const QString& url, const QString& ytdlpError)
+{
+    const QUrl u(url.trimmed());
+    const QString host = u.host().toLower();
+    if (!(host == QLatin1String("instagram.com") || host.endsWith(QLatin1String(".instagram.com")))) return false;
+    if (!u.path().startsWith(QLatin1String("/p/"))) return false;
+    return ytdlpError.contains(QLatin1String("There is no video in this post"), Qt::CaseInsensitive)
+           || ytdlpError.contains(QLatin1String("No video formats found"), Qt::CaseInsensitive);
+}
+
+bool AddDownloadDialog::photoProbeArgs(const QString& url, const QString& proxyMode, QStringList* args)
+{
+    if (!args || proxyMode == QLatin1String("manual")) return false;
+    const QUrl u(url.trimmed());
+    const QString host = u.host().toLower();
+    if (u.scheme() != QLatin1String("https") || !u.path().startsWith(QLatin1String("/p/"))
+        || !(host == QLatin1String("instagram.com") || host.endsWith(QLatin1String(".instagram.com")))) {
+        return false;
+    }
+    *args = {QStringLiteral("--ignore-config"), QStringLiteral("--simulate"), QStringLiteral("--no-warnings"),
+             QStringLiteral("--"), u.toString()};
+    return true;
+}
+
 void AddDownloadDialog::setYtdlpError(const QString& error)
 {
-    if (error.contains(QStringLiteral("There is no video in this post"), Qt::CaseInsensitive)) {
+    if (error.contains(QStringLiteral("There is no video in this post"), Qt::CaseInsensitive)
+        || error.contains(QStringLiteral("No video formats found"), Qt::CaseInsensitive)) {
         if (m_lblProbeStatus) {
             m_lblProbeStatus->setText(tr("Photo post: sign-in needed, use the browser button"));
             m_lblProbeStatus->setStyleSheet(QStringLiteral("color: #FF7B72; font-weight: bold;"));

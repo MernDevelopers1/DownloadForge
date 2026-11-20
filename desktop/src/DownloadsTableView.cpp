@@ -10,6 +10,7 @@
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QPushButton>
+#include "JobOrigin.h"
 #include <QKeyEvent>
 #include <QSettings>
 
@@ -314,6 +315,31 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
         return;
     }
 
+    // Separate video/audio (or SABR) streams expire together and are only valid for the browser
+    // session that requested them: they are refreshed from the video's page, never typed (O-3).
+    const JobOrigin origin = jobOrigin(m_engineHandle, jobId);
+    if (needsBrowserRefresh(origin)) {
+        QMessageBox msgBox(this);
+        msgBox.setWindowTitle(tr("Refresh from the browser"));
+        const bool canOpen = isOpenablePage(origin.pageUrl);
+        msgBox.setText(canOpen
+            ? tr("This download has separate video and audio streams, which expire.\n\n"
+                 "DownloadForge opens the video's page. Choose the same quality from the "
+                 "DownloadForge menu there and this download continues with the new streams.")
+            : tr("This download has separate video and audio streams, which expire.\n\n"
+                 "Open the video's page in your browser and choose the same quality from the "
+                 "DownloadForge menu there; this download continues with the new streams."));
+        QAbstractButton* go = msgBox.addButton(canOpen ? tr("Open page") : tr("Wait for the browser"),
+                                               QMessageBox::AcceptRole);
+        msgBox.addButton(QMessageBox::Cancel);
+        msgBox.exec();
+        if (msgBox.clickedButton() == go) {
+            if (canOpen) QDesktopServices::openUrl(QUrl(origin.pageUrl));
+            emit browserRefreshRequested(jobId);
+        }
+        return;
+    }
+
     bool ok = false;
     QString newUrl = QInputDialog::getText(
         this,
@@ -338,27 +364,6 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
         newUrl.toUtf8().constData(),
         nullptr
     );
-
-    if (rc == DF_ERR_ENGINE) {
-        // Adaptive stream job (separate video and audio tracks, e.g. YouTube / SABR).
-        // Browser refresh caller (O-3): open the page in browser so the user can re-select from extension.
-        QMessageBox msgBox(this);
-        msgBox.setWindowTitle(tr("Refresh Adaptive Stream"));
-        msgBox.setText(tr("This download contains separate video and audio streams (e.g. YouTube).\n\n"
-                          "To refresh expired stream addresses, open the video page in your browser and select the video from DownloadForge."));
-        QAbstractButton* openBrowserBtn = msgBox.addButton(tr("Open in Browser"), QMessageBox::ActionRole);
-        msgBox.addButton(QMessageBox::Cancel);
-        msgBox.exec();
-
-        if (msgBox.clickedButton() == openBrowserBtn) {
-            const QString pageUrl = entry->description;
-            if (!pageUrl.isEmpty()) {
-                QDesktopServices::openUrl(QUrl(pageUrl));
-            }
-            emit adaptiveRefreshRequested(jobId, pageUrl);
-        }
-        return;
-    }
 
     if (rc == DF_OK) {
         // Keep the table's address in step with the engine's.

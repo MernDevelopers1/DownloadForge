@@ -72,7 +72,7 @@
       const timer = setTimeout(() => {
         if (typeof window.removeEventListener === 'function') window.removeEventListener('df-response-instagram-media', onResponse);
         resolve(null);
-      }, 180);
+      }, 7000); // the page helper may load a photo post's music from the post info
       function onResponse(e) {
         if (e.detail?.requestId === requestId) {
           clearTimeout(timer);
@@ -242,36 +242,7 @@
       } catch {}
     }
     if (pageRecord) {
-      if (!pageRecord.author || !pageRecord.caption) {
-        try {
-          const ogTitle = document.querySelector('meta[property="og:title"]')?.content || '';
-          const ogDesc = document.querySelector('meta[property="og:description"]')?.content ||
-                         document.querySelector('meta[name="description"]')?.content || '';
-          if (ogTitle) {
-            const dashIdx = ogTitle.indexOf(' - ');
-            if (dashIdx > 0) {
-              if (!pageRecord.author) pageRecord.author = ogTitle.slice(0, dashIdx).trim();
-              if (!pageRecord.caption) pageRecord.caption = ogTitle.slice(dashIdx + 3).trim();
-            } else if (!pageRecord.author) {
-              pageRecord.author = ogTitle.trim();
-            }
-          }
-          if (ogDesc && !pageRecord.caption) pageRecord.caption = ogDesc.trim();
-          if (!pageRecord.author || !pageRecord.caption) {
-            let docTitle = document.title || '';
-            docTitle = docTitle.replace(/\s*[\u2014|]\s*Facebook$/i, '').trim();
-            if (docTitle) {
-              const dashIdx = docTitle.indexOf(' - ');
-              if (dashIdx > 0) {
-                if (!pageRecord.author) pageRecord.author = docTitle.slice(0, dashIdx).trim();
-                if (!pageRecord.caption) pageRecord.caption = docTitle.slice(dashIdx + 3).trim();
-              } else if (!pageRecord.caption) {
-                pageRecord.caption = docTitle;
-              }
-            }
-          }
-        } catch {}
-      }
+      // Author/caption come from the page helper (facebook-page.js), which drops generic tab titles.
       const items = adapter.itemsFromRecord ? adapter.itemsFromRecord(pageRecord) : [];
       if (items && items.length) return items;
     }

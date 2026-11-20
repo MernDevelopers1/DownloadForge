@@ -265,7 +265,9 @@ function validateBridgeMessage(payload) {
     throw new Error('Bridge message requires a valid action');
   }
   if (payload.action === 'download') {
-    if (!payload.url || typeof payload.url !== 'string') {
+    // An inline DASH manifest (Facebook height rows) has no url of its own.
+    const inlineDash = typeof payload.dashManifest === 'string' && payload.dashManifest.length > 0;
+    if (typeof payload.url !== 'string' || (!payload.url && !inlineDash)) {
       throw new Error('Download message requires a string url');
     }
   } else if (payload.action === 'batch_links') {
@@ -404,7 +406,8 @@ async function enqueue(item, tabId) {
       try { requestHeaders.origin = new URL(effectiveReferer).origin; } catch {}
     }
   }
-  return nativeSend({action: 'download', url: url || '', dashManifest, baseUrl, youtubeFormat:item.youtubeFormat, sabr, startNow:item.startNow===true, audioUrl:httpUrl(item.audioUrl)||undefined, outputFormat:item.outputFormat, filename: item.filename, referer: effectiveReferer, requestHeaders});
+  const dashHeight = dashManifest && Number.isInteger(item.dashHeight) && item.dashHeight >= 144 && item.dashHeight <= 4320 ? item.dashHeight : undefined;
+  return nativeSend({action: 'download', url: url || '', dashManifest, dashHeight, baseUrl, youtubeFormat:item.youtubeFormat, sabr, startNow:item.startNow===true, audioUrl:httpUrl(item.audioUrl)||undefined, outputFormat:item.outputFormat, filename: item.filename, referer: effectiveReferer, requestHeaders});
 }
 function updateSession(key,change) {
   const next = serial.then(async () => {

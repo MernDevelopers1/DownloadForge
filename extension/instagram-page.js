@@ -106,6 +106,7 @@
 
     return {
       shortcode,
+      pk: String(node.pk || (typeof node.id === 'string' && /^\d+_\d+$/.test(node.id) ? node.id.split('_')[0] : '') || ''),
       user,
       caption: caption.replace(/\s+/g, ' ').slice(0, 100),
       progressiveUrls,
@@ -245,8 +246,36 @@
   parseExistingScripts();
   document.addEventListener('DOMContentLoaded', parseExistingScripts, { once: true });
 
+  // A photo post's music is not in the page JSON on a direct load (instagram.com, 2026-11-16):
+  // the post info the page itself uses (same origin, the user's session) has it.
+  const musicLookups = new Map();
+  function addMusicFromPostInfo(record) {
+    const photoOnly = record && !record.musicUrl && record.pk && !record.dashManifest &&
+      !(record.progressiveUrls || []).length && !(record.carouselItems || []).some(i => i.isVideo);
+    if (!photoOnly) return Promise.resolve(record);
+    if (!musicLookups.has(record.pk)) {
+      const lookup = Promise.race([
+        originalFetch.call(window, `/api/v1/media/${record.pk}/info/`, {
+          headers: { 'X-IG-App-ID': '936619743392459' },
+          credentials: 'include'
+        }).then(r => (r && r.ok ? r.json() : null)),
+        new Promise(resolve => setTimeout(() => resolve(null), 6000))
+      ]).then(json => {
+        const item = Array.isArray(json?.items) ? json.items[0] : null;
+        const url = item?.music_metadata?.music_info?.music_asset_info?.progressive_download_url ||
+                    item?.clips_metadata?.music_info?.music_asset_info?.progressive_download_url || '';
+        return typeof url === 'string' && /^https:/i.test(url) ? url : '';
+      }).catch(() => '');
+      musicLookups.set(record.pk, lookup);
+    }
+    return musicLookups.get(record.pk).then(url => {
+      if (url) record.musicUrl = stripByteRanges(url);
+      return record;
+    });
+  }
+
   // Listen for query events from content script
-  window.addEventListener('df-query-instagram-media', event => {
+  window.addEventListener('df-query-instagram-media', async event => {
     const requestId = event.detail?.requestId;
     const shortcode = event.detail?.shortcode;
     const url = event.detail?.url;
@@ -297,6 +326,8 @@
       parseExistingScripts();
       if (mediaByShortcode.has(shortcode)) record = mediaByShortcode.get(shortcode);
     }
+
+    try { record = await addMusicFromPostInfo(record); } catch {}
 
     window.dispatchEvent(new CustomEvent('df-response-instagram-media', {
       detail: { requestId, record }

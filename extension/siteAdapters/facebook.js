@@ -125,6 +125,8 @@
           format: 'MP4',
           outputFormat: 'mp4',
           dashManifest: c.dashManifest,
+          // The desktop keeps only the video Representations with this short side (R-4).
+          dashHeight: c.priority,
           quality: c.quality,
           audioState: 'Video + audio',
           title,

@@ -47,6 +47,14 @@ public:
     bool useExtendedSites() const;
     // True when the link's host is (a subdomain of) a site yt-dlp handles; ticks the box.
     static bool isExtendedSiteUrl(const QString& url);
+    // yt-dlp's answer for an Instagram post without a video: "There is no video in this post"
+    // (one photo) or "No video formats found!" (a photo carousel).
+    static bool isInstagramPhotoPost(const QString& url, const QString& ytdlpError);
+    // Arguments for the photo-post check; false (no check) for other links and when a manual
+    // proxy is set (the check runs yt-dlp outside the engine, so it must not bypass the proxy).
+    static bool photoProbeArgs(const QString& url, const QString& proxyMode, QStringList* args);
+    // How long the photo-post check may run: yt-dlp needs ~25 s for a real Instagram carousel.
+    static constexpr int kPhotoProbeTimeoutMs = 60000;
     // Format selector for yt-dlp of the row the user chose; empty when none is chosen.
     QString ytdlpFormat() const;
     // Output conversion of the chosen row ("mp3" for Audio only), else empty.
