@@ -38,7 +38,7 @@ if ($Browser -eq 'Firefox') {
   $manifest.allowed_extensions = ($ffList | Select-Object -Unique)
   $key = "HKCU:\Software\Mozilla\NativeMessagingHosts\$hostName"
 } else {
-  $crList = if ($allowedIds -and $allowedIds.chromium) { @($allowedIds.chromium) } else { @('knldjmfmopnpolahpmmgbagdohdnhkik', 'enfndmailbgoackchcchkpnemhakhoci') }
+  $crList = if ($allowedIds -and $allowedIds.chromium) { @($allowedIds.chromium) } else { @('knldjmfmopnpolahpmmgbagdohdnhkik', 'enfndmailbgoackchcchkpnemhakhoci', 'dbnjkkbpijeedjeobakkomeninodanfi') }
   if ($ExtensionId) { $crList = @($ExtensionId) + $crList }
   $origins = ($crList | Select-Object -Unique) | ForEach-Object { "chrome-extension://$_/" }
   $manifest.allowed_origins = $origins

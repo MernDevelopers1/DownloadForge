@@ -134,7 +134,46 @@ jobs:
           Copy-Item target/release/download_ffi.dll $stage
           Copy-Item target/release/downloadforge-bridge.exe $stage
           windeployqt --release --no-translations --compiler-runtime "$stage/downloadforge.exe"
-          foreach ($f in "downloadforge.exe", "download_ffi.dll", "downloadforge-bridge.exe", "Qt6Core.dll", "Qt6Widgets.dll", "Qt6Network.dll", "platforms/qwindows.dll") {
+
+      # Approved by the user 2026-11-21: the Windows package bundles yt-dlp and ffmpeg (Windows has
+      # neither; the app looks next to downloadforge.exe first). Pinned versions, SHA-256 checked.
+      - name: Bundle yt-dlp and ffmpeg
+        shell: pwsh
+        run: |
+          $stage = "packaging/dist/win64"
+          $tmp = "$env:RUNNER_TEMP/tools"
+          New-Item -ItemType Directory -Force $tmp, "$stage/licenses" | Out-Null
+          function Get-Pinned($url, $out, $sha) {
+            Invoke-WebRequest -Uri $url -OutFile $out
+            $got = (Get-FileHash -Algorithm SHA256 $out).Hash.ToLower()
+            if ($got -ne $sha) { throw "SHA-256 mismatch for $url`: $got" }
+          }
+          # yt-dlp 2026.10.26 (Unlicense), hash from the release's SHA2-256SUMS.
+          Get-Pinned "https://github.com/yt-dlp/yt-dlp/releases/download/2026.10.26/yt-dlp.exe" "$stage/yt-dlp.exe" "f5389d3698ecde4ef06f4e6b1ce0294fe9ac1396228c8990b8d3416d6d177a7d"
+          # ffmpeg 9.0 essentials build by gyan.dev (GPLv3); only ffmpeg.exe is shipped.
+          Get-Pinned "https://github.com/GyanD/codexffmpeg/releases/download/9.0/ffmpeg-9.0-essentials_build.zip" "$tmp/ffmpeg.zip" "e6b54767a6065919048f1a098eb27211ca4e12b4348a05d88777a5855d0b6e71"
+          Expand-Archive "$tmp/ffmpeg.zip" -DestinationPath $tmp
+          Copy-Item "$tmp/ffmpeg-9.0-essentials_build/bin/ffmpeg.exe" $stage
+          Copy-Item "$tmp/ffmpeg-9.0-essentials_build/LICENSE" "$stage/licenses/ffmpeg-LICENSE.txt"
+          Copy-Item "$tmp/ffmpeg-9.0-essentials_build/README.txt" "$stage/licenses/ffmpeg-README.txt"
+          Set-Content "$stage/licenses/ffmpeg-SOURCE.txt" "ffmpeg.exe is the unmodified ffmpeg 9.0 essentials build by gyan.dev.`r`nSource and build details: https://www.gyan.dev/ffmpeg/builds/ and https://ffmpeg.org/download.html"
+
+      # The browser extension, ready for "Load unpacked" (fixed ID through the manifest key).
+      - name: Stage the browser extension
+        shell: pwsh
+        run: |
+          node extension/build.mjs --no-zip
+          $ext = "packaging/dist/win64/extension"
+          New-Item -ItemType Directory -Force $ext | Out-Null
+          Copy-Item -Recurse extension/dist/chrome "$ext/chrome"
+          Copy-Item -Recurse extension/dist/firefox "$ext/firefox"
+          Copy-Item packaging/windows/INSTALL-EXTENSION.txt $ext
+
+      - name: Check the staged package
+        shell: pwsh
+        run: |
+          $stage = "packaging/dist/win64"
+          foreach ($f in "downloadforge.exe", "download_ffi.dll", "downloadforge-bridge.exe", "Qt6Core.dll", "Qt6Widgets.dll", "Qt6Network.dll", "platforms/qwindows.dll", "yt-dlp.exe", "ffmpeg.exe", "extension/chrome/manifest.json", "extension/firefox/manifest.json") {
             if (-not (Test-Path "$stage/$f")) { throw "missing in the package: $f" }
           }
 

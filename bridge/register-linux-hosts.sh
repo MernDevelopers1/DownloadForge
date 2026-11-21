@@ -19,7 +19,7 @@ if [ -f "$ALLOWED_JSON" ]; then
     done < <(grep -oE '"[a-p]{32}"' "$ALLOWED_JSON" | tr -d '"')
 fi
 if [ ${#EXT_IDS[@]} -eq 0 ]; then
-    EXT_IDS=("enfndmailbgoackchcchkpnemhakhoci" "knldjmfmopnpolahpmmgbagdohdnhkik")
+    EXT_IDS=("enfndmailbgoackchcchkpnemhakhoci" "knldjmfmopnpolahpmmgbagdohdnhkik" "dbnjkkbpijeedjeobakkomeninodanfi")
 fi
 
 # Dynamically discover any other unpacked IDs from Preferences

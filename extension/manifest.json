@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "DownloadForge Integration",
   "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsrBvXvcVzKn4yE+orgTyl7YTsrX/hfWhso7XXF+UCbyarprzYS88zTpRm9pAiYdvtkDHkGV9gb8NMpWGwWsf9pRcWGdYUKH0nR4okLRn+8UDGvOyDdkk8iRLOOT6HbncCIf99kzTbKkNb4JPandWr5CLLidhTzi0VLrzTpDzf9m52timmbyj7aLoSaZR9/IUGgOutebz9QLtKbq6IGSNy+D0bLLuF9+wKoo5H+8OJVM94iigZdSaSTTxuee86jm8xhiA1G+dxgzBUU2paRk2ziRAa4otuKAScKgi1vIEDBJidV5HTnTSOSkW/RTyjAEBDIxI55HN0PpbEv047nd5cQIDAQAB",
   "description": "High-speed multi-connection video and download accelerator with DownloadForge.",
   "permissions": ["nativeMessaging", "storage", "contextMenus", "webRequest", "downloads"],
   "optional_permissions": ["cookies"],

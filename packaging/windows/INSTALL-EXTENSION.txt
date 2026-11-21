@@ -1,0 +1,37 @@
+DownloadForge browser extension
+===============================
+
+The installer already connected DownloadForge to Chrome, Edge, Brave and Firefox.
+You only need to add the extension to your browser once.
+
+Chrome, Edge or Brave
+---------------------
+1. Open the extensions page:
+     Chrome:  chrome://extensions
+     Edge:    edge://extensions
+     Brave:   brave://extensions
+2. Turn on "Developer mode" (top right in Chrome and Brave, left side in Edge).
+3. Click "Load unpacked" and choose this folder:
+     %LOCALAPPDATA%\Programs\DownloadForge\extension\chrome
+   (Start menu > DownloadForge > Browser Extension opens the parent folder.)
+4. The extension ID shown must be:  dbnjkkbpijeedjeobakkomeninodanfi
+5. Restart the browser once, then click the DownloadForge toolbar icon:
+   the popup should say "Connected to DownloadForge".
+
+Keep the folder where it is: the browser loads the extension from it each time it starts.
+
+Firefox
+-------
+Release Firefox only installs extensions signed by Mozilla. Until the signed add-on is
+published, you can load it for the current session:
+1. Open about:debugging#/runtime/this-firefox
+2. Click "Load Temporary Add-on..." and choose:
+     %LOCALAPPDATA%\Programs\DownloadForge\extension\firefox\manifest.json
+Firefox removes a temporary add-on when it closes.
+
+Video sites, playlists and yt-dlp
+---------------------------------
+yt-dlp.exe and ffmpeg.exe are installed next to downloadforge.exe, so playlists and
+"extended site support" work without any setup. To use another yt-dlp, set its path in
+Options > yt-dlp program. To update the bundled one, run in a terminal:
+  "%LOCALAPPDATA%\Programs\DownloadForge\yt-dlp.exe" -U

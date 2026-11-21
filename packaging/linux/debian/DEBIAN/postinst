@@ -27,8 +27,8 @@ cat << 'EOF' > "$CHROME_NATIVE_DIR/com.downloadforge.nativehost.json" 2>/dev/nul
   "type": "stdio",
   "allowed_origins": [
     "chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/",
-    "chrome-extension://*",
-    "chrome-extension://downloadforge-local-extension-id/"
+    "chrome-extension://enfndmailbgoackchcchkpnemhakhoci/",
+    "chrome-extension://dbnjkkbpijeedjeobakkomeninodanfi/"
   ]
 }
 EOF

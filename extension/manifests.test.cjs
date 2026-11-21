@@ -99,3 +99,22 @@ test('site adapter registry loads before adapters and content.js', () => {
     assert.ok(scripts.indexOf('content.js') > reg);
   }
 });
+
+// Windows installer: the unpacked extension it ships carries a fixed "key", so Chrome/Edge give it
+// an ID the native host already allows; the store packages must not carry it.
+test('the manifest key yields an allowed ID, and only the unpacked build keeps it', () => {
+  const crypto = require('node:crypto');
+  const { execFileSync } = require('node:child_process');
+  const idOf = (key) => [...crypto.createHash('sha256').update(Buffer.from(key, 'base64')).digest('hex').slice(0, 32)]
+    .map(c => String.fromCharCode(97 + parseInt(c, 16))).join('');
+  assert.ok(chrome.key, 'manifest.json has a key');
+  assert.equal(idOf(chrome.key), 'dbnjkkbpijeedjeobakkomeninodanfi');
+  assert.ok(load('allowed-ids.json').chromium.includes(idOf(chrome.key)), 'the unpacked ID is allowed');
+  assert.equal(firefox.key, undefined, 'Firefox has its gecko ID, not a key');
+
+  execFileSync(process.execPath, [path.join(__dirname, 'build.mjs'), '--no-zip'], { stdio: 'ignore' });
+  const built = (t) => JSON.parse(fs.readFileSync(path.join(__dirname, 'dist', t, 'manifest.json'), 'utf8'));
+  assert.equal(built('chrome').key, chrome.key, 'dist/chrome keeps the key');
+  assert.equal(built('chrome-store').key, undefined, 'dist/chrome-store drops the key');
+  assert.equal(built('firefox').key, undefined);
+});

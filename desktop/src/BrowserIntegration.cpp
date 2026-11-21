@@ -42,7 +42,8 @@ QStringList loadAllowedIds(const QString& key)
     if (key == QStringLiteral("chromium")) {
         return {
             QStringLiteral("knldjmfmopnpolahpmmgbagdohdnhkik"),
-            QStringLiteral("enfndmailbgoackchcchkpnemhakhoci")
+            QStringLiteral("enfndmailbgoackchcchkpnemhakhoci"),
+            QStringLiteral("dbnjkkbpijeedjeobakkomeninodanfi")
         };
     }
     return {
