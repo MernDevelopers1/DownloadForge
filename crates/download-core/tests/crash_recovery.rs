@@ -24,25 +24,34 @@ fn make_test_dir(prefix: &str) -> PathBuf {
     p
 }
 
+/// Builds the `crash_child` example and returns its path as Cargo reports it. The path is not
+/// derived from this test's own location: newer Cargo puts test binaries under
+/// `target/<profile>/build/<pkg>/<hash>/out/`, not `target/<profile>/deps/`.
 fn find_crash_child_bin() -> PathBuf {
-    let mut bin = std::env::current_exe().expect("current exe");
-    bin.pop();
-    if bin.ends_with("deps") {
-        bin.pop();
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.args([
+        "build",
+        "-p",
+        "download-core",
+        "--example",
+        "crash_child",
+        "--message-format=json",
+    ]);
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
     }
-    bin.push("examples");
-    bin.push("crash_child");
-
-    if !bin.exists() {
-        let is_release = bin.to_string_lossy().contains("release");
-        let mut cmd = Command::new("cargo");
-        cmd.args(["build", "-p", "download-core", "--example", "crash_child"]);
-        if is_release {
-            cmd.arg("--release");
-        }
-        let status = cmd.status().expect("cargo build crash_child");
-        assert!(status.success(), "cargo build crash_child must succeed");
-    }
+    let out = cmd
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("cargo build crash_child");
+    assert!(out.status.success(), "cargo build crash_child must succeed");
+    let bin = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "crash_child")
+        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+        .expect("cargo reported no crash_child executable");
     assert!(
         bin.exists(),
         "crash_child binary was not found at {:?}",
