@@ -38,6 +38,8 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_PAGE_INSTFILES
 ; Finish page
 !define MUI_FINISHPAGE_RUN "$INSTDIR\downloadforge.exe"
+!define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\extension\INSTALL-EXTENSION.txt"
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "Show how to add the browser extension"
 !insertmacro MUI_PAGE_FINISH
 
 ; Uninstaller pages
@@ -72,7 +74,9 @@ Section "MainSection" SEC01
   File "${RUST_OUT}\download_ffi.dll"
   File "${DESKTOP_OUT}\downloadforge.exe"
   ; Qt runtime next to the app: the Qt DLLs and plugin folders windeployqt put in DESKTOP_OUT
-  ; (CI: packaging\dist\win64). Without that step nothing more is found here.
+  ; (CI: packaging\dist\win64). Without that step nothing more is found here. CI also stages
+  ; yt-dlp.exe and ffmpeg.exe (found next to downloadforge.exe), licenses\ and the unpacked
+  ; browser extension in extension\chrome and extension\firefox.
   File /r /x downloadforge.exe /x download_ffi.dll /x downloadforge-bridge.exe "${DESKTOP_OUT}\*.*"
 
   ; Assets
@@ -84,6 +88,8 @@ Section "MainSection" SEC01
   CreateDirectory "$SMPROGRAMS\DownloadForge"
   CreateShortCut "$SMPROGRAMS\DownloadForge\DownloadForge.lnk" "$INSTDIR\downloadforge.exe" "" "$INSTDIR\assets\branding\app-logo.ico"
   CreateShortCut "$DESKTOP\DownloadForge.lnk" "$INSTDIR\downloadforge.exe" "" "$INSTDIR\assets\branding\app-logo.ico"
+  ; The browser extension: Chrome/Edge "Load unpacked" picks this folder (see INSTALL-EXTENSION.txt).
+  CreateShortCut "$SMPROGRAMS\DownloadForge\Browser Extension.lnk" "$INSTDIR\extension"
 
   ; Register Windows Native Messaging for Chrome, Chromium, Brave, Edge, and Firefox in HKCU
   WriteRegStr HKCU "Software\Google\Chrome\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
@@ -140,10 +146,13 @@ Section Uninstall
   DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.downloadforge.nativehost"
 
   Delete "$SMPROGRAMS\DownloadForge\DownloadForge.lnk"
+  Delete "$SMPROGRAMS\DownloadForge\Browser Extension.lnk"
   RMDir "$SMPROGRAMS\DownloadForge"
   Delete "$DESKTOP\DownloadForge.lnk"
 
   RMDir /r "$INSTDIR\assets"
+  RMDir /r "$INSTDIR\extension"
+  RMDir /r "$INSTDIR\licenses"
   ; Qt plugin folders written by windeployqt.
   !insertmacro RemoveQtDirs
   Delete "$INSTDIR\*.*"

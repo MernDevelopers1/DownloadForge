@@ -3,7 +3,7 @@
 
 #![cfg(unix)]
 
-use download_ytdlp::{find, parse, resolve, version, YtdlpError};
+use download_ytdlp::{find, find_in, parse, resolve, version, YtdlpError};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -140,4 +140,36 @@ async fn finds_a_configured_binary_and_reports_its_version() {
         "a file that cannot run is not yt-dlp"
     );
     assert_eq!(version(&bin).await.unwrap(), "2026.10.01");
+}
+
+#[test]
+fn a_bundled_copy_next_to_the_program_comes_before_path() {
+    let app = tempfile::tempdir().unwrap();
+    let on_path = tempfile::tempdir().unwrap();
+    let path_bin = fake(on_path.path(), "echo path");
+    let path_var = std::env::join_paths([on_path.path()]).unwrap();
+
+    // Nothing bundled: the PATH copy.
+    assert_eq!(
+        find_in(None, Some(app.path()), Some(&path_var)),
+        Some(path_bin.clone())
+    );
+    // Bundled next to the program: that one.
+    let bundled = fake(app.path(), "echo bundled");
+    assert_eq!(
+        find_in(None, Some(app.path()), Some(&path_var)),
+        Some(bundled.clone())
+    );
+    // An empty configured path means "not set"; a set one always wins.
+    assert_eq!(
+        find_in(Some(Path::new("")), Some(app.path()), Some(&path_var)),
+        Some(bundled)
+    );
+    assert_eq!(
+        find_in(Some(&path_bin), Some(app.path()), Some(&path_var)),
+        Some(path_bin)
+    );
+    // Neither: none.
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(find_in(None, Some(empty.path()), None), None);
 }

@@ -24,9 +24,25 @@ pub enum MuxerError {
     Io(#[from] std::io::Error),
 }
 
-/// Discovers the path to the system `ffmpeg` binary.
-/// On Ubuntu/Debian, it prioritizes `/usr/bin/ffmpeg`.
+/// The `ffmpeg` shipped next to the program in `app_dir` (the Windows installer bundles one).
+pub fn bundled_ffmpeg(app_dir: &Path) -> Option<PathBuf> {
+    let exe = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    Some(app_dir.join(exe)).filter(|p| p.is_file())
+}
+
+/// Discovers the `ffmpeg` binary: the bundled copy next to the running program first, then
+/// `/usr/bin/ffmpeg` and `/usr/local/bin/ffmpeg`, then `ffmpeg` on `PATH`.
 pub fn find_ffmpeg() -> Option<PathBuf> {
+    if let Some(p) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().and_then(bundled_ffmpeg))
+    {
+        return Some(p);
+    }
     let standard_paths = [
         PathBuf::from("/usr/bin/ffmpeg"),
         PathBuf::from("/usr/local/bin/ffmpeg"),
@@ -151,5 +167,18 @@ mod tests {
         // System has /usr/bin/ffmpeg installed
         let bin = find_ffmpeg();
         assert!(bin.is_some(), "ffmpeg should be found on system");
+    }
+
+    #[test]
+    fn bundled_ffmpeg_is_found_next_to_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(bundled_ffmpeg(dir.path()), None);
+        let name = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        std::fs::write(dir.path().join(name), b"").unwrap();
+        assert_eq!(bundled_ffmpeg(dir.path()), Some(dir.path().join(name)));
     }
 }

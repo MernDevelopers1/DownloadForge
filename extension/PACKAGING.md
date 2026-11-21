@@ -9,6 +9,7 @@ Extension IDs and host authorizations are configured in:
 - **Chromium (Chrome / Edge / Brave):**
   - Developer / Unpacked: `knldjmfmopnpolahpmmgbagdohdnhkik`
   - Web Store production: `enfndmailbgoackchcchkpnemhakhoci`
+  - Fixed unpacked ID: `dbnjkkbpijeedjeobakkomeninodanfi`. It comes from the `"key"` in `manifest.json`: `node build.mjs` keeps the key in `dist/chrome` ("Load unpacked"; the Windows installer ships it) and drops it from `dist/chrome-store`, the source of the store zips. Only the public key is in the repo; packing a signed `.crx` with this ID would need the private key, which was not kept.
 - **Firefox:**
   - Gecko ID: `downloadforge@native.local`
   - Legacy/Compat ID: `awesome-downloader@morluto.local`
@@ -27,6 +28,7 @@ node build.mjs
 
 This generates:
 1. `extension/dist/chrome/`: Unpacked Chromium extension.
+   `extension/dist/chrome-store/`: the same without the `"key"` (store zips are built from it).
 2. `extension/dist/firefox/`: Unpacked Firefox extension.
 3. `extension/dist/downloadforge-chrome.zip`: Package ready for Chrome Web Store.
 4. `extension/dist/downloadforge-edge.zip`: Package ready for Microsoft Edge Add-ons.

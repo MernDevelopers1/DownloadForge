@@ -330,10 +330,11 @@ void OptionsDialog::createConnectionTab()
     m_spinMaxRetries->setToolTip(tr("Retries per connection without progress before the download fails"));
     formLayout->addRow(tr("Max retries on error:"), m_spinMaxRetries);
 
-    // P7-6: yt-dlp for "extended site support" (optional; never bundled or downloaded).
+    // P7-6: yt-dlp for "extended site support". Empty: the copy next to the app (the Windows
+    // package bundles one, approved 2026-11-21), else yt-dlp on PATH.
     m_editYtdlpPath = new QLineEdit(groupConn);
     m_editYtdlpPath->setObjectName("editYtdlpPath");
-    m_editYtdlpPath->setPlaceholderText(tr("empty: yt-dlp on PATH"));
+    m_editYtdlpPath->setPlaceholderText(tr("empty: bundled yt-dlp, else yt-dlp on PATH"));
     m_editYtdlpPath->setAccessibleName(tr("yt-dlp program"));
     formLayout->addRow(tr("yt-dlp program:"), m_editYtdlpPath);
 

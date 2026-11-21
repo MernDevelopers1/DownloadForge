@@ -337,8 +337,26 @@ fn runnable(p: &Path) -> bool {
     }
 }
 
-/// The yt-dlp to run: the configured path if it is a runnable file, else `yt-dlp` on `PATH`.
+/// The yt-dlp to run: the configured path if it is a runnable file, else the copy bundled next to
+/// the running program (the Windows installer ships one), else `yt-dlp` on `PATH`.
 pub fn find(configured: Option<&Path>) -> Option<PathBuf> {
+    let app_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    find_in(
+        configured,
+        app_dir.as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+/// [`find`] with its inputs explicit: `app_dir` is the folder of the running program and `path`
+/// the `PATH` value.
+pub fn find_in(
+    configured: Option<&Path>,
+    app_dir: Option<&Path>,
+    path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     if let Some(p) = configured.filter(|p| !p.as_os_str().is_empty()) {
         return runnable(p).then(|| p.to_path_buf());
     }
@@ -347,8 +365,11 @@ pub fn find(configured: Option<&Path>) -> Option<PathBuf> {
     } else {
         "yt-dlp"
     };
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
+    if let Some(bundled) = app_dir.map(|d| d.join(exe)).filter(|p| runnable(p)) {
+        return Some(bundled);
+    }
+    path.and_then(|paths| {
+        std::env::split_paths(paths)
             .map(|d| d.join(exe))
             .find(|p| runnable(p))
     })
