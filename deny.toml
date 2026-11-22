@@ -14,6 +14,7 @@ ignore = [
     "RUSTSEC-2026-0370", # zvariant unmaintained
     "RUSTSEC-2026-0372", # zvariant_derive unmaintained
     "RUSTSEC-2026-0486", # rustix unsound xattr
+    "RUSTSEC-2026-0543", # chrono unmaintained (only via m3u8-rs; no known vulnerability)
 ]
 
 [licenses]
