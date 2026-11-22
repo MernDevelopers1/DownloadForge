@@ -13,6 +13,14 @@ jobs:
   rust-check:
     name: Rust (Linux) - Format, Clippy, Tests & Audit
     runs-on: ubuntu-latest
+    # The runner has ~14 GB free. clippy + the workspace tests + the torrent build
+    # with full debug info filled it, and `ld` died with SIGBUS ("Bus error")
+    # while linking torrent_ffi. Line tables keep file:line in panics at a
+    # fraction of the size; incremental caches are useless on a fresh runner.
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
