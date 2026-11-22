@@ -53,7 +53,10 @@ jobs:
         run: cargo test --workspace --no-fail-fast
 
       - name: Run torrent feature test
-        run: cargo test -p download-ffi --features torrent --test torrent_ffi
+        run: |
+          df -h /
+          cargo test -p download-ffi --features torrent --test torrent_ffi
+          df -h /
 
       - name: Install and run cargo deny
         run: |
