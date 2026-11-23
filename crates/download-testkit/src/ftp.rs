@@ -237,9 +237,19 @@ impl Session {
             Conn::Plain(tcp)
         };
         let mut ctrl = BufReader::new(conn);
-        let active = self.stats.active_control.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut active = self.stats.active_control.fetch_add(1, Ordering::SeqCst) + 1;
         let _guard = ActiveGuard(Arc::clone(&self.stats));
-        if self.opts.max_connections_per_ip > 0 && active > self.opts.max_connections_per_ip {
+        let limit = self.opts.max_connections_per_ip;
+        // A session counts until its own task has seen the client's close, so a client that
+        // closes a connection and opens the next one at once can be counted twice for ~1 ms
+        // and get a 421 that depends on scheduling (flaky `ftp_421_*` tests on CI). Give
+        // closes already in flight a moment to land; a real excess connection is still refused.
+        let grace = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+        while limit > 0 && active > limit && tokio::time::Instant::now() < grace {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            active = self.stats.active_control.load(Ordering::SeqCst);
+        }
+        if limit > 0 && active > limit {
             self.stats.rejected_421.fetch_add(1, Ordering::SeqCst);
             let _ = reply(&mut ctrl, "421 Too many connections from this IP.").await;
             return Ok(());

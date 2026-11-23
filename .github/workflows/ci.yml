@@ -13,9 +13,24 @@ jobs:
   rust-check:
     name: Rust (Linux) - Format, Clippy, Tests & Audit
     runs-on: ubuntu-latest
+    # The runner has ~14 GB free. clippy + the workspace tests + the torrent build
+    # with full debug info filled it, and `ld` died with SIGBUS ("Bus error")
+    # while linking torrent_ffi. Line tables keep file:line in panics at a
+    # fraction of the size; incremental caches are useless on a fresh runner.
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Free disk space on the runner
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/PyPy"
+          df -h /
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -38,7 +53,10 @@ jobs:
         run: cargo test --workspace --no-fail-fast
 
       - name: Run torrent feature test
-        run: cargo test -p download-ffi --features torrent --test torrent_ffi
+        run: |
+          df -h /
+          cargo test -p download-ffi --features torrent --test torrent_ffi
+          df -h /
 
       - name: Install and run cargo deny
         run: |

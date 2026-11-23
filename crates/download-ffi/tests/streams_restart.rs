@@ -198,7 +198,7 @@ fn dash_resumes_after_a_restart_without_refetching_finished_segments() {
     ));
     let r = root("dash");
     let id = {
-        let (h, log) = open(&r);
+        let (h, _log) = open(&r);
         let id = add(
             h,
             df_download_add_dash,
@@ -207,12 +207,19 @@ fn dash_resumes_after_a_restart_without_refetching_finished_segments() {
             &r.join("out"),
         );
         assert_eq!(start(h, &id), DF_OK);
-        wait(
-            log,
-            &id,
-            |e| e.status == DF_STATUS_DOWNLOADING && e.downloaded >= 8 * 16 * 1024,
-            "progress",
-        );
+        // Quit once 8 segments are finished on disk. Not on a progress event: the DASH
+        // progress loop writes its state file before each event, so under disk load the
+        // events lag the downloads and the whole stream could be fetched before the quit
+        // (CI, 2026-11-22: "finished before the restart").
+        let parts = r.join("parts");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while finished_segments(&parts, &id) < 8 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for 8 segments"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         unsafe { df_engine_destroy(h) };
         id
     };
@@ -252,6 +259,15 @@ fn own_files(parts: &Path, id: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Segment files the stream downloaders have finished (`<id>.….seg_<n>.tmp`; a segment
+/// still being written is `.tmp.part`).
+fn finished_segments(parts: &Path, id: &str) -> usize {
+    own_files(parts, id)
+        .iter()
+        .filter(|n| n.contains(".seg_") && n.ends_with(".tmp"))
+        .count()
 }
 
 /// Phase 7 review: deleting a stream job mid-download removes its partial files from the
