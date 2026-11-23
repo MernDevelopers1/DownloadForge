@@ -76,6 +76,12 @@ object MediaExtractor {
         }
     }
 
+    /** yt-dlp's stdout, or [LookupTimeout.TimedOut] after [limitMs] (the process is killed). */
+    private fun executeBounded(request: YoutubeDLRequest, limitMs: Long): String =
+        LookupTimeout.run(limitMs, kill = { id -> YoutubeDL.getInstance().destroyProcessById(id) }) { id ->
+            YoutubeDL.getInstance().execute(request, id).out
+        }
+
     private fun probeOnce(url: String): Probe? {
         lastError = null
         return try {
@@ -84,10 +90,11 @@ object MediaExtractor {
                 // Only lists the formats; the user picks one. (A selector that matches nothing would fail here.)
                 addOption("-f", "bv*+ba/b")
                 addOption("--dump-single-json")
+                addOption("--socket-timeout", LookupTimeout.SOCKET_TIMEOUT_S.toString())
                 cookiesOption(this)
             }
             // Raw JSON: the typed VideoInfo drops the per-format `cookies` that TikTok's CDN needs.
-            val root = org.json.JSONObject(YoutubeDL.getInstance().execute(request).out.trim())
+            val root = org.json.JSONObject(executeBounded(request, LookupTimeout.PROBE_LIMIT_MS).trim())
             val title = root.optString("title", "video").replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").trim().take(80).ifBlank { "video" }
             val list = root.optJSONArray("formats")
             val formats = if (list != null && list.length() > 0) {
@@ -117,9 +124,10 @@ object MediaExtractor {
             val request = YoutubeDLRequest(url).apply {
                 addOption("--flat-playlist")
                 addOption("--dump-single-json")
+                addOption("--socket-timeout", LookupTimeout.SOCKET_TIMEOUT_S.toString())
                 cookiesOption(this)
             }
-            val root = org.json.JSONObject(YoutubeDL.getInstance().execute(request).out.trim())
+            val root = org.json.JSONObject(executeBounded(request, LookupTimeout.PLAYLIST_LIMIT_MS).trim())
             val plId = root.optString("id", "")
             val title = root.optString("title", "Playlist").replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").trim().take(80).ifBlank { "Playlist" }
             val webUrl = root.optString("webpage_url", url)

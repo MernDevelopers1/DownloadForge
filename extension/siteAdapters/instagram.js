@@ -153,6 +153,20 @@
         title: `${title} - Audio`,
         filename
       });
+    } else if (record.musicUnavailable) {
+      // The post info did not load (R-1): say so instead of hiding a music track the post may have.
+      out.push({
+        url: '',
+        format: 'M4A',
+        quality: 'Audio',
+        audioState: 'Music not loaded',
+        unsupported: true,
+        reason: record.musicUnavailable === 'checkpoint'
+          ? 'Instagram asked to confirm your account. Open instagram.com, finish the check, then reopen this menu.'
+          : 'Instagram did not send this post\'s music. Reopen this menu to try again.',
+        title: `${title} - Music (if any) not loaded`,
+        filename: ''
+      });
     }
 
     const dash = record.dashManifest || record.video_dash_manifest;

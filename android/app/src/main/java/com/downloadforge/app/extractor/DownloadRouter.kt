@@ -18,6 +18,9 @@ import com.downloadforge.app.service.YtDlpDownloadWorker
  *  7. TikTok refuses yt-dlp with 403/429 → in-app WebView fallback extracts the chosen quality.
  */
 object DownloadRouter {
+    private const val NETWORK_FAILED =
+        "Could not reach the site (no connection or it timed out). Check the connection and try again."
+
     sealed class Outcome(val message: String) {
         class EngineJob(val jobIds: List<String>, name: String) : Outcome("Downloading: $name") {
             constructor(jobId: String, name: String) : this(listOf(jobId), name)
@@ -65,12 +68,16 @@ object DownloadRouter {
             if (pl != null) {
                 return Outcome.ChoosePlaylist(pl)
             }
+            // The site did not answer the listing: a second (format) lookup would wait as long again.
+            if (RoutingRules.isNetworkError(MediaExtractor.lastError)) {
+                return Outcome.Failed(NETWORK_FAILED)
+            }
         }
         val probe = MediaExtractor.probe(url, context)
         if (probe == null) {
             val err = MediaExtractor.lastError
             if (RoutingRules.isNetworkError(err)) {
-                return Outcome.Failed("Could not reach the site (no connection or it timed out). Check the connection and try again.")
+                return Outcome.Failed(NETWORK_FAILED)
             }
             // P12F-5 (F-5): TikTok in-app WebView fallback on 403/429
             if (TikTokMedia.isTikTokUrl(url)) {

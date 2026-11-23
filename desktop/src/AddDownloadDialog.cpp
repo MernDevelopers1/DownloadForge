@@ -1,4 +1,5 @@
 #include "AddDownloadDialog.h"
+#include "DialogStyle.h"
 #include "AppPaths.h"
 #include "Categories.h"
 #include "EngineSettings.h"
@@ -58,7 +59,7 @@ void AddDownloadDialog::setupUi()
         "QPushButton#btnStartNow { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnStartNow:hover { background-color: #33EBFF; }"
         // A disabled button must look disabled (R-11): photo post, or no quality chosen yet.
-        "QPushButton:disabled, QPushButton#btnStartNow:disabled { background-color: #161B22; color: #6E7681; border: 1px solid #30363D; }"
+        + DialogStyle::disabledButtons({"btnStartNow"})
     );
 
     auto *mainLayout = new QVBoxLayout(this);

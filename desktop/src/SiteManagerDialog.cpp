@@ -1,4 +1,5 @@
 #include "SiteManagerDialog.h"
+#include "DialogStyle.h"
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QFormLayout>
@@ -35,6 +36,7 @@ void SiteManagerDialog::setupUi() {
         "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnSave { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnSave:hover { background-color: #33EBFF; }"
+        + DialogStyle::disabledButtons({"btnSave"})
     );
 
     auto *mainLayout = new QVBoxLayout(this);

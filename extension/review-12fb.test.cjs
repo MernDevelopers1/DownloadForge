@@ -80,6 +80,64 @@ test('R-1 Instagram photo + music: the music track is loaded from the post info 
   assert.ok(items.some(i => i.audioState === 'Photo' && i.quality === '1080x1440'), 'full-size photo row kept');
 });
 
+test('R-1 risk: an account check on the post info shows a disabled "music not loaded" row, and reopening asks again', async () => {
+  const page = JSON.parse(fixture('instagram-page-Dfmz93XygN0.json')).script;
+  const info = fixture('instagram-media-info-Dfmz93XygN0.json');
+  let checkpoint = true;
+  const helper = loadPageHelper('instagram-page.js', {
+    scripts: [page],
+    fetchImpl: async () => checkpoint
+      ? { ok: false, status: 400, json: async () => ({ message: 'checkpoint_required', checkpoint_url: '/challenge/' }), clone() { return this; } }
+      : { ok: true, json: async () => JSON.parse(info), clone() { return this; } },
+  });
+  const first = await helper.query('df-query-instagram-media', 'df-response-instagram-media', { requestId: 'r1c', shortcode: 'Dfmz93XygN0' });
+  assert.ok(first, 'record for the photo post');
+  assert.equal(first.musicUrl || '', '');
+  const items = instagramAdapter.itemsFromRecord(first);
+  const row = items.find(i => /Music not loaded/.test(i.audioState || ''));
+  assert.ok(row, 'the menu says the music did not load');
+  assert.equal(row.unsupported, true, 'the row cannot be clicked');
+  assert.match(row.reason, /confirm your account/);
+  assert.ok(items.some(i => i.audioState === 'Photo'), 'the photo row is still offered');
+
+  // After the user clears the check, the menu loads the music (the failure was not cached).
+  checkpoint = false;
+  const second = await helper.query('df-query-instagram-media', 'df-response-instagram-media', { requestId: 'r1d', shortcode: 'Dfmz93XygN0' });
+  assert.equal(second.musicUrl, 'https://audio.example.invalid/o1/v/t2/f2/m69/track.mp4?efg=x');
+  const after = instagramAdapter.itemsFromRecord(second);
+  assert.ok(after.some(i => i.audioState === 'Audio only'), 'music row offered after the retry');
+  assert.ok(!after.some(i => /Music not loaded/.test(i.audioState || '')), 'no stale "not loaded" row');
+});
+
+test('R-1: after a failed lookup, a retry that finds no music clears the "not loaded" row', async () => {
+  const page = JSON.parse(fixture('instagram-page-Dfmz93XygN0.json')).script;
+  let fail = true;
+  const helper = loadPageHelper('instagram-page.js', {
+    scripts: [page],
+    fetchImpl: async () => fail
+      ? { ok: false, status: 500, json: async () => ({}), clone() { return this; } }
+      : { ok: true, json: async () => ({ items: [{}] }), clone() { return this; } },
+  });
+  const first = await helper.query('df-query-instagram-media', 'df-response-instagram-media', { requestId: 'r1f', shortcode: 'Dfmz93XygN0' });
+  const row = instagramAdapter.itemsFromRecord(first).find(i => /Music not loaded/.test(i.audioState || ''));
+  assert.ok(row, 'failed lookup → row');
+  assert.match(row.reason, /try again/, 'a plain error does not mention the account check');
+  fail = false;
+  const second = await helper.query('df-query-instagram-media', 'df-response-instagram-media', { requestId: 'r1g', shortcode: 'Dfmz93XygN0' });
+  assert.ok(!instagramAdapter.itemsFromRecord(second).some(i => /Music not loaded/.test(i.audioState || '')));
+});
+
+test('R-1: a photo post whose info loads but has no music gets no music row at all', async () => {
+  const page = JSON.parse(fixture('instagram-page-Dfmz93XygN0.json')).script;
+  const helper = loadPageHelper('instagram-page.js', {
+    scripts: [page],
+    fetchImpl: async () => ({ ok: true, json: async () => ({ items: [{}] }), clone() { return this; } }),
+  });
+  const record = await helper.query('df-query-instagram-media', 'df-response-instagram-media', { requestId: 'r1e', shortcode: 'Dfmz93XygN0' });
+  const items = instagramAdapter.itemsFromRecord(record);
+  assert.ok(!items.some(i => /Audio|Music/.test(i.audioState || '')), 'no audio row for a post without music');
+});
+
 test('R-1 Instagram: a video post never triggers the post-info request', async () => {
   const page = JSON.parse(fixture('instagram-page-Dfmz93XygN0.json')).script;
   const node = page.require[0][3][0].__bbox.result.data.xdt_api__v1__media__shortcode__web_info.items[0];

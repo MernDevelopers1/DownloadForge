@@ -1,4 +1,5 @@
 #include "CategoryTreeView.h"
+#include "DialogStyle.h"
 #include "EngineSettings.h"
 #include <QHeaderView>
 #include <QStyle>
@@ -195,6 +196,8 @@ static bool showCategoryDialog(QWidget *parent, const QString& title, CustomCate
         "QLineEdit:focus { border: 1px solid #00E5FF; }"
         "QPushButton { background-color: #21262D; color: #FFFFFF; border: 1px solid #30363D; border-radius: 4px; padding: 6px 14px; font-weight: bold; }"
         "QPushButton:hover { background-color: #30363D; border-color: #00E5FF; }"
+        "QPushButton#btnSave { background-color: #00E5FF; color: #0D1117; font-weight: bold; }"
+        + DialogStyle::disabledButtons({"btnSave"})
     );
 
     auto *layout = new QVBoxLayout(&dlg);
@@ -227,7 +230,7 @@ static bool showCategoryDialog(QWidget *parent, const QString& title, CustomCate
     auto *btnLayout = new QHBoxLayout();
     btnLayout->addStretch();
     auto *btnOk = new QPushButton(QObject::tr("Save"), &dlg);
-    btnOk->setStyleSheet("QPushButton { background-color: #00E5FF; color: #0D1117; font-weight: bold; }");
+    btnOk->setObjectName(QStringLiteral("btnSave"));
     auto *btnCancel = new QPushButton(QObject::tr("Cancel"), &dlg);
     btnLayout->addWidget(btnCancel);
     btnLayout->addWidget(btnOk);

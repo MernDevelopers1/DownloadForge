@@ -1,4 +1,5 @@
 #include "SiteGrabberWizard.h"
+#include "DialogStyle.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -26,6 +27,7 @@ SiteGrabberWizard::SiteGrabberWizard(df_engine_handle_t engineHandle, QWidget* p
         "QPushButton:hover { background-color: #30363D; border-color: #8B949E; }"
         "QPushButton#startBtn { background-color: #00E5FF; color: #0D1117; border: 1px solid #00E5FF; }"
         "QPushButton#startBtn:hover { background-color: #33EBFF; }"
+        + DialogStyle::disabledButtons({"startBtn"})
     );
 
     auto* rootLayout = new QVBoxLayout(this);
