@@ -254,22 +254,38 @@
       !(record.progressiveUrls || []).length && !(record.carouselItems || []).some(i => i.isVideo);
     if (!photoOnly) return Promise.resolve(record);
     if (!musicLookups.has(record.pk)) {
+      // { url } when Instagram answered (url '' = the post has no music), { failed } when it did
+      // not: an account check (HTTP 400 checkpoint_required), another error or no answer in 6 s.
+      // The menu then says the music could not be loaded instead of silently leaving it out (R-1).
       const lookup = Promise.race([
         originalFetch.call(window, `/api/v1/media/${record.pk}/info/`, {
           headers: { 'X-IG-App-ID': '936619743392459' },
           credentials: 'include'
-        }).then(r => (r && r.ok ? r.json() : null)),
-        new Promise(resolve => setTimeout(() => resolve(null), 6000))
-      ]).then(json => {
-        const item = Array.isArray(json?.items) ? json.items[0] : null;
+        }).then(async r => {
+          if (r && r.ok) return { json: await r.json() };
+          let body = null;
+          try { body = await r.json(); } catch {}
+          const checkpoint = /checkpoint/i.test(String(body?.message || '')) || !!body?.checkpoint_url;
+          return { failed: checkpoint ? 'checkpoint' : 'error' };
+        }),
+        new Promise(resolve => setTimeout(() => resolve({ failed: 'timeout' }), 6000))
+      ]).then(res => {
+        if (res.failed) return res;
+        const item = Array.isArray(res.json?.items) ? res.json.items[0] : null;
         const url = item?.music_metadata?.music_info?.music_asset_info?.progressive_download_url ||
                     item?.clips_metadata?.music_info?.music_asset_info?.progressive_download_url || '';
-        return typeof url === 'string' && /^https:/i.test(url) ? url : '';
-      }).catch(() => '');
+        return { url: typeof url === 'string' && /^https:/i.test(url) ? url : '' };
+      }).catch(() => ({ failed: 'error' }));
       musicLookups.set(record.pk, lookup);
     }
-    return musicLookups.get(record.pk).then(url => {
-      if (url) record.musicUrl = stripByteRanges(url);
+    return musicLookups.get(record.pk).then(res => {
+      if (res.failed) {
+        musicLookups.delete(record.pk); // reopening the menu asks again (e.g. after the account check)
+        record.musicUnavailable = res.failed;
+      } else {
+        record.musicUnavailable = '';
+        if (res.url) record.musicUrl = stripByteRanges(res.url);
+      }
       return record;
     });
   }

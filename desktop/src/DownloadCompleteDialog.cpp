@@ -1,4 +1,5 @@
 #include "DownloadCompleteDialog.h"
+#include "DialogStyle.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -52,6 +53,7 @@ void DownloadCompleteDialog::setupUi()
         "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnOpen { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnOpen:hover { background-color: #33EBFF; }"
+        + DialogStyle::disabledButtons({"btnOpen"})
     );
 
     auto *mainLayout = new QVBoxLayout(this);

@@ -1,4 +1,5 @@
 #include "OptionsDialog.h"
+#include "DialogStyle.h"
 #include "SiteManagerDialog.h"
 #include "EngineSettings.h"
 #include "BrowserIntegration.h"
@@ -50,6 +51,7 @@ void OptionsDialog::setupUi()
         "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnOk { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnOk:hover { background-color: #33EBFF; }"
+        + DialogStyle::disabledButtons({"btnOk"})
     );
 
     auto* mainLayout = new QVBoxLayout(this);

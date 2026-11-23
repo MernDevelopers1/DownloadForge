@@ -44,6 +44,7 @@
 #include "JobOrigin.h"
 #include <QTimeEdit>
 #include "MainWindow.h"
+#include "CategoryTreeView.h"
 #include <downloadforge.h>
 #include <QApplication>
 #include <QCheckBox>
@@ -2274,6 +2275,88 @@ private slots:
         const QColor disabled = centre();
         QCOMPARE(enabled, QColor(QStringLiteral("#00E5FF")));
         QVERIFY2(disabled != enabled, "a disabled Start Download looks exactly like an enabled one");
+    }
+
+    // Every QPushButton in `dlg` must render differently when disabled (the R-11 rule,
+    // carried to the other dialogs that style their own buttons). Returns the first failure.
+    static QString firstButtonThatIgnoresDisabled(QWidget* dlg)
+    {
+        dlg->resize(qMax(dlg->width(), 640), qMax(dlg->height(), 480));
+        dlg->show();
+        QApplication::processEvents();
+        const auto buttons = dlg->findChildren<QPushButton*>();
+        if (buttons.isEmpty()) return QStringLiteral("<no buttons in %1>").arg(dlg->metaObject()->className());
+        int checked = 0;
+        for (QPushButton* b : buttons) {
+            if (!b->isVisibleTo(dlg) || b->width() < 8) continue;
+            const bool was = b->isEnabled();
+            const auto pixel = [b]() {
+                QApplication::processEvents();
+                const QImage img = b->grab().toImage();
+                return img.pixelColor(4, img.height() / 2);
+            };
+            b->setEnabled(true);
+            const QColor on = pixel();
+            b->setEnabled(false);
+            const QColor off = pixel();
+            b->setEnabled(was);
+            ++checked;
+            if (on == off)
+                return QStringLiteral("%1 \"%2\" (%3)").arg(QString::fromLatin1(dlg->metaObject()->className()),
+                                                           b->text(), b->objectName());
+        }
+        return checked ? QString() : QStringLiteral("<no visible buttons in %1>").arg(dlg->metaObject()->className());
+    }
+
+    void everyStyledDialogShowsDisabledButtonsAsDisabled()
+    {
+        TempEngine e;
+        QVERIFY(e.h);
+        {
+            OptionsDialog dlg(e.h);
+            const QString bad = firstButtonThatIgnoresDisabled(&dlg);
+            QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        }
+        {
+            SiteManagerDialog dlg(e.h);
+            const QString bad = firstButtonThatIgnoresDisabled(&dlg);
+            QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        }
+        {
+            SiteGrabberWizard dlg(e.h);
+            const QString bad = firstButtonThatIgnoresDisabled(&dlg);
+            QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        }
+        {
+            DownloadStatusDialog dlg(nullptr, "job-1", "clip.mp4");
+            const QString bad = firstButtonThatIgnoresDisabled(&dlg);
+            QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        }
+        {
+            QTemporaryDir dir;
+            const QString file = dir.filePath("clip.mp4");
+            QFile f(file);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("x");
+            f.close();
+            DownloadCompleteDialog dlg(e.h, file, "clip.mp4", 1);
+            const QString bad = firstButtonThatIgnoresDisabled(&dlg);
+            QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        }
+        {
+            // The category dialog is modal and local to CategoryTreeView: open it through the
+            // real slot, inspect it while it runs, then cancel it.
+            CategoryTreeView tree;
+            QString bad = QStringLiteral("<category dialog never opened>");
+            QTimer::singleShot(0, &tree, [&bad]() {
+                QTRY_VERIFY_WITH_TIMEOUT(qobject_cast<QDialog*>(QApplication::activeModalWidget()), 5000);
+                auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                bad = firstButtonThatIgnoresDisabled(dlg);
+                dlg->reject();
+            });
+            QVERIFY(QMetaObject::invokeMethod(&tree, "onAddCategory", Qt::DirectConnection));
+            QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        }
     }
 };
 

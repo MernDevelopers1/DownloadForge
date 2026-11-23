@@ -1,4 +1,5 @@
 #include "DownloadStatusDialog.h"
+#include "DialogStyle.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -39,6 +40,7 @@ void DownloadStatusDialog::setupUi()
         "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnPause { background-color: #00E5FF; color: #0D1117; }"
         "QPushButton#btnPause:hover { background-color: #33EBFF; }"
+        + DialogStyle::disabledButtons({"btnPause"})
     );
 
     auto *mainLayout = new QVBoxLayout(this);
