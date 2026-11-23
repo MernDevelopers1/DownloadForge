@@ -134,6 +134,8 @@ set(HEADERS
     include/SoundManager.h
     include/DownloadSubmit.h
     include/AppTheme.h
+    include/ThemeTokens.h
+    include/DialogStyle.h
     include/UpdateChecker.h
     include/PlaylistDialog.h
     src/BatchDownloadDialog.h
@@ -217,6 +219,14 @@ if (UNIX AND NOT APPLE)
     add_test(NAME packaging_linux
              COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../packaging/linux/tests/packaging_test.sh
                      $<TARGET_FILE:downloadforge-desktop>)
+endif()
+
+# Phase 13 (P13-0): the generated theme files match design/tokens.json and every text pair
+# reaches 4.5:1 contrast in both themes.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if (Python3_Interpreter_FOUND)
+    add_test(NAME design_tokens
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../design/generate-tokens.py --check)
 endif()
 
 add_executable(capture_screenshots tests/capture_screenshots.cpp ${CORE_SOURCES} ${APP_SOURCES} ${HEADERS} resources.qrc)

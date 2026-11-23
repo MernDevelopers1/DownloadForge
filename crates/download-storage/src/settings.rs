@@ -367,7 +367,7 @@ impl TypedSettings {
                 _ => return Err(invalid()),
             },
             SettingKind::Theme => match v.to_ascii_lowercase().as_str() {
-                t @ ("dark" | "light") => t.to_string(),
+                t @ ("dark" | "light" | "system") => t.to_string(),
                 _ => return Err(invalid()),
             },
             SettingKind::Text => {

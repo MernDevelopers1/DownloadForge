@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "AppTheme.h"
 #include "JobOrigin.h"
 #include "DashSelect.h"
 #include "UpdateChecker.h"
@@ -1381,6 +1382,11 @@ void MainWindow::applyUiSettings()
 {
     if (!m_engineHandle) return;
     applyClipboardSettings();
+    // Phase 13 (P13-0): Dark / Light / System from the stored appearance.
+    if (auto* app = qobject_cast<QApplication*>(QCoreApplication::instance())) {
+        const Appearance wanted = appearanceFromSetting(EngineSettings::get(m_engineHandle, "appearance.theme", "dark"));
+        if (wanted != currentAppearance()) applyAppTheme(*app, wanted);
+    }
     // Download folder: the browser path and the dialogs read it through AppPaths.
     const QString dir = EngineSettings::get(m_engineHandle, "downloads.default_directory").trimmed();
     AppPaths::setDownloadsDir(dir);

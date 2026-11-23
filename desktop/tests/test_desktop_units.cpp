@@ -45,6 +45,9 @@
 #include <QTimeEdit>
 #include "MainWindow.h"
 #include "CategoryTreeView.h"
+#include "AppTheme.h"
+#include "ThemeTokens.h"
+#include <QStyleHints>
 #include <downloadforge.h>
 #include <QApplication>
 #include <QCheckBox>
@@ -611,7 +614,9 @@ private slots:
         QVERIFY(again.findChild<QCheckBox*>("chkBrowserIntegration")->isEnabled());
         QVERIFY(again.findChild<QLineEdit*>("editMonitoredExtensions")->isEnabled());
         QVERIFY(!again.findChild<QLineEdit*>("editTempDir")->isEnabled());
-        QCOMPARE(again.findChild<QComboBox*>("comboTheme")->count(), 1);
+        // Phase 13 (P13-0): System, Dark and Light; the saved choice round-trips (default Dark).
+        QCOMPARE(again.findChild<QComboBox*>("comboTheme")->count(), 3);
+        QCOMPARE(again.findChild<QComboBox*>("comboTheme")->currentData().toString(), QString("dark"));
         // No SCHEMA option leaked into QSettings (A5.17), not even through AppPaths.
         AppPaths::setDownloadsDir(dl);
         QSettings qs;
@@ -2306,6 +2311,66 @@ private slots:
                                                            b->text(), b->objectName());
         }
         return checked ? QString() : QStringLiteral("<no visible buttons in %1>").arg(dlg->metaObject()->className());
+    }
+
+    // Phase 13 (P13-0): Dark / Light / System switch at runtime and come from the tokens.
+    void appThemeSwitchesDarkLightAndSystemFromTheTokens()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        QVERIFY(app);
+        const auto window = [app]() { return app->palette().color(QPalette::Window); };
+
+        applyAppTheme(*app, Appearance::Light);
+        QCOMPARE(window(), QColor(ThemeTokens::kLight.background));
+        QCOMPARE(app->palette().color(QPalette::Text), QColor(ThemeTokens::kLight.text));
+        QVERIFY(app->styleSheet().contains(QLatin1String(ThemeTokens::kLight.border), Qt::CaseInsensitive));
+
+        applyAppTheme(*app, Appearance::Dark);
+        QCOMPARE(window(), QColor(ThemeTokens::kDark.background));
+        QCOMPARE(app->palette().color(QPalette::Highlight), QColor(ThemeTokens::kDark.primary));
+
+        applyAppTheme(*app, Appearance::System);
+        QCOMPARE(window(), QColor(appearanceIsDark(Appearance::System) ? ThemeTokens::kDark.background
+                                                                       : ThemeTokens::kLight.background));
+        // System follows a later OS change: the platform emits colorSchemeChanged (the offscreen
+        // test platform never does, so the test emits what the OS would).
+        auto* hints = QGuiApplication::styleHints();
+        emit hints->colorSchemeChanged(Qt::ColorScheme::Light);
+        QCOMPARE(window(), QColor(ThemeTokens::kLight.background));
+        emit hints->colorSchemeChanged(Qt::ColorScheme::Dark);
+        QCOMPARE(window(), QColor(ThemeTokens::kDark.background));
+        // An explicit choice ignores the OS.
+        applyAppTheme(*app, Appearance::Light);
+        emit hints->colorSchemeChanged(Qt::ColorScheme::Dark);
+        QCOMPARE(window(), QColor(ThemeTokens::kLight.background));
+
+        QCOMPARE(appearanceFromSetting("light"), Appearance::Light);
+        QCOMPARE(appearanceFromSetting(" System "), Appearance::System);
+        QCOMPARE(appearanceFromSetting("neon"), Appearance::Dark);
+        applyAppTheme(*app, Appearance::Dark);
+    }
+
+    // The stored appearance is applied when the window starts, and Options offers all three.
+    void storedAppearanceIsAppliedAtStartAndOfferedInOptions()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        {
+            MainWindow first;
+            QCOMPARE(df_setting_set(first.engineHandle(), "appearance.theme", "light"), DF_OK);
+            OptionsDialog dlg(first.engineHandle());
+            auto* combo = dlg.findChild<QComboBox*>("comboTheme");
+            QVERIFY(combo);
+            QVERIFY(combo->isEnabled());
+            QCOMPARE(combo->currentData().toString(), QString("light"));
+            QVERIFY(combo->findData("system") >= 0 && combo->findData("dark") >= 0);
+        }
+        {
+            MainWindow second; // its start-up reads appearance.theme
+            QCOMPARE(app->palette().color(QPalette::Window), QColor(ThemeTokens::kLight.background));
+            QCOMPARE(df_setting_set(second.engineHandle(), "appearance.theme", "dark"), DF_OK);
+        }
+        applyAppTheme(*app, Appearance::Dark);
     }
 
     void everyStyledDialogShowsDisabledButtonsAsDisabled()

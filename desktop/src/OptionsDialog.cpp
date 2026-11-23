@@ -504,12 +504,12 @@ void OptionsDialog::createAppearanceTab()
     auto* groupApp = new QGroupBox(tr("Appearance && Theme"), tab);
     auto* form = new QFormLayout(groupApp);
 
-    // Only the dark theme and English exist so far; the controls show the stored value and are
-    // enabled once a second theme / translation ships.
+    // Phase 13 (P13-0): Dark / Light / System. English is still the only language.
     m_comboTheme = new QComboBox(groupApp);
     m_comboTheme->setObjectName("comboTheme");
-    m_comboTheme->addItem(tr("Dark (Cyber-Industrial)"), "dark");
-    laterPhase(m_comboTheme, tr("A classic light theme is not built yet"));
+    m_comboTheme->addItem(tr("System (follow the OS)"), "system");
+    m_comboTheme->addItem(tr("Dark"), "dark");
+    m_comboTheme->addItem(tr("Light"), "light");
     form->addRow(tr("Interface Theme:"), m_comboTheme);
 
     m_comboLanguage = new QComboBox(groupApp);
@@ -693,7 +693,8 @@ bool OptionsDialog::saveSettings()
     if (!writeSetting("sounds.error", m_editSoundError->text().trimmed())) return false;
     if (!writeSetting("sounds.queue_finished", m_editSoundQueueFinished->text().trimmed())) return false;
 
-    // Appearance: read-only until a second theme / language exists (see createAppearanceTab).
+    // Appearance: the theme (MainWindow::applyUiSettings applies it); the language stays read-only.
+    if (!writeSetting("appearance.theme", m_comboTheme->currentData().toString())) return false;
 
     return true;
 }
