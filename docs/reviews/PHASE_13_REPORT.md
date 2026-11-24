@@ -10,7 +10,7 @@ Implemented by Claude Code on branch `phase-13-design` (the user asked Claude Co
 | P13-1 logo and icons | open |
 | P13-2 main window layout | open |
 | P13-3 dialogs on the tokens, Dark and Light | ✅ colours, controls, live theme switch, screenshots |
-| P13-3 board layouts | 🟡 5 of 11 done (Progress, Add URL, Complete, Power, Category; §5) |
+| P13-3 board layouts | 🟡 6 of 11 done (Progress, Add URL, Complete, Power, Category, Options; §5) |
 | P13-3 menus, accessible names / Tab order, fonts | open |
 | P13-4, P13-5, P13-6, P13-7 (i18n) | open |
 
@@ -105,6 +105,7 @@ User decision 2026-11-24: `phase-13-design` stays unmerged until the board layou
 | Complete | `81aa9d2` | done icon; "Download complete" with size, time and average speed (MainWindow times each job from its first DOWNLOADING event in the session); card with name, path and a full bar; Open folder \| Open with... \| Close \| Open file | "Open with..." kept; the bar is one strip, not one per connection |
 | Power | `f34b76a` | title, message, countdown ring (border track, secondary arc), full-width "Cancel shutdown" | a secondary "Turn off now" kept; wording per action (sleep, hibernate, exit) |
 | Category | `3d2b14a` | "Add category" header, NAME / FILE TYPES / SAVE FOLDER, Cancel \| Save category | — |
+| Options | `6910e5e` | "Options" header; sidebar on `backgroundDeep` instead of tabs, a title per page; Appearance with three theme cards whose swatches use each theme's own tokens; a card switches the whole app at once, Cancel restores, Save keeps; Cancel \| Apply \| Save | nine pages (the board shows seven); page contents still use their group boxes (the board uses caps-label sections): follow-up polish |
 
 New style-sheet pieces (all from tokens): cards, caps and value labels, file-type badge, hero number, header/footer rules, danger buttons, status chips, done icon and bar. Contrast pairs 21 → 22 (`warningText` on `raised`, the badge).
 
@@ -114,4 +115,6 @@ New style-sheet pieces (all from tokens): cards, caps and value labels, file-typ
 
 **Numbers:** fmt/clippy clean, Rust 410/0/4, extension 110, ctest 4/4, `desktop_units` 92, tokens check ok, path grep empty. Screenshots refreshed in `docs/reviews/media/phase13/`.
 
-**Left in P13-3:** Options (sidebar + Appearance cards), Scheduler (queue list), Link Picker, Site Manager ("Site logins"), Batch, Site Grabber (4-step wizard); the plan's screens not yet checked (Download failed, File exists, Refresh address, Delete confirmation, Speed limiter, Antivirus scan, About with the build version, First run); menu screenshots; the accessible-name / Tab-order test; bundled fonts (ask first).
+**Options test** `optionsDialogFollowsTheBoardLayout`: 7 mutants killed; `desktop_units` 93; screenshot `p13_options_appearance_*.png` added (34 files).
+
+**Left in P13-3:** Scheduler (queue list), Link Picker, Site Manager ("Site logins"), Batch, Site Grabber (4-step wizard); the plan's screens not yet checked (Download failed, File exists, Refresh address, Delete confirmation, Speed limiter, Antivirus scan, About with the build version, First run); menu screenshots; the accessible-name / Tab-order test; bundled fonts (ask first).
