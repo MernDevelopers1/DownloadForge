@@ -127,6 +127,8 @@ QLabel[dfHero="true"] { font-size: 56px; font-weight: bold; }
 QLabel[dfHeroUnit="true"] { color: @muted; font-size: 28px; font-weight: bold; }
 QLabel[dfPill="success"] { background-color: @successBg; color: @successText; border-radius: 12px; font-weight: bold; }
 QLabel[dfPill="danger"] { background-color: @raised; color: @dangerText; border-radius: 12px; font-weight: bold; }
+QLabel[dfDoneIcon="true"] { background-color: @successBg; color: @successText; border-radius: 20px; font-size: 28px; font-weight: bold; }
+QFrame[dfDoneBar="true"] { background-color: @primary; border: none; border-radius: 3px; }
 QLabel[dfBadge="true"] { background-color: @raised; color: @warningText; border-radius: @radiuspx; font-family: "@fontMono", monospace; font-size: 13px; font-weight: 600; }
 
 *[dfRole="muted"] { color: @muted; }

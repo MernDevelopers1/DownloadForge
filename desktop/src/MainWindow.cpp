@@ -488,6 +488,10 @@ void MainWindow::onProgressEvent(
     QString filename,
     QString finalPath)
 {
+    // When this session first saw the job transfer; the "Download complete" summary uses it.
+    if (status == 2 /* DF_STATUS_DOWNLOADING */ && !m_transferStartedAt.count(jobId))
+        m_transferStartedAt[jobId] = QDateTime::currentMSecsSinceEpoch();
+
     TableDownloadEntry entry;
     entry.jobId = jobId;
     if (!filename.isEmpty()) {
@@ -614,11 +618,14 @@ void MainWindow::onProgressEvent(
             const bool statusWasVisible = dlgIt != m_statusDialogs.end() && dlgIt->second && dlgIt->second->isVisible();
             if (statusWasVisible) dlgIt->second->hide();
             auto *compDlg = new DownloadCompleteDialog(m_engineHandle, path, name, row ? row->totalBytes : totalBytes, this);
+            if (auto started = m_transferStartedAt.find(jobId); started != m_transferStartedAt.end())
+                compDlg->setTransferTime(QDateTime::currentMSecsSinceEpoch() - started->second);
             compDlg->setAttribute(Qt::WA_DeleteOnClose);
             compDlg->show();
             compDlg->raise();
             compDlg->activateWindow();
         }
+        m_transferStartedAt.erase(jobId);
     }
 }
 

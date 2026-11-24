@@ -186,6 +186,7 @@ private:
     uint64_t m_lastSpeedLimitKbps{500};
 
     std::map<QString, DownloadStatusDialog*> m_statusDialogs;
+    std::map<QString, qint64> m_transferStartedAt; // job id -> ms since epoch, first DOWNLOADING seen
 
     // In MERN / desktop terms: System Tray Icon (displays in the OS notification taskbar)
     class QSystemTrayIcon *m_trayIcon{nullptr};

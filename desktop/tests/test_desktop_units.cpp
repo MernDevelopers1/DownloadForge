@@ -829,6 +829,10 @@ private slots:
         bool hasPath = false;
         for (QLabel* l : shown->findChildren<QLabel*>()) hasPath = hasPath || l->text() == path;
         QVERIFY2(hasPath, "Complete dialog does not show the final path");
+        // The window measured the transfer (downloading -> complete), so the summary has a time.
+        auto* summary = shown->findChild<QLabel*>("lblSummary");
+        QVERIFY(summary);
+        QVERIFY2(summary->text().contains(QLatin1String(" in ")), qPrintable(summary->text()));
         shown->close();
         // A repeated COMPLETE event for the same job does not open a second dialog.
         emit win.progressReceived("job-c", 100, 100, 0, 100.0, 5, 0, {}, QString(), QString(), "done.iso", path);
@@ -1824,7 +1828,7 @@ private slots:
         QWidget parent;
         UrlRecorder rec;
         QDesktopServices::setUrlHandler("file", &rec, "record");
-        for (const char* button : {"Open", "Open folder"}) {
+        for (const char* button : {"Open file", "Open folder"}) {
             rec.urls.clear(); rec.dialogVisibleAtOpen = true;
             auto* dlg = new DownloadCompleteDialog(nullptr, file, "clip.mp4", 1, &parent);
             dlg->setAttribute(Qt::WA_DeleteOnClose);
@@ -2777,6 +2781,43 @@ private slots:
         QCOMPARE(label("lblTimeLeft")->text(), QString("02:05 LEFT")); // 125 MiB at 1 MiB/s
         dlg.updateProgress(4000 * mib, 0, 1 * mib, 0.0, 2, 4, segs);
         QCOMPARE(label("lblTimeLeft")->text(), QString("1:06:40 LEFT"));
+    }
+
+    // P13-3, board "Complete": a done icon, "Download complete" with size, time and average
+    // speed, a card with the name and path, the don't-show box, and
+    // Open folder | Open with... | Close | Open file (accent).
+    void completeDialogFollowsTheBoardLayout()
+    {
+        applyAppTheme(*qobject_cast<QApplication*>(QCoreApplication::instance()), Appearance::Dark);
+        const quint64 mib = 1024 * 1024;
+        DownloadCompleteDialog dlg(nullptr, "/tmp/x/Timber Hut.mp4", "Timber Hut.mp4", 412 * mib);
+        QVERIFY2(dlg.findChildren<QGroupBox*>().isEmpty(), "the board has no group boxes");
+        auto* title = dlg.findChild<QLabel*>("lblTitle");
+        auto* summary = dlg.findChild<QLabel*>("lblSummary");
+        auto* icon = dlg.findChild<QLabel*>("lblDoneIcon");
+        QVERIFY(title && summary && icon);
+        QCOMPARE(title->text(), QString("Download complete"));
+        QCOMPARE(summary->text(), QString("412.00 MB"));
+        dlg.setTransferTime(33'000);
+        QCOMPARE(summary->text(), QString("412.00 MB in 33 s \u00B7 avg 12.48 MB/s"));
+        dlg.setTransferTime(3'725'000);
+        QCOMPARE(summary->text(), QString("412.00 MB in 1 h 2 min \u00B7 avg 113.26 KB/s"));
+        dlg.setTransferTime(400);
+        QCOMPARE(summary->text(), QString("412.00 MB in less than 1 s"));
+        dlg.show();
+        QApplication::processEvents();
+        QCOMPARE(icon->palette().color(QPalette::WindowText), QColor(ThemeTokens::kDark.successText));
+        QVERIFY(dlg.findChild<QLabel*>("lblFileName")->parentWidget()->property("dfCard").toBool());
+        QVERIFY(dlg.findChild<QCheckBox*>("chkDontShowAgain"));
+
+        QStringList order;
+        QList<QPushButton*> buttons = dlg.findChildren<QPushButton*>();
+        std::sort(buttons.begin(), buttons.end(), [&dlg](QPushButton* a, QPushButton* b) {
+            return a->mapTo(&dlg, QPoint()).x() < b->mapTo(&dlg, QPoint()).x();
+        });
+        for (auto* b : buttons) order << b->text();
+        QCOMPARE(order, (QStringList{"Open folder", "Open with...", "Close", "Open file"}));
+        QVERIFY(buttons.last()->property("accent").toBool());
     }
 
     // P13-3, board "AddUrl": a titled header, caps field labels (with their mnemonics), a file card

@@ -19,6 +19,9 @@ public:
     );
     ~DownloadCompleteDialog() override = default;
 
+    // How long the transfer took; the summary then reads "412 MB in 33 s · avg 12.5 MB/s".
+    void setTransferTime(qint64 msecs);
+
     bool dontShowAgain() const;
 
 private slots:
