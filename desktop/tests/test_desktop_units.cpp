@@ -55,6 +55,7 @@
 #include <QRegularExpression>
 #include <QAbstractSpinBox>
 #include <QAbstractScrollArea>
+#include <QGroupBox>
 #include <downloadforge.h>
 #include <QApplication>
 #include <QCheckBox>
@@ -2776,6 +2777,64 @@ private slots:
         QCOMPARE(label("lblTimeLeft")->text(), QString("02:05 LEFT")); // 125 MiB at 1 MiB/s
         dlg.updateProgress(4000 * mib, 0, 1 * mib, 0.0, 2, 4, segs);
         QCOMPARE(label("lblTimeLeft")->text(), QString("1:06:40 LEFT"));
+    }
+
+    // P13-3, board "AddUrl": a titled header, caps field labels (with their mnemonics), a file card
+    // (type badge, name, size, resume, a status chip), and Cancel | Download later | Start.
+    void addUrlDialogFollowsTheBoardLayout()
+    {
+        applyAppTheme(*qobject_cast<QApplication*>(QCoreApplication::instance()), Appearance::Dark);
+        TempEngine e;
+        QVERIFY(e.h);
+        ThrottledServer srv(4096, 0);
+        AddDownloadDialog dlg(e.h);
+        dlg.show();
+        QVERIFY2(dlg.findChildren<QGroupBox*>().isEmpty(), "the board has no group boxes");
+        auto* title = dlg.findChild<QLabel*>("lblTitle");
+        QVERIFY(title);
+        QCOMPARE(title->text(), QString("Add download"));
+
+        // Every field has a caps label that is its buddy.
+        for (const char* field : {"editUrl", "editFilename", "editSaveTo", "comboCategory", "comboQueue",
+                                  "comboConnections", "comboQuality"}) {
+            QWidget* w = dlg.findChild<QWidget*>(QLatin1String(field));
+            QVERIFY2(w, field);
+            QLabel* buddyLabel = nullptr;
+            for (QLabel* l : dlg.findChildren<QLabel*>())
+                if (l->buddy() == w) buddyLabel = l;
+            QVERIFY2(buddyLabel, field);
+            QVERIFY2(buddyLabel->property("dfCaps").toBool(), field);
+            QVERIFY2(buddyLabel->text().contains(QLatin1Char('&')), field); // keyboard mnemonic kept
+        }
+
+        // The file card follows the name field.
+        auto* cardName = dlg.findChild<QLabel*>("lblCardName");
+        auto* badge = dlg.findChild<QLabel*>("lblFileType");
+        auto* chip = dlg.findChild<QLabel*>("lblProbeChip");
+        QVERIFY(cardName && badge && chip);
+        QVERIFY(cardName->parentWidget()->property("dfCard").toBool());
+        dlg.findChild<QLineEdit*>("editFilename")->setText("project-files.zip");
+        QCOMPARE(cardName->text(), QString("project-files.zip"));
+        QCOMPARE(badge->text(), QString("ZIP"));
+
+        // A real probe of the local server ends in a "Ready" chip.
+        dlg.findChild<QLineEdit*>("editUrl")->setText(srv.url("data.bin"));
+        QTRY_VERIFY_WITH_TIMEOUT(dlg.findChild<QLabel*>("lblProbeStatus")->text().contains("Probe succeeded"), 8000);
+        QVERIFY(chip->isVisible());
+        QCOMPARE(chip->text(), QString("Ready"));
+        QCOMPARE(chip->property("dfPill").toString(), QString("success"));
+        QCOMPARE(chip->palette().color(QPalette::WindowText), QColor(ThemeTokens::kDark.successText));
+        // A failed probe turns the chip into a problem.
+        dlg.findChild<QLineEdit*>("editUrl")->setText(QStringLiteral("http://127.0.0.1:1/nothing.bin"));
+        QTRY_VERIFY_WITH_TIMEOUT(chip->property("dfPill").toString() == QLatin1String("danger"), 10000);
+        QCOMPARE(chip->palette().color(QPalette::WindowText), QColor(ThemeTokens::kDark.dangerText));
+
+        auto* cancel = dlg.findChild<QPushButton*>("btnCancel");
+        auto* later = dlg.findChild<QPushButton*>("btnDownloadLater");
+        auto* start = dlg.findChild<QPushButton*>("btnStartNow");
+        QVERIFY(cancel && later && start);
+        const auto x = [&dlg](QWidget* w) { return w->mapTo(&dlg, QPoint(0, 0)).x(); };
+        QVERIFY2(x(cancel) < x(later) && x(later) < x(start), "footer order is Cancel ... Download later, Start");
     }
 
     // The real path: opening a job's progress window from the list shows the job's host.

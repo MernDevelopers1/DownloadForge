@@ -5,8 +5,6 @@
 #include "EngineSettings.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
-#include <QGridLayout>
-#include <QFormLayout>
 #include <QLabel>
 #include <QFileDialog>
 #include <QStandardPaths>
@@ -15,7 +13,8 @@
 #include <QDir>
 #include <QMessageBox>
 #include <QThread>
-#include <QGroupBox>
+#include <QFrame>
+#include <QStyle>
 #include <QPointer>
 #include <QCoreApplication>
 #include <QProcess>
@@ -43,55 +42,126 @@ AddDownloadDialog::~AddDownloadDialog()
     ++*m_probeGen; // a probe still running delivers nothing
 }
 
+namespace {
+
+// A caps field label from the board ("ADDRESS"), keeping the keyboard mnemonic.
+QLabel* fieldLabel(const QString& text, QWidget* buddy, QWidget* parent)
+{
+    auto* l = new QLabel(text, parent);
+    l->setProperty("dfCaps", true);
+    l->setBuddy(buddy);
+    return l;
+}
+
+QVBoxLayout* labelled(QLabel* label, QWidget* field)
+{
+    auto* v = new QVBoxLayout();
+    v->setSpacing(6);
+    v->addWidget(label);
+    v->addWidget(field);
+    return v;
+}
+
+} // namespace
+
 void AddDownloadDialog::setupUi()
 {
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
 
-    auto *mainLayout = new QVBoxLayout(this);
+    // Header: "Add download".
+    auto *header = new QFrame(this);
+    header->setProperty("dfHeader", true);
+    auto *headerRow = new QHBoxLayout(header);
+    headerRow->setContentsMargins(22, 18, 22, 18);
+    auto *title = new QLabel(tr("Add download"), header);
+    title->setObjectName("lblTitle");
+    title->setProperty("dfTitle", true);
+    headerRow->addWidget(title);
+    outer->addWidget(header);
 
-    auto *formLayout = new QGridLayout();
+    auto *body = new QWidget(this);
+    auto *mainLayout = new QVBoxLayout(body);
+    mainLayout->setContentsMargins(22, 20, 22, 20);
+    mainLayout->setSpacing(14);
+    outer->addWidget(body, 1);
 
-    // URL
-    auto *lblUrl = new QLabel(tr("&Address:"));
-    formLayout->addWidget(lblUrl, 0, 0);
-    m_editUrl = new QLineEdit();
+    // ADDRESS
+    m_editUrl = new QLineEdit(body);
     m_editUrl->setObjectName("editUrl");
     m_editUrl->setPlaceholderText("http://, https:// or ftp://");
     m_editUrl->setAccessibleName(tr("Download address"));
-    lblUrl->setBuddy(m_editUrl);
     connect(m_editUrl, &QLineEdit::textChanged, this, &AddDownloadDialog::onUrlChanged);
-    formLayout->addWidget(m_editUrl, 0, 1, 1, 2);
+    connect(m_editUrl, &QLineEdit::textChanged, this, [this]() { if (m_lblCardName && m_editFilename) updateFileCard(); });
+    mainLayout->addLayout(labelled(fieldLabel(tr("&ADDRESS"), m_editUrl, body), m_editUrl));
 
-    // Filename
-    auto *lblName = new QLabel(tr("Save &As:"));
-    formLayout->addWidget(lblName, 1, 0);
-    m_editFilename = new QLineEdit();
+    // The file card: type badge | name, size and resume, probe status | chip.
+    auto *fileCard = new QFrame(body);
+    fileCard->setProperty("dfCard", true);
+    auto *cardRow = new QHBoxLayout(fileCard);
+    cardRow->setContentsMargins(14, 12, 14, 12);
+    cardRow->setSpacing(14);
+    m_lblFileType = new QLabel(QStringLiteral("FILE"), fileCard);
+    m_lblFileType->setObjectName("lblFileType");
+    m_lblFileType->setProperty("dfBadge", true);
+    m_lblFileType->setAlignment(Qt::AlignCenter);
+    m_lblFileType->setFixedSize(44, 44);
+    cardRow->addWidget(m_lblFileType, 0, Qt::AlignTop);
+    auto *cardText = new QVBoxLayout();
+    cardText->setSpacing(2);
+    m_lblCardName = new QLabel(fileCard);
+    m_lblCardName->setObjectName("lblCardName");
+    m_lblCardName->setStyleSheet(QStringLiteral("font-size: 14px; font-weight: 500;"));
+    m_lblCardName->setMinimumWidth(1);
+    cardText->addWidget(m_lblCardName);
+    auto *facts = new QHBoxLayout();
+    facts->setSpacing(6);
+    m_lblFileSize = new QLabel(tr("Pending URL..."), fileCard);
+    m_lblFileSize->setObjectName("lblFileSize");
+    m_lblFileSize->setProperty("dfCaps", true);
+    m_lblFileSize->setAccessibleName(tr("File size"));
+    facts->addWidget(m_lblFileSize);
+    auto *dot = new QLabel(QStringLiteral("·"), fileCard);
+    dot->setProperty("dfCaps", true);
+    facts->addWidget(dot);
+    m_lblResumable = new QLabel(tr("Pending URL..."), fileCard);
+    m_lblResumable->setObjectName("lblResumable");
+    m_lblResumable->setProperty("dfCaps", true);
+    m_lblResumable->setAccessibleName(tr("Resume support"));
+    facts->addWidget(m_lblResumable);
+    facts->addStretch(1);
+    cardText->addLayout(facts);
+    m_lblProbeStatus = new QLabel(tr("Waiting for valid URL..."), fileCard);
+    m_lblProbeStatus->setObjectName("lblProbeStatus");
+    m_lblProbeStatus->setWordWrap(true);
+    m_lblProbeStatus->setStyleSheet(QStringLiteral("font-style: italic;"));
+    cardText->addWidget(m_lblProbeStatus);
+    cardRow->addLayout(cardText, 1);
+    m_lblProbeChip = new QLabel(fileCard);
+    m_lblProbeChip->setObjectName("lblProbeChip");
+    m_lblProbeChip->setContentsMargins(10, 3, 10, 3);
+    m_lblProbeChip->setAlignment(Qt::AlignCenter);
+    m_lblProbeChip->setMinimumHeight(24);
+    m_lblProbeChip->setVisible(false);
+    cardRow->addWidget(m_lblProbeChip, 0, Qt::AlignTop);
+    mainLayout->addWidget(fileCard);
+
+    // SAVE AS
+    m_editFilename = new QLineEdit(body);
     m_editFilename->setObjectName("editFilename");
     m_editFilename->setPlaceholderText(tr("Detected from the server when left as is"));
     m_editFilename->setAccessibleName(tr("File name"));
-    lblName->setBuddy(m_editFilename);
-    formLayout->addWidget(m_editFilename, 1, 1, 1, 2);
+    connect(m_editFilename, &QLineEdit::textChanged, this, &AddDownloadDialog::updateFileCard);
+    mainLayout->addLayout(labelled(fieldLabel(tr("SAVE &AS"), m_editFilename, body), m_editFilename));
 
-    // Save To directory
-    auto *lblDir = new QLabel(tr("Save &To:"));
-    formLayout->addWidget(lblDir, 2, 0);
-    m_editSaveTo = new QLineEdit();
-    m_editSaveTo->setObjectName("editSaveTo");
-    m_editSaveTo->setAccessibleName(tr("Destination folder"));
-    lblDir->setBuddy(m_editSaveTo);
-    m_editSaveTo->setText(EngineSettings::defaultDirectory(m_engineHandle));
-    formLayout->addWidget(m_editSaveTo, 2, 1);
-
-    m_btnBrowse = new QPushButton(tr("Browse..."));
-    connect(m_btnBrowse, &QPushButton::clicked, this, &AddDownloadDialog::onBrowseClicked);
-    formLayout->addWidget(m_btnBrowse, 2, 2);
-
+    // CATEGORY | QUEUE
+    auto *catQueue = new QHBoxLayout();
+    catQueue->setSpacing(14);
     // Category: built-ins plus the user's own categories (P4-6).
-    auto *lblCat = new QLabel(tr("&Category:"));
-    formLayout->addWidget(lblCat, 3, 0);
-    m_comboCategory = new QComboBox();
+    m_comboCategory = new QComboBox(body);
     m_comboCategory->setObjectName("comboCategory");
     m_comboCategory->setAccessibleName(tr("Category"));
-    lblCat->setBuddy(m_comboCategory);
     m_comboCategory->addItems({"Other", "Compressed", "Documents", "Music", "Programs", "Video"});
     for (const auto& c : CategoryManager::instance().customCategories()) {
         if (m_comboCategory->findText(c.name, Qt::MatchFixedString) < 0) {
@@ -99,33 +169,17 @@ void AddDownloadDialog::setupUi()
         }
     }
     connect(m_comboCategory, &QComboBox::currentTextChanged, this, &AddDownloadDialog::onCategoryChanged);
-    formLayout->addWidget(m_comboCategory, 3, 1);
-
-    m_chkRememberCategory = new QCheckBox(tr("Remember folder"));
+    auto *catCol = labelled(fieldLabel(tr("&CATEGORY"), m_comboCategory, body), m_comboCategory);
+    m_chkRememberCategory = new QCheckBox(tr("Remember folder for this category"), body);
     m_chkRememberCategory->setObjectName("chkRememberCategory");
     m_chkRememberCategory->setChecked(EngineSettings::getBool(m_engineHandle, "paths.remember_category_folder", true));
-    formLayout->addWidget(m_chkRememberCategory, 3, 2);
-
-    // Connections
-    auto *lblConn = new QLabel(tr("Max &Connections:"));
-    formLayout->addWidget(lblConn, 4, 0);
-    m_comboConnections = new QComboBox();
-    m_comboConnections->setObjectName("comboConnections");
-    m_comboConnections->setAccessibleName(tr("Connections for this download"));
-    lblConn->setBuddy(m_comboConnections);
-    m_comboConnections->addItems({"1", "2", "4", "8", "16", "32"});
-    const QString defaultConns = EngineSettings::get(m_engineHandle, "connection.max_connections_per_download", "8");
-    if (m_comboConnections->findText(defaultConns) < 0) m_comboConnections->addItem(defaultConns);
-    m_comboConnections->setCurrentText(defaultConns);
-    formLayout->addWidget(m_comboConnections, 4, 1, 1, 2);
+    catCol->addWidget(m_chkRememberCategory);
+    catQueue->addLayout(catCol, 1);
 
     // Queue selection (Phase 5)
-    auto *lblQueue = new QLabel(tr("&Queue:"));
-    formLayout->addWidget(lblQueue, 5, 0);
-    m_comboQueue = new QComboBox();
+    m_comboQueue = new QComboBox(body);
     m_comboQueue->setObjectName("comboQueue");
     m_comboQueue->setAccessibleName(tr("Queue to assign download to"));
-    lblQueue->setBuddy(m_comboQueue);
     m_comboQueue->addItem(tr("(None)"), QString());
     m_comboQueue->addItem(tr("Main download queue"), QStringLiteral("Main download queue"));
     m_comboQueue->addItem(tr("Synchronization queue"), QStringLiteral("Synchronization queue"));
@@ -142,13 +196,37 @@ void AddDownloadDialog::setupUi()
             df_queue_list_free(qlist, qcount);
         }
     }
-    formLayout->addWidget(m_comboQueue, 5, 1, 1, 2);
+    auto *queueCol = labelled(fieldLabel(tr("&QUEUE"), m_comboQueue, body), m_comboQueue);
+    queueCol->addStretch(1);
+    catQueue->addLayout(queueCol, 1);
+    mainLayout->addLayout(catQueue);
 
-    mainLayout->addLayout(formLayout);
+    // SAVE TO [folder] [Browse]
+    m_editSaveTo = new QLineEdit(body);
+    m_editSaveTo->setObjectName("editSaveTo");
+    m_editSaveTo->setAccessibleName(tr("Destination folder"));
+    m_editSaveTo->setText(EngineSettings::defaultDirectory(m_engineHandle));
+    m_btnBrowse = new QPushButton(tr("Browse..."), body);
+    connect(m_btnBrowse, &QPushButton::clicked, this, &AddDownloadDialog::onBrowseClicked);
+    auto *saveRow = new QHBoxLayout();
+    saveRow->setSpacing(8);
+    saveRow->addWidget(m_editSaveTo, 1);
+    saveRow->addWidget(m_btnBrowse);
+    auto *saveCol = new QVBoxLayout();
+    saveCol->setSpacing(6);
+    saveCol->addWidget(fieldLabel(tr("SAVE &TO"), m_editSaveTo, body));
+    saveCol->addLayout(saveRow);
+    mainLayout->addLayout(saveCol);
 
-    // Probe Results GroupBox
-    auto *probeGroup = new QGroupBox(tr("Remote File Information (Probe)"), this);
-    auto *pLayout = new QFormLayout(probeGroup);
+    // CONNECTIONS | QUALITY, then the yt-dlp switch.
+    m_comboConnections = new QComboBox(body);
+    m_comboConnections->setObjectName("comboConnections");
+    m_comboConnections->setAccessibleName(tr("Connections for this download"));
+    m_comboConnections->addItems({"1", "2", "4", "8", "16", "32"});
+    const QString defaultConns = EngineSettings::get(m_engineHandle, "connection.max_connections_per_download", "8");
+    if (m_comboConnections->findText(defaultConns) < 0) m_comboConnections->addItem(defaultConns);
+    m_comboConnections->setCurrentText(defaultConns);
+    QWidget* probeGroup = body;
     // P7-6: extended site support through yt-dlp, offered only when it is installed.
     m_chkExtendedSites = new QCheckBox(tr("Use extended site support (yt-dlp) for this page"), probeGroup);
     m_chkExtendedSites->setObjectName("chkExtendedSites");
@@ -161,7 +239,6 @@ void AddDownloadDialog::setupUi()
             : tr("Install yt-dlp (e.g. sudo apt install yt-dlp) or set its path in Options to download from video pages"));
     }
     connect(m_chkExtendedSites, &QCheckBox::toggled, this, [this]() { triggerProbe(); });
-    pLayout->addRow(m_chkExtendedSites);
 
     m_comboQuality = new QComboBox(probeGroup);
     m_comboQuality->setObjectName("comboQuality");
@@ -181,31 +258,33 @@ void AddDownloadDialog::setupUi()
     connect(m_chkExtendedSites, &QCheckBox::toggled, m_comboQuality, &QComboBox::setEnabled);
     connect(m_chkExtendedSites, &QCheckBox::toggled, this, &AddDownloadDialog::updateConfirmButtons);
     connect(m_comboQuality, &QComboBox::currentIndexChanged, this, &AddDownloadDialog::updateConfirmButtons);
-    pLayout->addRow(tr("Quality:"), m_comboQuality);
+    auto *connQuality = new QHBoxLayout();
+    connQuality->setSpacing(14);
+    connQuality->addLayout(labelled(fieldLabel(tr("&CONNECTIONS"), m_comboConnections, body), m_comboConnections), 1);
+    connQuality->addLayout(labelled(fieldLabel(tr("QUALIT&Y"), m_comboQuality, body), m_comboQuality), 2);
+    mainLayout->addLayout(connQuality);
+    mainLayout->addWidget(m_chkExtendedSites);
+    mainLayout->addStretch(1);
 
-    m_lblFileSize = new QLabel(tr("Pending URL..."), probeGroup);
-    m_lblFileSize->setStyleSheet(QStringLiteral("font-weight: bold;"));
-    pLayout->addRow(tr("File Size:"), m_lblFileSize);
+    // Footer: Cancel | Download later, Start download.
+    auto *footer = new QFrame(this);
+    footer->setProperty("dfFooter", true);
+    auto *btnLayout = new QHBoxLayout(footer);
+    btnLayout->setContentsMargins(22, 16, 22, 16);
+    btnLayout->setSpacing(10);
+    m_btnCancel = new QPushButton(tr("Cancel"), footer);
+    m_btnCancel->setObjectName("btnCancel");
+    connect(m_btnCancel, &QPushButton::clicked, this, &QDialog::reject);
+    btnLayout->addWidget(m_btnCancel);
+    btnLayout->addStretch(1);
 
-    m_lblResumable = new QLabel(tr("Pending URL..."), probeGroup);
-    m_lblResumable->setStyleSheet(QStringLiteral("font-weight: bold;"));
-    pLayout->addRow(tr("Resume Support:"), m_lblResumable);
-
-    m_lblProbeStatus = new QLabel(tr("Waiting for valid URL..."), probeGroup);
-    m_lblProbeStatus->setObjectName("lblProbeStatus");
-    m_lblProbeStatus->setObjectName("lblProbeStatus");
-    setThemeRole(m_lblProbeStatus, "muted");
-    m_lblProbeStatus->setStyleSheet(QStringLiteral("font-style: italic;"));
-    pLayout->addRow(tr("Status:"), m_lblProbeStatus);
-
-    mainLayout->addWidget(probeGroup);
-    mainLayout->addSpacing(8);
-
-    // Button row
-    auto *btnLayout = new QHBoxLayout();
-    btnLayout->addStretch();
-
-    m_btnDownloadNow = new QPushButton(tr("&Start Download"));
+    // Adds the job to the chosen queue without starting it immediately.
+    m_btnDownloadLater = new QPushButton(tr("Download &later"), footer);
+    m_btnDownloadLater->setObjectName("btnDownloadLater");
+    m_btnDownloadLater->setToolTip(tr("Add to queue without starting"));
+    connect(m_btnDownloadLater, &QPushButton::clicked, this, &AddDownloadDialog::onDownloadLaterClicked);
+    btnLayout->addWidget(m_btnDownloadLater);
+    m_btnDownloadNow = new QPushButton(tr("&Start download"), footer);
 
     m_btnDownloadNow->setProperty("accent", true); // the dialog's main action (P13-3)
     m_btnDownloadNow->setObjectName("btnStartNow");
@@ -213,19 +292,35 @@ void AddDownloadDialog::setupUi()
     connect(m_btnDownloadNow, &QPushButton::clicked, this, &AddDownloadDialog::onStartNowClicked);
     btnLayout->addWidget(m_btnDownloadNow);
 
-    // Adds the job to the chosen queue without starting it immediately.
-    m_btnDownloadLater = new QPushButton(tr("Download &Later"));
-    m_btnDownloadLater->setObjectName("btnDownloadLater");
-    m_btnDownloadLater->setToolTip(tr("Add to queue without starting"));
-    connect(m_btnDownloadLater, &QPushButton::clicked, this, &AddDownloadDialog::onDownloadLaterClicked);
-    btnLayout->addWidget(m_btnDownloadLater);
 
-    m_btnCancel = new QPushButton(tr("Cancel"));
-    connect(m_btnCancel, &QPushButton::clicked, this, &QDialog::reject);
-    btnLayout->addWidget(m_btnCancel);
-
-    mainLayout->addLayout(btnLayout);
+    outer->addWidget(footer);
+    setProbeState("muted");
+    updateFileCard();
     updateConfirmButtons();
+}
+
+
+void AddDownloadDialog::setProbeState(const char* role)
+{
+    setThemeRole(m_lblProbeStatus, role);
+    // The chip: "Ready" after a good probe, "Problem" after a failed one, hidden otherwise.
+    const QString r = QString::fromLatin1(role);
+    const bool shown = r == QLatin1String("success") || r == QLatin1String("danger");
+    m_lblProbeChip->setText(r == QLatin1String("success") ? tr("Ready") : tr("Problem"));
+    m_lblProbeChip->setProperty("dfPill", shown ? r : QString());
+    m_lblProbeChip->style()->unpolish(m_lblProbeChip);
+    m_lblProbeChip->style()->polish(m_lblProbeChip);
+    m_lblProbeChip->updateGeometry(); // the padding comes with the new polish
+    m_lblProbeChip->setVisible(shown);
+}
+
+void AddDownloadDialog::updateFileCard()
+{
+    QString name = m_editFilename->text().trimmed();
+    if (name.isEmpty()) name = QUrl(m_editUrl->text().trimmed()).fileName();
+    m_lblCardName->setText(name.isEmpty() ? tr("No address yet") : name);
+    const QString ext = QFileInfo(name).suffix().toUpper();
+    m_lblFileType->setText(ext.isEmpty() ? QStringLiteral("FILE") : ext.left(4));
 }
 
 void AddDownloadDialog::setInitialUrl(const QString& url)
@@ -280,7 +375,7 @@ void AddDownloadDialog::onUrlChanged(const QString& text)
     if (m_comboQuality && m_comboQuality->count() <= 1 && !m_comboQuality->isEnabled()) {
         resetQualityCombo();
         if (m_lblProbeStatus) {
-            setThemeRole(m_lblProbeStatus, "muted");
+            setProbeState("muted");
             m_lblProbeStatus->setStyleSheet(QStringLiteral("font-style: italic;"));
         }
     }
@@ -422,13 +517,13 @@ void AddDownloadDialog::handleProbeResult(bool success, quint64 totalBytes, bool
             m_lblResumable->setStyleSheet(QStringLiteral("font-weight: bold;"));
         }
         m_lblProbeStatus->setText(tr("Probe succeeded (ready)"));
-        setThemeRole(m_lblProbeStatus, "success");
+        setProbeState("success");
         m_lblProbeStatus->setStyleSheet(QStringLiteral("font-style: normal;"));
     } else {
         m_lblFileSize->setText(tr("Unknown"));
         m_lblResumable->setText(tr("Unknown"));
         m_lblProbeStatus->setText(tr("Probe failed or host unreachable (will retry on start)"));
-        setThemeRole(m_lblProbeStatus, "danger");
+        setProbeState("danger");
         m_lblProbeStatus->setStyleSheet(QStringLiteral("font-style: italic;"));
     }
 }
@@ -621,7 +716,7 @@ void AddDownloadDialog::setYtdlpError(const QString& error)
         || error.contains(QStringLiteral("No video formats found"), Qt::CaseInsensitive)) {
         if (m_lblProbeStatus) {
             m_lblProbeStatus->setText(tr("Photo post: sign-in needed, use the browser button"));
-            setThemeRole(m_lblProbeStatus, "danger");
+            setProbeState("danger");
             m_lblProbeStatus->setStyleSheet(QStringLiteral("font-weight: bold;"));
         }
         if (m_lblFileSize) {
