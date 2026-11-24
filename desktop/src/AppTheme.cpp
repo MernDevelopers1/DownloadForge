@@ -112,7 +112,20 @@ QPushButton:pressed { background-color: @selection; }
 QPushButton[accent="true"] { background-color: @primary; color: @onPrimary; border: 1px solid @primary; font-weight: bold; }
 QPushButton[accent="true"]:hover { border-color: @secondary; }
 QPushButton[accent="true"]:pressed { border-color: @active; }
-QPushButton:disabled, QPushButton[accent="true"]:disabled { background-color: @backgroundDeep; color: @muted; border: 1px solid @border; }
+QPushButton[danger="true"] { background-color: transparent; color: @dangerText; border: 1px solid @dangerText; }
+QPushButton[danger="true"]:hover { background-color: @raised; }
+QPushButton:disabled, QPushButton[accent="true"]:disabled, QPushButton[danger="true"]:disabled { background-color: @backgroundDeep; color: @muted; border: 1px solid @border; }
+
+
+QFrame[dfHeader="true"] { border: none; border-bottom: 1px solid @border; }
+QFrame[dfFooter="true"] { border: none; border-top: 1px solid @border; }
+QFrame[dfCard="true"] { background-color: @background; border: 1px solid @border; border-radius: @radiuspx; }
+QLabel[dfCaps="true"] { color: @muted; font-family: "@fontMono", monospace; font-size: 11px; font-weight: 500; }
+QLabel[dfValue="true"] { font-family: "@fontMono", monospace; font-size: 15px; font-weight: 600; }
+QLabel[dfTitle="true"] { font-size: 18px; font-weight: bold; }
+QLabel[dfHero="true"] { font-size: 56px; font-weight: bold; }
+QLabel[dfHeroUnit="true"] { color: @muted; font-size: 28px; font-weight: bold; }
+QLabel[dfBadge="true"] { background-color: @raised; color: @warningText; border-radius: @radiuspx; font-family: "@fontMono", monospace; font-size: 13px; font-weight: 600; }
 
 *[dfRole="muted"] { color: @muted; }
 *[dfRole="success"] { color: @successText; }
@@ -183,6 +196,7 @@ QString styleSheetFor(const ThemeTokens::Colours& c)
     sheet.replace(QLatin1String("@arrowDown"), arrowImage(c.muted, false));
     sheet.replace(QLatin1String("@arrowUp"), arrowImage(c.muted, true));
     sheet.replace(QLatin1String("@radius"), QString::number(ThemeTokens::kRadiusControl));
+    sheet.replace(QLatin1String("@fontMono"), QLatin1String(ThemeTokens::kFontMono));
     // Longest names first, so `@background` never eats the start of `@backgroundDeep`.
     for (const auto& [name, value] : tokens)
         sheet.replace(QLatin1Char('@') + QLatin1String(name), QLatin1String(value));

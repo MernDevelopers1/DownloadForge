@@ -48,10 +48,13 @@
 #include "AppTheme.h"
 #include "ThemeTokens.h"
 #include "SegmentVisualizerWidget.h"
+#include "ConnectionBarsWidget.h"
+#include "SpeedChartWidget.h"
 #include <QStyleHints>
 #include <QDirIterator>
 #include <QRegularExpression>
 #include <QAbstractSpinBox>
+#include <QAbstractScrollArea>
 #include <downloadforge.h>
 #include <QApplication>
 #include <QCheckBox>
@@ -2479,6 +2482,16 @@ private slots:
         QVERIFY2(hits.isEmpty(), qPrintable(QStringLiteral("\n") + hits.join(QLatin1Char('\n'))));
     }
 
+    // Nothing, or a plain layout container (QWidget / QFrame that is not a card) that shows the
+    // dialog's background through.
+    static bool isBackdrop(const QWidget* c)
+    {
+        if (!c) return true;
+        if (qobject_cast<const QAbstractScrollArea*>(c->parentWidget())) return false; // a list's viewport
+        const QMetaObject* m = c->metaObject();
+        return (m == &QWidget::staticMetaObject || m == &QFrame::staticMetaObject) && !c->property("dfCard").toBool();
+    }
+
     // The most common pixel of `w` where no child widget covers it (its own background).
     static QColor ownBackground(QWidget* w)
     {
@@ -2486,7 +2499,7 @@ private slots:
         QHash<QRgb, int> count;
         for (int y = 0; y < img.height(); y += 2)
             for (int x = 0; x < img.width(); x += 2)
-                if (!w->childAt(x, y)) ++count[img.pixel(x, y) | 0xFF000000u];
+                if (isBackdrop(w->childAt(x, y))) ++count[img.pixel(x, y) | 0xFF000000u];
         QRgb best = 0;
         int most = -1;
         for (auto it = count.cbegin(); it != count.cend(); ++it)
@@ -2605,6 +2618,7 @@ private slots:
         QVERIFY(e.h);
         AddDownloadDialog add(e.h);
         DownloadStatusDialog status(nullptr, "job-1", "clip.mp4");
+        status.updateProgress(1000, 500, 0, 50.0, 3 /* paused: the status card is a warning */, 0, {});
         add.show();
         status.show();
         int roles = 0;
@@ -2686,6 +2700,152 @@ private slots:
             QVERIFY(!tickImg.isNull());
             QCOMPARE(tickImg.pixelColor(13, 22), QColor(c.onPrimary));
             QCOMPARE(tickImg.pixelColor(2, 2).alpha(), 0);
+        }
+        applyAppTheme(*app, Appearance::Dark);
+    }
+
+    // P13-3, board "Progress": a header with the file type and host, a large percentage with the
+    // speed and time left, one bar per connection, three cards, a live speed chart, the per-job
+    // limit inline, and Hide | Cancel (danger) | Pause (accent). No tabs.
+    void progressDialogFollowsTheBoardLayout()
+    {
+        applyAppTheme(*qobject_cast<QApplication*>(QCoreApplication::instance()), Appearance::Dark);
+        DownloadStatusDialog dlg(nullptr, "job-1", "Timber Hut Build.mp4");
+        dlg.setSourceUrl(QStringLiteral("https://videos.example.com/a/b.mp4"));
+        const uint64_t mib = 1024 * 1024;
+        const uint64_t q = 103 * mib;
+        const std::vector<VisualizerSegment> segs{
+            {0, 0, q - 1, q, true}, {1, q, 2 * q - 1, q / 2, false},
+            {2, 2 * q, 3 * q - 1, q / 10, false}, {3, 3 * q, 4 * q - 1, 0, false}};
+        dlg.updateProgress(412 * mib, 255 * mib, 13002342, 61.9, 2, 4, segs);
+        dlg.show();
+        QApplication::processEvents();
+        const auto label = [&dlg](const char* name) {
+            auto* l = dlg.findChild<QLabel*>(QLatin1String(name));
+            if (!l) qWarning("missing label %s", name);
+            return l;
+        };
+        for (const char* n : {"lblFileType", "lblHost", "lblPercent", "lblTransferRate", "lblTimeLeft",
+                              "lblConnectionsCaption", "valDownloaded", "valTotal", "valStatus"})
+            QVERIFY2(label(n), n);
+        QCOMPARE(label("lblFileType")->text(), QString("MP4"));
+        QCOMPARE(label("lblHost")->text(), QString("videos.example.com"));
+        QVERIFY2(label("lblPercent")->text().contains(QLatin1String("62")), qPrintable(label("lblPercent")->text()));
+        QCOMPARE(label("lblTransferRate")->text(), QString("12.40 MB/s"));
+        QCOMPARE(label("lblTransferRate")->property("dfRole").toString(), QString("accent"));
+        QCOMPARE(label("lblTimeLeft")->text(), QString("00:12 LEFT"));
+        QCOMPARE(label("lblConnectionsCaption")->text(), QString("4 CONNECTIONS, ONE SEGMENT EACH"));
+        QCOMPARE(label("valDownloaded")->text(), QString("255.00 MB"));
+        QCOMPARE(label("valTotal")->text(), QString("412.00 MB"));
+        QCOMPARE(label("valStatus")->text(), QString("Downloading"));
+
+        QVERIFY2(!dlg.findChild<QTabWidget*>(), "the board has no tabs");
+        auto* bars = dlg.findChild<ConnectionBarsWidget*>();
+        QVERIFY(bars);
+        QCOMPARE(bars->columnCount(), 4);
+        auto* chart = dlg.findChild<SpeedChartWidget*>();
+        QVERIFY(chart);
+        QCOMPARE(chart->sampleCount(), 1);
+        auto* limit = dlg.findChild<QCheckBox*>(QStringLiteral("chkSpeedLimit"));
+        QVERIFY(limit && limit->isVisibleTo(&dlg));
+        QVERIFY(dlg.findChild<QSpinBox*>(QStringLiteral("spinSpeedLimit")));
+        QVERIFY(dlg.findChild<QCheckBox*>(QStringLiteral("chkTurnOffComputer"))->isVisibleTo(&dlg));
+
+        auto* hide = dlg.findChild<QPushButton*>(QStringLiteral("btnHide"));
+        auto* cancel = dlg.findChild<QPushButton*>(QStringLiteral("btnCancel"));
+        auto* pause = dlg.findChild<QPushButton*>(QStringLiteral("btnPause"));
+        QVERIFY(hide && cancel && pause);
+        QVERIFY(pause->property("accent").toBool());
+        QVERIFY(cancel->property("danger").toBool());
+        const auto x = [&dlg](QWidget* w) { return w->mapTo(&dlg, QPoint(0, 0)).x(); };
+        QVERIFY2(x(hide) < x(cancel) && x(cancel) < x(pause), "footer order is Hide ... Cancel, Pause");
+        // A danger button is drawn in the danger colour.
+        QCOMPARE(cancel->palette().color(QPalette::ButtonText), QColor(ThemeTokens::kDark.dangerText));
+
+        // Finished: Cancel turns into a plain "Open folder" button.
+        dlg.updateProgress(412 * mib, 412 * mib, 0, 100.0, 5, 0, {});
+        QCOMPARE(cancel->text(), QString("Open folder"));
+        QVERIFY(!cancel->property("danger").toBool());
+        QCOMPARE(label("valStatus")->text(), QString("Complete"));
+        QCOMPARE(label("lblTimeLeft")->text(), QString("DONE"));
+
+        // Downloading again (a redownload): Cancel is the danger action again.
+        dlg.updateProgress(412 * mib, 287 * mib, 1 * mib, 69.7, 2, 4, segs);
+        QCOMPARE(cancel->text(), QString("Cancel"));
+        QVERIFY(cancel->property("danger").toBool());
+        QCOMPARE(label("lblTimeLeft")->text(), QString("02:05 LEFT")); // 125 MiB at 1 MiB/s
+        dlg.updateProgress(4000 * mib, 0, 1 * mib, 0.0, 2, 4, segs);
+        QCOMPARE(label("lblTimeLeft")->text(), QString("1:06:40 LEFT"));
+    }
+
+    // The real path: opening a job's progress window from the list shows the job's host.
+    void progressWindowFromTheListShowsTheJobsHost()
+    {
+        MainWindow win;
+        auto* table = win.findChild<DownloadsTableView*>();
+        QVERIFY(table);
+        TableDownloadEntry entry;
+        entry.jobId = "job-host";
+        entry.filename = "clip.mp4";
+        entry.description = "https://cdn.example.org/v/clip.mp4";
+        entry.status = 3;
+        table->upsertDownload(entry);
+        QVERIFY(QMetaObject::invokeMethod(&win, "onDownloadDoubleClicked", Qt::DirectConnection,
+                                          Q_ARG(QString, entry.jobId)));
+        DownloadStatusDialog* dlg = nullptr;
+        for (auto* d : win.findChildren<DownloadStatusDialog*>())
+            if (d->jobId() == entry.jobId) dlg = d;
+        QVERIFY(dlg);
+        QCOMPARE(dlg->findChild<QLabel*>("lblHost")->text(), QString("cdn.example.org"));
+        QCOMPARE(dlg->findChild<QLabel*>("valStatus")->text(), QString("Paused"));
+        dlg->close();
+    }
+
+    // One bar per connection, filled from the bottom: finished = primary, in progress = secondary,
+    // nothing yet = border.
+    void connectionBarsFillFromTheBottomInTheCanvasColours()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        ConnectionBarsWidget bars;
+        bars.resize(400, 44);
+        bars.updateSegments(300, {{0, 0, 99, 100, true}, {1, 100, 199, 50, false}, {2, 200, 299, 0, false}});
+        QCOMPARE(bars.columnCount(), 3);
+        for (Appearance a : {Appearance::Light, Appearance::Dark}) {
+            applyAppTheme(*app, a);
+            const ThemeTokens::Colours& c = a == Appearance::Light ? ThemeTokens::kLight : ThemeTokens::kDark;
+            const QImage img = bars.grab().toImage();
+            const int w = img.width() / 3;
+            const int low = img.height() - 6, high = 6;
+            QCOMPARE(img.pixelColor(w / 2, low), QColor(c.primary));
+            QCOMPARE(img.pixelColor(w / 2, high), QColor(c.primary));
+            QCOMPARE(img.pixelColor(w + w / 2, low), QColor(c.secondary));
+            QCOMPARE(img.pixelColor(w + w / 2, high), QColor(c.border));
+            QCOMPARE(img.pixelColor(2 * w + w / 2, low), QColor(c.border));
+        }
+        applyAppTheme(*app, Appearance::Dark);
+    }
+
+    // The live speed chart keeps the last 60 seconds and draws its line in `active`.
+    void speedChartKeepsTheLastMinuteAndUsesTheTheme()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        SpeedChartWidget chart;
+        chart.resize(300, 70);
+        const qint64 t0 = 1'000'000;
+        chart.addSample(t0, 100);
+        chart.addSample(t0 + 30'000, 400);
+        QCOMPARE(chart.sampleCount(), 2);
+        chart.addSample(t0 + 61'000, 300);
+        QCOMPARE(chart.sampleCount(), 2); // t0 is older than 60 s
+        for (Appearance a : {Appearance::Light, Appearance::Dark}) {
+            applyAppTheme(*app, a);
+            const ThemeTokens::Colours& c = a == Appearance::Light ? ThemeTokens::kLight : ThemeTokens::kDark;
+            const QImage img = chart.grab().toImage();
+            int line = 0;
+            for (int y = 0; y < img.height(); ++y)
+                for (int x = 0; x < img.width(); ++x)
+                    if (img.pixelColor(x, y) == QColor(c.active)) ++line;
+            QVERIFY2(line > 50, "the speed line is not drawn in the active colour");
         }
         applyAppTheme(*app, Appearance::Dark);
     }

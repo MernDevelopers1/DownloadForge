@@ -2,9 +2,12 @@
 #include "AppTheme.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
-#include <QGridLayout>
-#include <QFormLayout>
-#include <QGroupBox>
+#include <QDateTime>
+#include <QFileInfo>
+#include <QFrame>
+#include <QStyle>
+#include <QUrl>
+#include <cmath>
 
 DownloadStatusDialog::DownloadStatusDialog(
     df_engine_handle_t engineHandle,
@@ -15,80 +18,198 @@ DownloadStatusDialog::DownloadStatusDialog(
     : QDialog(parent), m_engineHandle(engineHandle), m_jobId(jobId), m_filename(filename)
 {
     setWindowTitle(QString("%1 - Download status").arg(filename));
-    resize(600, 480);
+    resize(560, 640);
     setupUi();
 }
 
+namespace {
+
+QLabel* caps(const QString& text, QWidget* parent)
+{
+    auto* l = new QLabel(text, parent);
+    l->setProperty("dfCaps", true);
+    return l;
+}
+
+// A card from the board: a caps label over a value.
+QFrame* card(const QString& caption, QLabel*& value, const char* valueName, QWidget* parent)
+{
+    auto* f = new QFrame(parent);
+    f->setProperty("dfCard", true);
+    auto* l = new QVBoxLayout(f);
+    l->setContentsMargins(12, 12, 12, 12);
+    l->setSpacing(4);
+    l->addWidget(caps(caption, f));
+    value = new QLabel(QStringLiteral("-"), f);
+    value->setObjectName(QLatin1String(valueName));
+    value->setProperty("dfValue", true);
+    l->addWidget(value);
+    return f;
+}
+
+} // namespace
+
 void DownloadStatusDialog::setupUi()
 {
-
     auto *mainLayout = new QVBoxLayout(this);
+    mainLayout->setContentsMargins(0, 0, 0, 0);
+    mainLayout->setSpacing(0);
+    mainLayout->addWidget(createHeader());
+    mainLayout->addWidget(createBody(), 1);
+    mainLayout->addWidget(createFooter());
+}
 
-    // Top overview section
-    auto *infoGroup = new QGroupBox(tr("Download Progress"), this);
-    auto *gridLayout = new QGridLayout(infoGroup);
+QWidget* DownloadStatusDialog::createHeader()
+{
+    auto* header = new QFrame(this);
+    header->setProperty("dfHeader", true);
+    auto* row = new QHBoxLayout(header);
+    row->setContentsMargins(22, 20, 22, 20);
+    row->setSpacing(14);
 
-    gridLayout->addWidget(new QLabel(tr("File name:")), 0, 0);
-    m_lblFileName = new QLabel(m_filename);
-    setThemeRole(m_lblFileName, "accent");
-    m_lblFileName->setStyleSheet(QStringLiteral("font-weight: bold;"));
-    gridLayout->addWidget(m_lblFileName, 0, 1);
+    const QString ext = QFileInfo(m_filename).suffix().toUpper();
+    m_lblFileType = new QLabel(ext.isEmpty() ? QStringLiteral("FILE") : ext.left(4), header);
+    m_lblFileType->setObjectName("lblFileType");
+    m_lblFileType->setProperty("dfBadge", true);
+    m_lblFileType->setAlignment(Qt::AlignCenter);
+    m_lblFileType->setFixedSize(48, 48);
+    row->addWidget(m_lblFileType);
 
-    gridLayout->addWidget(new QLabel(tr("Status:")), 1, 0);
-    m_lblStatus = new QLabel(tr("Connecting..."));
-    gridLayout->addWidget(m_lblStatus, 1, 1);
+    auto* names = new QVBoxLayout();
+    names->setSpacing(2);
+    m_lblFileName = new QLabel(m_filename, header);
+    m_lblFileName->setObjectName("lblFileName");
+    m_lblFileName->setProperty("dfTitle", true);
+    m_lblFileName->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_lblFileName->setMinimumWidth(1); // long names elide by clipping instead of widening the dialog
+    names->addWidget(m_lblFileName);
+    m_lblHost = new QLabel(header);
+    m_lblHost->setObjectName("lblHost");
+    m_lblHost->setProperty("dfCaps", true);
+    m_lblHost->setVisible(false);
+    names->addWidget(m_lblHost);
+    row->addLayout(names, 1);
+    return header;
+}
 
-    gridLayout->addWidget(new QLabel(tr("File size:")), 2, 0);
-    m_lblFileSize = new QLabel(tr("Calculating..."));
-    gridLayout->addWidget(m_lblFileSize, 2, 1);
+QWidget* DownloadStatusDialog::createBody()
+{
+    auto* body = new QWidget(this);
+    auto* col = new QVBoxLayout(body);
+    col->setContentsMargins(22, 22, 22, 16);
+    col->setSpacing(16);
 
-    gridLayout->addWidget(new QLabel(tr("Downloaded:")), 3, 0);
-    m_lblDownloaded = new QLabel("0 B");
-    gridLayout->addWidget(m_lblDownloaded, 3, 1);
+    // 62% ... 12.4 MB/s / 00:12 LEFT
+    auto* readout = new QHBoxLayout();
+    readout->setSpacing(4);
+    m_lblPercent = new QLabel(QStringLiteral("0"), body);
+    m_lblPercent->setObjectName("lblPercent");
+    m_lblPercent->setProperty("dfHero", true);
+    readout->addWidget(m_lblPercent, 0, Qt::AlignBottom);
+    auto* unit = new QLabel(QStringLiteral("%"), body);
+    unit->setProperty("dfHeroUnit", true);
+    readout->addWidget(unit, 0, Qt::AlignBottom);
+    readout->addStretch(1);
+    auto* rate = new QVBoxLayout();
+    rate->setSpacing(2);
+    m_lblTransferRate = new QLabel(QStringLiteral("-"), body);
+    m_lblTransferRate->setObjectName("lblTransferRate");
+    setThemeRole(m_lblTransferRate, "accent");
+    m_lblTransferRate->setProperty("dfValue", true);
+    m_lblTransferRate->setStyleSheet(QStringLiteral("font-size: 22px;"));
+    m_lblTransferRate->setAlignment(Qt::AlignRight);
+    rate->addWidget(m_lblTransferRate);
+    m_lblTimeLeft = caps(QStringLiteral("--:-- LEFT"), body);
+    m_lblTimeLeft->setObjectName("lblTimeLeft");
+    m_lblTimeLeft->setAlignment(Qt::AlignRight);
+    rate->addWidget(m_lblTimeLeft);
+    readout->addLayout(rate);
+    col->addLayout(readout);
 
-    gridLayout->addWidget(new QLabel(tr("Transfer rate:")), 4, 0);
-    m_lblTransferRate = new QLabel("0 B/s");
-    setThemeRole(m_lblTransferRate, "success");
-    m_lblTransferRate->setStyleSheet(QStringLiteral("font-weight: bold;"));
-    gridLayout->addWidget(m_lblTransferRate, 4, 1);
+    // One bar per connection.
+    auto* conns = new QVBoxLayout();
+    conns->setSpacing(8);
+    m_lblConnections = caps(tr("CONNECTING"), body);
+    m_lblConnections->setObjectName("lblConnectionsCaption");
+    conns->addWidget(m_lblConnections);
+    m_bars = new ConnectionBarsWidget(body);
+    conns->addWidget(m_bars);
+    col->addLayout(conns);
 
-    gridLayout->addWidget(new QLabel(tr("Time left:")), 5, 0);
-    m_lblTimeLeft = new QLabel("-");
-    gridLayout->addWidget(m_lblTimeLeft, 5, 1);
+    // Downloaded | Total | Status
+    auto* cards = new QHBoxLayout();
+    cards->setSpacing(12);
+    cards->addWidget(card(tr("DOWNLOADED"), m_lblDownloaded, "valDownloaded", body), 1);
+    cards->addWidget(card(tr("TOTAL"), m_lblFileSize, "valTotal", body), 1);
+    cards->addWidget(card(tr("STATUS"), m_lblStatus, "valStatus", body), 1);
+    m_lblStatus->setText(tr("Connecting"));
+    col->addLayout(cards);
 
-    gridLayout->addWidget(new QLabel(tr("Connections:")), 6, 0);
-    m_lblConnections = new QLabel(tr("0 active"));
-    gridLayout->addWidget(m_lblConnections, 6, 1);
+    // Live speed.
+    auto* live = new QVBoxLayout();
+    live->setSpacing(6);
+    live->addWidget(caps(tr("LIVE SPEED, LAST 60 SECONDS"), body));
+    m_chart = new SpeedChartWidget(body);
+    live->addWidget(m_chart);
+    col->addLayout(live);
 
-    mainLayout->addWidget(infoGroup);
+    // Limit this download to [N] KB/s
+    auto* limitRow = new QHBoxLayout();
+    limitRow->setSpacing(10);
+    m_chkSpeedLimit = new QCheckBox(tr("Limit this download to"), body);
+    m_chkSpeedLimit->setObjectName("chkSpeedLimit");
+    m_chkSpeedLimit->setToolTip(tr("Throttles this file across all its connections."));
+    connect(m_chkSpeedLimit, &QCheckBox::toggled, this, &DownloadStatusDialog::onSpeedLimitToggled);
+    limitRow->addWidget(m_chkSpeedLimit);
+    m_spinSpeedLimit = new QSpinBox(body);
+    m_spinSpeedLimit->setObjectName("spinSpeedLimit");
+    m_spinSpeedLimit->setRange(10, 10000000);
+    m_spinSpeedLimit->setValue(2048);
+    m_spinSpeedLimit->setSingleStep(256);
+    m_spinSpeedLimit->setSuffix(tr(" KB/s"));
+    m_spinSpeedLimit->setEnabled(false);
+    m_spinSpeedLimit->setAccessibleName(tr("Speed limit for this download"));
+    connect(m_spinSpeedLimit, QOverload<int>::of(&QSpinBox::valueChanged), this, &DownloadStatusDialog::onSpeedLimitValueChanged);
+    limitRow->addWidget(m_spinSpeedLimit);
+    limitRow->addStretch(1);
+    col->addLayout(limitRow);
 
-    // Overall Progress Bar
-    m_progressBar = new QProgressBar(this);
-    m_progressBar->setRange(0, 1000);
-    m_progressBar->setValue(0);
-    m_progressBar->setTextVisible(true);
-    m_progressBar->setFormat("%p%");
-    mainLayout->addWidget(m_progressBar);
+    // When done: open file / open folder / turn off computer.
+    auto* doneRow = new QHBoxLayout();
+    doneRow->setSpacing(14);
+    doneRow->addWidget(caps(tr("WHEN DONE"), body));
+    m_chkOpenFileOnDone = new QCheckBox(tr("Open file"), body);
+    m_chkOpenFileOnDone->setObjectName("chkOpenFileOnDone");
+    m_chkOpenFolderOnDone = new QCheckBox(tr("Open folder"), body);
+    m_chkOpenFolderOnDone->setObjectName("chkOpenFolderOnDone");
+    m_chkTurnOffComputer = new QCheckBox(tr("Turn off computer"), body);
+    m_chkTurnOffComputer->setObjectName("chkTurnOffComputer");
+    doneRow->addWidget(m_chkOpenFileOnDone);
+    doneRow->addWidget(m_chkOpenFolderOnDone);
+    doneRow->addWidget(m_chkTurnOffComputer);
+    doneRow->addStretch(1);
+    col->addLayout(doneRow);
+    col->addStretch(1);
+    return body;
+}
 
-    // Tab Widget
-    m_tabWidget = new QTabWidget(this);
-    createConnectionsTab();
-    createSpeedLimiterTab();
-    createOnCompletionTab();
-    mainLayout->addWidget(m_tabWidget);
+QWidget* DownloadStatusDialog::createFooter()
+{
+    auto* footer = new QFrame(this);
+    footer->setProperty("dfFooter", true);
+    auto* row = new QHBoxLayout(footer);
+    row->setContentsMargins(22, 16, 22, 16);
+    row->setSpacing(10);
 
-    // Bottom Action Buttons
-    auto *btnLayout = new QHBoxLayout();
-    btnLayout->addStretch();
+    m_btnHide = new QPushButton(tr("Hide"), footer);
+    m_btnHide->setObjectName("btnHide");
+    connect(m_btnHide, &QPushButton::clicked, this, &QDialog::hide);
+    row->addWidget(m_btnHide);
+    row->addStretch(1);
 
-    m_btnPauseResume = new QPushButton(tr("Pause"), this);
-
-    m_btnPauseResume->setProperty("accent", true); // the dialog's main action (P13-3)
-    m_btnPauseResume->setObjectName("btnPause");
-    connect(m_btnPauseResume, &QPushButton::clicked, this, &DownloadStatusDialog::onPauseResumeClicked);
-    btnLayout->addWidget(m_btnPauseResume);
-
-    m_btnCancel = new QPushButton(tr("Cancel"), this);
+    m_btnCancel = new QPushButton(tr("Cancel"), footer);
+    m_btnCancel->setObjectName("btnCancel");
+    setCancelIsDanger(true);
     connect(m_btnCancel, &QPushButton::clicked, this, [this]() {
         if (m_completed) {
             emit openFolderRequested(m_finalPath);
@@ -97,82 +218,29 @@ void DownloadStatusDialog::setupUi()
         emit cancelRequested(m_jobId);
         reject();
     });
-    btnLayout->addWidget(m_btnCancel);
+    row->addWidget(m_btnCancel);
 
-    m_btnHide = new QPushButton(tr("Hide"), this);
-    connect(m_btnHide, &QPushButton::clicked, this, &QDialog::hide);
-    btnLayout->addWidget(m_btnHide);
-
-    mainLayout->addLayout(btnLayout);
+    m_btnPauseResume = new QPushButton(tr("Pause"), footer);
+    m_btnPauseResume->setObjectName("btnPause");
+    m_btnPauseResume->setProperty("accent", true); // the dialog's main action (P13-3)
+    m_btnPauseResume->setDefault(true);
+    connect(m_btnPauseResume, &QPushButton::clicked, this, &DownloadStatusDialog::onPauseResumeClicked);
+    row->addWidget(m_btnPauseResume);
+    return footer;
 }
 
-void DownloadStatusDialog::createConnectionsTab()
+void DownloadStatusDialog::setCancelIsDanger(bool danger)
 {
-    auto *tab = new QWidget();
-    auto *layout = new QVBoxLayout(tab);
-
-    m_visualizer = new SegmentVisualizerWidget(tab);
-    layout->addWidget(m_visualizer);
-
-    m_tabWidget->addTab(tab, tr("Connections"));
+    m_btnCancel->setProperty("danger", danger);
+    m_btnCancel->style()->unpolish(m_btnCancel);
+    m_btnCancel->style()->polish(m_btnCancel);
 }
 
-void DownloadStatusDialog::createSpeedLimiterTab()
+void DownloadStatusDialog::setSourceUrl(const QString& url)
 {
-    auto *tab = new QWidget();
-    auto *layout = new QVBoxLayout(tab);
-
-    auto *group = new QGroupBox(tr("Per-Job Speed Limiter"), tab);
-    auto *fLayout = new QFormLayout(group);
-
-    m_chkSpeedLimit = new QCheckBox(tr("Enable speed limit for this download"), group);
-    connect(m_chkSpeedLimit, &QCheckBox::toggled, this, &DownloadStatusDialog::onSpeedLimitToggled);
-    fLayout->addRow(m_chkSpeedLimit);
-
-    m_spinSpeedLimit = new QSpinBox(group);
-    m_spinSpeedLimit->setRange(10, 10000000);
-    m_spinSpeedLimit->setValue(512);
-    m_spinSpeedLimit->setSingleStep(50);
-    m_spinSpeedLimit->setSuffix(tr(" KB/s"));
-    m_spinSpeedLimit->setEnabled(false);
-    connect(m_spinSpeedLimit, QOverload<int>::of(&QSpinBox::valueChanged), this, &DownloadStatusDialog::onSpeedLimitValueChanged);
-    fLayout->addRow(tr("Maximum download rate:"), m_spinSpeedLimit);
-
-    auto *lblNote = new QLabel(tr("Throttles transfer bandwidth specifically for this file across all its TCP connections."), group);
-    lblNote->setWordWrap(true);
-    setThemeRole(lblNote, "muted");
-    lblNote->setStyleSheet(QStringLiteral("font-size: 11px;"));
-    fLayout->addRow(lblNote);
-
-    layout->addWidget(group);
-    layout->addStretch(1);
-
-    m_tabWidget->addTab(tab, tr("Speed Limiter"));
-}
-
-void DownloadStatusDialog::createOnCompletionTab()
-{
-    auto *tab = new QWidget();
-    auto *layout = new QVBoxLayout(tab);
-
-    auto *group = new QGroupBox(tr("Post-Download Actions"), tab);
-    auto *vLayout = new QVBoxLayout(group);
-
-    m_chkOpenFileOnDone = new QCheckBox(tr("Open file when completed"), group);
-    m_chkOpenFolderOnDone = new QCheckBox(tr("Open containing folder when completed"), group);
-    m_chkTurnOffComputer = new QCheckBox(tr("Turn off computer when done"), group);
-    m_chkTurnOffComputer->setObjectName("chkTurnOffComputer");
-    m_chkTurnOffComputer->setEnabled(true);
-
-    vLayout->addWidget(m_chkOpenFileOnDone);
-    vLayout->addWidget(m_chkOpenFolderOnDone);
-    vLayout->addWidget(m_chkTurnOffComputer);
-    vLayout->addStretch(1);
-
-    layout->addWidget(group);
-    layout->addStretch(1);
-
-    m_tabWidget->addTab(tab, tr("On Completion"));
+    const QString host = QUrl(url).host();
+    m_lblHost->setText(host);
+    m_lblHost->setVisible(!host.isEmpty());
 }
 
 void DownloadStatusDialog::onSpeedLimitToggled(bool enabled)
@@ -252,75 +320,75 @@ void DownloadStatusDialog::updateProgress(
     uint32_t activeConnections,
     const std::vector<VisualizerSegment>& segments)
 {
-    // Update labels
-    m_lblFileSize->setText(formatBytes(totalBytes));
-    m_lblDownloaded->setText(QString("%1 (%2%)").arg(formatBytes(downloadedBytes)).arg(percent, 0, 'f', 1));
+    m_lblPercent->setText(QString::number(qBound(0, static_cast<int>(std::lround(percent)), 100)));
+    m_lblFileSize->setText(totalBytes ? formatBytes(totalBytes) : tr("Unknown"));
+    m_lblDownloaded->setText(formatBytes(downloadedBytes));
     m_lblTransferRate->setText(formatSpeed(speedBytesPerSec, status));
-    m_lblConnections->setText(QString(tr("%1 active")).arg(activeConnections));
+    const int conns = segments.empty() ? static_cast<int>(activeConnections) : static_cast<int>(segments.size());
+    m_lblConnections->setText(conns == 1 ? tr("1 CONNECTION") : tr("%1 CONNECTIONS, ONE SEGMENT EACH").arg(conns));
+    if (status == 2) m_chart->addSample(QDateTime::currentMSecsSinceEpoch(), speedBytesPerSec);
 
-    // Progress Bar (0 to 1000 scale for smooth 0.1% resolution)
-    m_progressBar->setValue(static_cast<int>(percent * 10));
-
-    // Calculate time left
-    if (speedBytesPerSec > 0 && totalBytes > downloadedBytes) {
-        uint64_t remainingBytes = totalBytes - downloadedBytes;
-        uint64_t secondsLeft = remainingBytes / speedBytesPerSec;
-        uint64_t hours = secondsLeft / 3600;
-        uint64_t minutes = (secondsLeft % 3600) / 60;
-        uint64_t seconds = secondsLeft % 60;
-        m_lblTimeLeft->setText(QString("%1:%2:%3")
-            .arg(hours, 2, 10, QChar('0'))
-            .arg(minutes, 2, 10, QChar('0'))
-            .arg(seconds, 2, 10, QChar('0')));
+    // Time left: mm:ss, or h:mm:ss past an hour.
+    if (status == 5 /* DF_STATUS_COMPLETE */) {
+        m_lblTimeLeft->setText(tr("DONE"));
+    } else if (speedBytesPerSec > 0 && totalBytes > downloadedBytes) {
+        const uint64_t secs = (totalBytes - downloadedBytes) / speedBytesPerSec;
+        const QString t = secs >= 3600
+            ? QStringLiteral("%1:%2:%3").arg(secs / 3600).arg((secs % 3600) / 60, 2, 10, QChar('0')).arg(secs % 60, 2, 10, QChar('0'))
+            : QStringLiteral("%1:%2").arg(secs / 60, 2, 10, QChar('0')).arg(secs % 60, 2, 10, QChar('0'));
+        m_lblTimeLeft->setText(tr("%1 LEFT").arg(t));
     } else {
-        m_lblTimeLeft->setText(status == 5 /* DF_STATUS_COMPLETE */ ? "00:00:00" : "-");
+        m_lblTimeLeft->setText(tr("--:-- LEFT"));
     }
 
-    // Status label mapping
+    const char* role = "";
     switch (status) {
         case 0:
             m_lblStatus->setText(tr("Queued"));
             break;
         case 1:
-            m_lblStatus->setText(tr("Probing remote server..."));
+            m_lblStatus->setText(tr("Connecting"));
             break;
         case 2:
             if (m_completed) {
                 m_completed = false;
                 m_btnCancel->setText(tr("Cancel"));
+                setCancelIsDanger(true);
                 m_btnHide->setText(tr("Hide"));
                 m_btnPauseResume->setEnabled(true);
             }
-            m_lblStatus->setText(tr("Downloading..."));
+            m_lblStatus->setText(tr("Downloading"));
             m_btnPauseResume->setText(tr("Pause"));
             m_isPaused = false;
             break;
         case 3:
             m_lblStatus->setText(tr("Paused"));
+            role = "warning";
             m_btnPauseResume->setText(tr("Resume"));
             m_isPaused = true;
             break;
         case 4:
-            m_lblStatus->setText(tr("Assembling segments..."));
+            m_lblStatus->setText(tr("Assembling"));
             break;
         case 5:
             m_lblStatus->setText(tr("Complete"));
-            m_lblTransferRate->setText("-");
+            role = "success";
             m_completed = true;
             m_btnPauseResume->setText(tr("Open"));
             m_btnPauseResume->setEnabled(true);
             m_btnCancel->setText(tr("Open folder"));
+            setCancelIsDanger(false);
             m_btnHide->setText(tr("Close"));
             break;
         case 6:
-            m_lblStatus->setText(tr("Error encountered"));
-            m_lblTransferRate->setText("-");
+            m_lblStatus->setText(tr("Error"));
+            role = "danger";
             m_btnPauseResume->setText(tr("Resume"));
             m_isPaused = true;
             break;
         case 7:
             m_lblStatus->setText(tr("Stopped"));
-            m_lblTransferRate->setText("-");
+            role = "danger";
             m_btnPauseResume->setText(tr("Resume"));
             m_isPaused = true;
             break;
@@ -328,11 +396,9 @@ void DownloadStatusDialog::updateProgress(
             m_lblStatus->setText(tr("Unknown"));
             break;
     }
+    if (m_lblStatus->property("dfRole").toString() != QLatin1String(role)) setThemeRole(m_lblStatus, role);
 
-    // Update Connection Segment Visualizer
-    if (m_visualizer) {
-        m_visualizer->updateSegments(totalBytes, segments);
-    }
+    m_bars->updateSegments(totalBytes, segments);
 }
 
 QString DownloadStatusDialog::formatBytes(uint64_t bytes) const
@@ -360,3 +426,4 @@ QString DownloadStatusDialog::formatSpeed(uint64_t bytesPerSec, int status) cons
     if (bytesPerSec >= k) return QString("%1 KB/s").arg(bytesPerSec / k, 0, 'f', 2);
     return QString("%1 B/s").arg(bytesPerSec);
 }
+

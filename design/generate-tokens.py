@@ -33,6 +33,7 @@ CONTRAST_PAIRS = [
     ("warningText", "background"), ("warningText", "surface"),
     ("muted", "raised"), ("muted", "backgroundDeep"),
     ("dangerText", "raised"), ("text", "backgroundDeep"),
+    ("warningText", "raised"),  # the file-type badge
 ]
 
 

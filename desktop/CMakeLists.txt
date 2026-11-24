@@ -105,6 +105,8 @@ set(APP_SOURCES
     src/ClipboardMonitor.cpp
     src/SiteGrabberWizard.cpp
     src/PlaylistDialog.cpp
+    src/ConnectionBarsWidget.cpp
+    src/SpeedChartWidget.cpp
 )
 
 set(SOURCES
@@ -123,6 +125,8 @@ set(HEADERS
     include/DownloadsTableModel.h
     include/DownloadsTableView.h
     include/SegmentVisualizerWidget.h
+    include/ConnectionBarsWidget.h
+    include/SpeedChartWidget.h
     include/AddDownloadDialog.h
     include/DownloadStatusDialog.h
     include/SchedulerDialog.h

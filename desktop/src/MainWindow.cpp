@@ -921,7 +921,10 @@ DownloadStatusDialog* MainWindow::statusDialogFor(const QString& jobId, const QS
     connect(dlg, &DownloadStatusDialog::openFolderRequested, this, [](const QString& path) {
         if (!path.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
     });
-    if (const TableDownloadEntry* row = m_downloadsTable->findEntry(jobId)) dlg->setFinalPath(row->finalPath);
+    if (const TableDownloadEntry* row = m_downloadsTable->findEntry(jobId)) {
+        dlg->setFinalPath(row->finalPath);
+        dlg->setSourceUrl(row->description); // the job's address (tableEntryFromJobInfo)
+    }
     m_statusDialogs[jobId] = dlg;
     return dlg;
 }
