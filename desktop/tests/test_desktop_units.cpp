@@ -2784,6 +2784,33 @@ private slots:
         QCOMPARE(label("lblTimeLeft")->text(), QString("1:06:40 LEFT"));
     }
 
+    // P13-3, board "Category": "Add category" header, caps labels as buddies (NAME, FILE TYPES,
+    // SAVE FOLDER), and Cancel | Save category (accent). Opened through the real slot.
+    void categoryDialogFollowsTheBoardLayout()
+    {
+        CategoryTreeView tree;
+        QString bad = QStringLiteral("<category dialog never opened>");
+        QTimer::singleShot(0, &tree, [&bad]() {
+            QTRY_VERIFY_WITH_TIMEOUT(qobject_cast<QDialog*>(QApplication::activeModalWidget()), 5000);
+            auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            bad.clear();
+            const auto fail = [&bad](const QString& why) { if (bad.isEmpty()) bad = why; };
+            auto* title = dlg->findChild<QLabel*>("lblTitle");
+            if (!title || title->text() != QLatin1String("Add category")) fail("title");
+            QStringList caps;
+            for (QLabel* l : dlg->findChildren<QLabel*>())
+                if (l->property("dfCaps").toBool() && qobject_cast<QLineEdit*>(l->buddy())) caps << l->text();
+            if (caps != QStringList{"&NAME", "&FILE TYPES", "SAVE &FOLDER"}) fail("caps labels: " + caps.join('|'));
+            auto* save = dlg->findChild<QPushButton*>("btnSave");
+            if (!save || save->text() != QLatin1String("Save category") || !save->property("accent").toBool()) fail("save");
+            auto* cancel = dlg->findChild<QPushButton*>("btnCancel");
+            if (!cancel || cancel->mapTo(dlg, QPoint()).x() > save->mapTo(dlg, QPoint()).x()) fail("order");
+            dlg->reject();
+        });
+        QVERIFY(QMetaObject::invokeMethod(&tree, "onAddCategory", Qt::DirectConnection));
+        QVERIFY2(bad.isEmpty(), qPrintable(bad));
+    }
+
     // P13-3, board "Power": a title, what will happen, a countdown ring (border track, secondary
     // arc for the time left, the seconds inside) and a full-width cancel as the main action.
     void powerCountdownFollowsTheBoardLayout()

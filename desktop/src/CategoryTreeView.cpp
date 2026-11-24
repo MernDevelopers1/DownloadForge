@@ -1,4 +1,5 @@
 #include "CategoryTreeView.h"
+#include <QFrame>
 #include "AppTheme.h"
 #include "EngineSettings.h"
 #include <QHeaderView>
@@ -188,44 +189,80 @@ static bool showCategoryDialog(QWidget *parent, const QString& title, CustomCate
 {
     QDialog dlg(parent);
     dlg.setWindowTitle(title);
-    dlg.setMinimumWidth(380);
+    dlg.setMinimumWidth(460);
 
-    auto *layout = new QVBoxLayout(&dlg);
-    layout->setSpacing(12);
+    auto *outer = new QVBoxLayout(&dlg);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
 
-    layout->addWidget(new QLabel(QObject::tr("Category Name:")));
-    auto *editName = new QLineEdit(&dlg);
+    // Header (board "Category"): "Add category" / "Edit category".
+    auto *header = new QFrame(&dlg);
+    header->setProperty("dfHeader", true);
+    auto *headerRow = new QHBoxLayout(header);
+    headerRow->setContentsMargins(22, 18, 22, 18);
+    auto *lblTitle = new QLabel(title.left(1) + title.mid(1).toLower(), header);
+    lblTitle->setObjectName(QStringLiteral("lblTitle"));
+    lblTitle->setProperty("dfTitle", true);
+    lblTitle->setStyleSheet(QStringLiteral("font-size: 20px;"));
+    headerRow->addWidget(lblTitle);
+    outer->addWidget(header);
+
+    auto *body = new QWidget(&dlg);
+    auto *layout = new QVBoxLayout(body);
+    layout->setContentsMargins(22, 18, 22, 18);
+    layout->setSpacing(14);
+    const auto field = [body, layout](const QString& caption, QWidget* buddy, QLayout* row) {
+        auto *col = new QVBoxLayout();
+        col->setSpacing(6);
+        auto *l = new QLabel(caption, body);
+        l->setProperty("dfCaps", true);
+        l->setBuddy(buddy);
+        col->addWidget(l);
+        if (row) col->addLayout(row); else col->addWidget(buddy);
+        layout->addLayout(col);
+    };
+
+    auto *editName = new QLineEdit(body);
     editName->setText(cat.name);
-    layout->addWidget(editName);
+    field(QObject::tr("&NAME"), editName, nullptr);
 
-    layout->addWidget(new QLabel(QObject::tr("File Extensions (space or comma separated):")));
-    auto *editExt = new QLineEdit(&dlg);
-    editExt->setPlaceholderText("e.g. rs, toml, cpp, h");
+    auto *editExt = new QLineEdit(body);
+    editExt->setPlaceholderText(QObject::tr("e.g. epub mobi pdf"));
+    editExt->setToolTip(QObject::tr("File extensions, separated by spaces or commas"));
     editExt->setText(cat.extensions.join(", "));
-    layout->addWidget(editExt);
+    field(QObject::tr("&FILE TYPES"), editExt, nullptr);
 
-    layout->addWidget(new QLabel(QObject::tr("Save Folder (optional):")));
     auto *folderLayout = new QHBoxLayout();
-    auto *editFolder = new QLineEdit(&dlg);
+    folderLayout->setSpacing(8);
+    auto *editFolder = new QLineEdit(body);
+    editFolder->setPlaceholderText(QObject::tr("Optional"));
     editFolder->setText(cat.folder);
-    auto *btnBrowse = new QPushButton(QObject::tr("Browse..."), &dlg);
+    auto *btnBrowse = new QPushButton(QObject::tr("Browse..."), body);
     QObject::connect(btnBrowse, &QPushButton::clicked, [&dlg, editFolder]() {
         QString dir = QFileDialog::getExistingDirectory(&dlg, QObject::tr("Select Category Folder"), editFolder->text());
         if (!dir.isEmpty()) editFolder->setText(dir);
     });
-    folderLayout->addWidget(editFolder);
+    folderLayout->addWidget(editFolder, 1);
     folderLayout->addWidget(btnBrowse);
-    layout->addLayout(folderLayout);
+    field(QObject::tr("SAVE &FOLDER"), editFolder, folderLayout);
+    layout->addStretch(1);
+    outer->addWidget(body, 1);
 
-    auto *btnLayout = new QHBoxLayout();
+    auto *footer = new QFrame(&dlg);
+    footer->setProperty("dfFooter", true);
+    auto *btnLayout = new QHBoxLayout(footer);
+    btnLayout->setContentsMargins(22, 14, 22, 14);
+    btnLayout->setSpacing(10);
     btnLayout->addStretch();
-    auto *btnOk = new QPushButton(QObject::tr("Save"), &dlg);
+    auto *btnCancel = new QPushButton(QObject::tr("Cancel"), footer);
+    btnCancel->setObjectName(QStringLiteral("btnCancel"));
+    auto *btnOk = new QPushButton(QObject::tr("Save category"), footer);
     btnOk->setProperty("accent", true); // the dialog's main action (P13-3)
     btnOk->setObjectName(QStringLiteral("btnSave"));
-    auto *btnCancel = new QPushButton(QObject::tr("Cancel"), &dlg);
+    btnOk->setDefault(true);
     btnLayout->addWidget(btnCancel);
     btnLayout->addWidget(btnOk);
-    layout->addLayout(btnLayout);
+    outer->addWidget(footer);
 
     QObject::connect(btnOk, &QPushButton::clicked, &dlg, &QDialog::accept);
     QObject::connect(btnCancel, &QPushButton::clicked, &dlg, &QDialog::reject);
