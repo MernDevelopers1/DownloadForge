@@ -1,5 +1,5 @@
 #include "DownloadStatusDialog.h"
-#include "DialogStyle.h"
+#include "AppTheme.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -21,27 +21,6 @@ DownloadStatusDialog::DownloadStatusDialog(
 
 void DownloadStatusDialog::setupUi()
 {
-    setStyleSheet(
-        "QDialog { background-color: #0D1117; color: #E6EDF3; font-size: 13px; }"
-        "QGroupBox { color: #00E5FF; font-weight: bold; border: 1px solid #30363D; border-radius: 6px; margin-top: 10px; padding-top: 10px; }"
-        "QTabWidget::pane { border: 1px solid #30363D; background-color: #161B22; border-radius: 6px; top: -1px; }"
-        "QTabBar::tab { background-color: #21262D; color: #8B949E; border: 1px solid #30363D; border-bottom: none; border-top-left-radius: 4px; border-top-right-radius: 4px; padding: 6px 14px; margin-right: 2px; }"
-        "QTabBar::tab:selected { background-color: #161B22; color: #00E5FF; font-weight: bold; border-color: #30363D; border-bottom: 2px solid #00E5FF; }"
-        "QTabBar::tab:hover:!selected { background-color: #30363D; color: #E6EDF3; }"
-        "QLineEdit, QSpinBox { background-color: #0D1117; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 5px; }"
-        "QLineEdit:focus, QSpinBox:focus { border: 1px solid #00E5FF; }"
-        "QCheckBox { color: #E6EDF3; spacing: 8px; }"
-        "QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #30363D; border-radius: 3px; background-color: #161B22; }"
-        "QCheckBox::indicator:checked { background-color: #00E5FF; border-color: #00E5FF; }"
-        "QProgressBar { background-color: #161B22; border: 1px solid #30363D; border-radius: 4px; text-align: center; color: #E6EDF3; font-weight: bold; }"
-        "QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #00A3BF, stop:1 #00E5FF); border-radius: 3px; }"
-        "QPushButton { background-color: #21262D; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 6px 14px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #30363D; border-color: #00E5FF; }"
-        "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
-        "QPushButton#btnPause { background-color: #00E5FF; color: #0D1117; }"
-        "QPushButton#btnPause:hover { background-color: #33EBFF; }"
-        + DialogStyle::disabledButtons({"btnPause"})
-    );
 
     auto *mainLayout = new QVBoxLayout(this);
 
@@ -51,7 +30,8 @@ void DownloadStatusDialog::setupUi()
 
     gridLayout->addWidget(new QLabel(tr("File name:")), 0, 0);
     m_lblFileName = new QLabel(m_filename);
-    m_lblFileName->setStyleSheet("font-weight: bold; color: #00E5FF;");
+    setThemeRole(m_lblFileName, "accent");
+    m_lblFileName->setStyleSheet(QStringLiteral("font-weight: bold;"));
     gridLayout->addWidget(m_lblFileName, 0, 1);
 
     gridLayout->addWidget(new QLabel(tr("Status:")), 1, 0);
@@ -68,7 +48,8 @@ void DownloadStatusDialog::setupUi()
 
     gridLayout->addWidget(new QLabel(tr("Transfer rate:")), 4, 0);
     m_lblTransferRate = new QLabel("0 B/s");
-    m_lblTransferRate->setStyleSheet("font-weight: bold; color: #3FB950;");
+    setThemeRole(m_lblTransferRate, "success");
+    m_lblTransferRate->setStyleSheet(QStringLiteral("font-weight: bold;"));
     gridLayout->addWidget(m_lblTransferRate, 4, 1);
 
     gridLayout->addWidget(new QLabel(tr("Time left:")), 5, 0);
@@ -101,6 +82,8 @@ void DownloadStatusDialog::setupUi()
     btnLayout->addStretch();
 
     m_btnPauseResume = new QPushButton(tr("Pause"), this);
+
+    m_btnPauseResume->setProperty("accent", true); // the dialog's main action (P13-3)
     m_btnPauseResume->setObjectName("btnPause");
     connect(m_btnPauseResume, &QPushButton::clicked, this, &DownloadStatusDialog::onPauseResumeClicked);
     btnLayout->addWidget(m_btnPauseResume);
@@ -157,7 +140,8 @@ void DownloadStatusDialog::createSpeedLimiterTab()
 
     auto *lblNote = new QLabel(tr("Throttles transfer bandwidth specifically for this file across all its TCP connections."), group);
     lblNote->setWordWrap(true);
-    lblNote->setStyleSheet("color: #8B949E; font-size: 11px;");
+    setThemeRole(lblNote, "muted");
+    lblNote->setStyleSheet(QStringLiteral("font-size: 11px;"));
     fLayout->addRow(lblNote);
 
     layout->addWidget(group);

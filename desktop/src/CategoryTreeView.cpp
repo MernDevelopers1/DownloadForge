@@ -1,5 +1,5 @@
 #include "CategoryTreeView.h"
-#include "DialogStyle.h"
+#include "AppTheme.h"
 #include "EngineSettings.h"
 #include <QHeaderView>
 #include <QStyle>
@@ -189,16 +189,6 @@ static bool showCategoryDialog(QWidget *parent, const QString& title, CustomCate
     QDialog dlg(parent);
     dlg.setWindowTitle(title);
     dlg.setMinimumWidth(380);
-    dlg.setStyleSheet(
-        "QDialog { background-color: #0D1117; color: #FFFFFF; }"
-        "QLabel { color: #C9D1D9; font-size: 13px; }"
-        "QLineEdit { background-color: #161B22; color: #FFFFFF; border: 1px solid #30363D; border-radius: 4px; padding: 6px; font-size: 13px; }"
-        "QLineEdit:focus { border: 1px solid #00E5FF; }"
-        "QPushButton { background-color: #21262D; color: #FFFFFF; border: 1px solid #30363D; border-radius: 4px; padding: 6px 14px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #30363D; border-color: #00E5FF; }"
-        "QPushButton#btnSave { background-color: #00E5FF; color: #0D1117; font-weight: bold; }"
-        + DialogStyle::disabledButtons({"btnSave"})
-    );
 
     auto *layout = new QVBoxLayout(&dlg);
     layout->setSpacing(12);
@@ -230,6 +220,7 @@ static bool showCategoryDialog(QWidget *parent, const QString& title, CustomCate
     auto *btnLayout = new QHBoxLayout();
     btnLayout->addStretch();
     auto *btnOk = new QPushButton(QObject::tr("Save"), &dlg);
+    btnOk->setProperty("accent", true); // the dialog's main action (P13-3)
     btnOk->setObjectName(QStringLiteral("btnSave"));
     auto *btnCancel = new QPushButton(QObject::tr("Cancel"), &dlg);
     btnLayout->addWidget(btnCancel);

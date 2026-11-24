@@ -58,6 +58,7 @@ BatchDownloadDialog::BatchDownloadDialog(df_engine_handle_t engine, QWidget* par
     auto* btnLayout = new QHBoxLayout();
     btnLayout->addStretch();
     m_okBtn = new QPushButton(tr("OK"), this);
+    m_okBtn->setProperty("accent", true); // the dialog's main action (P13-3)
     m_okBtn->setEnabled(false);
     btnLayout->addWidget(m_okBtn);
     m_cancelBtn = new QPushButton(tr("Cancel"), this);

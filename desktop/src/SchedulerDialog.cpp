@@ -1,4 +1,5 @@
 #include "SchedulerDialog.h"
+#include "AppTheme.h"
 
 // In MERN terms:
 // QVBoxLayout = <div style={{ display: 'flex', flexDirection: 'column' }} />
@@ -37,7 +38,8 @@ void SchedulerDialog::setupUi()
 
     m_lblQueueStatus = new QLabel(this);
     m_lblQueueStatus->setObjectName("lblQueueStatus");
-    m_lblQueueStatus->setStyleSheet("color: #8B949E; font-size: 11px;");
+    setThemeRole(m_lblQueueStatus, "muted");
+    m_lblQueueStatus->setStyleSheet(QStringLiteral("font-size: 11px;"));
     mainLayout->addWidget(m_lblQueueStatus);
 
     // Tab Widget (like a React Tabs component `<Tabs><Tab title="Schedule">...</Tab></Tabs>`)
@@ -182,6 +184,8 @@ void SchedulerDialog::setupUi()
     btnRow->addStretch();
 
     m_btnApply = new QPushButton("Apply", this);
+
+    m_btnApply->setProperty("accent", true); // the dialog's main action (P13-3)
     m_btnApply->setDefault(true);
     connect(m_btnApply, &QPushButton::clicked, this, &SchedulerDialog::onApplyClicked);
     btnRow->addWidget(m_btnApply);

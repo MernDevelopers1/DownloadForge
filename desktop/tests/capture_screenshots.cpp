@@ -1,5 +1,7 @@
 // Screenshot harness for phase reports (not a test; run by hand from downloadforge/):
 //   desktop/build/capture_screenshots [output-dir]      (default: docs/reviews/media)
+// Phase 13: every picture is taken in Dark and then in Light (<name>_dark.png, <name>_light.png),
+// switching the theme on the running app the way Options does.
 //
 // Runs the app's real MainWindow with the app's theme and a real engine, in throw-away data,
 // config and runtime folders (never the user's), and adds real downloads through the real
@@ -19,6 +21,8 @@
 #include <iostream>
 
 #include "AddDownloadDialog.h"
+#include "CategoryTreeView.h"
+#include "SiteManagerDialog.h"
 #include "AppTheme.h"
 #include "BatchDownloadDialog.h"
 #include "DropTargetWindow.h"
@@ -53,8 +57,11 @@ T* visibleTopLevel(const std::function<bool(T*)>& pred = nullptr)
     return nullptr;
 }
 
-bool save(QWidget* w, const QString& dir, const QString& name)
+QString g_suffix = QStringLiteral("_dark");
+
+bool save(QWidget* w, const QString& dir, QString name)
 {
+    name.replace(QLatin1String(".png"), g_suffix + QLatin1String(".png"));
     if (!w) {
         std::cerr << "MISSING: " << name.toStdString() << std::endl;
         return false;
@@ -129,162 +136,198 @@ int main(int argc, char* argv[])
             dlg->confirm(true);
         });
     };
-    add(slow.url("install-media-2026.iso"), 8);
-    add(slow.url("lecture-recording.mp4"), 4);
-    add(slow.url("dataset-archive.tar.gz"), 2);
-    add(fast.url("release-notes.pdf"), 4);
-    pump(3500);
-
     bool ok = true;
-    // 1. Download complete dialog: opened by MainWindow when release-notes.pdf finished.
-    auto* complete = visibleTopLevel<DownloadCompleteDialog>();
-    ok &= save(complete, outDir, "p4_download_complete.png");
-    if (complete) complete->close();
+    for (int pass = 0; pass < 2; ++pass) {
+        applyAppTheme(app, pass == 0 ? Appearance::Dark : Appearance::Light);
+        g_suffix = pass == 0 ? QStringLiteral("_dark") : QStringLiteral("_light");
+        pump(200);
+        // Each pass adds its own live downloads, so the Complete and Progress dialogs are opened by
+        // MainWindow in that pass's theme.
+        const QString tag = pass == 0 ? QString() : QStringLiteral("-2");
+        add(slow.url("install-media-2026" + tag + ".iso"), 8);
+        if (pass == 0) {
+            add(slow.url("lecture-recording.mp4"), 4);
+            add(slow.url("dataset-archive.tar.gz"), 2);
+        }
+        add(fast.url("release-notes" + tag + ".pdf"), 4);
+        pump(3500);
 
-    // 2. Progress dialog of the 8-connection download (segments are live engine data).
-    auto* progress = visibleTopLevel<DownloadStatusDialog>([](DownloadStatusDialog* d) {
-        return d->windowTitle().contains("install-media");
-    });
-    ok &= save(progress, outDir, "p4_progress_dialog.png");
-    for (QWidget* w : QApplication::topLevelWidgets()) {
-        if (qobject_cast<DownloadStatusDialog*>(w)) w->hide();
-    }
+        // 1. Download complete dialog: opened by MainWindow when release-notes.pdf finished.
+        auto* complete = visibleTopLevel<DownloadCompleteDialog>();
+        ok &= save(complete, outDir, "p4_download_complete.png");
+        if (complete) complete->close();
 
-    // 3. Main window with the live table, category tree and status bar.
-    pump(400);
-    win.raise();
-    ok &= save(&win, outDir, "p4_mainwindow.png");
-
-    // 4. Download File Info dialog after its live probe of a new URL.
-    throughAddDialog(win, [&](AddDownloadDialog* dlg) {
-        dlg->findChild<QLineEdit*>("editUrl")->setText(slow.url("conference-keynote.mkv"));
-        dlg->findChild<QLineEdit*>("editSaveTo")->setText(downloads);
-        QTimer::singleShot(1800, dlg, [&, dlg]() {
-            ok &= save(dlg, outDir, "p4_download_file_info.png");
-            dlg->reject();
+        // 2. Progress dialog of the 8-connection download (segments are live engine data).
+        auto* progress = visibleTopLevel<DownloadStatusDialog>([](DownloadStatusDialog* d) {
+            return d->windowTitle().contains("install-media");
         });
-    });
+        ok &= save(progress, outDir, "p4_progress_dialog.png");
+        for (QWidget* w : QApplication::topLevelWidgets()) {
+            if (qobject_cast<DownloadStatusDialog*>(w)) w->hide();
+        }
 
-    // 5. Options dialog (Connection tab), opened by MainWindow on the engine's settings.
-    QTimer::singleShot(0, [&]() {
-        if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
-            if (auto* tabs = dlg->findChild<QTabWidget*>()) tabs->setCurrentIndex(4);
-            QTimer::singleShot(300, dlg, [&, dlg]() {
-                ok &= save(dlg, outDir, "p4_options_dialog.png");
+        // 3. Main window with the live table, category tree and status bar.
+        pump(400);
+        win.raise();
+        ok &= save(&win, outDir, "p4_mainwindow.png");
+
+        // 4. Download File Info dialog after its live probe of a new URL.
+        throughAddDialog(win, [&](AddDownloadDialog* dlg) {
+            dlg->findChild<QLineEdit*>("editUrl")->setText(slow.url("conference-keynote.mkv"));
+            dlg->findChild<QLineEdit*>("editSaveTo")->setText(downloads);
+            QTimer::singleShot(1800, dlg, [&, dlg]() {
+                ok &= save(dlg, outDir, "p4_download_file_info.png");
                 dlg->reject();
             });
-        }
-    });
-    QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
+        });
 
-    // 6. Scheduler dialog showing live queue state and options (Phase 5).
-    auto* scheduler = new SchedulerDialog(win.engineHandle(), &win);
-    scheduler->show();
-    pump(300);
-    ok &= save(scheduler, outDir, "p5_scheduler_dialog.png");
-    scheduler->close();
-    delete scheduler;
-
-    // 7. Cancellable power action countdown dialog (Phase 5).
-    auto* countdown = new PowerActionCountdownDialog(DF_POWER_SHUTDOWN, 30, &win);
-    countdown->show();
-    pump(200);
-    ok &= save(countdown, outDir, "p5_power_countdown.png");
-    countdown->close();
-    delete countdown;
-
-    // 8. Link Picker Dialog ("Download all links with DownloadForge") (Phase 6).
-    QList<PickedLink> sampleLinks = {
-        {"https://example.com/assets/report.pdf", "report.pdf", "Financial Report 2026", true},
-        {"https://example.com/assets/presentation.pptx", "presentation.pptx", "Keynote Deck", true},
-        {"https://example.com/assets/dataset.zip", "dataset.zip", "Raw Data Archive", true},
-        {"https://example.com/assets/diagram.png", "diagram.png", "Architecture Diagram", false},
-        {"https://example.com/assets/installer.tar.gz", "installer.tar.gz", "Linux Toolchain", true}
-    };
-    auto* picker = new LinkPickerDialog(win.engineHandle(), &win);
-    picker->setLinks(sampleLinks);
-    picker->show();
-    pump(300);
-    ok &= save(picker, outDir, "p6_link_picker_dialog.png");
-    picker->close();
-    delete picker;
-
-    // 9. Options dialog on File Types tab (Phase 6 interception rules).
-    QTimer::singleShot(0, [&]() {
-        if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
-            if (auto* tabs = dlg->findChild<QTabWidget*>()) tabs->setCurrentIndex(1); // File Types tab
-            QTimer::singleShot(300, dlg, [&, dlg]() {
-                ok &= save(dlg, outDir, "p6_options_file_types.png");
-                dlg->reject();
-            });
-        }
-    });
-    QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
-
-    // 10. Phase 7: Options > Proxy in manual SOCKS5 mode (P7-4), real widgets.
-    QTimer::singleShot(0, [&]() {
-        if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
-            if (auto* tabs = dlg->findChild<QTabWidget*>()) {
-                for (int i = 0; i < tabs->count(); ++i) {
-                    if (tabs->tabText(i) == QObject::tr("Proxy")) tabs->setCurrentIndex(i);
-                }
+        // 5. Options dialog (Connection tab), opened by MainWindow on the engine's settings.
+        QTimer::singleShot(0, [&]() {
+            if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
+                if (auto* tabs = dlg->findChild<QTabWidget*>()) tabs->setCurrentIndex(4);
+                QTimer::singleShot(300, dlg, [&, dlg]() {
+                    ok &= save(dlg, outDir, "p4_options_dialog.png");
+                    dlg->reject();
+                });
             }
-            auto* mode = dlg->findChild<QComboBox*>("comboProxyMode");
-            mode->setCurrentIndex(mode->findData("manual"));
-            auto* type = dlg->findChild<QComboBox*>("comboProxyType");
-            type->setCurrentIndex(type->findData("socks5"));
-            dlg->findChild<QLineEdit*>("editProxyHost")->setText("proxy.example.lan");
-            dlg->findChild<QSpinBox*>("spinProxyPort")->setValue(1080);
-            dlg->findChild<QLineEdit*>("editProxyUser")->setText("alice");
-            dlg->findChild<QLineEdit*>("editProxyBypass")->setText("localhost, *.intranet.example");
-            QTimer::singleShot(300, dlg, [&, dlg]() {
-                ok &= save(dlg, outDir, "p7_options_proxy.png");
-                dlg->reject(); // nothing is saved
-            });
+        });
+        QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
+
+        // 6. Scheduler dialog showing live queue state and options (Phase 5).
+        auto* scheduler = new SchedulerDialog(win.engineHandle(), &win);
+        scheduler->show();
+        pump(300);
+        ok &= save(scheduler, outDir, "p5_scheduler_dialog.png");
+        scheduler->close();
+        delete scheduler;
+
+        // 7. Cancellable power action countdown dialog (Phase 5).
+        auto* countdown = new PowerActionCountdownDialog(DF_POWER_SHUTDOWN, 30, &win);
+        countdown->show();
+        pump(200);
+        ok &= save(countdown, outDir, "p5_power_countdown.png");
+        countdown->close();
+        delete countdown;
+
+        // 8. Link Picker Dialog ("Download all links with DownloadForge") (Phase 6).
+        QList<PickedLink> sampleLinks = {
+            {"https://example.com/assets/report.pdf", "report.pdf", "Financial Report 2026", true},
+            {"https://example.com/assets/presentation.pptx", "presentation.pptx", "Keynote Deck", true},
+            {"https://example.com/assets/dataset.zip", "dataset.zip", "Raw Data Archive", true},
+            {"https://example.com/assets/diagram.png", "diagram.png", "Architecture Diagram", false},
+            {"https://example.com/assets/installer.tar.gz", "installer.tar.gz", "Linux Toolchain", true}
+        };
+        auto* picker = new LinkPickerDialog(win.engineHandle(), &win);
+        picker->setLinks(sampleLinks);
+        picker->show();
+        pump(300);
+        ok &= save(picker, outDir, "p6_link_picker_dialog.png");
+        picker->close();
+        delete picker;
+
+        // 9. Options dialog on File Types tab (Phase 6 interception rules).
+        QTimer::singleShot(0, [&]() {
+            if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
+                if (auto* tabs = dlg->findChild<QTabWidget*>()) tabs->setCurrentIndex(1); // File Types tab
+                QTimer::singleShot(300, dlg, [&, dlg]() {
+                    ok &= save(dlg, outDir, "p6_options_file_types.png");
+                    dlg->reject();
+                });
+            }
+        });
+        QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
+
+        // 10. Phase 7: Options > Proxy in manual SOCKS5 mode (P7-4), real widgets.
+        QTimer::singleShot(0, [&]() {
+            if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
+                if (auto* tabs = dlg->findChild<QTabWidget*>()) {
+                    for (int i = 0; i < tabs->count(); ++i) {
+                        if (tabs->tabText(i) == QObject::tr("Proxy")) tabs->setCurrentIndex(i);
+                    }
+                }
+                auto* mode = dlg->findChild<QComboBox*>("comboProxyMode");
+                mode->setCurrentIndex(mode->findData("manual"));
+                auto* type = dlg->findChild<QComboBox*>("comboProxyType");
+                type->setCurrentIndex(type->findData("socks5"));
+                dlg->findChild<QLineEdit*>("editProxyHost")->setText("proxy.example.lan");
+                dlg->findChild<QSpinBox*>("spinProxyPort")->setValue(1080);
+                dlg->findChild<QLineEdit*>("editProxyUser")->setText("alice");
+                dlg->findChild<QLineEdit*>("editProxyBypass")->setText("localhost, *.intranet.example");
+                QTimer::singleShot(300, dlg, [&, dlg]() {
+                    ok &= save(dlg, outDir, "p7_options_proxy.png");
+                    dlg->reject(); // nothing is saved
+                });
+            }
+        });
+        QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
+
+        // 11. Phase 7: Add URL with an FTP link (P7-3) and the yt-dlp option (P7-6).
+        {
+            auto* add = new AddDownloadDialog(win.engineHandle(), &win);
+            add->findChild<QLineEdit*>("editUrl")->setText("ftp://mirror.example.org/pub/distro.iso");
+            add->show();
+            pump(1300); // past the URL debounce, so the FTP status line is shown
+            ok &= save(add, outDir, "p7_add_url_ftp.png");
+            add->close();
+            delete add;
         }
-    });
-    QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
 
-    // 11. Phase 7: Add URL with an FTP link (P7-3) and the yt-dlp option (P7-6).
-    {
-        auto* add = new AddDownloadDialog(win.engineHandle(), &win);
-        add->findChild<QLineEdit*>("editUrl")->setText("ftp://mirror.example.org/pub/distro.iso");
-        add->show();
-        pump(1300); // past the URL debounce, so the FTP status line is shown
-        ok &= save(add, outDir, "p7_add_url_ftp.png");
-        add->close();
-        delete add;
-    }
+        // 12. Phase 8: Batch download with wildcards (P8-1).
+        {
+            auto* batch = new BatchDownloadDialog(win.engineHandle(), &win);
+            batch->patternEdit()->setText("https://cdn.example.org/archives/vol_[001-020].tar.gz");
+            batch->show();
+            pump(300);
+            ok &= save(batch, outDir, "p8_batch_wildcard_preview.png");
+            batch->close();
+            delete batch;
+        }
 
-    // 12. Phase 8: Batch download with wildcards (P8-1).
-    {
-        auto* batch = new BatchDownloadDialog(win.engineHandle(), &win);
-        batch->patternEdit()->setText("https://cdn.example.org/archives/vol_[001-020].tar.gz");
-        batch->show();
-        pump(300);
-        ok &= save(batch, outDir, "p8_batch_wildcard_preview.png");
-        batch->close();
-        delete batch;
-    }
+        // 13. Phase 8: Drop Target Window (P8-4).
+        {
+            auto* drop = new DropTargetWindow(&win);
+            drop->show();
+            pump(300);
+            ok &= save(drop, outDir, "p8_drop_target_window.png");
+            drop->close();
+            delete drop;
+        }
 
-    // 13. Phase 8: Drop Target Window (P8-4).
-    {
-        auto* drop = new DropTargetWindow(&win);
-        drop->show();
-        pump(300);
-        ok &= save(drop, outDir, "p8_drop_target_window.png");
-        drop->close();
-        delete drop;
-    }
+        // 15. Site Manager (Phase 7), as Options opens it.
+        {
+            auto* sites = new SiteManagerDialog(win.engineHandle(), &win);
+            sites->show();
+            pump(300);
+            ok &= save(sites, outDir, "p7_site_manager.png");
+            sites->close();
+            delete sites;
+        }
 
-    // 14. Phase 8: Site Grabber Wizard (P8-5).
-    {
-        auto* grabber = new SiteGrabberWizard(win.engineHandle(), &win);
-        grabber->show();
-        pump(300);
-        ok &= save(grabber, outDir, "p8_site_grabber_wizard.png");
-        grabber->close();
-        delete grabber;
+        // 16. Category dialog, opened through the real category tree slot.
+        if (auto* tree = win.findChild<CategoryTreeView*>()) {
+            QTimer::singleShot(0, [&]() {
+                if (auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+                    QTimer::singleShot(300, dlg, [&, dlg]() {
+                        ok &= save(dlg, outDir, "p4_category_dialog.png");
+                        dlg->reject();
+                    });
+                }
+            });
+            QMetaObject::invokeMethod(tree, "onAddCategory", Qt::DirectConnection);
+        } else {
+            ok &= save(nullptr, outDir, "p4_category_dialog.png");
+        }
+
+        // 14. Phase 8: Site Grabber Wizard (P8-5).
+        {
+            auto* grabber = new SiteGrabberWizard(win.engineHandle(), &win);
+            grabber->show();
+            pump(300);
+            ok &= save(grabber, outDir, "p8_site_grabber_wizard.png");
+            grabber->close();
+            delete grabber;
+        }
+
     }
 
     slow.setDelay(0); // let the transfers finish so the engine shuts down quickly

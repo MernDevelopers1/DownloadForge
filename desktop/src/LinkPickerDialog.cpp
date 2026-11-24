@@ -81,6 +81,7 @@ void LinkPickerDialog::setupUi()
     auto *btnLayout = new QHBoxLayout();
     btnLayout->addStretch(1);
     m_btnDownload = new QPushButton(tr("Start Download"), this);
+    m_btnDownload->setProperty("accent", true); // the dialog's main action (P13-3)
     m_btnDownload->setObjectName("btnDownload");
     m_btnDownload->setDefault(true);
     m_btnCancel = new QPushButton(tr("Cancel"), this);

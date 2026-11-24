@@ -46,6 +46,8 @@ void PowerActionCountdownDialog::setupUi()
     btnLayout->addWidget(m_btnNow);
 
     m_btnCancel = new QPushButton("Cancel", this);
+
+    m_btnCancel->setProperty("accent", true); // the dialog's main action (P13-3)
     m_btnCancel->setDefault(true);
     connect(m_btnCancel, &QPushButton::clicked, this, &PowerActionCountdownDialog::onCancelClicked);
     btnLayout->addWidget(m_btnCancel);

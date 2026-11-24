@@ -1,5 +1,5 @@
 #include "OptionsDialog.h"
-#include "DialogStyle.h"
+#include "AppTheme.h"
 #include "SiteManagerDialog.h"
 #include "EngineSettings.h"
 #include "BrowserIntegration.h"
@@ -34,25 +34,6 @@ void OptionsDialog::setupUi()
     // Nine tabs: let the bar scroll rather than clip on narrow screens.
 
 
-    setStyleSheet(
-        "QDialog { background-color: #0D1117; color: #E6EDF3; font-size: 13px; }"
-        "QTabWidget::pane { border: 1px solid #30363D; background-color: #161B22; border-radius: 6px; top: -1px; }"
-        "QTabBar::tab { background-color: #21262D; color: #8B949E; border: 1px solid #30363D; border-bottom: none; border-top-left-radius: 4px; border-top-right-radius: 4px; padding: 6px 14px; margin-right: 2px; }"
-        "QTabBar::tab:selected { background-color: #161B22; color: #00E5FF; font-weight: bold; border-color: #30363D; border-bottom: 2px solid #00E5FF; }"
-        "QTabBar::tab:hover:!selected { background-color: #30363D; color: #E6EDF3; }"
-        "QGroupBox { color: #00E5FF; font-weight: bold; border: 1px solid #30363D; border-radius: 6px; margin-top: 10px; padding-top: 10px; }"
-        "QLineEdit, QSpinBox, QComboBox { background-color: #0D1117; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 5px; selection-background-color: #00E5FF; selection-color: #0D1117; }"
-        "QLineEdit:focus, QSpinBox:focus, QComboBox:focus { border: 1px solid #00E5FF; }"
-        "QCheckBox { color: #E6EDF3; spacing: 8px; }"
-        "QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #30363D; border-radius: 3px; background-color: #0D1117; }"
-        "QCheckBox::indicator:checked { background-color: #00E5FF; border-color: #00E5FF; }"
-        "QPushButton { background-color: #21262D; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 6px 14px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #30363D; border-color: #00E5FF; }"
-        "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
-        "QPushButton#btnOk { background-color: #00E5FF; color: #0D1117; }"
-        "QPushButton#btnOk:hover { background-color: #33EBFF; }"
-        + DialogStyle::disabledButtons({"btnOk"})
-    );
 
     auto* mainLayout = new QVBoxLayout(this);
 
@@ -75,6 +56,8 @@ void OptionsDialog::setupUi()
     btnLayout->addStretch(1);
 
     auto* btnOk = new QPushButton(tr("OK"), this);
+
+    btnOk->setProperty("accent", true); // the dialog's main action (P13-3)
     btnOk->setObjectName("btnOk");
     auto* btnCancel = new QPushButton(tr("Cancel"), this);
     auto* btnApply = new QPushButton(tr("Apply"), this);
@@ -414,7 +397,7 @@ void OptionsDialog::createProxyTab()
         tr("FTP downloads use the proxy only when it is SOCKS5. Browser links never reach "
            "local or private addresses through a proxy."), groupProxy);
     lblFtp->setWordWrap(true);
-    lblFtp->setStyleSheet("color: #8B949E;");
+    setThemeRole(lblFtp, "muted");
     pLayout->addWidget(lblFtp);
 
     connect(m_comboProxyMode, &QComboBox::currentIndexChanged, this, [this]() { updateProxyFields(); });
@@ -448,7 +431,7 @@ void OptionsDialog::createSiteLoginsTab()
         tr("DownloadForge securely stores server logins and custom authentication headers\n"
            "in SQLite. Click the button below to view and manage saved website credentials."), groupSite);
     lblDesc->setWordWrap(true);
-    lblDesc->setStyleSheet("color: #E6EDF3; margin-bottom: 15px;");
+    lblDesc->setStyleSheet(QStringLiteral("margin-bottom: 15px;"));
     sLayout->addWidget(lblDesc);
 
     m_btnSiteManager = new QPushButton(tr("Open Site Manager..."), groupSite);

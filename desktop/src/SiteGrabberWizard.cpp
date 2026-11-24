@@ -1,5 +1,5 @@
 #include "SiteGrabberWizard.h"
-#include "DialogStyle.h"
+#include "AppTheme.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -8,7 +8,6 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QApplication>
-#include "AppTheme.h"
 #include <QPointer>
 #include <QRegularExpression>
 
@@ -17,25 +16,14 @@ SiteGrabberWizard::SiteGrabberWizard(df_engine_handle_t engineHandle, QWidget* p
 {
     setWindowTitle(tr("DownloadForge Site Grabber"));
     setMinimumWidth(460);
-    setStyleSheet(
-        "QDialog { background-color: #0D1117; color: #E6EDF3; }"
-        "QLabel { color: #E6EDF3; font-size: 13px; }"
-        "QLineEdit, QSpinBox { background-color: #161B22; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 6px; font-size: 13px; }"
-        "QLineEdit:focus, QSpinBox:focus { border: 1px solid #00E5FF; }"
-        "QCheckBox { color: #E6EDF3; font-size: 13px; spacing: 6px; }"
-        "QPushButton { background-color: #21262D; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 6px 14px; font-weight: bold; font-size: 13px; }"
-        "QPushButton:hover { background-color: #30363D; border-color: #8B949E; }"
-        "QPushButton#startBtn { background-color: #00E5FF; color: #0D1117; border: 1px solid #00E5FF; }"
-        "QPushButton#startBtn:hover { background-color: #33EBFF; }"
-        + DialogStyle::disabledButtons({"startBtn"})
-    );
 
     auto* rootLayout = new QVBoxLayout(this);
     rootLayout->setSpacing(14);
     rootLayout->setContentsMargins(16, 16, 16, 16);
 
     auto* header = new QLabel(tr("Configure Site Grabber exploration parameters:"), this);
-    header->setStyleSheet("font-weight: bold; font-size: 14px; color: #00E5FF;");
+    setThemeRole(header, "accent");
+    header->setStyleSheet(QStringLiteral("font-weight: bold; font-size: 14px;"));
     rootLayout->addWidget(header);
 
     auto* formLayout = new QFormLayout();
@@ -96,7 +84,8 @@ SiteGrabberWizard::SiteGrabberWizard(df_engine_handle_t engineHandle, QWidget* p
     rootLayout->addLayout(formLayout);
 
     m_statusLabel = new QLabel(this);
-    m_statusLabel->setStyleSheet("color: #8B949E; font-size: 12px;");
+    setThemeRole(m_statusLabel, "muted");
+    m_statusLabel->setStyleSheet(QStringLiteral("font-size: 12px;"));
     rootLayout->addWidget(m_statusLabel);
 
     auto* btnLayout = new QHBoxLayout();
@@ -107,6 +96,8 @@ SiteGrabberWizard::SiteGrabberWizard(df_engine_handle_t engineHandle, QWidget* p
     btnLayout->addWidget(m_cancelBtn);
 
     m_startBtn = new QPushButton(tr("Explore"), this);
+
+    m_startBtn->setProperty("accent", true); // the dialog's main action (P13-3)
     m_startBtn->setObjectName("startBtn");
     connect(m_startBtn, &QPushButton::clicked, this, &SiteGrabberWizard::onStartCrawl);
     btnLayout->addWidget(m_startBtn);

@@ -1,5 +1,5 @@
 #include "DownloadCompleteDialog.h"
-#include "DialogStyle.h"
+#include "AppTheme.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -42,19 +42,6 @@ void DownloadCompleteDialog::setupUi()
     setWindowTitle(tr("Download Complete - DownloadForge"));
     resize(520, 240);
 
-    setStyleSheet(
-        "QDialog { background-color: #0D1117; color: #E6EDF3; font-size: 13px; }"
-        "QGroupBox { color: #00E5FF; font-weight: bold; border: 1px solid #30363D; border-radius: 6px; margin-top: 10px; padding-top: 10px; }"
-        "QCheckBox { color: #8B949E; spacing: 8px; }"
-        "QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #30363D; border-radius: 3px; background-color: #161B22; }"
-        "QCheckBox::indicator:checked { background-color: #00E5FF; border-color: #00E5FF; }"
-        "QPushButton { background-color: #21262D; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 6px 14px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #30363D; border-color: #00E5FF; }"
-        "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
-        "QPushButton#btnOpen { background-color: #00E5FF; color: #0D1117; }"
-        "QPushButton#btnOpen:hover { background-color: #33EBFF; }"
-        + DialogStyle::disabledButtons({"btnOpen"})
-    );
 
     auto *mainLayout = new QVBoxLayout(this);
 
@@ -63,18 +50,20 @@ void DownloadCompleteDialog::setupUi()
 
     grid->addWidget(new QLabel(tr("File name:"), group), 0, 0);
     m_lblFileName = new QLabel(m_filename, group);
-    m_lblFileName->setStyleSheet("font-weight: bold; color: #00E5FF;");
+    setThemeRole(m_lblFileName, "accent");
+    m_lblFileName->setStyleSheet(QStringLiteral("font-weight: bold;"));
     grid->addWidget(m_lblFileName, 0, 1);
 
     grid->addWidget(new QLabel(tr("Saved to:"), group), 1, 0);
     m_lblFilePath = new QLabel(m_filePath, group);
     m_lblFilePath->setWordWrap(true);
-    m_lblFilePath->setStyleSheet("color: #8B949E;");
+    setThemeRole(m_lblFilePath, "muted");
     grid->addWidget(m_lblFilePath, 1, 1);
 
     grid->addWidget(new QLabel(tr("Size:"), group), 2, 0);
     m_lblFileSize = new QLabel(formatBytes(m_totalBytes), group);
-    m_lblFileSize->setStyleSheet("font-weight: bold; color: #3FB950;");
+    setThemeRole(m_lblFileSize, "success");
+    m_lblFileSize->setStyleSheet(QStringLiteral("font-weight: bold;"));
     grid->addWidget(m_lblFileSize, 2, 1);
 
     mainLayout->addWidget(group);
@@ -87,6 +76,8 @@ void DownloadCompleteDialog::setupUi()
     btnLayout->addStretch(1);
 
     m_btnOpen = new QPushButton(tr("Open"), this);
+
+    m_btnOpen->setProperty("accent", true); // the dialog's main action (P13-3)
     m_btnOpen->setObjectName("btnOpen");
     m_btnOpen->setDefault(true);
     connect(m_btnOpen, &QPushButton::clicked, this, &DownloadCompleteDialog::onOpenClicked);

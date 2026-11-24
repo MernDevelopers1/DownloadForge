@@ -28,6 +28,11 @@ CONTRAST_PAIRS = [
     ("active", "background"), ("active", "surface"),
     ("successText", "successBg"), ("warningText", "warningBg"),
     ("dangerText", "background"), ("dangerText", "surface"),
+    # P13-3: status text and states in the desktop style sheet (AppTheme.cpp).
+    ("successText", "background"), ("successText", "surface"),
+    ("warningText", "background"), ("warningText", "surface"),
+    ("muted", "raised"), ("muted", "backgroundDeep"),
+    ("dangerText", "raised"), ("text", "backgroundDeep"),
 ]
 
 

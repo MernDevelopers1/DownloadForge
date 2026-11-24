@@ -1,4 +1,5 @@
 #include "PlaylistDialog.h"
+#include "AppTheme.h"
 #include "AppPaths.h"
 #include "EngineSettings.h"
 #include <QVBoxLayout>
@@ -258,6 +259,7 @@ void PlaylistDialog::setupUi()
     auto *btnLayout = new QHBoxLayout();
     btnLayout->addStretch();
     m_btnDownload = new QPushButton(tr("Download"), this);
+    m_btnDownload->setProperty("accent", true); // the dialog's main action (P13-3)
     m_btnDownload->setDefault(true);
     m_btnDownload->setEnabled(false); // Only enabled when quality is selected and entries > 0
     m_btnCancel = new QPushButton(tr("Cancel"), this);
@@ -307,7 +309,7 @@ void PlaylistDialog::populateTable()
         auto *itemTitle = new QTableWidgetItem(titleDisplay);
         itemTitle->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
         if (!e.unavailableReason.isEmpty()) {
-            itemTitle->setForeground(QColor("#8b949e"));
+            itemTitle->setForeground(QColor(currentThemeColours().muted));
         }
         m_tableEntries->setItem(i, 1, itemTitle);
 

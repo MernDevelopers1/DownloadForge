@@ -1,5 +1,5 @@
 #include "SiteManagerDialog.h"
-#include "DialogStyle.h"
+#include "AppTheme.h"
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QFormLayout>
@@ -25,25 +25,12 @@ void SiteManagerDialog::setupUi() {
     resize(640, 420);
 
     // Cyber-Industrial styling matching DownloadForge Design System
-    setStyleSheet(
-        "QDialog { background-color: #0D1117; color: #E6EDF3; }"
-        "QGroupBox { color: #00E5FF; font-weight: bold; border: 1px solid #30363D; border-radius: 6px; margin-top: 10px; padding-top: 10px; }"
-        "QListWidget { background-color: #161B22; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; }"
-        "QLineEdit, QTextEdit { background-color: #161B22; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 4px; }"
-        "QLineEdit:focus, QTextEdit:focus { border: 1px solid #00E5FF; }"
-        "QPushButton { background-color: #21262D; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 6px 14px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #30363D; border-color: #00E5FF; }"
-        "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
-        "QPushButton#btnSave { background-color: #00E5FF; color: #0D1117; }"
-        "QPushButton#btnSave:hover { background-color: #33EBFF; }"
-        + DialogStyle::disabledButtons({"btnSave"})
-    );
 
     auto *mainLayout = new QVBoxLayout(this);
     auto *contentLayout = new QHBoxLayout();
 
     // Left column: Site list
-    auto *leftGroup = new QGroupBox("Saved Sites & Servers", this);
+    auto *leftGroup = new QGroupBox(tr("Saved Sites && Servers"), this);
     auto *leftLayout = new QVBoxLayout(leftGroup);
     m_listSites = new QListWidget(this);
     leftLayout->addWidget(m_listSites);
@@ -58,7 +45,7 @@ void SiteManagerDialog::setupUi() {
     contentLayout->addWidget(leftGroup, 1);
 
     // Right column: Credential details form
-    auto *rightGroup = new QGroupBox("Authentication & Headers", this);
+    auto *rightGroup = new QGroupBox(tr("Authentication && Headers"), this);
     auto *formLayout = new QFormLayout(rightGroup);
 
     m_editPattern = new QLineEdit(this);
@@ -89,6 +76,7 @@ void SiteManagerDialog::setupUi() {
     auto *bottomLayout = new QHBoxLayout();
     bottomLayout->addStretch();
     m_btnSave = new QPushButton("Save / Update", this);
+    m_btnSave->setProperty("accent", true); // the dialog's main action (P13-3)
     m_btnSave->setObjectName("btnSave");
     m_btnClose = new QPushButton("Close", this);
 

@@ -1,4 +1,5 @@
 #include "DownloadsTableModel.h"
+#include "AppTheme.h"
 #include "Categories.h"
 #include <QColor>
 #include <QBrush>
@@ -138,16 +139,18 @@ QVariant DownloadsTableModel::data(const QModelIndex &index, int role) const
 
     if (role == Qt::ForegroundRole) {
         if (index.column() == ColStatus) {
+            // The current theme's tokens, read at paint time so a theme switch shows at once.
+            const ThemeTokens::Colours& c = currentThemeColours();
             switch (entry.status) {
-                case 6: return QBrush(QColor("#FF5252")); // Error: Red
-                case 5: return QBrush(QColor("#4CAF50")); // Complete: Green
-                case 2: return QBrush(QColor("#00E5FF")); // Downloading: Cyan
-                case 3: return QBrush(QColor("#FFB74D")); // Paused: Amber
-                case 7: return QBrush(QColor("#EF5350")); // Stopped: Coral
+                case 6: return QBrush(QColor(c.dangerText));  // Error
+                case 5: return QBrush(QColor(c.successText)); // Complete
+                case 2: return QBrush(QColor(c.active));      // Downloading
+                case 3: return QBrush(QColor(c.warningText)); // Paused
+                case 7: return QBrush(QColor(c.dangerText));  // Stopped
                 default: break;
             }
         } else if (index.column() == ColDescription && entry.status == 6) {
-            return QBrush(QColor("#FF8A65"));
+            return QBrush(QColor(currentThemeColours().dangerText));
         }
     }
 

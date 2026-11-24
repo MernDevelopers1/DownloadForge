@@ -3,7 +3,19 @@
 #include <QVBoxLayout>
 #include <QMimeData>
 #include <QPainter>
+#include <QStyle>
 #include <QUrl>
+
+namespace {
+// The drop label's look comes from the app style sheet (QLabel[dfDrop=...]), P13-3.
+void setThemeDrop(QLabel* label, const char* state)
+{
+    label->setProperty("dfDrop", QString::fromLatin1(state));
+    label->style()->unpolish(label);
+    label->style()->polish(label);
+    label->update();
+}
+} // namespace
 
 DropTargetWindow::DropTargetWindow(QWidget* parent)
     : QWidget(parent, Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool)
@@ -17,32 +29,14 @@ DropTargetWindow::DropTargetWindow(QWidget* parent)
 
     m_label = new QLabel(tr("Drop URLs\nHere"), this);
     m_label->setAlignment(Qt::AlignCenter);
-    m_label->setStyleSheet(
-        "QLabel {"
-        "  background-color: rgba(13, 17, 23, 210);"
-        "  color: #00E5FF;"
-        "  border: 2px dashed #00E5FF;"
-        "  border-radius: 8px;"
-        "  font-weight: bold;"
-        "  font-size: 11px;"
-        "}"
-    );
+    setThemeDrop(m_label, "idle");
     layout->addWidget(m_label);
 }
 
 void DropTargetWindow::dragEnterEvent(QDragEnterEvent* event) {
     if (event->mimeData()->hasUrls() || event->mimeData()->hasText()) {
         event->acceptProposedAction();
-        m_label->setStyleSheet(
-            "QLabel {"
-            "  background-color: rgba(0, 229, 255, 40);"
-            "  color: #FF9100;"
-            "  border: 2px solid #FF9100;"
-            "  border-radius: 8px;"
-            "  font-weight: bold;"
-            "  font-size: 11px;"
-            "}"
-        );
+        setThemeDrop(m_label, "over");
     }
 }
 
@@ -69,16 +63,7 @@ void DropTargetWindow::dropEvent(QDropEvent* event) {
         }
     }
 
-    m_label->setStyleSheet(
-        "QLabel {"
-        "  background-color: rgba(13, 17, 23, 210);"
-        "  color: #00E5FF;"
-        "  border: 2px dashed #00E5FF;"
-        "  border-radius: 8px;"
-        "  font-weight: bold;"
-        "  font-size: 11px;"
-        "}"
-    );
+    setThemeDrop(m_label, "idle");
 
     if (!urls.isEmpty()) {
         event->acceptProposedAction();

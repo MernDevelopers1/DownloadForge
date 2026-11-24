@@ -130,7 +130,7 @@ void MainWindow::setupUi()
     tableLayout->setSpacing(0);
 
     m_storageWarningBanner = new QLabel(tableContainer);
-    m_storageWarningBanner->setStyleSheet("background-color: #B71C1C; color: #FFFFFF; font-weight: bold; padding: 8px; border-bottom: 1px solid #E57373;");
+    m_storageWarningBanner->setProperty("dfBanner", "danger"); // styled by the app sheet (P13-3)
     m_storageWarningBanner->setWordWrap(true);
     m_storageWarningBanner->setVisible(false);
     tableLayout->addWidget(m_storageWarningBanner);
@@ -138,11 +138,7 @@ void MainWindow::setupUi()
     m_searchEdit = new QLineEdit(tableContainer);
     m_searchEdit->setPlaceholderText(tr("Search downloads (Ctrl+F)..."));
     m_searchEdit->setClearButtonEnabled(true);
-    m_searchEdit->setStyleSheet(
-        "QLineEdit { background-color: #161B22; color: #FFFFFF; border: 1px solid #30363D; "
-        "border-radius: 4px; padding: 5px 8px; margin: 4px; font-size: 13px; }"
-        "QLineEdit:focus { border: 1px solid #00E5FF; }"
-    );
+    m_searchEdit->setStyleSheet(QStringLiteral("QLineEdit { margin: 4px; }"));
     m_searchEdit->setAccessibleName(tr("Search downloads"));
     tableLayout->addWidget(m_searchEdit);
 
@@ -201,11 +197,7 @@ void MainWindow::setupUi()
     m_btnSpeedLimiterToggle->setAccessibleName(tr("Speed limiter"));
     m_btnSpeedLimiterToggle->setPopupMode(QToolButton::MenuButtonPopup);
     m_btnSpeedLimiterToggle->setToolTip(tr("Speed Limiter: Click to toggle global download bandwidth throttling"));
-    m_btnSpeedLimiterToggle->setStyleSheet(
-        "QToolButton { background-color: #161B22; color: #C9D1D9; border: 1px solid #30363D; border-radius: 3px; padding: 2px 6px; font-size: 11px; }"
-        "QToolButton:hover { border-color: #00E5FF; color: #FFFFFF; }"
-        "QToolButton:checked { background-color: #0D2D3A; border-color: #00E5FF; color: #00E5FF; font-weight: bold; }"
-    );
+    m_btnSpeedLimiterToggle->setProperty("dfChip", true); // a checkable chip from the app sheet
 
     auto *limiterMenu = new QMenu(m_btnSpeedLimiterToggle);
     limiterMenu->addAction(tr("Turn Off (Unlimited)"), [this]() { applyGlobalSpeedLimit(0); });

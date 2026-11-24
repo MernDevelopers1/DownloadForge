@@ -3,7 +3,10 @@
 
 #include <QString>
 
+#include "ThemeTokens.h"
+
 class QApplication;
+class QWidget;
 
 // Phase 13 (P13-0): the app's look comes from design/tokens.json (generated ThemeTokens.h).
 enum class Appearance { Dark, Light, System };
@@ -20,5 +23,13 @@ void applyAppTheme(QApplication& app, Appearance appearance = Appearance::Dark);
 
 // The appearance last passed to applyAppTheme.
 Appearance currentAppearance();
+
+// The token colours on screen now (Dark until applyAppTheme runs). Painters and models read
+// this at paint time, so they follow a theme switch.
+const ThemeTokens::Colours& currentThemeColours();
+
+// Gives `w` a text role from the app style sheet ("muted", "success", "warning", "danger",
+// "accent"; empty clears it) and re-polishes it so the change shows at once.
+void setThemeRole(QWidget* w, const char* role);
 
 #endif // APPTHEME_H

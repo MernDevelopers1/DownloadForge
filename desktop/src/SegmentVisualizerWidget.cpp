@@ -1,7 +1,7 @@
 #include "SegmentVisualizerWidget.h"
 #include <QPainter>
 #include <QPaintEvent>
-#include <QLinearGradient>
+#include "AppTheme.h"
 
 SegmentVisualizerWidget::SegmentVisualizerWidget(QWidget *parent)
     : QWidget(parent)
@@ -39,14 +39,16 @@ void SegmentVisualizerWidget::paintEvent(QPaintEvent *event)
     const int w = width();
     const int h = height();
 
-    // Dark cyber-industrial track background
-    painter.setPen(QColor(48, 54, 61));
-    painter.setBrush(QColor(22, 27, 34));
+    // P13-3: the canvas segment bar. Track = raised, waiting slot = border, a slot in progress
+    // fills with `active`, a finished one with `primary`. Colours are read at paint time.
+    const ThemeTokens::Colours& c = currentThemeColours();
+    painter.setPen(QColor(c.border));
+    painter.setBrush(QColor(c.raised));
     painter.drawRoundedRect(1, 1, w - 2, h - 2, 4, 4);
 
     if (m_totalBytes == 0 || m_segments.empty()) {
         // Draw empty idle placeholder
-        painter.setPen(QColor(139, 148, 158));
+        painter.setPen(QColor(c.muted));
         painter.drawText(rect(), Qt::AlignCenter, "No active connections");
         return;
     }
@@ -73,29 +75,23 @@ void SegmentVisualizerWidget::paintEvent(QPaintEvent *event)
         const double fillWidth = slotWidth * fillRatio;
 
         // Draw slot boundary container (subtle divider)
-        painter.setPen(QColor(56, 139, 253, 60));
-        painter.setBrush(QColor(13, 17, 23, 160));
+        painter.setPen(QColor(c.raised));
+        painter.setBrush(QColor(c.border));
         painter.drawRect(QRectF(slotStartX, barY, slotWidth, barH));
 
+        const bool finished = seg.done || fillRatio >= 0.999;
+        const QColor fill(finished ? c.primary : c.active);
         if (fillWidth > 0.0) {
-            // Gradient fill (Electric Cyan to Neon Blue, or Cyber Green when done)
-            QLinearGradient grad(slotStartX, barY, slotStartX, barY + barH);
-            if (seg.done || fillRatio >= 0.999) {
-                grad.setColorAt(0.0, QColor(63, 185, 80));   // Cyber Green
-                grad.setColorAt(1.0, QColor(35, 134, 54));
-            } else {
-                grad.setColorAt(0.0, QColor(0, 229, 255));   // Electric Cyan (#00E5FF)
-                grad.setColorAt(1.0, QColor(0, 136, 255));   // Plasma Blue (#0088FF)
-            }
-
             painter.setPen(Qt::NoPen);
-            painter.setBrush(grad);
+            painter.setBrush(fill);
             painter.drawRect(QRectF(slotStartX, barY, fillWidth, barH));
         }
 
         // Draw small connection index badge if slot is wide enough
         if (slotWidth > 28.0) {
-            painter.setPen(QColor(240, 246, 252));
+            // The number sits on the fill once it covers the slot's middle.
+            const QColor onFill(fill.lightnessF() > 0.6 ? c.backgroundDeep : c.onPrimary);
+            painter.setPen(fillRatio >= 0.5 ? onFill : QColor(c.text));
             QFont font = painter.font();
             font.setPointSize(8);
             painter.setFont(font);

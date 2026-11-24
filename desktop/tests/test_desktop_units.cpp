@@ -47,7 +47,11 @@
 #include "CategoryTreeView.h"
 #include "AppTheme.h"
 #include "ThemeTokens.h"
+#include "SegmentVisualizerWidget.h"
 #include <QStyleHints>
+#include <QDirIterator>
+#include <QRegularExpression>
+#include <QAbstractSpinBox>
 #include <downloadforge.h>
 #include <QApplication>
 #include <QCheckBox>
@@ -2263,6 +2267,8 @@ private slots:
     // clickable. The rendered button must change when it is disabled.
     void addDownloadDialogDisabledStartLooksDisabled()
     {
+        // The dialog's look comes from the app style sheet, applied at start-up (main.cpp).
+        applyAppTheme(*qobject_cast<QApplication*>(QCoreApplication::instance()), Appearance::Dark);
         AddDownloadDialog dlg;
         dlg.resize(640, 520);
         dlg.show();
@@ -2278,7 +2284,7 @@ private slots:
         const QColor enabled = centre();
         btnStart->setEnabled(false);
         const QColor disabled = centre();
-        QCOMPARE(enabled, QColor(QStringLiteral("#00E5FF")));
+        QCOMPARE(enabled, QColor(ThemeTokens::kDark.primary));
         QVERIFY2(disabled != enabled, "a disabled Start Download looks exactly like an enabled one");
     }
 
@@ -2375,6 +2381,16 @@ private slots:
 
     void everyStyledDialogShowsDisabledButtonsAsDisabled()
     {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        for (Appearance a : {Appearance::Light, Appearance::Dark}) {
+            applyAppTheme(*app, a);
+            disabledButtonsLookDisabledIn();
+        }
+    }
+
+private:
+    void disabledButtonsLookDisabledIn()
+    {
         TempEngine e;
         QVERIFY(e.h);
         {
@@ -2422,6 +2438,277 @@ private slots:
             QVERIFY(QMetaObject::invokeMethod(&tree, "onAddCategory", Qt::DirectConnection));
             QVERIFY2(bad.isEmpty(), qPrintable(bad));
         }
+    }
+
+private slots:
+    // Phase 13 (P13-0 / P13-3): design/tokens.json is the only place a colour is defined. No
+    // hex, rgb()/rgba(), numeric QColor or named Qt colour in desktop/src or desktop/include,
+    // except the generated ThemeTokens.h.
+    void desktopSourcesDefineNoColours()
+    {
+        const QRegularExpression colour(QStringLiteral(
+            R"(#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?(?![0-9A-Za-z_])|\brgba?\s*\(|QColor\s*\(\s*\d|)"
+            R"(\bQt::(white|black|red|green|blue|cyan|magenta|yellow|gray|darkGray|lightGray|)"
+            R"(darkRed|darkGreen|darkBlue|darkCyan|darkMagenta|darkYellow)\b)"));
+        QVERIFY(colour.isValid());
+        QVERIFY(colour.match(QStringLiteral("x->setStyleSheet(\"color: #8B949E;\");")).hasMatch());
+        QVERIFY(!colour.match(QStringLiteral("#include \"ThemeTokens.h\"")).hasMatch());
+        QStringList hits;
+        int files = 0;
+        for (const char* sub : {"src", "include"}) {
+            QDirIterator it(QStringLiteral(DF_DESKTOP_DIR "/") + QLatin1String(sub),
+                            {QStringLiteral("*.cpp"), QStringLiteral("*.h")}, QDir::Files,
+                            QDirIterator::Subdirectories);
+            while (it.hasNext()) {
+                const QString path = it.next();
+                const QString name = QFileInfo(path).fileName();
+                if (name == QLatin1String("ThemeTokens.h")) continue; // generated from tokens.json
+                QFile f(path);
+                QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(path));
+                ++files;
+                int line = 0;
+                while (!f.atEnd()) {
+                    ++line;
+                    const QString text = QString::fromUtf8(f.readLine());
+                    if (colour.match(text).hasMatch())
+                        hits << QStringLiteral("%1:%2: %3").arg(name).arg(line).arg(text.trimmed());
+                }
+            }
+        }
+        QVERIFY2(files > 40, "the source scan found almost no files: wrong DF_DESKTOP_DIR?");
+        QVERIFY2(hits.isEmpty(), qPrintable(QStringLiteral("\n") + hits.join(QLatin1Char('\n'))));
+    }
+
+    // The most common pixel of `w` where no child widget covers it (its own background).
+    static QColor ownBackground(QWidget* w)
+    {
+        const QImage img = w->grab().toImage();
+        QHash<QRgb, int> count;
+        for (int y = 0; y < img.height(); y += 2)
+            for (int x = 0; x < img.width(); x += 2)
+                if (!w->childAt(x, y)) ++count[img.pixel(x, y) | 0xFF000000u];
+        QRgb best = 0;
+        int most = -1;
+        for (auto it = count.cbegin(); it != count.cend(); ++it)
+            if (it.value() > most) { most = it.value(); best = it.key(); }
+        return QColor::fromRgb(best);
+    }
+
+    // Empty when `dlg` renders on the colours `c`: the dialog background is `surface`, a text
+    // field is `background` and the accent (primary) button is `primary`.
+    static QString dialogColourMismatch(QWidget* dlg, const ThemeTokens::Colours& c, const char* theme)
+    {
+        dlg->show();
+        QApplication::processEvents();
+        const QString who = QStringLiteral("%1 (%2)").arg(QLatin1String(dlg->metaObject()->className()),
+                                                          QLatin1String(theme));
+        const QColor bg = ownBackground(dlg);
+        if (bg != QColor(c.surface))
+            return QStringLiteral("%1: background %2, want surface %3").arg(who, bg.name(), QLatin1String(c.surface));
+        for (QLineEdit* edit : dlg->findChildren<QLineEdit*>()) {
+            if (!edit->isVisibleTo(dlg) || edit->width() < 16 || !edit->isEnabled()) continue;
+            if (qobject_cast<QAbstractSpinBox*>(edit->parentWidget()) || qobject_cast<QComboBox*>(edit->parentWidget()))
+                continue;
+            const QImage img = edit->grab().toImage();
+            const QColor got = img.pixelColor(3, img.height() / 2);
+            if (got != QColor(c.background))
+                return QStringLiteral("%1: text field %2 is %3, want background %4")
+                    .arg(who, edit->objectName(), got.name(), QLatin1String(c.background));
+        }
+        int accents = 0;
+        for (QPushButton* b : dlg->findChildren<QPushButton*>()) {
+            if (!b->property("accent").toBool() || !b->isVisibleTo(dlg)) continue;
+            ++accents;
+            if (!b->isEnabled()) continue;
+            const QImage img = b->grab().toImage();
+            const QColor got = img.pixelColor(4, img.height() / 2);
+            if (got != QColor(c.primary))
+                return QStringLiteral("%1: accent button \"%2\" is %3, want primary %4")
+                    .arg(who, b->text(), got.name(), QLatin1String(c.primary));
+        }
+        // Each dialog shows exactly one main action (the canvas boards).
+        if (accents != 1) return QStringLiteral("%1: %2 accent buttons, want 1").arg(who).arg(accents);
+        return {};
+    }
+
+    // Light, then a live switch to Dark with the dialog still open.
+    static QString dialogFollowsTheTheme(QWidget* dlg)
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Light);
+        QString bad = dialogColourMismatch(dlg, ThemeTokens::kLight, "Light");
+        if (bad.isEmpty()) {
+            applyAppTheme(*app, Appearance::Dark);
+            bad = dialogColourMismatch(dlg, ThemeTokens::kDark, "Dark after a switch");
+        }
+        applyAppTheme(*app, Appearance::Dark);
+        return bad;
+    }
+
+    // Phase 13 (P13-3): every dialog is drawn from the tokens in Light and in Dark, and an open
+    // dialog follows a theme switch.
+    void everyDialogIsDrawnFromTheTokensInLightAndDark()
+    {
+        TempEngine e;
+        QVERIFY(e.h);
+        const auto check = [](QWidget* dlg) {
+            const QString bad = dialogFollowsTheTheme(dlg);
+            QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        };
+        { AddDownloadDialog dlg(e.h); check(&dlg); }
+        { OptionsDialog dlg(e.h); check(&dlg); }
+        { SiteManagerDialog dlg(e.h); check(&dlg); }
+        { SiteGrabberWizard dlg(e.h); check(&dlg); }
+        { SchedulerDialog dlg(e.h); check(&dlg); }
+        { BatchDownloadDialog dlg(e.h); check(&dlg); }
+        { LinkPickerDialog dlg(e.h); check(&dlg); }
+        { PowerActionCountdownDialog dlg(DF_POWER_SHUTDOWN, 30); check(&dlg); }
+        { DownloadStatusDialog dlg(nullptr, "job-1", "clip.mp4"); check(&dlg); }
+        {
+            QTemporaryDir dir;
+            const QString file = dir.filePath("clip.mp4");
+            QFile f(file);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("x");
+            f.close();
+            DownloadCompleteDialog dlg(e.h, file, "clip.mp4", 1);
+            check(&dlg);
+        }
+        {
+            CategoryTreeView tree;
+            QString bad = QStringLiteral("<category dialog never opened>");
+            QTimer::singleShot(0, &tree, [&bad]() {
+                QTRY_VERIFY_WITH_TIMEOUT(qobject_cast<QDialog*>(QApplication::activeModalWidget()), 5000);
+                auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                bad = dialogFollowsTheTheme(dlg);
+                dlg->reject();
+            });
+            QVERIFY(QMetaObject::invokeMethod(&tree, "onAddCategory", Qt::DirectConnection));
+            QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        }
+    }
+
+    // Status text uses a role (`dfRole`), and each role is its token in both themes, also on a
+    // label whose role changes while the dialog is open.
+    void statusTextRolesUseTheTokenColoursInBothThemes()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        const auto want = [](const QString& role, const ThemeTokens::Colours& c) -> QColor {
+            if (role == QLatin1String("muted")) return QColor(c.muted);
+            if (role == QLatin1String("success")) return QColor(c.successText);
+            if (role == QLatin1String("warning")) return QColor(c.warningText);
+            if (role == QLatin1String("danger")) return QColor(c.dangerText);
+            if (role == QLatin1String("accent")) return QColor(c.active);
+            return QColor();
+        };
+        TempEngine e;
+        QVERIFY(e.h);
+        AddDownloadDialog add(e.h);
+        DownloadStatusDialog status(nullptr, "job-1", "clip.mp4");
+        add.show();
+        status.show();
+        int roles = 0;
+        for (Appearance a : {Appearance::Light, Appearance::Dark}) {
+            applyAppTheme(*app, a);
+            QApplication::processEvents();
+            const ThemeTokens::Colours& c = a == Appearance::Light ? ThemeTokens::kLight : ThemeTokens::kDark;
+            QCOMPARE(&currentThemeColours(), &c);
+            for (QWidget* top : {static_cast<QWidget*>(&add), static_cast<QWidget*>(&status)}) {
+                for (QLabel* l : top->findChildren<QLabel*>()) {
+                    const QString role = l->property("dfRole").toString();
+                    if (role.isEmpty()) continue;
+                    ++roles;
+                    QVERIFY2(want(role, c).isValid(), qPrintable(QStringLiteral("unknown role ") + role));
+                    QCOMPARE(l->palette().color(QPalette::WindowText), want(role, c));
+                }
+            }
+            // A role set at run time (a probe result) takes effect at once.
+            auto* probe = add.findChild<QLabel*>(QStringLiteral("lblProbeStatus"));
+            QVERIFY(probe);
+            setThemeRole(probe, "danger");
+            QCOMPARE(probe->palette().color(QPalette::WindowText), QColor(c.dangerText));
+            setThemeRole(probe, "success");
+            QCOMPARE(probe->palette().color(QPalette::WindowText), QColor(c.successText));
+        }
+        QVERIFY2(roles >= 6, "the dialogs carry almost no status roles");
+        applyAppTheme(*app, Appearance::Dark);
+    }
+
+    // The status column of the job table uses the colours of the current theme.
+    void jobTableStatusColoursComeFromTheTheme()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        DownloadsTableModel model;
+        const auto statusColour = [&model](int status, int column) {
+            TableDownloadEntry entry;
+            entry.jobId = "job-colour";
+            entry.filename = "a.zip";
+            entry.status = status;
+            entry.errorMessage = "boom";
+            model.upsertDownload(entry);
+            return model.data(model.index(0, column), Qt::ForegroundRole).value<QBrush>().color();
+        };
+        for (Appearance a : {Appearance::Light, Appearance::Dark}) {
+            applyAppTheme(*app, a);
+            const ThemeTokens::Colours& c = a == Appearance::Light ? ThemeTokens::kLight : ThemeTokens::kDark;
+            QCOMPARE(statusColour(6, DownloadsTableModel::ColStatus), QColor(c.dangerText));
+            QCOMPARE(statusColour(5, DownloadsTableModel::ColStatus), QColor(c.successText));
+            QCOMPARE(statusColour(2, DownloadsTableModel::ColStatus), QColor(c.active));
+            QCOMPARE(statusColour(3, DownloadsTableModel::ColStatus), QColor(c.warningText));
+            QCOMPARE(statusColour(7, DownloadsTableModel::ColStatus), QColor(c.dangerText));
+            QCOMPARE(statusColour(6, DownloadsTableModel::ColDescription), QColor(c.dangerText));
+        }
+        applyAppTheme(*app, Appearance::Dark);
+    }
+
+    // Combo and spin boxes keep their arrows (a styled drop-down loses Qt's own), painted in the
+    // theme's `muted` colour, and a theme switch repaints them.
+    void comboArrowsAndTicksArePaintedInTheThemeColour()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        const QRegularExpression rule(QStringLiteral(R"(QComboBox::down-arrow[^{]*\{\s*image:\s*url\(([^)]+)\))"));
+        const QRegularExpression up(QStringLiteral(R"(QSpinBox::up-arrow[^{]*\{\s*image:\s*url\(([^)]+)\))"));
+        for (Appearance a : {Appearance::Light, Appearance::Dark}) {
+            applyAppTheme(*app, a);
+            const ThemeTokens::Colours& c = a == Appearance::Light ? ThemeTokens::kLight : ThemeTokens::kDark;
+            for (const QRegularExpression* re : {&rule, &up}) {
+                const QRegularExpressionMatch m = re->match(app->styleSheet());
+                QVERIFY2(m.hasMatch(), "no arrow image rule in the app style sheet");
+                const QImage img(m.captured(1));
+                QVERIFY2(!img.isNull(), qPrintable(m.captured(1)));
+                QCOMPARE(img.pixelColor(img.width() / 2, img.height() / 2), QColor(c.muted));
+            }
+            // A checked box shows a tick in `onPrimary` on `primary`.
+            const QRegularExpressionMatch tick = QRegularExpression(QStringLiteral(
+                R"(QCheckBox::indicator:checked[^{]*\{[^}]*image:\s*url\(([^)]+)\))")).match(app->styleSheet());
+            QVERIFY2(tick.hasMatch(), "no tick image rule in the app style sheet");
+            const QImage tickImg(tick.captured(1));
+            QVERIFY(!tickImg.isNull());
+            QCOMPARE(tickImg.pixelColor(13, 22), QColor(c.onPrimary));
+            QCOMPARE(tickImg.pixelColor(2, 2).alpha(), 0);
+        }
+        applyAppTheme(*app, Appearance::Dark);
+    }
+
+    // The segment bar (the canvas signature): a finished connection is `primary`, one in progress
+    // `active`, a waiting one `border`, in both themes.
+    void segmentBarUsesTheCanvasColoursInBothThemes()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        SegmentVisualizerWidget bar;
+        bar.resize(408, 40);
+        // Three equal slots of 100 bytes over 400 px: done, half done, not started.
+        bar.updateSegments(300, {{0, 0, 99, 100, true}, {1, 100, 199, 50, false}, {2, 200, 299, 0, false}});
+        for (Appearance a : {Appearance::Light, Appearance::Dark}) {
+            applyAppTheme(*app, a);
+            const ThemeTokens::Colours& c = a == Appearance::Light ? ThemeTokens::kLight : ThemeTokens::kDark;
+            const QImage img = bar.grab().toImage();
+            const int y = 8; // above the slot numbers
+            QCOMPARE(img.pixelColor(20, y), QColor(c.primary));
+            QCOMPARE(img.pixelColor(4 + 133 + 20, y), QColor(c.active));
+            QCOMPARE(img.pixelColor(4 + 266 + 100, y), QColor(c.border));
+        }
+        applyAppTheme(*app, Appearance::Dark);
     }
 };
 

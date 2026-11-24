@@ -135,7 +135,6 @@ set(HEADERS
     include/DownloadSubmit.h
     include/AppTheme.h
     include/ThemeTokens.h
-    include/DialogStyle.h
     include/UpdateChecker.h
     include/PlaylistDialog.h
     src/BatchDownloadDialog.h
@@ -243,6 +242,8 @@ if (Qt6Test_FOUND)
     target_link_libraries(test_desktop_units PRIVATE ${QT_LIBRARIES} Qt6::Test download_ffi pthread dl m)
     set_target_properties(test_desktop_units PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
     add_dependencies(test_desktop_units download_ffi_rust)
+    # P13-0: the colour grep test scans the desktop sources.
+    target_compile_definitions(test_desktop_units PRIVATE DF_DESKTOP_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME desktop_units COMMAND test_desktop_units)
     set_tests_properties(desktop_units PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
 endif()

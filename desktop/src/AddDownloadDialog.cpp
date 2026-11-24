@@ -1,5 +1,5 @@
 #include "AddDownloadDialog.h"
-#include "DialogStyle.h"
+#include "AppTheme.h"
 #include "AppPaths.h"
 #include "Categories.h"
 #include "EngineSettings.h"
@@ -45,22 +45,6 @@ AddDownloadDialog::~AddDownloadDialog()
 
 void AddDownloadDialog::setupUi()
 {
-    setStyleSheet(
-        "QDialog { background-color: #0D1117; color: #E6EDF3; font-size: 13px; }"
-        "QGroupBox { color: #00E5FF; font-weight: bold; border: 1px solid #30363D; border-radius: 6px; margin-top: 10px; padding-top: 10px; }"
-        "QLineEdit, QComboBox { background-color: #161B22; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 5px; }"
-        "QLineEdit:focus, QComboBox:focus { border: 1px solid #00E5FF; }"
-        "QCheckBox { color: #E6EDF3; spacing: 8px; }"
-        "QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #30363D; border-radius: 3px; background-color: #161B22; }"
-        "QCheckBox::indicator:checked { background-color: #00E5FF; border-color: #00E5FF; }"
-        "QPushButton { background-color: #21262D; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 6px 14px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #30363D; border-color: #00E5FF; }"
-        "QPushButton:pressed { background-color: #00E5FF; color: #0D1117; }"
-        "QPushButton#btnStartNow { background-color: #00E5FF; color: #0D1117; }"
-        "QPushButton#btnStartNow:hover { background-color: #33EBFF; }"
-        // A disabled button must look disabled (R-11): photo post, or no quality chosen yet.
-        + DialogStyle::disabledButtons({"btnStartNow"})
-    );
 
     auto *mainLayout = new QVBoxLayout(this);
 
@@ -200,16 +184,18 @@ void AddDownloadDialog::setupUi()
     pLayout->addRow(tr("Quality:"), m_comboQuality);
 
     m_lblFileSize = new QLabel(tr("Pending URL..."), probeGroup);
-    m_lblFileSize->setStyleSheet("color: #E6EDF3; font-weight: bold;");
+    m_lblFileSize->setStyleSheet(QStringLiteral("font-weight: bold;"));
     pLayout->addRow(tr("File Size:"), m_lblFileSize);
 
     m_lblResumable = new QLabel(tr("Pending URL..."), probeGroup);
-    m_lblResumable->setStyleSheet("color: #E6EDF3; font-weight: bold;");
+    m_lblResumable->setStyleSheet(QStringLiteral("font-weight: bold;"));
     pLayout->addRow(tr("Resume Support:"), m_lblResumable);
 
     m_lblProbeStatus = new QLabel(tr("Waiting for valid URL..."), probeGroup);
     m_lblProbeStatus->setObjectName("lblProbeStatus");
-    m_lblProbeStatus->setStyleSheet("color: #8B949E; font-style: italic;");
+    m_lblProbeStatus->setObjectName("lblProbeStatus");
+    setThemeRole(m_lblProbeStatus, "muted");
+    m_lblProbeStatus->setStyleSheet(QStringLiteral("font-style: italic;"));
     pLayout->addRow(tr("Status:"), m_lblProbeStatus);
 
     mainLayout->addWidget(probeGroup);
@@ -220,6 +206,8 @@ void AddDownloadDialog::setupUi()
     btnLayout->addStretch();
 
     m_btnDownloadNow = new QPushButton(tr("&Start Download"));
+
+    m_btnDownloadNow->setProperty("accent", true); // the dialog's main action (P13-3)
     m_btnDownloadNow->setObjectName("btnStartNow");
     m_btnDownloadNow->setDefault(true);
     connect(m_btnDownloadNow, &QPushButton::clicked, this, &AddDownloadDialog::onStartNowClicked);
@@ -292,7 +280,8 @@ void AddDownloadDialog::onUrlChanged(const QString& text)
     if (m_comboQuality && m_comboQuality->count() <= 1 && !m_comboQuality->isEnabled()) {
         resetQualityCombo();
         if (m_lblProbeStatus) {
-            m_lblProbeStatus->setStyleSheet(QStringLiteral("color: #8B949E; font-style: italic;"));
+            setThemeRole(m_lblProbeStatus, "muted");
+            m_lblProbeStatus->setStyleSheet(QStringLiteral("font-style: italic;"));
         }
     }
 
@@ -425,18 +414,22 @@ void AddDownloadDialog::handleProbeResult(bool success, quint64 totalBytes, bool
 
         if (resumable) {
             m_lblResumable->setText(tr("Yes (HTTP 206 Range supported)"));
-            m_lblResumable->setStyleSheet("color: #00E5FF; font-weight: bold;");
+            setThemeRole(m_lblResumable, "accent");
+            m_lblResumable->setStyleSheet(QStringLiteral("font-weight: bold;"));
         } else {
             m_lblResumable->setText(tr("No (Single connection transfer only)"));
-            m_lblResumable->setStyleSheet("color: #FF9100; font-weight: bold;");
+            setThemeRole(m_lblResumable, "warning");
+            m_lblResumable->setStyleSheet(QStringLiteral("font-weight: bold;"));
         }
         m_lblProbeStatus->setText(tr("Probe succeeded (ready)"));
-        m_lblProbeStatus->setStyleSheet("color: #3FB950; font-style: normal;");
+        setThemeRole(m_lblProbeStatus, "success");
+        m_lblProbeStatus->setStyleSheet(QStringLiteral("font-style: normal;"));
     } else {
         m_lblFileSize->setText(tr("Unknown"));
         m_lblResumable->setText(tr("Unknown"));
         m_lblProbeStatus->setText(tr("Probe failed or host unreachable (will retry on start)"));
-        m_lblProbeStatus->setStyleSheet("color: #F85149; font-style: italic;");
+        setThemeRole(m_lblProbeStatus, "danger");
+        m_lblProbeStatus->setStyleSheet(QStringLiteral("font-style: italic;"));
     }
 }
 
@@ -628,7 +621,8 @@ void AddDownloadDialog::setYtdlpError(const QString& error)
         || error.contains(QStringLiteral("No video formats found"), Qt::CaseInsensitive)) {
         if (m_lblProbeStatus) {
             m_lblProbeStatus->setText(tr("Photo post: sign-in needed, use the browser button"));
-            m_lblProbeStatus->setStyleSheet(QStringLiteral("color: #FF7B72; font-weight: bold;"));
+            setThemeRole(m_lblProbeStatus, "danger");
+            m_lblProbeStatus->setStyleSheet(QStringLiteral("font-weight: bold;"));
         }
         if (m_lblFileSize) {
             m_lblFileSize->setText(tr("Photo / Carousel"));
