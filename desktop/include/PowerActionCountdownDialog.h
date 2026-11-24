@@ -3,7 +3,6 @@
 #include <QDialog>
 #include <QLabel>
 #include <QPushButton>
-#include <QProgressBar>
 #include <QTimer>
 #include "downloadforge.h"
 
@@ -46,7 +45,7 @@ private:
     bool m_cancelled{false};
 
     QLabel *m_lblMessage{nullptr};
-    QProgressBar *m_progressBar{nullptr};
+    QWidget *m_ring{nullptr}; // the countdown ring (board "Power")
     QPushButton *m_btnNow{nullptr};
     QPushButton *m_btnCancel{nullptr};
     QTimer *m_timer{nullptr};

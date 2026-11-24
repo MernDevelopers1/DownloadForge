@@ -56,6 +56,7 @@
 #include <QAbstractSpinBox>
 #include <QAbstractScrollArea>
 #include <QGroupBox>
+#include <QProgressBar>
 #include <downloadforge.h>
 #include <QApplication>
 #include <QCheckBox>
@@ -2781,6 +2782,46 @@ private slots:
         QCOMPARE(label("lblTimeLeft")->text(), QString("02:05 LEFT")); // 125 MiB at 1 MiB/s
         dlg.updateProgress(4000 * mib, 0, 1 * mib, 0.0, 2, 4, segs);
         QCOMPARE(label("lblTimeLeft")->text(), QString("1:06:40 LEFT"));
+    }
+
+    // P13-3, board "Power": a title, what will happen, a countdown ring (border track, secondary
+    // arc for the time left, the seconds inside) and a full-width cancel as the main action.
+    void powerCountdownFollowsTheBoardLayout()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Light);
+        PowerActionCountdownDialog dlg(DF_POWER_SHUTDOWN, 30);
+        QVERIFY2(!dlg.findChild<QProgressBar*>(), "the board shows a ring, not a bar");
+        QCOMPARE(dlg.findChild<QLabel*>("lblTitle")->text(), QString("All downloads finished"));
+        QCOMPARE(dlg.findChild<QLabel*>("lblMessage")->text(), QString("Your computer will turn off in"));
+        auto* ring = dlg.findChild<QWidget*>("countdownRing");
+        QVERIFY(ring);
+        QCOMPARE(ring->accessibleName(), QString("30 seconds remaining"));
+        auto* cancel = dlg.findChild<QPushButton*>("btnCancelAction");
+        auto* now = dlg.findChild<QPushButton*>("btnActNow");
+        QVERIFY(cancel && now);
+        QCOMPARE(cancel->text(), QString("Cancel shutdown"));
+        QCOMPARE(now->text(), QString("Turn off now"));
+        QVERIFY(cancel->property("accent").toBool());
+        dlg.show();
+        QApplication::processEvents();
+        QVERIFY2(cancel->width() > dlg.width() * 3 / 4, "the cancel button spans the dialog");
+
+        const auto px = [ring](int x, int y) { return ring->grab().toImage().pixelColor(x, y); };
+        // Full time: the arc covers the left side too; half time: the left side is the track.
+        QCOMPARE(px(6, 48), QColor(ThemeTokens::kLight.secondary));
+        QCOMPARE(px(48, 6), QColor(ThemeTokens::kLight.secondary));
+        for (int i = 0; i < 15; ++i) dlg.tickCountdown();
+        QCOMPARE(ring->accessibleName(), QString("15 seconds remaining"));
+        QCOMPARE(px(6, 48), QColor(ThemeTokens::kLight.border));
+        QCOMPARE(px(90, 48), QColor(ThemeTokens::kLight.secondary));
+        dlg.reject();
+
+        PowerActionCountdownDialog sleep(DF_POWER_SLEEP, 10);
+        QCOMPARE(sleep.findChild<QPushButton*>("btnCancelAction")->text(), QString("Cancel sleep"));
+        QCOMPARE(sleep.findChild<QLabel*>("lblMessage")->text(), QString("Your computer will go to sleep in"));
+        sleep.reject();
+        applyAppTheme(*app, Appearance::Dark);
     }
 
     // P13-3, board "Complete": a done icon, "Download complete" with size, time and average
