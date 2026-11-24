@@ -14,7 +14,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QLineEdit>
-#include <QTabWidget>
+#include <QListWidget>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <functional>
@@ -69,6 +69,15 @@ bool save(QWidget* w, const QString& dir, QString name)
     const bool ok = w->grab().save(QDir(dir).filePath(name));
     std::cout << (ok ? "Saved: " : "FAILED: ") << name.toStdString() << std::endl;
     return ok;
+}
+
+// Shows the Options page called `title` (the sidebar, P13-3).
+void showOptionsPage(QDialog* dlg, const QString& title)
+{
+    if (auto* nav = dlg->findChild<QListWidget*>("optionsNav")) {
+        const auto items = nav->findItems(title, Qt::MatchExactly);
+        if (!items.isEmpty()) nav->setCurrentItem(items.first());
+    }
 }
 
 // Opens the real Add URL dialog through MainWindow and lets `fill` drive it while it is modal.
@@ -184,7 +193,7 @@ int main(int argc, char* argv[])
         // 5. Options dialog (Connection tab), opened by MainWindow on the engine's settings.
         QTimer::singleShot(0, [&]() {
             if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
-                if (auto* tabs = dlg->findChild<QTabWidget*>()) tabs->setCurrentIndex(4);
+                showOptionsPage(dlg, QObject::tr("Connection"));
                 QTimer::singleShot(300, dlg, [&, dlg]() {
                     ok &= save(dlg, outDir, "p4_options_dialog.png");
                     dlg->reject();
@@ -228,9 +237,21 @@ int main(int argc, char* argv[])
         // 9. Options dialog on File Types tab (Phase 6 interception rules).
         QTimer::singleShot(0, [&]() {
             if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
-                if (auto* tabs = dlg->findChild<QTabWidget*>()) tabs->setCurrentIndex(1); // File Types tab
+                showOptionsPage(dlg, QObject::tr("File types"));
                 QTimer::singleShot(300, dlg, [&, dlg]() {
                     ok &= save(dlg, outDir, "p6_options_file_types.png");
+                    dlg->reject();
+                });
+            }
+        });
+        QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
+
+        // 9b. Phase 13: Options > Appearance with the three theme cards.
+        QTimer::singleShot(0, [&]() {
+            if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
+                showOptionsPage(dlg, QObject::tr("Appearance"));
+                QTimer::singleShot(300, dlg, [&, dlg]() {
+                    ok &= save(dlg, outDir, "p13_options_appearance.png");
                     dlg->reject();
                 });
             }
@@ -240,11 +261,7 @@ int main(int argc, char* argv[])
         // 10. Phase 7: Options > Proxy in manual SOCKS5 mode (P7-4), real widgets.
         QTimer::singleShot(0, [&]() {
             if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
-                if (auto* tabs = dlg->findChild<QTabWidget*>()) {
-                    for (int i = 0; i < tabs->count(); ++i) {
-                        if (tabs->tabText(i) == QObject::tr("Proxy")) tabs->setCurrentIndex(i);
-                    }
-                }
+                showOptionsPage(dlg, QObject::tr("Proxy"));
                 auto* mode = dlg->findChild<QComboBox*>("comboProxyMode");
                 mode->setCurrentIndex(mode->findData("manual"));
                 auto* type = dlg->findChild<QComboBox*>("comboProxyType");

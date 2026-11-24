@@ -57,6 +57,8 @@
 #include <QAbstractScrollArea>
 #include <QGroupBox>
 #include <QProgressBar>
+#include <QListWidget>
+#include <QStackedWidget>
 #include <downloadforge.h>
 #include <QApplication>
 #include <QCheckBox>
@@ -2782,6 +2784,85 @@ private slots:
         QCOMPARE(label("lblTimeLeft")->text(), QString("02:05 LEFT")); // 125 MiB at 1 MiB/s
         dlg.updateProgress(4000 * mib, 0, 1 * mib, 0.0, 2, 4, segs);
         QCOMPARE(label("lblTimeLeft")->text(), QString("1:06:40 LEFT"));
+    }
+
+    // P13-3, board "Options": an "Options" header, a sidebar of pages (no tabs) with a title per
+    // page, three theme cards that preview their own theme and switch the app at once (Cancel
+    // restores the previous theme, Save keeps it), and Cancel | Apply | Save.
+    void optionsDialogFollowsTheBoardLayout()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        TempEngine e;
+        QVERIFY(e.h);
+        const QStringList pages{"General", "File types", "Save to", "Downloads", "Connection",
+                                "Proxy", "Site logins", "Sounds", "Appearance"};
+        {
+            OptionsDialog dlg(e.h);
+            dlg.show();
+            QApplication::processEvents();
+            QVERIFY2(!dlg.findChild<QTabWidget*>(), "the board has a sidebar, not tabs");
+            QCOMPARE(dlg.findChild<QLabel*>("lblTitle")->text(), QString("Options"));
+            auto* nav = dlg.findChild<QListWidget*>("optionsNav");
+            auto* stack = dlg.findChild<QStackedWidget*>("optionsPages");
+            QVERIFY(nav && stack);
+            QStringList items;
+            for (int i = 0; i < nav->count(); ++i) items << nav->item(i)->text();
+            QCOMPARE(items, pages);
+            for (int i = 0; i < nav->count(); ++i) {
+                nav->setCurrentRow(i);
+                QCOMPARE(stack->currentIndex(), i);
+                auto* pageTitle = stack->currentWidget()->findChild<QLabel*>("lblPageTitle");
+                QVERIFY(pageTitle);
+                QCOMPARE(pageTitle->text(), pages.at(i));
+            }
+            // The sidebar sits on the deep background.
+            const QImage side = nav->grab().toImage();
+            QCOMPARE(side.pixelColor(side.width() - 4, side.height() - 4), QColor(ThemeTokens::kDark.backgroundDeep));
+
+            auto* save = dlg.findChild<QPushButton*>("btnOk");
+            QVERIFY(save && save->property("accent").toBool());
+            QCOMPARE(save->text(), QString("Save"));
+
+            // Theme cards: each previews its own theme, whatever the app shows now.
+            nav->setCurrentRow(pages.indexOf("Appearance"));
+            auto* cardSystem = dlg.findChild<QPushButton*>("themeCardSystem");
+            auto* cardDark = dlg.findChild<QPushButton*>("themeCardDark");
+            auto* cardLight = dlg.findChild<QPushButton*>("themeCardLight");
+            QVERIFY(cardSystem && cardDark && cardLight);
+            QVERIFY(cardDark->isChecked()); // the stored default
+            const auto swatch = [](QPushButton* card) {
+                auto* s = card->findChild<QWidget*>("themeSwatch");
+                return s ? s->grab().toImage() : QImage();
+            };
+            const QImage darkSw = swatch(cardDark), lightSw = swatch(cardLight), sysSw = swatch(cardSystem);
+            QVERIFY(!darkSw.isNull() && !lightSw.isNull() && !sysSw.isNull());
+            QCOMPARE(darkSw.pixelColor(darkSw.width() / 2, darkSw.height() - 6), QColor(ThemeTokens::kDark.background));
+            QCOMPARE(lightSw.pixelColor(lightSw.width() / 2, lightSw.height() - 6), QColor(ThemeTokens::kLight.background));
+            QCOMPARE(sysSw.pixelColor(6, sysSw.height() - 6), QColor(ThemeTokens::kLight.background));
+            QCOMPARE(sysSw.pixelColor(sysSw.width() - 6, sysSw.height() - 6), QColor(ThemeTokens::kDark.background));
+
+            // A card switches the whole app at once; Cancel puts the old theme back.
+            cardLight->click();
+            QVERIFY(cardLight->isChecked() && !cardDark->isChecked());
+            QCOMPARE(app->palette().color(QPalette::Window), QColor(ThemeTokens::kLight.background));
+            dlg.reject();
+            QCOMPARE(app->palette().color(QPalette::Window), QColor(ThemeTokens::kDark.background));
+            char buf[32] = {0};
+            QCOMPARE(df_setting_get(e.h, "appearance.theme", buf, sizeof(buf)), DF_OK);
+            QCOMPARE(QString(buf), QString("dark"));
+        }
+        {
+            // Save keeps the chosen card.
+            OptionsDialog dlg(e.h);
+            dlg.findChild<QPushButton*>("themeCardLight")->click();
+            dlg.findChild<QPushButton*>("btnOk")->click();
+            char buf[32] = {0};
+            QCOMPARE(df_setting_get(e.h, "appearance.theme", buf, sizeof(buf)), DF_OK);
+            QCOMPARE(QString(buf), QString("light"));
+            QCOMPARE(app->palette().color(QPalette::Window), QColor(ThemeTokens::kLight.background));
+        }
+        applyAppTheme(*app, Appearance::Dark);
     }
 
     // P13-3, board "Category": "Add category" header, caps labels as buddies (NAME, FILE TYPES,

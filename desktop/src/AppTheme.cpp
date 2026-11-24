@@ -129,6 +129,14 @@ QLabel[dfPill="success"] { background-color: @successBg; color: @successText; bo
 QLabel[dfPill="danger"] { background-color: @raised; color: @dangerText; border-radius: 12px; font-weight: bold; }
 QLabel[dfDoneIcon="true"] { background-color: @successBg; color: @successText; border-radius: 20px; font-size: 28px; font-weight: bold; }
 QFrame[dfDoneBar="true"] { background-color: @primary; border: none; border-radius: 3px; }
+QListWidget#optionsNav { background-color: @backgroundDeep; border: none; border-right: 1px solid @border; border-radius: 0px; padding: 12px; outline: none; }
+QListWidget#optionsNav::item { color: @text; min-height: 44px; padding: 0px 14px; border-radius: @radiuspx; margin-bottom: 2px; }
+QListWidget#optionsNav::item:selected { background-color: @selection; color: @text; }
+QListWidget#optionsNav::item:hover:!selected { background-color: @raised; }
+QPushButton[dfThemeCard="true"] { background-color: @background; border: 2px solid @border; border-radius: @radiuspx; padding: 0px; }
+QPushButton[dfThemeCard="true"]:checked { border-color: @primary; }
+QPushButton[dfThemeCard="true"]:hover { border-color: @active; }
+QLabel[dfTitle="true"]#lblPageTitle { font-size: 18px; }
 QLabel[dfBadge="true"] { background-color: @raised; color: @warningText; border-radius: @radiuspx; font-family: "@fontMono", monospace; font-size: 13px; font-weight: 600; }
 
 *[dfRole="muted"] { color: @muted; }

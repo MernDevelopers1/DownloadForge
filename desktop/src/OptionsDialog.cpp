@@ -1,4 +1,8 @@
 #include "OptionsDialog.h"
+#include <QPainterPath>
+#include <QPainter>
+#include <QFrame>
+#include <QApplication>
 #include "AppTheme.h"
 #include "SiteManagerDialog.h"
 #include "EngineSettings.h"
@@ -30,15 +34,41 @@ OptionsDialog::OptionsDialog(df_engine_handle_t engineHandle, QWidget* parent)
 void OptionsDialog::setupUi()
 {
     setWindowTitle(tr("Configuration Options - DownloadForge"));
-    resize(880, 560);
-    // Nine tabs: let the bar scroll rather than clip on narrow screens.
-
-
+    resize(900, 600);
+    m_appearanceAtOpen = currentAppearance();
 
     auto* mainLayout = new QVBoxLayout(this);
+    mainLayout->setContentsMargins(0, 0, 0, 0);
+    mainLayout->setSpacing(0);
 
-    m_tabWidget = new QTabWidget(this);
-    m_tabWidget->setUsesScrollButtons(true);
+    // Header (board "Options").
+    auto* header = new QFrame(this);
+    header->setProperty("dfHeader", true);
+    auto* headerRow = new QHBoxLayout(header);
+    headerRow->setContentsMargins(22, 16, 22, 16);
+    auto* title = new QLabel(tr("Options"), header);
+    title->setObjectName("lblTitle");
+    title->setProperty("dfTitle", true);
+    title->setStyleSheet(QStringLiteral("font-size: 20px;"));
+    headerRow->addWidget(title);
+    mainLayout->addWidget(header);
+
+    // Sidebar | pages.
+    auto* body = new QHBoxLayout();
+    body->setContentsMargins(0, 0, 0, 0);
+    body->setSpacing(0);
+    m_nav = new QListWidget(this);
+    m_nav->setObjectName("optionsNav");
+    m_nav->setFixedWidth(196);
+    m_nav->setAccessibleName(tr("Option pages"));
+    m_nav->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_pages = new QStackedWidget(this);
+    m_pages->setObjectName("optionsPages");
+    connect(m_nav, &QListWidget::currentRowChanged, m_pages, &QStackedWidget::setCurrentIndex);
+    body->addWidget(m_nav);
+    body->addWidget(m_pages, 1);
+    mainLayout->addLayout(body, 1);
+
     createGeneralTab();
     createFileTypesTab();
     createSaveToTab();
@@ -48,29 +78,50 @@ void OptionsDialog::setupUi()
     createSiteLoginsTab();
     createSoundsTab();
     createAppearanceTab();
+    m_nav->setCurrentRow(0);
 
-    mainLayout->addWidget(m_tabWidget);
-
-    // Dialog bottom buttons (OK, Cancel, Apply)
-    auto* btnLayout = new QHBoxLayout();
+    // Footer: Cancel | Apply | Save.
+    auto* footer = new QFrame(this);
+    footer->setProperty("dfFooter", true);
+    auto* btnLayout = new QHBoxLayout(footer);
+    btnLayout->setContentsMargins(22, 14, 22, 14);
+    btnLayout->setSpacing(10);
     btnLayout->addStretch(1);
 
-    auto* btnOk = new QPushButton(tr("OK"), this);
-
+    auto* btnCancel = new QPushButton(tr("Cancel"), footer);
+    btnCancel->setObjectName("btnCancel");
+    auto* btnApply = new QPushButton(tr("Apply"), footer);
+    btnApply->setObjectName("btnApply");
+    auto* btnOk = new QPushButton(tr("Save"), footer);
     btnOk->setProperty("accent", true); // the dialog's main action (P13-3)
     btnOk->setObjectName("btnOk");
-    auto* btnCancel = new QPushButton(tr("Cancel"), this);
-    auto* btnApply = new QPushButton(tr("Apply"), this);
+    btnOk->setDefault(true);
 
     connect(btnOk, &QPushButton::clicked, this, &OptionsDialog::onAccept);
     connect(btnCancel, &QPushButton::clicked, this, &QDialog::reject);
     connect(btnApply, &QPushButton::clicked, this, &OptionsDialog::onApply);
 
-    btnLayout->addWidget(btnOk);
     btnLayout->addWidget(btnCancel);
     btnLayout->addWidget(btnApply);
+    btnLayout->addWidget(btnOk);
+    mainLayout->addWidget(footer);
+}
 
-    mainLayout->addLayout(btnLayout);
+void OptionsDialog::addPage(QWidget* content, const QString& title)
+{
+    auto* page = new QWidget(m_pages);
+    auto* col = new QVBoxLayout(page);
+    col->setContentsMargins(26, 22, 26, 16);
+    col->setSpacing(12);
+    auto* heading = new QLabel(title, page);
+    heading->setObjectName("lblPageTitle");
+    heading->setProperty("dfTitle", true);
+    col->addWidget(heading);
+    content->setParent(page);
+    content->layout()->setContentsMargins(0, 0, 0, 0);
+    col->addWidget(content, 1);
+    m_pages->addWidget(page);
+    m_nav->addItem(title);
 }
 
 void OptionsDialog::createGeneralTab()
@@ -124,7 +175,7 @@ void OptionsDialog::createGeneralTab()
     layout->addWidget(groupIntegration);
     layout->addStretch(1);
 
-    m_tabWidget->addTab(tab, tr("General"));
+    addPage(tab, tr("General"));
 }
 
 void OptionsDialog::createFileTypesTab()
@@ -160,7 +211,7 @@ void OptionsDialog::createFileTypesTab()
     layout->addWidget(groupExt);
     layout->addStretch(1);
 
-    m_tabWidget->addTab(tab, tr("File types"));
+    addPage(tab, tr("File types"));
 }
 
 void OptionsDialog::createSaveToTab()
@@ -219,7 +270,7 @@ void OptionsDialog::createSaveToTab()
     layout->addWidget(groupCats);
     layout->addStretch(1);
 
-    m_tabWidget->addTab(tab, tr("Save To"));
+    addPage(tab, tr("Save to"));
 }
 
 void OptionsDialog::createDownloadsTab()
@@ -275,7 +326,7 @@ void OptionsDialog::createDownloadsTab()
     layout->addWidget(groupAv);
     layout->addStretch(1);
 
-    m_tabWidget->addTab(tab, tr("Downloads"));
+    addPage(tab, tr("Downloads"));
 }
 
 void OptionsDialog::createConnectionTab()
@@ -326,7 +377,7 @@ void OptionsDialog::createConnectionTab()
     layout->addWidget(groupConn);
     layout->addStretch(1);
 
-    m_tabWidget->addTab(tab, tr("Connection"));
+    addPage(tab, tr("Connection"));
 }
 
 void OptionsDialog::createProxyTab()
@@ -406,7 +457,7 @@ void OptionsDialog::createProxyTab()
     layout->addWidget(groupProxy);
     layout->addStretch(1);
 
-    m_tabWidget->addTab(tab, tr("Proxy"));
+    addPage(tab, tr("Proxy"));
 }
 
 void OptionsDialog::updateProxyFields()
@@ -443,7 +494,7 @@ void OptionsDialog::createSiteLoginsTab()
     layout->addWidget(groupSite);
     layout->addStretch(1);
 
-    m_tabWidget->addTab(tab, tr("Site Logins"));
+    addPage(tab, tr("Site logins"));
 }
 
 void OptionsDialog::createSoundsTab()
@@ -476,35 +527,146 @@ void OptionsDialog::createSoundsTab()
     layout->addWidget(groupSounds);
     layout->addStretch(1);
 
-    m_tabWidget->addTab(tab, tr("Sounds"));
+    addPage(tab, tr("Sounds"));
 }
+
+namespace {
+
+// A preview of one theme inside a theme card, painted from that theme's tokens (not the
+// current ones). `split` paints Light on the left and Dark on the right (System).
+class ThemeSwatch : public QWidget {
+public:
+    ThemeSwatch(const ThemeTokens::Colours* only, QWidget* parent) : QWidget(parent), m_only(only)
+    {
+        setObjectName("themeSwatch");
+        setFixedHeight(64);
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QPainterPath clip;
+        clip.addRoundedRect(QRectF(rect()), 10, 10);
+        p.setClipPath(clip);
+        if (m_only) {
+            paintTheme(p, rect(), *m_only);
+        } else {
+            const int half = width() / 2;
+            paintTheme(p, QRect(0, 0, half, height()), ThemeTokens::kLight);
+            paintTheme(p, QRect(half, 0, width() - half, height()), ThemeTokens::kDark);
+        }
+        p.setClipping(false);
+        p.setPen(QPen(QColor(currentThemeColours().border), 1));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10);
+    }
+
+private:
+    // A tiny window: background, a surface title strip and a primary button.
+    static void paintTheme(QPainter& p, const QRect& r, const ThemeTokens::Colours& c)
+    {
+        p.fillRect(r, QColor(c.background));
+        p.fillRect(QRect(r.left(), r.top(), r.width(), 16), QColor(c.surface));
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(c.primary));
+        p.drawRoundedRect(QRectF(r.left() + 10, r.top() + 24, 28, 10), 5, 5);
+        p.setBrush(QColor(c.muted));
+        p.drawRoundedRect(QRectF(r.left() + 44, r.top() + 26, qMax(8, r.width() - 56), 6), 3, 3);
+    }
+
+    const ThemeTokens::Colours* m_only;
+};
+
+} // namespace
 
 void OptionsDialog::createAppearanceTab()
 {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
+    layout->setSpacing(12);
 
-    auto* groupApp = new QGroupBox(tr("Appearance && Theme"), tab);
-    auto* form = new QFormLayout(groupApp);
+    auto* capsTheme = new QLabel(tr("INTERFACE THEME"), tab);
+    capsTheme->setProperty("dfCaps", true);
+    layout->addWidget(capsTheme);
 
-    // Phase 13 (P13-0): Dark / Light / System. English is still the only language.
-    m_comboTheme = new QComboBox(groupApp);
+    // The stored value lives in the combo (load/save use it); the cards drive it.
+    m_comboTheme = new QComboBox(tab);
     m_comboTheme->setObjectName("comboTheme");
     m_comboTheme->addItem(tr("System (follow the OS)"), "system");
     m_comboTheme->addItem(tr("Dark"), "dark");
     m_comboTheme->addItem(tr("Light"), "light");
-    form->addRow(tr("Interface Theme:"), m_comboTheme);
+    m_comboTheme->setVisible(false);
 
-    m_comboLanguage = new QComboBox(groupApp);
+    auto* cards = new QHBoxLayout();
+    cards->setSpacing(12);
+    const struct { const char* value; const char* name; QString label; const ThemeTokens::Colours* tokens; } kinds[] = {
+        {"system", "themeCardSystem", tr("System"), nullptr},
+        {"dark", "themeCardDark", tr("Dark"), &ThemeTokens::kDark},
+        {"light", "themeCardLight", tr("Light"), &ThemeTokens::kLight},
+    };
+    for (int i = 0; i < 3; ++i) {
+        auto* card = new QPushButton(tab);
+        card->setObjectName(QLatin1String(kinds[i].name));
+        card->setProperty("dfThemeCard", true);
+        card->setCheckable(true);
+        card->setAutoExclusive(true);
+        card->setAccessibleName(kinds[i].label);
+        card->setMinimumHeight(112);
+        auto* inner = new QVBoxLayout(card);
+        inner->setContentsMargins(10, 10, 10, 10);
+        inner->setSpacing(10);
+        inner->addWidget(new ThemeSwatch(kinds[i].tokens, card));
+        auto* name = new QLabel(kinds[i].label, card);
+        name->setStyleSheet(QStringLiteral("font-size: 14px; font-weight: bold;"));
+        name->setAttribute(Qt::WA_TransparentForMouseEvents);
+        inner->addWidget(name);
+        const QString value = QLatin1String(kinds[i].value);
+        connect(card, &QPushButton::clicked, this, [this, value]() { onThemeCard(value); });
+        m_themeCards[i] = card;
+        cards->addWidget(card, 1);
+    }
+    connect(m_comboTheme, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (index >= 0 && index < 3 && m_themeCards[index]) m_themeCards[index]->setChecked(true);
+    });
+    layout->addLayout(cards);
+
+    auto* note = new QLabel(tr("System follows your operating system and switches automatically when it "
+                               "changes. Choosing a card changes the whole app at once."), tab);
+    note->setWordWrap(true);
+    setThemeRole(note, "muted");
+    layout->addWidget(note);
+
+    auto* capsLang = new QLabel(tr("&LANGUAGE"), tab);
+    capsLang->setProperty("dfCaps", true);
+    layout->addWidget(capsLang);
+    m_comboLanguage = new QComboBox(tab);
     m_comboLanguage->setObjectName("comboLanguage");
     m_comboLanguage->addItem(tr("English (en)"), "en");
+    capsLang->setBuddy(m_comboLanguage);
     laterPhase(m_comboLanguage, tr("Translations are scaffolded (desktop/i18n) but none ship yet"));
-    form->addRow(tr("Language:"), m_comboLanguage);
-
-    layout->addWidget(groupApp);
+    layout->addWidget(m_comboLanguage);
     layout->addStretch(1);
 
-    m_tabWidget->addTab(tab, tr("Appearance"));
+    addPage(tab, tr("Appearance"));
+}
+
+void OptionsDialog::onThemeCard(const QString& value)
+{
+    m_comboTheme->setCurrentIndex(m_comboTheme->findData(value));
+    if (auto* app = qobject_cast<QApplication*>(QCoreApplication::instance()))
+        applyAppTheme(*app, appearanceFromSetting(value)); // preview: the whole app changes
+}
+
+void OptionsDialog::reject()
+{
+    if (currentAppearance() != m_appearanceAtOpen) {
+        if (auto* app = qobject_cast<QApplication*>(QCoreApplication::instance()))
+            applyAppTheme(*app, m_appearanceAtOpen);
+    }
+    QDialog::reject();
 }
 
 QString OptionsDialog::readSetting(const char* key, const QString& defaultVal)
