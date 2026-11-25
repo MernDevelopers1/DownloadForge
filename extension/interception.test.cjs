@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 function loadBackground(rulesMock = null, extra = {}) {
-  const events = {}, specs = {}, nativeRequests = [], downloadCalls = [];
+  const events = {}, specs = {}, nativeRequests = [], downloadCalls = [], menus = [];
   const event = name => ({ addListener(fn, filter, spec) { events[name] = fn; specs[name] = spec; } });
   const data = {}, downloads = new Map();
   const storage = { async get(key) { return structuredClone({ [key]: data[key] }); }, async set(value) { Object.assign(data, structuredClone(value)); }, async remove(key) { delete data[key]; } };
@@ -34,7 +34,7 @@ function loadBackground(rulesMock = null, extra = {}) {
     storage: { session: storage, local: storage },
     webRequest: { onHeadersReceived: event('response'), onBeforeRequest: event('beforeRequest'), onBeforeSendHeaders: event('requestHeaders') },
     tabs: { onRemoved: event('removed'), onUpdated: event('updated') },
-    contextMenus: { onClicked: event('context'), async removeAll() {}, create() {} },
+    contextMenus: { onClicked: event('context'), async removeAll() {}, create(spec) { menus.push(spec); } },
     downloads: {
       onCreated: event('download'),
       async pause(id) { downloadCalls.push(['pause', id]); if (downloads.has(id)) downloads.get(id).state = 'paused'; },
@@ -56,7 +56,7 @@ function loadBackground(rulesMock = null, extra = {}) {
     ...extra
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'background.js'), 'utf8'), context);
-  return { context, events, browser, nativeRequests, downloadCalls, downloads };
+  return { context, events, browser, nativeRequests, downloadCalls, downloads, menus };
 }
 
 test('interception rules evaluate correctly: monitored ext, size, excluded sites, alt-click, disabled', async () => {
@@ -305,4 +305,43 @@ test('test server returns 403 unless User-Agent matches the browser UA (O-4)', a
   } finally {
     server.close();
   }
+});
+
+// Phase 13 (P13-4, boards ExtPopup / ExtOptions): the extension's own switches, kept in
+// storage.local `prefs`, add to the desktop's rules: "Capture downloads" off hands every download
+// back to the browser, and the extension's ignored sites join the desktop's excluded sites.
+test('the extension prefs turn capture off and add ignored sites', async () => {
+  const zip = (id, host) => ({ id, url: `https://${host}/file.zip`, filename: 'file.zip', fileSize: 5000 });
+  const rules = { browser_integration: true, monitored_extensions: 'ZIP', min_size_bytes: 0, excluded_sites: 'excluded.com' };
+  {
+    const { events, browser, nativeRequests, downloads } = loadBackground(rules);
+    await browser.storage.local.set({ prefs: { capture_enabled: false } });
+    const dl = zip(21, 'cdn.com');
+    downloads.set(21, dl);
+    await events.download(dl);
+    assert.equal(nativeRequests.filter(r => r.action === 'download').length, 0, 'capture off');
+    await browser.storage.local.set({ prefs: { capture_enabled: true, ignored_sites: ['*.Mirror.org'] } });
+    const ignored = zip(22, 'eu.mirror.org');
+    downloads.set(22, ignored);
+    await events.download(ignored);
+    assert.equal(nativeRequests.filter(r => r.action === 'download').length, 0, 'ignored site');
+    const still = zip(23, 'excluded.com');
+    downloads.set(23, still);
+    await events.download(still);
+    assert.equal(nativeRequests.filter(r => r.action === 'download').length, 0, 'desktop excluded site');
+    const taken = zip(24, 'cdn.com');
+    downloads.set(24, taken);
+    await events.download(taken);
+    assert.equal(nativeRequests.filter(r => r.action === 'download').length, 1, 'captured');
+  }
+});
+
+// Phase 13 (P13-4, board BrowserMenu): the right-click entries use the board's words.
+test('right-click menu: "Download with DownloadForge" and "Download all links on page"', async () => {
+  const { events, menus } = loadBackground();
+  await events.installed?.({});
+  await new Promise(r => setTimeout(r, 0));
+  const titles = Object.fromEntries(menus.map(m => [m.id, m.title]));
+  assert.equal(titles['downloadforge-link'], 'Download with DownloadForge');
+  assert.equal(titles['downloadforge-page'], 'Download all links on page');
 });

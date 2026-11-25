@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>DownloadForge extension</title>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main>
+    <header><img src="icons/icon48.png" alt="" width="40" height="40"><h1>DownloadForge extension</h1></header>
+
+    <h2 class="caps">Capture</h2>
+    <div class="card">
+      <label class="row"><span class="text"><span class="title">Capture downloads</span><span class="sub">Send browser downloads to the desktop app</span></span><input type="checkbox" id="captureDownloads"></label>
+      <label class="row"><span class="text"><span class="title">Show the Download this video button</span><span class="sub">Floats above supported video players</span></span><input type="checkbox" id="showButton"></label>
+      <label class="row"><span class="text"><span class="title">Send cookies with direct links</span><span class="sub">Asks for the optional cookies permission. Kept in memory only.</span></span><input type="checkbox" id="sendCookies"></label>
+    </div>
+
+    <h2 class="caps"><label for="theme">Appearance</label></h2>
+    <div class="card">
+      <div class="row"><span class="text"><span class="title">Theme</span><span class="sub">System follows your operating system</span></span>
+        <select id="theme"><option value="system">System</option><option value="dark">Dark</option><option value="light">Light</option></select></div>
+    </div>
+
+    <h2 class="caps"><label for="ignoreInput">Ignore these sites</label></h2>
+    <div class="add"><input id="ignoreInput" placeholder="*.internal.lan" autocomplete="off"><button type="button" id="ignoreAdd" class="primary">Add</button></div>
+    <div id="ignoredList" class="chips" aria-label="Ignored sites"></div>
+    <p class="sub">The desktop app's own list (Options &gt; File types) applies too.</p>
+
+    <p id="connection" class="note" role="status">Checking the connection…</p>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>

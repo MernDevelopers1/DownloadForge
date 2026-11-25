@@ -390,7 +390,9 @@ test('review R-1: the menu waits for the page helper while it loads a photo post
   );
   assert.equal(hosts.length, 1);
   await clickDownloadButton();
-  const rows = (hosts[0].appended?.children || []).filter(c => c.className === 'row').map(r => r.textContent);
+  // P13-4: a row is quality | note | size spans plus the title as its tooltip.
+  const rows = (hosts[0].appended?.children || []).filter(c => c.className === 'row')
+    .map(r => r.textContent ?? [...(r.children || []).map(c => c.textContent), r.title].join(' '));
   assert.ok(rows.some(t => /Audio only/.test(t)), `rows: ${JSON.stringify(rows)}`);
   assert.ok(rows.some(t => /1080x1440/.test(t)), `rows: ${JSON.stringify(rows)}`);
 });
