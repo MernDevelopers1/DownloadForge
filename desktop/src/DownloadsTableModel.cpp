@@ -40,17 +40,15 @@ QIcon iconForFile(const QString& filename)
     }
 #endif
 
+    // The category icon (design/icons), tinted from the current theme; not cached here, so a
+    // theme switch re-tints it (themedIcon keeps its own cache per colour).
     const QString cat = categoryForFilename(filename);
-    QIcon fallback;
-    if (cat == "Compressed") fallback = QIcon(":/categories/cat-compressed.png");
-    else if (cat == "Documents") fallback = QIcon(":/categories/cat-documents.png");
-    else if (cat == "Music") fallback = QIcon(":/categories/cat-music.png");
-    else if (cat == "Programs") fallback = QIcon(":/categories/cat-programs.png");
-    else if (cat == "Video") fallback = QIcon(":/categories/cat-video.png");
-    else fallback = QIcon(":/categories/cat-all.png");
-
-    if (!ext.isEmpty()) s_cache.insert(ext, fallback);
-    return fallback;
+    if (cat == "Compressed") return themedIcon(QStringLiteral("compressed"));
+    if (cat == "Documents") return themedIcon(QStringLiteral("documents"));
+    if (cat == "Music") return themedIcon(QStringLiteral("music"));
+    if (cat == "Programs") return themedIcon(QStringLiteral("programs"));
+    if (cat == "Video") return themedIcon(QStringLiteral("video"));
+    return themedIcon(QStringLiteral("file"));
 }
 
 } // namespace

@@ -1,6 +1,8 @@
 #ifndef APPTHEME_H
 #define APPTHEME_H
 
+#include <QIcon>
+#include <QObject>
 #include <QString>
 #include <QStringList>
 
@@ -25,6 +27,19 @@ void applyAppTheme(QApplication& app, Appearance appearance = Appearance::Dark);
 // The font families loaded from the app's resources (Google Sans Flex, Source Code Pro; loaded
 // once, by the first applyAppTheme). Empty until then.
 QStringList bundledFontFamilies();
+
+// A UI icon from assets/icons (a white mask generated from design/icons/<name>.svg), tinted from
+// the current tokens: normal = muted, active/selected = text, disabled = border.
+QIcon themedIcon(const QString& name);
+
+// Emits changed() after every applyAppTheme, so widgets can re-tint their icons.
+class ThemeNotifier : public QObject {
+    Q_OBJECT
+public:
+    static ThemeNotifier* instance();
+signals:
+    void changed();
+};
 
 // The appearance last passed to applyAppTheme.
 Appearance currentAppearance();

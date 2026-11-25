@@ -13,15 +13,17 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QFileDialog>
+#include <QTreeWidgetItemIterator>
 #include <QMessageBox>
 #include <algorithm>
 
-static QIcon loadCustomCategoryIcon(const QString& filename, QStyle::StandardPixmap fallback, QStyle* style) {
-    const QString fullPath = QString(":/categories/%1").arg(filename);
-    if (QFile::exists(fullPath)) {
-        return QIcon(fullPath);
-    }
-    return style->standardIcon(fallback);
+// Phase 13 (P13-1): tree icons from design/icons, tinted from the tokens; the name is kept on the
+// item (IconRole) so a theme switch re-tints it.
+static constexpr int IconRole = Qt::UserRole + 2;
+static void setTreeIcon(QTreeWidgetItem* item, const char* name)
+{
+    item->setData(0, IconRole, QString::fromLatin1(name));
+    item->setIcon(0, themedIcon(QString::fromLatin1(name)));
 }
 
 CategoryTreeView::CategoryTreeView(QWidget *parent)
@@ -35,6 +37,12 @@ CategoryTreeView::CategoryTreeView(QWidget *parent)
 
     connect(this, &QTreeWidget::itemSelectionChanged, this, &CategoryTreeView::onItemSelectionChanged);
     connect(this, &QTreeWidget::customContextMenuRequested, this, &CategoryTreeView::onContextMenu);
+    connect(ThemeNotifier::instance(), &ThemeNotifier::changed, this, [this]() {
+        for (QTreeWidgetItemIterator it(this); *it; ++it) {
+            const QString name = (*it)->data(0, IconRole).toString();
+            if (!name.isEmpty()) (*it)->setIcon(0, themedIcon(name));
+        }
+    });
 }
 
 void CategoryTreeView::setEngineHandle(df_engine_handle_t engine)
@@ -70,33 +78,31 @@ void CategoryTreeView::populateTree()
     }
 
     clear();
-    QStyle *st = style();
 
     // 1. All Downloads (Root)
     auto *allDownloads = new QTreeWidgetItem(this, QStringList(tr("All Downloads")));
-    allDownloads->setIcon(0, loadCustomCategoryIcon("cat-all.png", QStyle::SP_DirHomeIcon, st));
+    setTreeIcon(allDownloads, "all");
     allDownloads->setData(0, Qt::UserRole, "all");
 
     // Standard Built-in Categories
     struct CatDef {
         const char* name;
         const char* key;
-        const char* assetFile;
-        QStyle::StandardPixmap icon;
+        const char* icon;
     } builtins[] = {
-        {"Compressed", "compressed", "cat-compressed.png", QStyle::SP_DriveCDIcon},
-        {"Documents", "documents", "cat-documents.png", QStyle::SP_FileIcon},
-        {"Music", "music", "cat-music.png", QStyle::SP_MediaVolume},
-        {"Programs", "programs", "cat-programs.png", QStyle::SP_DesktopIcon},
-        {"Video", "video", "cat-video.png", QStyle::SP_MediaPlay},
-        {"Other", "other", "cat-documents.png", QStyle::SP_FileIcon}
+        {"Compressed", "compressed", "compressed"},
+        {"Documents", "documents", "documents"},
+        {"Music", "music", "music"},
+        {"Programs", "programs", "programs"},
+        {"Video", "video", "video"},
+        {"Other", "other", "file"}
     };
 
     QTreeWidgetItem *itemToSelect = allDownloads;
 
     for (const auto& cat : builtins) {
         auto *item = new QTreeWidgetItem(allDownloads, QStringList(cat.name));
-        item->setIcon(0, loadCustomCategoryIcon(cat.assetFile, cat.icon, st));
+        setTreeIcon(item, cat.icon);
         item->setData(0, Qt::UserRole, cat.key);
         item->setData(0, Qt::UserRole + 1, false); // isCustom = false
         if (cat.key == currentKey) itemToSelect = item;
@@ -106,7 +112,7 @@ void CategoryTreeView::populateTree()
     const auto& customs = CategoryManager::instance().customCategories();
     for (const auto& c : customs) {
         auto *item = new QTreeWidgetItem(allDownloads, QStringList(c.name));
-        item->setIcon(0, st->standardIcon(QStyle::SP_DirIcon));
+        setTreeIcon(item, "folder");
         item->setData(0, Qt::UserRole, c.name.toLower());
         item->setData(0, Qt::UserRole + 1, true); // isCustom = true
         item->setToolTip(0, tr("Extensions: %1\nFolder: %2").arg(c.extensions.join(", "), c.folder));
@@ -117,29 +123,29 @@ void CategoryTreeView::populateTree()
 
     // 2. Unfinished
     auto *unfinished = new QTreeWidgetItem(this, QStringList(tr("Unfinished")));
-    unfinished->setIcon(0, loadCustomCategoryIcon("cat-unfinished.png", QStyle::SP_BrowserReload, st));
+    setTreeIcon(unfinished, "unfinished");
     unfinished->setData(0, Qt::UserRole, "unfinished");
     if (currentKey == "unfinished") itemToSelect = unfinished;
 
     // 3. Finished
     auto *finished = new QTreeWidgetItem(this, QStringList(tr("Finished")));
-    finished->setIcon(0, loadCustomCategoryIcon("cat-finished.png", QStyle::SP_DialogApplyButton, st));
+    setTreeIcon(finished, "finished");
     finished->setData(0, Qt::UserRole, "finished");
     if (currentKey == "finished") itemToSelect = finished;
 
     // 4. Queues
     auto *queues = new QTreeWidgetItem(this, QStringList(tr("Queues")));
-    queues->setIcon(0, st->standardIcon(QStyle::SP_FileDialogListView));
+    setTreeIcon(queues, "queues");
     queues->setData(0, Qt::UserRole, "queues");
     if (currentKey == "queues") itemToSelect = queues;
 
     auto *mainQueue = new QTreeWidgetItem(queues, QStringList(tr("Main download queue")));
-    mainQueue->setIcon(0, st->standardIcon(QStyle::SP_ArrowRight));
+    setTreeIcon(mainQueue, "download");
     mainQueue->setData(0, Qt::UserRole, "queue_main");
     if (currentKey == "queue_main") itemToSelect = mainQueue;
 
     auto *syncQueue = new QTreeWidgetItem(queues, QStringList(tr("Synchronization queue")));
-    syncQueue->setIcon(0, st->standardIcon(QStyle::SP_BrowserReload));
+    setTreeIcon(syncQueue, "schedule");
     syncQueue->setData(0, Qt::UserRole, "queue_sync");
     if (currentKey == "queue_sync") itemToSelect = syncQueue;
 

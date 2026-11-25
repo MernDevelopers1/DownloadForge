@@ -41,6 +41,8 @@
 #include "DialogParts.h"
 #include "NoticeDialog.h"
 #include "AboutDialog.h"
+#include <QTreeWidgetItem>
+#include "ToolbarView.h"
 #include "BrowserIntegration.h"
 #include "SiteManagerDialog.h"
 #include "LinkPickerDialog.h"
@@ -4188,6 +4190,57 @@ private slots:
         caps.setProperty("dfCaps", true);
         caps.ensurePolished();
         QCOMPARE(QFontInfo(caps.font()).family(), QString::fromLatin1(ThemeTokens::kFontMono));
+    }
+
+    // P13-1: the app logo is generated from design/canvas/logo.svg (globe tile, "DF", badge), and
+    // the window uses it.
+    void brandLogoIsGeneratedFromTheMaster()
+    {
+        const QImage logo(":/branding/app-logo.png");
+        QCOMPARE(logo.size(), QSize(1024, 1024));
+        const auto near = [](QColor a, const char* hex, int tol) {
+            const QColor b(hex);
+            return qAbs(a.red() - b.red()) <= tol && qAbs(a.green() - b.green()) <= tol && qAbs(a.blue() - b.blue()) <= tol;
+        };
+        QVERIFY2(near(logo.pixelColor(602, 752), "#E4E7FF", 6), "the download badge");
+        QVERIFY2(near(logo.pixelColor(512, 6), "#2A2F78", 10), "the tile's top colour");
+        QCOMPARE(logo.pixelColor(2, 2).alpha(), 0); // rounded corner
+        MainWindow win;
+        const QImage icon = win.windowIcon().pixmap(256, 256).toImage();
+        QVERIFY2(near(icon.pixelColor(150, 188), "#E4E7FF", 8), "window icon is not the new logo");
+    }
+
+    // P13-1: UI icons are white masks tinted from the tokens (normal = muted, active = text,
+    // disabled = border), and the toolbar and tree follow a theme switch.
+    void uiIconsAreTintedFromTheTheme()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        const auto inkOf = [](const QIcon& icon, QIcon::Mode mode) {
+            const QImage img = icon.pixmap(48, 48, mode).toImage().convertToFormat(QImage::Format_ARGB32); // the masks are 48 px
+            for (int y = 0; y < img.height(); ++y)
+                for (int x = 0; x < img.width(); ++x)
+                    if (qAlpha(img.pixel(x, y)) == 255) return QColor(img.pixel(x, y)).name(QColor::HexRgb).toUpper();
+            return QString("<no ink>");
+        };
+        const QIcon resume = themedIcon("resume");
+        QCOMPARE(inkOf(resume, QIcon::Normal), QString(ThemeTokens::kDark.muted));
+        QCOMPARE(inkOf(resume, QIcon::Active), QString(ThemeTokens::kDark.text));
+        QCOMPARE(inkOf(resume, QIcon::Disabled), QString(ThemeTokens::kDark.border));
+
+        ToolbarView toolbar;
+        CategoryTreeView tree;
+        QAction* resumeAction = nullptr;
+        for (QAction* a : toolbar.actions()) if (a->text() == QLatin1String("Resume")) resumeAction = a;
+        QVERIFY(resumeAction);
+        QTreeWidgetItem* all = tree.topLevelItem(0);
+        QVERIFY(all);
+        QCOMPARE(inkOf(resumeAction->icon(), QIcon::Normal), QString(ThemeTokens::kDark.muted));
+        QCOMPARE(inkOf(all->icon(0), QIcon::Normal), QString(ThemeTokens::kDark.muted));
+        applyAppTheme(*app, Appearance::Light);
+        QCOMPARE(inkOf(resumeAction->icon(), QIcon::Normal), QString(ThemeTokens::kLight.muted));
+        QCOMPARE(inkOf(all->icon(0), QIcon::Normal), QString(ThemeTokens::kLight.muted));
+        applyAppTheme(*app, Appearance::Dark);
     }
 };
 

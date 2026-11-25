@@ -238,6 +238,14 @@ if (Python3_Interpreter_FOUND)
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../design/generate-tokens.py --check)
 endif()
 
+# Phase 13 (P13-1): every icon comes from design/canvas/logo.svg and design/icons/*.svg. The
+# generator reads them through Qt's SVG image plugin (qt6-svg-plugins, approved 2026-11-25) and is
+# not linked into the app; the outputs are committed. Without the plugin the check is skipped.
+add_executable(icon_generator tools/icon_generator.cpp)
+target_link_libraries(icon_generator PRIVATE Qt6::Gui)
+add_test(NAME icons_generated COMMAND icon_generator ${CMAKE_CURRENT_SOURCE_DIR}/.. --check)
+set_tests_properties(icons_generated PROPERTIES SKIP_RETURN_CODE 77)
+
 add_executable(capture_screenshots tests/capture_screenshots.cpp ${CORE_SOURCES} ${APP_SOURCES} ${HEADERS} resources.qrc)
 target_link_directories(capture_screenshots PRIVATE ${DOWNLOADFORGE_LIB_DIR})
 target_link_libraries(capture_screenshots PRIVATE ${QT_LIBRARIES} download_ffi pthread dl m)

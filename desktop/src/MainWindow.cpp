@@ -197,7 +197,9 @@ void MainWindow::setupUi()
     m_statusTotalSpeed = new QLabel("Speed: 0.00 B/s", this);
 
     m_btnSpeedLimiterToggle = new QToolButton(this);
-    m_btnSpeedLimiterToggle->setIcon(QIcon(":/toolbar/tb-speed-limiter.png"));
+    m_btnSpeedLimiterToggle->setIcon(themedIcon(QStringLiteral("speed")));
+    connect(ThemeNotifier::instance(), &ThemeNotifier::changed, m_btnSpeedLimiterToggle,
+            [this]() { m_btnSpeedLimiterToggle->setIcon(themedIcon(QStringLiteral("speed"))); });
     m_btnSpeedLimiterToggle->setText("Limiter: Off");
     m_btnSpeedLimiterToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     m_btnSpeedLimiterToggle->setCheckable(true);

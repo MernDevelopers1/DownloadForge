@@ -10,7 +10,9 @@
 #include <QStyleFactory>
 #include <QStyleHints>
 #include <QFileInfo>
+#include <QHash>
 #include <QImage>
+#include <QPixmap>
 #include <QPainter>
 #include <QPen>
 #include <QPolygonF>
@@ -293,6 +295,8 @@ void applyAppTheme(QApplication& app, Appearance appearance)
     app.setPalette(paletteFor(c));
     app.setStyleSheet(styleSheetFor(c));
 
+    emit ThemeNotifier::instance()->changed();
+
     if (!g_followingOs) {
         g_followingOs = true;
         QObject::connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, &app, [&app](Qt::ColorScheme scheme) {
@@ -300,6 +304,38 @@ void applyAppTheme(QApplication& app, Appearance appearance)
             if (g_appearance == Appearance::System) applyAppTheme(app, Appearance::System);
         });
     }
+}
+
+QIcon themedIcon(const QString& name)
+{
+    const ThemeTokens::Colours& c = currentThemeColours();
+    static QHash<QString, QIcon> cache;
+    const QString key = name + QLatin1Char('|') + QLatin1String(c.muted) + QLatin1String(c.text) + QLatin1String(c.border);
+    if (const auto it = cache.constFind(key); it != cache.constEnd()) return *it;
+    const QImage mask(QStringLiteral(":/icons/%1.png").arg(name));
+    QIcon icon;
+    if (mask.isNull()) return icon;
+    const auto tinted = [&mask](const char* colour) {
+        QImage out(mask.size(), QImage::Format_ARGB32_Premultiplied);
+        out.fill(QColor(colour));
+        QPainter p(&out);
+        p.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+        p.drawImage(0, 0, mask);
+        p.end();
+        return QPixmap::fromImage(out);
+    };
+    icon.addPixmap(tinted(c.muted), QIcon::Normal);
+    icon.addPixmap(tinted(c.text), QIcon::Active);
+    icon.addPixmap(tinted(c.text), QIcon::Selected);
+    icon.addPixmap(tinted(c.border), QIcon::Disabled);
+    cache.insert(key, icon);
+    return icon;
+}
+
+ThemeNotifier* ThemeNotifier::instance()
+{
+    static ThemeNotifier notifier;
+    return &notifier;
 }
 
 QStringList bundledFontFamilies()
