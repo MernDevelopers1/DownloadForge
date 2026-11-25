@@ -113,16 +113,16 @@ object DownloadRouter {
     ): Outcome {
         val direct = option.direct
         // IDM-style folders: a single video goes to Video (Music for audio only).
-        val mediaDir = if (sortByType) java.io.File(directory, if (option.audioOnly) "Music" else "Video").path else directory
+        val mediaDir = if (sortByType) FileCategories.typeDir(directory, if (option.audioOnly) "Music" else "Video") else directory
         if (direct == null) {
             // A playlist entry passes its numbered name and the playlist's folder.
             YtDlpDownloadWorker.enqueue(
                 context, probe.url, height = option.mergeHeight, label = option.label,
-                directory = mediaDir, name = filename
+                directory = mediaDir, name = filename, title = filename ?: probe.title
             )
             return Outcome.YtDlp(probe.url)
         }
-        val name = filename ?: QualityOptions.fileName(probe.title, option)
+        val name = filename?.let { QualityOptions.withExtension(it, option) } ?: QualityOptions.fileName(probe.title, option)
         return try {
             val id = DownloadForgeApplication.instance.engine.addDownloadWithHeaders(
                 direct.url, name, mediaDir, connections, isPublicOnly, direct.headersJson
@@ -134,7 +134,7 @@ object DownloadRouter {
             val format = QualityOptions.fallbackFormat(option) ?: throw e
             YtDlpDownloadWorker.enqueue(context, probe.url, height = direct.height, format = format,
                 label = if (option.audioOnly) null else option.label, directory = mediaDir,
-                name = if (sortByType) null else filename)
+                name = if (sortByType) null else filename, title = filename ?: probe.title)
             Outcome.YtDlp(probe.url)
         }
     }

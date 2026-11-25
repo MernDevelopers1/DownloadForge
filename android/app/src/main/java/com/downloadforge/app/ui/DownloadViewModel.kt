@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import com.downloadforge.app.ui.model.Tab
 import uniffi.download_jni.AndroidDownloadListener
 import uniffi.download_jni.AndroidJobProgress
 import uniffi.download_jni.AndroidJobSummary
@@ -20,9 +21,6 @@ import uniffi.download_jni.AndroidJobSummary
 /** Engine statuses of a run that is still moving bytes. */
 private val RUNNING = setOf("queued", "probing", "downloading", "assembling")
 
-enum class FilterTab {
-    ALL, DOWNLOADING, COMPLETED
-}
 
 class DownloadViewModel(application: Application) : AndroidViewModel(application), AndroidDownloadListener {
 
@@ -34,11 +32,17 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _activeProgress = MutableStateFlow<Map<String, AndroidJobProgress>>(emptyMap())
     val activeProgress: StateFlow<Map<String, AndroidJobProgress>> = _activeProgress.asStateFlow()
 
-    private val _selectedTab = MutableStateFlow(FilterTab.ALL)
-    val selectedTab: StateFlow<FilterTab> = _selectedTab.asStateFlow()
+    /** Phase 13 settings (appearance, notifications, schedule): one store for the whole app. */
+    val settings = com.downloadforge.app.storage.AppSettings.get(application)
 
-    private val _globalSpeedLimitKbps = MutableStateFlow(0L)
-    val globalSpeedLimitKbps: StateFlow<Long> = _globalSpeedLimitKbps.asStateFlow()
+    private val _selectedTab = MutableStateFlow(Tab.ALL)
+    val selectedTab: StateFlow<Tab> = _selectedTab.asStateFlow()
+
+    private val _query = MutableStateFlow("")
+    val query: StateFlow<String> = _query.asStateFlow()
+
+    private val _searching = MutableStateFlow(false)
+    val searching: StateFlow<Boolean> = _searching.asStateFlow()
 
     private val _downloadDirectory = MutableStateFlow(
         DownloadStorageManager.getDownloadDirectory(application).absolutePath
@@ -49,11 +53,6 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         DownloadStorageManager.getDefaultConnections(application)
     )
     val defaultConnections: StateFlow<Int> = _defaultConnections.asStateFlow()
-
-    private val _scheduleDelayMinutes = MutableStateFlow(
-        DownloadStorageManager.getScheduleDelayMinutes(application)
-    )
-    val scheduleDelayMinutes: StateFlow<Int> = _scheduleDelayMinutes.asStateFlow()
 
     private val _isUpdatingExtractor = MutableStateFlow(false)
     val isUpdatingExtractor: StateFlow<Boolean> = _isUpdatingExtractor.asStateFlow()
@@ -126,8 +125,40 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     // One of several listeners: the foreground service listens too (Phase 10 review).
     private val listenerId: ULong = engine.addListener(this)
 
+    /** Running yt-dlp downloads (video sites): rows of their own, they have no engine job. */
+    private val _ytdlpRuns = MutableStateFlow<List<AndroidJobSummary>>(emptyList())
+    val ytdlpRuns: StateFlow<List<AndroidJobSummary>> = _ytdlpRuns.asStateFlow()
+
     init {
         refresh()
+        // User report 2026-11-25: a finished yt-dlp download did not show until something else
+        // refreshed the list. Follow WorkManager: show the runs, reload the list when one ends.
+        viewModelScope.launch {
+            var finished = emptySet<java.util.UUID>()
+            androidx.work.WorkManager.getInstance(getApplication())
+                .getWorkInfosByTagFlow(com.downloadforge.app.service.YtDlpDownloadWorker.TAG)
+                .collect { infos ->
+                    _ytdlpRuns.value = com.downloadforge.app.ui.model.YtDlpRuns.summaries(
+                        infos.filter { it.state == androidx.work.WorkInfo.State.RUNNING }.mapNotNull { info ->
+                            val url = info.progress.getString(com.downloadforge.app.service.YtDlpDownloadWorker.KEY_URL) ?: return@mapNotNull null
+                            com.downloadforge.app.ui.model.YtDlpRun(
+                                info.id.toString(), url,
+                                info.progress.getString(com.downloadforge.app.service.YtDlpDownloadWorker.KEY_TITLE),
+                                info.progress.getInt(com.downloadforge.app.service.YtDlpDownloadWorker.KEY_PERCENT, 0)
+                            )
+                        }
+                    )
+                    val ended = infos.filter { it.state.isFinished }.map { it.id }.toSet()
+                    if (!finished.containsAll(ended)) refresh()
+                    finished = ended
+                }
+        }
+    }
+
+    /** Stops a running yt-dlp download (it cannot pause); its partial file stays out of the list. */
+    private fun stopYtDlp(id: String) {
+        val uuid = runCatching { java.util.UUID.fromString(id.removePrefix(com.downloadforge.app.ui.model.YtDlpRuns.PREFIX)) }.getOrNull() ?: return
+        androidx.work.WorkManager.getInstance(getApplication()).cancelWorkById(uuid)
     }
 
     override fun onCleared() {
@@ -135,8 +166,17 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         super.onCleared()
     }
 
-    fun setTab(tab: FilterTab) {
+    fun setTab(tab: Tab) {
         _selectedTab.value = tab
+    }
+
+    fun setQuery(q: String) {
+        _query.value = q
+    }
+
+    fun setSearching(on: Boolean) {
+        _searching.value = on
+        if (!on) _query.value = ""
     }
 
     fun clearError() {
@@ -150,12 +190,13 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val list = engine.listDownloads().toMutableList()
+                val engineJobs = engine.listDownloads()
+                val list = mutableListOf<AndroidJobSummary>()
                 val ytdlpPaths = com.downloadforge.app.service.YtDlpDownloadWorker.history(getApplication())
                 for (path in ytdlpPaths) {
                     val file = java.io.File(path)
                     if (file.exists()) {
-                        val already = list.any { it.filename == file.name || it.finalPath == file.absolutePath }
+                        val already = (engineJobs + list).any { it.filename == file.name || it.finalPath == file.absolutePath }
                         if (!already) {
                             list.add(
                                 AndroidJobSummary(
@@ -198,7 +239,9 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                         )
                     }
                 }
-                _downloads.value = list
+                _downloads.value = com.downloadforge.app.ui.model.DownloadRows.newestFirst(engineJobs, list) { job ->
+                    java.io.File(job.finalPath?.ifBlank { null } ?: java.io.File(job.directory, job.filename).path).lastModified()
+                }
             } catch (e: Exception) {
                 _errorMessage.value = "Failed to list downloads: ${e.message}"
             }
@@ -215,20 +258,43 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         _defaultConnections.value = connections
     }
 
-    fun setScheduleDelayMinutes(minutes: Int) {
-        DownloadStorageManager.setScheduleDelayMinutes(getApplication(), minutes)
-        _scheduleDelayMinutes.value = minutes
+    /** Board "MobQueues": saving the schedule (re)plans or cancels the queue's start. */
+    fun setSchedule(s: com.downloadforge.app.service.QueueSchedule) {
+        settings.setSchedule(s)
+        DownloadScheduleWorker.apply(getApplication(), s)
     }
 
-    fun scheduleDownloads(delaySeconds: Long) {
-        DownloadScheduleWorker.schedule(getApplication(), delaySeconds)
-        val mins = delaySeconds / 60
-        _infoMessage.value = if (mins > 0) "Downloads scheduled in $mins minute(s)" else "Downloads scheduled in $delaySeconds seconds"
+    /** Pause every running download (queue card, notification and widget do the same). */
+    fun pauseAll() {
+        com.downloadforge.app.service.DownloadControl.pauseAll(getApplication())
+        _activeProgress.value = emptyMap()
+        refresh()
     }
 
-    fun cancelSchedule() {
-        DownloadScheduleWorker.cancelSchedule(getApplication())
-        _infoMessage.value = "Scheduled downloads cancelled"
+    /** Start every waiting (queued or paused) download. */
+    fun startAll() {
+        _downloads.value.filter { it.status == "queued" || it.status == "paused" }
+            .filterNot { it.id.startsWith("ytdlp") }
+            .forEach { DownloadForegroundService.start(getApplication(), it.id) }
+        refresh()
+    }
+
+    /** A failed download: the engine resumes from its saved parts; a failed yt-dlp run is added again. */
+    fun retry(jobId: String) {
+        if (jobId.startsWith("ytdlp-failed:")) {
+            val job = _downloads.value.find { it.id == jobId } ?: return
+            removeDownload(jobId, deleteFile = false)
+            addDownload(job.url, null, _defaultConnections.value, isPublicOnly = job.isPublicOnly, startImmediately = true)
+            return
+        }
+        startDownload(jobId)
+    }
+
+    /** The engine's last known progress (with its connections) for a job that is not running. */
+    fun snapshot(jobId: String): AndroidJobProgress? = try {
+        if (jobId.startsWith("ytdlp")) null else engine.getJobProgress(jobId)
+    } catch (e: Exception) {
+        null
     }
 
     fun updateExtractor() {
@@ -322,7 +388,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         _playlistPrompt.value = null
         val baseDir = targetDir ?: DownloadStorageManager.getDownloadDirectory(getApplication()).absolutePath
         // IDM-style folders: Video/<playlist>, or Music/<playlist> for an audio-only rule.
-        val typeDir = java.io.File(baseDir, if (qualityRule.startsWith("audio", ignoreCase = true) || qualityRule.equals("mp3", true) || qualityRule.equals("m4a", true)) "Music" else "Video")
+        val typeDir = java.io.File(com.downloadforge.app.extractor.FileCategories.typeDir(baseDir, if (qualityRule.startsWith("audio", ignoreCase = true) || qualityRule.equals("mp3", true) || qualityRule.equals("m4a", true)) "Music" else "Video"))
         val plDir = java.io.File(typeDir, prompt.playlist.title.replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").trim().ifBlank { "Playlist" })
         val total = prompt.playlist.entries.size
         val items = prompt.playlist.entries.mapIndexedNotNull { i, entry ->
@@ -347,8 +413,12 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private fun handleOutcome(outcome: com.downloadforge.app.extractor.DownloadRouter.Outcome, startImmediately: Boolean) {
         val jobIds = (outcome as? com.downloadforge.app.extractor.DownloadRouter.Outcome.EngineJob)?.jobIds
         if (jobIds == null) {
-            if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.Failed) _errorMessage.value = outcome.message
-            else _infoMessage.value = outcome.message
+            when (outcome) {
+                is com.downloadforge.app.extractor.DownloadRouter.Outcome.Failed -> _errorMessage.value = outcome.message
+                // No "Downloading with yt-dlp" popup (user request 2026-11-25): the run is a row in the list.
+                is com.downloadforge.app.extractor.DownloadRouter.Outcome.YtDlp -> refresh()
+                else -> _infoMessage.value = outcome.message
+            }
             return
         }
         refresh()
@@ -363,6 +433,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun pauseDownload(jobId: String) {
+        if (jobId.startsWith(com.downloadforge.app.ui.model.YtDlpRuns.PREFIX)) return stopYtDlp(jobId)
         try {
             engine.pauseDownload(jobId)
             val current = _activeProgress.value.toMutableMap()
@@ -375,6 +446,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun removeDownload(jobId: String, deleteFile: Boolean) {
+        if (jobId.startsWith(com.downloadforge.app.ui.model.YtDlpRuns.PREFIX)) return stopYtDlp(jobId)
         try {
             if (jobId.startsWith("ytdlp-failed:")) {
                 val id = jobId.removePrefix("ytdlp-failed:")
@@ -407,8 +479,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setSpeedLimit(kbps: Long) {
-        _globalSpeedLimitKbps.value = kbps
-        engine.setGlobalSpeedLimit(kbps.toULong())
+        settings.setSpeedLimitKbps(kbps)
+        engine.setGlobalSpeedLimit(settings.speedLimitKbps.value.toULong())
     }
 
     override fun onProgress(progress: AndroidJobProgress) {
@@ -437,7 +509,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         val current = _activeProgress.value.toMutableMap()
         current.remove(jobId)
         _activeProgress.value = current
-        _errorMessage.value = "Download error [$errorCode]: $errorMessage"
+        // The failed card in the list and the "Download failed" notification report it (board "MobEmpty").
         refresh()
     }
 }

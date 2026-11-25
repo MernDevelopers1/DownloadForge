@@ -141,6 +141,12 @@ object QualityOptions {
         return if (option.audioOnly) "$title.$ext" else "$title [${option.label}].$ext"
     }
 
+    /** [name] ending in the chosen format's extension (a playlist entry's "001 - Title" has none). */
+    fun withExtension(name: String, option: Option): String {
+        val ext = option.direct?.ext?.ifBlank { null } ?: "mp4"
+        return if (name.endsWith(".$ext", ignoreCase = true)) name else "$name.$ext"
+    }
+
     fun humanSize(bytes: Long): String = when {
         bytes >= 1L shl 30 -> String.format(Locale.ROOT, "%.2f GB", bytes / (1L shl 30).toDouble())
         bytes >= 1L shl 20 -> String.format(Locale.ROOT, "%.1f MB", bytes / (1L shl 20).toDouble())

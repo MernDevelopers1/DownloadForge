@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The window before Compose draws: the token background of the light theme (values-night: dark). -->
+    <style name="Theme.DownloadForge" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/df_light_background</item>
+        <item name="android:colorAccent">@color/df_light_primary</item>
+    </style>
+    <style name="Theme.DownloadForge.Share" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
+</resources>

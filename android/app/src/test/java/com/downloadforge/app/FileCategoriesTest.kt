@@ -19,6 +19,19 @@ class FileCategoriesTest {
     }
 
     @Test
+    fun sortingOffKeepsEverythingInTheSaveFolder() {
+        FileCategories.enabled = { false }
+        try {
+            assertEquals(base, FileCategories.dirFor(base, "clip.mp4", null))
+            assertEquals(base, FileCategories.dirFor(base, null, "https://cdn.example/files/tool.zip"))
+            assertEquals(base, FileCategories.typeDir(base, "Video"))
+        } finally {
+            FileCategories.enabled = { true }
+        }
+        assertEquals("$base/Video", FileCategories.typeDir(base, "Video"))
+    }
+
+    @Test
     fun withoutANameTheUrlDecides() {
         assertEquals("$base/Compressed", FileCategories.dirFor(base, null, "https://cdn.example/files/tool.zip?token=1"))
         assertEquals("$base/General", FileCategories.dirFor(base, null, "https://example.com/download?id=3"))

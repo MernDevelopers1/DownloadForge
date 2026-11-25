@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.DownloadForge" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/df_dark_background</item>
+        <item name="android:colorAccent">@color/df_dark_primary</item>
+    </style>
+</resources>

@@ -38,9 +38,14 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         val url = inputData.getString(KEY_URL) ?: return Result.failure()
         val notifyId = NOTIFICATION_BASE + (id.hashCode() and 0xFFF)
         setForeground(foregroundInfo(notifyId, "Downloading with yt-dlp…", 0))
+        // The list shows this run as a row (user report 2026-11-25): WorkManager hands the screen
+        // only progress data, not the input, so the link and title travel with the percentage.
+        val title = inputData.getString(KEY_TITLE) ?: inputData.getString(KEY_NAME)
+        fun publish(pct: Int) = setProgressAsync(workDataOf(KEY_URL to url, KEY_TITLE to title, KEY_PERCENT to pct))
+        publish(0)
         // A playlist entry names its file ("001 - Title") and folder; other downloads use the default.
         val dir = inputData.getString(KEY_DIR)?.let { File(it).apply { mkdirs() } }
-            ?: File(DownloadStorageManager.getDownloadDirectory(appContext), "Video").apply { mkdirs() }
+            ?: File(com.downloadforge.app.extractor.FileCategories.typeDir(DownloadStorageManager.getDownloadDirectory(appContext).path, "Video")).apply { mkdirs() }
         val fixedName = inputData.getString(KEY_NAME)?.replace(Regex("[\\/:*?\"<>|%]"), "_")?.ifBlank { null }
         val processId = id.toString()
         val request = YoutubeDLRequest(url).apply {
@@ -73,19 +78,21 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
                     val pct = progress.toInt().coerceIn(0, 100)
                     if (pct != lastPct) {
                         lastPct = pct
+                        publish(pct)
                         nm.notify(notifyId, notification("Downloading with yt-dlp… ${pct}% (${eta}s left)", pct))
                     }
                 }
             }
             val path = response.out.lines().map { it.trim() }.lastOrNull { it.startsWith("/") && File(it).exists() }
             if (path == null) {
-                recordFailure(appContext, processId, url, inputData.getString(KEY_LABEL), "yt-dlp finished without a file")
+                recordFailure(appContext, processId, url, inputData.getString(KEY_TITLE) ?: inputData.getString(KEY_LABEL), "yt-dlp finished without a file")
                 done(nm, notifyId, "Download failed", "yt-dlp finished without a file")
                 return Result.failure()
             }
             DownloadStorageManager.registerCompletedFile(appContext, File(path))
             recordHistory(appContext, path)
-            done(nm, notifyId, "Download complete", File(path).name)
+            // "Download complete" with Open | Share, like the engine's downloads.
+            FinishedNotifier.complete(appContext, processId, path)
             Result.success(workDataOf(KEY_PATH to path))
         } catch (e: Exception) {
             if (isStopped) YoutubeDL.getInstance().destroyProcessById(processId)
@@ -100,7 +107,7 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             }
             val msg = MediaExtractor.friendlyErrorFor(e.message)
             android.util.Log.e("YtDlpWorker", "yt-dlp download failed for $url: ${e.message}")
-            recordFailure(appContext, processId, url, inputData.getString(KEY_LABEL), msg)
+            recordFailure(appContext, processId, url, inputData.getString(KEY_TITLE) ?: inputData.getString(KEY_LABEL), msg)
             done(nm, notifyId, "Download failed", msg)
             Result.failure(workDataOf(KEY_ERROR to msg))
         }
@@ -154,6 +161,8 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         const val KEY_NAME = "name"
         const val KEY_PATH = "path"
         const val KEY_ERROR = "error"
+        const val KEY_TITLE = "title"
+        const val KEY_PERCENT = "percent"
         const val TAG = "downloadforge_ytdlp"
         private const val NOTIFICATION_BASE = 12000
         private const val HISTORY = "ytdlp_history"
@@ -193,7 +202,7 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
 
         fun enqueue(
             context: Context, url: String, height: Int? = null, format: String? = null, label: String? = null,
-            directory: String? = null, name: String? = null,
+            directory: String? = null, name: String? = null, title: String? = null,
         ) {
             val data = workDataOf(
                 KEY_URL to url,
@@ -201,7 +210,8 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
                 KEY_FORMAT to format,
                 KEY_LABEL to label,
                 KEY_DIR to directory,
-                KEY_NAME to name
+                KEY_NAME to name,
+                KEY_TITLE to title
             )
             val request = OneTimeWorkRequestBuilder<YtDlpDownloadWorker>()
                 .setInputData(data)

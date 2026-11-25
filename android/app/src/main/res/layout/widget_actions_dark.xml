@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Board "MobWidget" (dark): the two small tiles, Paste link and Pause all. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="horizontal">
+    <LinearLayout android:id="@+id/action_paste" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1"
+        android:layout_marginHorizontal="4dp" android:background="@drawable/widget_bg_dark" android:gravity="center"
+        android:orientation="vertical" android:padding="12dp">
+        <ImageView android:layout_width="28dp" android:layout_height="28dp" android:src="@drawable/ic_widget_paste_dark" android:importantForAccessibility="no" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="6dp"
+            android:text="@string/paste_link" android:textColor="@color/df_dark_text" android:textSize="13sp" android:textStyle="bold" />
+    </LinearLayout>
+    <LinearLayout android:id="@+id/action_pause" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1"
+        android:layout_marginHorizontal="4dp" android:background="@drawable/widget_bg_dark" android:gravity="center"
+        android:orientation="vertical" android:padding="12dp">
+        <ImageView android:layout_width="28dp" android:layout_height="28dp" android:src="@drawable/ic_widget_pause_dark" android:importantForAccessibility="no" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="6dp"
+            android:text="@string/pause_all" android:textColor="@color/df_dark_text" android:textSize="13sp" android:textStyle="bold" />
+    </LinearLayout>
+</LinearLayout>
