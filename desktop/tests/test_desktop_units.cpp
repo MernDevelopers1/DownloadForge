@@ -48,6 +48,7 @@
 #include <QToolButton>
 #include <QMap>
 #include <QHeaderView>
+#include <QSlider>
 #include <QFrame>
 #include "MainWindow.h"
 #include "CategoryTreeView.h"
@@ -3285,6 +3286,181 @@ private slots:
         const QImage img = table->viewport()->grab().toImage();
         QCOMPARE(img.pixelColor(cell.left() + 8, cell.center().y()), QColor(ThemeTokens::kDark.raised));
         QCOMPARE(img.pixelColor(cell.left() + 60, cell.top() + 3), QColor(ThemeTokens::kDark.background));
+    }
+
+    // P13-3, board "SiteManager": "Site logins" with the saved sites in a side list (address,
+    // then user name), caps-labelled fields, the keyring note, and Remove (danger) ... Close |
+    // Save (accent). The list survives a reopen (desktop index: the FFI cannot list logins).
+    void siteManagerFollowsTheBoardLayout()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        QSettings().remove("siteLogins");
+        TempEngine e;
+        {
+            SiteManagerDialog dlg(e.h);
+            dlg.resize(700, 540);
+            dlg.show();
+            QApplication::processEvents();
+            QCOMPARE(dlg.findChild<QLabel*>("lblTitle")->text(), QString("Site logins"));
+            auto* side = dlg.findChild<QFrame*>("siteSide");
+            QVERIFY(side && side->isAncestorOf(dlg.listWidget()));
+            const QImage sideImg = side->grab().toImage();
+            QCOMPARE(sideImg.pixelColor(6, sideImg.height() - 70), QColor(ThemeTokens::kDark.backgroundDeep));
+            QCOMPARE(dlg.listWidget()->count(), 0);
+
+            QStringList caps;
+            for (QLabel* l : dlg.findChildren<QLabel*>())
+                if (l->property("dfCaps").toBool() && l->buddy()) caps << l->text();
+            for (const char* want : {"SITE &ADDRESS", "&USER NAME", "&PASSWORD"})
+                QVERIFY2(caps.contains(QLatin1String(want)), want);
+            auto* note = dlg.findChild<QLabel*>("lblKeyringNote");
+            QVERIFY(note && note->text().contains("keyring"));
+            const QImage noteImg = note->grab().toImage();
+            QCOMPARE(noteImg.pixelColor(noteImg.width() / 2, 2), QColor(ThemeTokens::kDark.successBg));
+
+            auto* remove = dlg.findChild<QPushButton*>("btnRemove");
+            auto* close = dlg.findChild<QPushButton*>("btnClose");
+            auto* save = dlg.findChild<QPushButton*>("btnSave");
+            QVERIFY(remove && close && save);
+            QVERIFY(remove->property("danger").toBool() && save->property("accent").toBool());
+            QCOMPARE(save->text(), QString("Save"));
+            QVERIFY(remove->mapTo(&dlg, QPoint()).x() < close->mapTo(&dlg, QPoint()).x());
+            QVERIFY(close->mapTo(&dlg, QPoint()).x() < save->mapTo(&dlg, QPoint()).x());
+
+            dlg.findChild<QLineEdit*>("editPattern")->setText("files.example.com");
+            dlg.findChild<QLineEdit*>("editUsername")->setText("max");
+            dlg.findChild<QLineEdit*>("editPassword")->setText("hunter2hunter");
+            save->click();
+            QTRY_COMPARE_WITH_TIMEOUT(dlg.listWidget()->count(), 1, 5000);
+            QCOMPARE(dlg.listWidget()->item(0)->text(), QString("files.example.com"));
+            QCOMPARE(dlg.listWidget()->item(0)->data(TwoLineDelegate::SubtitleRole).toString(), QString("max"));
+            QVERIFY(note->text().startsWith("Saved"));
+        }
+        {
+            // Reopened: the saved site is listed; Remove forgets it.
+            SiteManagerDialog dlg(e.h);
+            QCOMPARE(dlg.listWidget()->count(), 1);
+            QCOMPARE(dlg.listWidget()->item(0)->data(TwoLineDelegate::SubtitleRole).toString(), QString("max"));
+            dlg.listWidget()->setCurrentRow(0);
+            QTRY_COMPARE_WITH_TIMEOUT(dlg.usernameText(), QString("max"), 5000);
+            dlg.findChild<QPushButton*>("btnRemove")->click();
+            QTRY_COMPARE_WITH_TIMEOUT(dlg.listWidget()->count(), 0, 5000);
+        }
+        SiteManagerDialog again(e.h);
+        QCOMPARE(again.listWidget()->count(), 0);
+    }
+
+    // P13-3, board "Batch": "Batch download", the wildcard address with its help line, a preview
+    // card with the file count, QUEUE | SAVE TO, and Cancel | "Add N to queue" (accent).
+    void batchDialogFollowsTheBoardLayout()
+    {
+        TempEngine e;
+        BatchDownloadDialog dlg(e.h);
+        dlg.show();
+        QApplication::processEvents();
+        QCOMPARE(dlg.findChild<QLabel*>("lblTitle")->text(), QString("Batch download"));
+        QStringList caps;
+        for (QLabel* l : dlg.findChildren<QLabel*>())
+            if (l->property("dfCaps").toBool() && l->buddy()) caps << l->text();
+        for (const char* want : {"ADDRESS WITH &WILDCARD", "PREVIEW", "&QUEUE", "SAVE &TO"})
+            QVERIFY2(caps.contains(QLatin1String(want)), want);
+        QCOMPARE(dlg.findChild<QLabel*>("lblHelp")->text().count("[001-250]"), 1);
+        auto* card = dlg.findChild<QFrame*>("previewCard");
+        QVERIFY(card && card->property("dfCard").toBool());
+        auto* count = dlg.findChild<QLabel*>("lblCount");
+        auto* add = dlg.findChild<QPushButton*>("btnAdd");
+        auto* cancel = dlg.findChild<QPushButton*>("btnCancel");
+        QVERIFY(count && add && cancel && card->isAncestorOf(count));
+        QVERIFY(add->property("accent").toBool() && !add->isEnabled());
+        QCOMPARE(count->text(), QString("0 files"));
+
+        dlg.patternEdit()->setText("https://cdn.example.com/photos/img_[001-250].jpg");
+        QCOMPARE(count->text(), QString("250 files"));
+        QCOMPARE(count->property("dfRole").toString(), QString("success"));
+        QVERIFY(add->isEnabled());
+        QCOMPARE(add->text(), QString("Download 250 files"));
+        auto* queue = dlg.findChild<QComboBox*>("comboQueue");
+        queue->setCurrentIndex(queue->findData(QString("Main download queue")));
+        QCOMPARE(add->text(), QString("Add 250 to queue"));
+        dlg.patternEdit()->clear();
+        QVERIFY(!add->isEnabled());
+        QCOMPARE(add->text(), QString("Add to queue"));
+        QVERIFY(cancel->parentWidget() == add->parentWidget() && add->parentWidget()->property("dfFooter").toBool());
+        QVERIFY(cancel->mapTo(&dlg, QPoint()).x() < add->mapTo(&dlg, QPoint()).x());
+    }
+
+    // P13-3, board "SiteGrabber": "Site grabber" with step bars and "STEP n OF 3"; step 1 asks
+    // what to collect (start page, a link-depth slider, file-type boxes, stay on this site),
+    // step 2 holds the limits, step 3 scans. One accent button per step.
+    void siteGrabberFollowsTheBoardLayout()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        TempEngine e;
+        SiteGrabberWizard wiz(e.h);
+        wiz.show();
+        QApplication::processEvents();
+        QCOMPARE(wiz.findChild<QLabel*>("lblTitle")->text(), QString("Site grabber"));
+        auto* step = wiz.findChild<QLabel*>("lblStep");
+        QCOMPARE(step->text(), QString("STEP 1 OF 3"));
+        const auto barColour = [&wiz](int i) {
+            auto* bar = wiz.findChild<QFrame*>(QString("stepBar%1").arg(i));
+            const QImage img = bar->grab().toImage();
+            return img.pixelColor(img.width() / 2, img.height() / 2);
+        };
+        QCOMPARE(barColour(0), QColor(ThemeTokens::kDark.primary));
+        QCOMPARE(barColour(1), QColor(ThemeTokens::kDark.border));
+        auto* pages = wiz.findChild<QStackedWidget*>("grabberPages");
+        QCOMPARE(pages->currentWidget()->findChild<QLabel*>("lblPageTitle")->text(), QString("What should we collect?"));
+
+        // Depth is a slider with its value beside it.
+        auto* slider = wiz.findChild<QSlider*>("depthSlider");
+        QVERIFY(slider);
+        slider->setValue(3);
+        QCOMPARE(wiz.maxDepth(), 3);
+        QCOMPARE(wiz.findChild<QLabel*>("lblDepth")->text(), QString("3"));
+        // File-type boxes add their extensions; nothing ticked means every type.
+        QCOMPARE(wiz.fileTypes(), QString());
+        wiz.findChild<QCheckBox*>("chkTypePdf")->setChecked(true);
+        wiz.findChild<QCheckBox*>("chkTypeArchives")->setChecked(true);
+        auto* custom = wiz.findChild<QCheckBox*>("chkTypeCustom");
+        auto* customEdit = wiz.findChild<QLineEdit*>("fileTypes");
+        QVERIFY(!customEdit->isVisible());
+        custom->setChecked(true);
+        QVERIFY(customEdit->isVisible());
+        customEdit->setText("epub");
+        const QJsonObject cfg = QJsonDocument::fromJson(wiz.configJson()).object();
+        QStringList types;
+        for (const auto& v : cfg["file_types"].toArray()) types << v.toString();
+        QCOMPARE(types, (QStringList{"pdf", "zip", "7z", "rar", "tar", "gz", "epub"}));
+        QCOMPARE(cfg["max_depth"].toInt(), 3);
+        QVERIFY(wiz.findChild<QCheckBox*>("chkSameDomain")->text() == QLatin1String("Stay on this site only"));
+
+        auto* back = wiz.findChild<QPushButton*>("btnBack");
+        auto* next = wiz.findChild<QPushButton*>("btnNext");
+        auto* start = wiz.findChild<QPushButton*>("startBtn");
+        QCOMPARE(back->text(), QString("Cancel"));
+        QVERIFY(next->isVisible() && !start->isVisible());
+        next->click();
+        QCOMPARE(step->text(), QString("STEP 2 OF 3"));
+        QCOMPARE(barColour(1), QColor(ThemeTokens::kDark.primary));
+        QCOMPARE(back->text(), QString("Back"));
+        QVERIFY(!next->isVisible() && start->isVisible());
+        QCOMPARE(start->text(), QString("Next: scan site"));
+        QVERIFY(back->mapTo(&wiz, QPoint()).x() < start->mapTo(&wiz, QPoint()).x());
+        back->click();
+        QCOMPARE(step->text(), QString("STEP 1 OF 3"));
+
+        // A scan that the engine refuses ends on step 3 with "Scan again".
+        ThrottledServer srv(256, 0);
+        wiz.findChild<QLineEdit*>("startUrl")->setText(srv.url(""));
+        next->click();
+        start->click();
+        QCOMPARE(step->text(), QString("STEP 3 OF 3"));
+        QTRY_VERIFY_WITH_TIMEOUT(wiz.statusLabel()->text().contains("Blocked"), 5000);
+        QCOMPARE(start->text(), QString("Scan again"));
+        QVERIFY(start->isVisible() && start->isEnabled());
     }
 };
 

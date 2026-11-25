@@ -141,6 +141,7 @@ QFrame[dfSide="true"] { background-color: @backgroundDeep; border: none; border-
 QListWidget[dfSideList="true"] { background-color: transparent; border: none; border-radius: 0px; padding: 0px; outline: none; }
 QPushButton[dfDashed="true"] { background-color: transparent; color: @active; border: 1px dashed @border; }
 QPushButton[dfDashed="true"]:hover { border-color: @active; }
+QPushButton[dfDashed="true"]:disabled { background-color: @backgroundDeep; color: @muted; border: 1px dashed @border; }
 QToolButton[dfDay="true"] { min-width: 40px; max-width: 40px; min-height: 40px; max-height: 40px; padding: 0px; border-radius: 14px; background-color: @raised; color: @text; border: 1px solid @border; font-weight: 600; }
 QToolButton[dfDay="true"]:checked { background-color: @primary; color: @onPrimary; border-color: @primary; }
 QToolButton[dfDay="true"]:hover { border-color: @active; }
@@ -151,6 +152,8 @@ QFrame[dfRule="true"] { background-color: @border; border: none; min-height: 1px
 QLabel[dfNote="success"] { background-color: @successBg; color: @successText; border-radius: @radiuspx; padding: 10px 14px; }
 QLabel[dfNote="warning"] { background-color: @warningBg; color: @warningText; border-radius: @radiuspx; padding: 10px 14px; }
 QLabel[dfMono="true"] { font-family: "@fontMono", monospace; font-size: 12px; }
+QFrame[dfStep="on"] { background-color: @primary; border: none; border-radius: 3px; }
+QFrame[dfStep="off"] { background-color: @border; border: none; border-radius: 3px; }
 QLabel[dfBadge="true"] { background-color: @raised; color: @warningText; border-radius: @radiuspx; font-family: "@fontMono", monospace; font-size: 13px; font-weight: 600; }
 
 *[dfRole="muted"] { color: @muted; }

@@ -18,12 +18,16 @@ constexpr uint32_t kEveryDay = 0x7F;
 constexpr uint32_t kWeekdays = 0x3E; // Mon..Fri (bit 0 = Sunday)
 constexpr uint32_t kWeekends = 0x41;
 
+QString filesText(uint32_t n)
+{
+    return n == 1 ? QObject::tr("1 file") : QObject::tr("%1 files").arg(n);
+}
+
 // The second line of a queue row: "Off", "Daily · 02:00", "Weekdays · 02:00 · 4 files".
 QString queueSummary(const df_queue_info_t& q)
 {
     if (q.schedule_type == DF_SCHEDULE_MANUAL || q.start_time_secs == DF_TIME_NONE) {
-        return q.queued_count > 0 ? QObject::tr("Off · %n file(s)", nullptr, int(q.queued_count))
-                                  : QObject::tr("Off");
+        return q.queued_count > 0 ? QObject::tr("Off · %1").arg(filesText(q.queued_count)) : QObject::tr("Off");
     }
     QString when;
     const uint32_t mask = q.schedule_type == DF_SCHEDULE_WEEKLY ? (q.days_mask & kEveryDay) : kEveryDay;
@@ -42,7 +46,7 @@ QString queueSummary(const df_queue_info_t& q)
     }
     const uint32_t s = uint32_t(q.start_time_secs % 86400);
     QString text = QStringLiteral("%1 · %2").arg(when, QTime(int(s / 3600), int((s % 3600) / 60)).toString(QStringLiteral("HH:mm")));
-    if (q.queued_count > 0) text += QObject::tr(" · %n file(s)", nullptr, int(q.queued_count));
+    if (q.queued_count > 0) text += QStringLiteral(" · ") + filesText(q.queued_count);
     return text;
 }
 

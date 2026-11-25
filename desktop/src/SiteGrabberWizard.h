@@ -6,6 +6,11 @@
 #include <QCheckBox>
 #include <QPushButton>
 #include <QLabel>
+#include <QFrame>
+#include <QList>
+#include <QPair>
+#include <QSlider>
+#include <QStackedWidget>
 #include <QString>
 #include "downloadforge.h"
 
@@ -36,9 +41,24 @@ private slots:
     void onStartCrawl();
 
 private:
+    // Board "SiteGrabber": 1 what to collect, 2 limits and filters, 3 scan. The file choice
+    // that follows is the Link Picker.
+    void showStep(int step);
+
+private:
     df_engine_handle_t m_engineHandle = nullptr;
     QLineEdit* m_urlEdit = nullptr;
-    QSpinBox* m_depthSpin = nullptr;
+    QSlider* m_depthSlider = nullptr;
+    QLabel* m_depthValue = nullptr;
+    QStackedWidget* m_pages = nullptr;
+    QLabel* m_stepLabel = nullptr;
+    QFrame* m_stepBars[3]{};
+    QLabel* m_scanTitle = nullptr;
+    QPushButton* m_backBtn = nullptr;
+    QPushButton* m_nextBtn = nullptr;
+    // File-type boxes and the extensions each adds; "Custom..." shows the free list.
+    QList<QPair<QCheckBox*, QString>> m_typeBoxes;
+    QCheckBox* m_customTypes = nullptr;
     QCheckBox* m_sameDomainCheck = nullptr;
     QLineEdit* m_fileTypesEdit = nullptr;
     QCheckBox* m_robotsCheck = nullptr;

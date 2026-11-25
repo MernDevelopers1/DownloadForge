@@ -1,6 +1,9 @@
 #include "BatchDownloadDialog.h"
 #include "downloadforge.h"
 #include "AppPaths.h"
+#include "AppTheme.h"
+#include "DialogParts.h"
+#include <QFrame>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -12,36 +15,66 @@
 BatchDownloadDialog::BatchDownloadDialog(df_engine_handle_t engine, QWidget* parent)
     : QDialog(parent)
 {
+    using namespace DialogParts;
     setWindowTitle(tr("Batch Download with Wildcards"));
-    resize(560, 420);
+    resize(580, 520);
 
     auto* mainLayout = new QVBoxLayout(this);
+    mainLayout->setContentsMargins(0, 0, 0, 0);
+    mainLayout->setSpacing(0);
+    mainLayout->addWidget(header(this, tr("Batch download")));
 
-    auto* patternHeader = new QLabel(tr("URL Pattern (e.g. http://example.com/file_[001-050].jpg or [a-z]):"), this);
-    mainLayout->addWidget(patternHeader);
+    auto* body = new QWidget(this);
+    auto* col = new QVBoxLayout(body);
+    col->setContentsMargins(22, 18, 22, 18);
+    col->setSpacing(12);
 
-    m_patternEdit = new QLineEdit(this);
-    m_patternEdit->setPlaceholderText("http://example.com/archive_[001-020].zip");
-    mainLayout->addWidget(m_patternEdit);
+    m_patternEdit = new QLineEdit(body); // the first line edit (tests look it up)
+    m_patternEdit->setObjectName("editPattern");
+    m_patternEdit->setPlaceholderText("https://cdn.example.com/photos/img_[001-250].jpg");
+    m_patternEdit->setStyleSheet(QStringLiteral("font-family: \"%1\", monospace;").arg(QLatin1String(ThemeTokens::kFontMono)));
+    field(col, tr("ADDRESS WITH &WILDCARD"), m_patternEdit);
 
-    m_countLabel = new QLabel(tr("0 URLs generated"), this);
-    mainLayout->addWidget(m_countLabel);
+    const QString mono = QStringLiteral("<span style=\"font-family:'%1',monospace\">%2</span>").arg(QLatin1String(ThemeTokens::kFontMono));
+    auto* help = new QLabel(tr("Use %1 for numbers, %2 for letters, and add a step like %3.")
+                                .arg(mono.arg("[001-250]"), mono.arg("[a-z]"), mono.arg("[1-99:2]")), body);
+    help->setObjectName("lblHelp");
+    help->setTextFormat(Qt::RichText);
+    help->setWordWrap(true);
+    setThemeRole(help, "muted");
+    col->addWidget(help);
 
-    m_previewList = new QListWidget(this);
-    mainLayout->addWidget(m_previewList, 1);
+    // Preview card: caps "PREVIEW", the file count (success), the expanded addresses.
+    auto* card = new QFrame(body);
+    card->setObjectName("previewCard");
+    card->setProperty("dfCard", true);
+    auto* cardCol = new QVBoxLayout(card);
+    cardCol->setContentsMargins(14, 12, 14, 12);
+    cardCol->setSpacing(6);
+    auto* cardHead = new QHBoxLayout();
+    m_previewList = new QListWidget(card);
+    m_previewList->setObjectName("listPreview");
+    m_previewList->setAccessibleName(tr("Preview of the addresses"));
+    m_previewList->setFrameShape(QFrame::NoFrame);
+    m_previewList->setStyleSheet(QStringLiteral(
+        "QListWidget { background: transparent; border: none; font-family: \"%1\", monospace; font-size: 12px; }")
+                                     .arg(QLatin1String(ThemeTokens::kFontMono)));
+    setThemeRole(m_previewList, "muted");
+    cardHead->addWidget(caps(tr("PREVIEW"), m_previewList, card), 1);
+    m_countLabel = new QLabel(tr("0 files"), card);
+    m_countLabel->setObjectName("lblCount");
+    m_countLabel->setProperty("dfMono", true);
+    setThemeRole(m_countLabel, "muted");
+    cardHead->addWidget(m_countLabel);
+    cardCol->addLayout(cardHead);
+    cardCol->addWidget(m_previewList, 1);
+    col->addWidget(card, 1);
 
-    auto* dirLayout = new QHBoxLayout();
-    dirLayout->addWidget(new QLabel(tr("Save to:"), this));
-    m_dirEdit = new QLineEdit(this);
-    m_dirEdit->setText(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
-    dirLayout->addWidget(m_dirEdit, 1);
-    m_browseBtn = new QPushButton(tr("Browse..."), this);
-    dirLayout->addWidget(m_browseBtn);
-    mainLayout->addLayout(dirLayout);
-
-    auto* queueLayout = new QHBoxLayout();
-    queueLayout->addWidget(new QLabel(tr("Queue:"), this));
-    m_queueCombo = new QComboBox(this);
+    // QUEUE | SAVE TO
+    auto* row = new QHBoxLayout();
+    row->setSpacing(14);
+    m_queueCombo = new QComboBox(body); // the first combo (tests look it up)
+    m_queueCombo->setObjectName("comboQueue");
     m_queueCombo->addItem(tr("None (start now)"), QString());
     df_queue_info_t* queues = nullptr;
     uint32_t count = 0;
@@ -52,23 +85,56 @@ BatchDownloadDialog::BatchDownloadDialog(df_engine_handle_t engine, QWidget* par
         }
         df_queue_list_free(queues, count);
     }
-    queueLayout->addWidget(m_queueCombo, 1);
-    mainLayout->addLayout(queueLayout);
+    auto* queueCol = new QVBoxLayout();
+    field(queueCol, tr("&QUEUE"), m_queueCombo);
+    row->addLayout(queueCol, 1);
+    m_dirEdit = new QLineEdit(body);
+    m_dirEdit->setObjectName("editDir");
+    m_dirEdit->setText(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
+    m_browseBtn = new QPushButton(tr("Browse..."), body);
+    auto* dirRow = new QHBoxLayout();
+    dirRow->setSpacing(8);
+    dirRow->addWidget(m_dirEdit, 1);
+    dirRow->addWidget(m_browseBtn);
+    auto* dirCol = new QVBoxLayout();
+    field(dirCol, tr("SAVE &TO"), m_dirEdit, dirRow);
+    row->addLayout(dirCol, 1);
+    col->addLayout(row);
+    mainLayout->addWidget(body, 1);
 
-    auto* btnLayout = new QHBoxLayout();
-    btnLayout->addStretch();
-    m_okBtn = new QPushButton(tr("OK"), this);
-    m_okBtn->setProperty("accent", true); // the dialog's main action (P13-3)
-    m_okBtn->setEnabled(false);
-    btnLayout->addWidget(m_okBtn);
+    QHBoxLayout* btnLayout = nullptr;
+    mainLayout->addWidget(footer(this, &btnLayout));
+    btnLayout->addStretch(1);
     m_cancelBtn = new QPushButton(tr("Cancel"), this);
+    m_cancelBtn->setObjectName("btnCancel");
     btnLayout->addWidget(m_cancelBtn);
-    mainLayout->addLayout(btnLayout);
+    m_okBtn = new QPushButton(this);
+    m_okBtn->setObjectName("btnAdd");
+    m_okBtn->setProperty("accent", true); // the dialog's main action (P13-3)
+    m_okBtn->setDefault(true);
+    btnLayout->addWidget(m_okBtn);
+    updateMainButton();
 
     connect(m_patternEdit, &QLineEdit::textChanged, this, &BatchDownloadDialog::onPatternChanged);
+    connect(m_queueCombo, &QComboBox::currentIndexChanged, this, &BatchDownloadDialog::updateMainButton);
     connect(m_browseBtn, &QPushButton::clicked, this, &BatchDownloadDialog::onBrowseDirectory);
     connect(m_okBtn, &QPushButton::clicked, this, &BatchDownloadDialog::onAccept);
     connect(m_cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+}
+
+void BatchDownloadDialog::updateMainButton()
+{
+    const int n = int(m_urls.size());
+    const bool queued = !targetQueue().isEmpty();
+    if (n == 0) {
+        m_okBtn->setText(queued ? tr("Add to queue") : tr("Download"));
+    } else {
+        m_okBtn->setText(queued ? tr("Add %1 to queue").arg(n)
+                                : (n == 1 ? tr("Download 1 file") : tr("Download %1 files").arg(n)));
+    }
+    m_okBtn->setEnabled(n > 0);
+    m_countLabel->setText(n == 1 ? tr("1 file") : tr("%1 files").arg(n));
+    setThemeRole(m_countLabel, n > 0 ? "success" : "muted");
 }
 
 void BatchDownloadDialog::onPatternChanged() {
@@ -77,8 +143,7 @@ void BatchDownloadDialog::onPatternChanged() {
     m_urls.clear();
 
     if (pat.isEmpty() || !pat.contains('[') || !pat.contains(']')) {
-        m_countLabel->setText(tr("0 URLs generated"));
-        m_okBtn->setEnabled(false);
+        updateMainButton();
         return;
     }
 
@@ -95,11 +160,10 @@ void BatchDownloadDialog::onPatternChanged() {
         df_string_free(out_json);
     }
 
-    m_countLabel->setText(tr("%1 URLs generated").arg(m_urls.size()));
     for (const QString& u : m_urls) {
         m_previewList->addItem(u);
     }
-    m_okBtn->setEnabled(!m_urls.isEmpty());
+    updateMainButton();
 }
 
 void BatchDownloadDialog::onBrowseDirectory() {
