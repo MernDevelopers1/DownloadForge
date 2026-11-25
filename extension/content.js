@@ -9,6 +9,66 @@
       if (Array.isArray(sites) && sites.includes(location.hostname)) siteDisabled = true;
     }).catch(() => {});
   } catch {}
+  // Phase 13 (P13-4): the extension's switches from the popup and the options page: the theme
+  // (System / Dark / Light) and whether the floating button shows at all.
+  let prefs = {};
+  const prefsLoaded = (async () => {
+    try { const data = await api.storage.local.get('prefs'); prefs = data?.prefs && typeof data.prefs === 'object' ? data.prefs : {}; } catch {}
+  })();
+  const buttonsOn = () => prefs.show_button !== false;
+  function applyTheme(host) {
+    const theme = prefs.theme;
+    if (theme === 'dark' || theme === 'light') host.setAttribute?.('data-theme', theme);
+    else host.removeAttribute?.('data-theme'); // System: the tokens follow the OS
+  }
+  // The page cannot style the host: everything is reset with !important (an inline !important
+  // beats any page rule), and all the look lives inside the closed Shadow DOM.
+  const HOST_CSS = 'all:initial !important;position:fixed !important;z-index:2147483647 !important;pointer-events:auto !important;display:none !important';
+  // `all:initial !important` on the host also beats plain inline values, so these are important too.
+  function hostStyle(host, prop, value) {
+    host.style[prop] = value;
+    host.style.setProperty?.(prop, value, 'important');
+  }
+  function showHost(host, on) { hostStyle(host, 'display', on ? 'block' : 'none'); }
+  const ICON_DOWNLOAD = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>';
+  // Boards "Browser" and "BrowserStates", drawn from the design tokens (theme-tokens.js).
+  const BUTTON_CSS = ':host{all:initial;font-family:var(--df-font-text);color:var(--df-text)}*{box-sizing:border-box}'
+    + '.bar{display:flex;align-items:center;justify-content:flex-end;gap:6px;filter:drop-shadow(0 6px 18px rgba(0,0,0,.35))}'
+    + '.download{all:unset;box-sizing:border-box;cursor:pointer;height:44px;padding:0 18px 0 12px;border-radius:16px;display:inline-flex;align-items:center;gap:10px;font:600 14px var(--df-font-text);white-space:nowrap;background:var(--df-primary);color:var(--df-on-primary);border:1px solid var(--df-primary)}'
+    + '.download:focus-visible,.dismiss:focus-visible,.row:focus-visible{outline:2px solid var(--df-active);outline-offset:2px}'
+    + '.download[data-state="finding"]{background:var(--df-raised);color:var(--df-text);border-color:var(--df-border);cursor:progress}'
+    + '.download[data-state="sent"]{background:var(--df-success-bg);color:var(--df-success-text);border-color:var(--df-success-text)}'
+    + '.download[data-state="error"]{background:var(--df-warning-bg);color:var(--df-warning-text);border-color:var(--df-warning-text)}'
+    + '.icon{width:20px;height:20px;flex:none}'
+    + '.dismiss{all:unset;box-sizing:border-box;cursor:pointer;width:32px;height:32px;border-radius:12px;display:inline-flex;align-items:center;justify-content:center;background:var(--df-surface);color:var(--df-muted);border:1px solid var(--df-border);font:16px/1 var(--df-font-text)}'
+    + '.dismiss:hover{color:var(--df-danger-text);border-color:var(--df-danger-text)}'
+    + '.chooser{position:fixed;width:min(340px,calc(100vw - 12px));max-height:min(380px,60vh);overflow:auto;padding:8px;border-radius:16px;background:var(--df-surface);border:1px solid var(--df-border);box-shadow:0 18px 50px rgba(0,0,0,.45);color:var(--df-text)}'
+    + '.caption{margin:0;padding:8px 10px 6px;font:500 11px var(--df-font-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--df-muted)}'
+    + '.message{margin:0;padding:8px 10px;font:13px/1.45 var(--df-font-text);color:var(--df-muted)}.message:empty{display:none}'
+    + '.row{all:unset;box-sizing:border-box;cursor:pointer;width:100%;min-height:48px;padding:6px 10px;border-radius:12px;display:flex;align-items:center;gap:10px;color:var(--df-text);font:14px var(--df-font-text)}'
+    + '.row:hover:not(:disabled){background:var(--df-raised)}.row:disabled{color:var(--df-muted);cursor:not-allowed}'
+    + '.q{min-width:56px;font-weight:600}.note{flex:1;min-width:0;color:var(--df-muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.size{font:500 12px var(--df-font-mono)}'
+    + '.row.playlist{color:var(--df-active);font-weight:600}.row.hide{color:var(--df-muted);font-size:13px;min-height:40px;margin-top:6px;border-top:1px solid var(--df-border);border-radius:0 0 12px 12px}';
+  const shadowStyle = () => `<style>${BUTTON_CSS}${globalThis.DF_THEME_CSS || ''}</style>`;
+  const BUTTON_TEXT = {finding: 'Finding qualities…', sent: 'Added to DownloadForge', error: 'Open DownloadForge first'};
+  const appMissing = message => /native messaging host not found|not running|disconnected|could not establish connection|not installed/i.test(message || '');
+  function sizeText(bytes) {
+    if (!bytes) return '';
+    if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(1)} GB`;
+    if (bytes >= 1048576) return `${Math.round(bytes / 1048576)} MB`;
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  try {
+    api.storage.onChanged?.addListener((changes, area) => {
+      if (area !== 'local' || !changes.prefs) return;
+      prefs = changes.prefs.newValue && typeof changes.prefs.newValue === 'object' ? changes.prefs.newValue : {};
+      for (const record of records) applyTheme(record.host);
+      if (playlistHost) applyTheme(playlistHost);
+      if (!buttonsOn() && playlistHost) { playlistHost.remove(); playlistHost = null; }
+      if (buttonsOn()) scan();
+      position();
+    });
+  } catch {}
   const seen = new WeakSet();
   const records = new Set();
   let pending = false;
@@ -331,7 +391,7 @@
   let playlistHost = null;
   function ensurePlaylistButton() {
     const pl = playlistInfo();
-    if (!pl || siteDisabled) {
+    if (!pl || siteDisabled || !buttonsOn()) {
       if (playlistHost) { playlistHost.remove(); playlistHost = null; }
       return;
     }
@@ -345,34 +405,52 @@
     if (playlistHost && document.documentElement.contains(playlistHost)) return;
 
     playlistHost = document.createElement('div');
-    playlistHost.style.cssText = 'position:fixed;top:60px;right:20px;z-index:2147483647;pointer-events:auto';
+    playlistHost.style.cssText = HOST_CSS.replace('display:none !important', 'top:60px !important;right:20px !important;display:block !important');
+    applyTheme(playlistHost);
     const shadow = playlistHost.attachShadow({mode:'closed'});
-    shadow.innerHTML = '<style>:host{font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#f0f6fc}.btn{font:inherit;font-size:12px;font-weight:600;background:rgba(13,17,23,0.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:#f0f6fc;border:1px solid rgba(0,229,255,0.4);border-radius:6px;cursor:pointer;height:32px;padding:0 14px;display:inline-flex;align-items:center;gap:6px;box-shadow:0 4px 14px rgba(0,0,0,0.6);transition:all .15s ease}.btn:hover{background:rgba(22,27,34,0.98);border-color:#00e5ff;color:#00e5ff;box-shadow:0 0 12px rgba(0,229,255,0.4)}</style><button class="btn" type="button">⚡ Download playlist' + (pl.count ? ' (' + pl.count + ')' : '') + '</button>';
-    const btn = shadow.querySelector('.btn');
+    const label = 'Download playlist' + (pl.count ? ' (' + pl.count + ')' : '');
+    shadow.innerHTML = shadowStyle() + '<div class="bar"><button class="download" type="button" data-state="ready">' + ICON_DOWNLOAD + '<span class="label">' + label + '</span></button></div>';
+    const btn = shadow.querySelector('.download');
+    const btnLabel = shadow.querySelector('.label') || {};
     btn.onclick = async (e) => {
       e.preventDefault(); e.stopPropagation();
       btn.disabled = true;
-      btn.textContent = 'Opening DownloadForge…';
-      try {
-        await send({action: 'playlist', url: pl.url});
-      } catch (err) {}
+      if (btn.dataset) btn.dataset.state = 'finding';
+      btnLabel.textContent = 'Opening DownloadForge…';
+      let ok = false;
+      try { ok = !!(await send({action: 'playlist', url: pl.url}))?.ok; } catch (err) {}
       btn.disabled = false;
-      btn.textContent = '⚡ Download playlist' + (pl.count ? ' (' + pl.count + ')' : '');
+      if (btn.dataset) btn.dataset.state = ok ? 'sent' : 'ready';
+      btnLabel.textContent = ok ? BUTTON_TEXT.sent : label;
+      if (ok) setTimeout(() => { if (btn.dataset) btn.dataset.state = 'ready'; btnLabel.textContent = label; }, 3000);
     };
     document.documentElement.appendChild(playlistHost);
   }
 
   function attachMedia(video, isImage = false) {
-    if (seen.has(video)) return;
+    if (seen.has(video) || !buttonsOn()) return;
     const initialSrc = video.currentSrc || video.src || '';
     if (!isImage && /tiktok_web_login_static/i.test(initialSrc)) return;
     seen.add(video);
     const host = document.createElement('div');
-    host.style.cssText = 'position:fixed;z-index:2147483647;display:none;pointer-events:auto';
+    host.style.cssText = HOST_CSS;
+    applyTheme(host);
     const shadow = host.attachShadow({mode:'closed'});
-    shadow.innerHTML = '<style>:host{font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#f0f6fc}.bar{display:flex;justify-content:flex-end;align-items:stretch;filter:drop-shadow(0 4px 14px rgba(0,0,0,0.6))}.download,.dismiss{font:inherit;font-size:12px;font-weight:600;background:rgba(13,17,23,0.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:#f0f6fc;border:1px solid rgba(0,229,255,0.4);cursor:pointer;height:28px;transition:all .15s ease}.download{border-radius:6px 0 0 6px;padding:0 12px;display:inline-flex;align-items:center;gap:5px}.download:hover{background:rgba(22,27,34,0.98);border-color:#00e5ff;color:#00e5ff;box-shadow:0 0 12px rgba(0,229,255,0.4)}.download:disabled{opacity:.5;cursor:not-allowed}.dismiss{width:26px;padding:0;border-left:0;border-radius:0 6px 6px 0;font-size:15px;line-height:26px;color:#8b949e}.dismiss:hover{background:rgba(22,27,34,0.98);border-color:#ff7b72;color:#ff7b72}.chooser{position:fixed;background:rgba(13,17,23,0.96);backdrop-filter:blur(16px);color:#f0f6fc;padding:6px;border:1px solid rgba(0,229,255,0.45);border-radius:8px;width:min(420px,calc(100vw - 12px));box-shadow:0 8px 30px rgba(0,0,0,0.7),0 0 16px rgba(0,229,255,0.25);max-height:min(340px,55vh);overflow:auto}.chooser p{margin:4px 6px 8px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:#00e5ff}.row{display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:4px;padding:6px 9px;font:12px inherit;color:#f0f6fc;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:all .12s ease}.row:hover:not(:disabled),.row:focus-visible{background:rgba(0,229,255,0.16);color:#00e5ff;outline:none}.row:disabled{color:#484f58}</style><div class="bar"><button class="download" type="button">⚡ DownloadForge ▾</button><button class="dismiss" type="button" title="Hide DownloadForge panel" aria-label="Hide DownloadForge panel">×</button></div>';
+    shadow.innerHTML = shadowStyle() + '<div class="bar"><button class="download" type="button" data-state="ready">' + ICON_DOWNLOAD
+      + '<span class="label"></span></button><button class="dismiss" type="button" title="Hide this button" aria-label="Hide this button">×</button></div>';
     const button = shadow.querySelector('.download');
+    const buttonLabel = shadow.querySelector('.label');
     const dismiss = shadow.querySelector('.dismiss');
+    // ready | finding | sent | error (board "BrowserStates"); sent and error go back to ready.
+    let stateTimer;
+    const setState = state => {
+      clearTimeout(stateTimer);
+      if (button.dataset) button.dataset.state = state;
+      if (buttonLabel) buttonLabel.textContent = BUTTON_TEXT[state] || (isImage ? 'Download this media' : 'Download this video');
+      button.disabled = state === 'finding';
+      if (state === 'sent' || state === 'error') stateTimer = setTimeout(() => setState('ready'), 3000);
+    };
+    setState('ready');
     const record = {video, host, shadow, dismissed:false}; records.add(record);
     resizeObserver.observe(video);
     document.documentElement.appendChild(host);
@@ -394,7 +472,7 @@
       event.preventDefault();event.stopPropagation();
       record.dismissed=true;
       shadow.querySelector('.chooser')?.remove();
-      host.style.display='none';
+      showHost(host, false);
     });
     button.addEventListener('click', async event => {
       event.preventDefault(); event.stopPropagation();
@@ -403,12 +481,16 @@
         const old = shadow.querySelector('.chooser'); if(old) { old.remove(); position(); return; }
         closeChoosers(record);
         const chooser=document.createElement('div'); chooser.className='chooser';
-        const hint=document.createElement('p'); hint.textContent=isImage ? 'Checking available media items…' : 'Checking available video formats…';
-        chooser.append(hint); shadow.append(chooser); position();
+        const caption=document.createElement('p'); caption.className='caption';
+        const hint=document.createElement('p'); hint.className='message'; hint.textContent=BUTTON_TEXT.finding;
+        chooser.append(caption, hint); shadow.append(chooser); position();
+        setState('finding');
         try {
           const result=await send({action:'listForFrame'});
           if(!result?.ok)throw new Error(result?.error||'Could not list media formats.');
-          hint.textContent='Choose a format to download';
+          setState('ready');
+          caption.textContent=isImage ? 'Choose an item' : 'Choose quality';
+          hint.textContent='';
           let candidates=result?.items||[];
           const ttItems = !isImage ? await inspectTikTok(video).catch(() => null) : null;
           const igItems = await inspectInstagram(video).catch(() => null);
@@ -430,21 +512,17 @@
           const pl = !isImage ? playlistInfo() : null;
           if (pl) {
             const plRow = document.createElement('button');
-            plRow.className = 'row';
+            plRow.className = 'row playlist';
             plRow.type = 'button';
-            plRow.style.color = '#00e5ff';
-            plRow.style.fontWeight = 'bold';
-            plRow.style.borderBottom = '1px solid rgba(0,229,255,0.2)';
-            plRow.style.marginBottom = '4px';
-            plRow.textContent = pl.count ? `📥 Download playlist (${pl.count})` : '📥 Download playlist';
+            plRow.textContent = pl.count ? `Download playlist (${pl.count})` : 'Download playlist';
             plRow.onclick = async event => {
               event.preventDefault(); event.stopPropagation(); plRow.disabled = true;
               hint.textContent = 'Opening playlist in DownloadForge…';
               try {
                 const response = await send({action: 'playlist', url: pl.url});
                 globalThis.awesomeMenuResult(response, {
-                  accepted: () => { chooser.remove(); position(); },
-                  rejected: message => { hint.textContent = friendlyError(message); }
+                  accepted: () => { chooser.remove(); setState('sent'); position(); },
+                  rejected: message => { hint.textContent = friendlyError(message); if (appMissing(message)) setState('error'); }
                 });
               } catch(error) { hint.textContent = friendlyError(error.message); }
               plRow.disabled = false;
@@ -456,7 +534,13 @@
             row.title=item.reason||'';
             const format=item.format||(/\.m3u8(?:[?#]|$)/i.test(item.url)?'HLS':/\.(mp4|webm|mp3|m4a|mov|jpg|jpeg|png|webp)(?:[?#]|$)/i.exec(item.url)?.[1]?.toUpperCase()||'Media');
             const title = item.title || (item.asset ? `Video ${item.asset}` : document.title || 'Media');
-            row.textContent = `${index+1}. ${item.quality || format} · ${format} · ${item.audioState}${item.bitrate ? ' · '+Math.round(item.bitrate/1000)+' kbps' : ''}${item.size ? ' · '+(item.size/1048576).toFixed(1)+' MB' : ''} — ${title}`;
+            // Board "Browser": quality | what it is | size; the title in the tooltip.
+            const q=document.createElement('span'); q.className='q'; q.textContent=item.quality || format;
+            const note=document.createElement('span'); note.className='note';
+            note.textContent=[format, item.audioState, item.bitrate ? Math.round(item.bitrate/1000)+' kbps' : ''].filter(Boolean).join(' · ');
+            const size=document.createElement('span'); size.className='size'; size.textContent=sizeText(item.size);
+            row.append(q, note, size);
+            row.title=[`${index+1}. ${title}`, item.reason].filter(Boolean).join(' — ');
             row.onclick=async event=>{
               event.preventDefault();event.stopPropagation();row.disabled=true;
               hint.textContent='Opening download options…';
@@ -464,17 +548,16 @@
                 const filename = item.filename || `${(item.title || 'media').replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim()}.${item.outputFormat || (item.audioState === 'Audio only' ? 'm4a' : 'mp4')}`;
                 const response=await send({action:'download',item:{...item,filename,referer:location.href,startNow:false}});
                 globalThis.awesomeMenuResult(response,{
-                  accepted:()=>{chooser.remove();position();},
-                  rejected:message=>{hint.textContent=friendlyError(message);}
+                  accepted:()=>{chooser.remove();setState('sent');position();},
+                  rejected:message=>{hint.textContent=friendlyError(message);if(appMissing(message))setState('error');}
                 });
-              }catch(error){hint.textContent=friendlyError(error.message);}
+              }catch(error){hint.textContent=friendlyError(error.message);if(appMissing(error.message))setState('error');}
               row.disabled=!!item.unsupported;
             };chooser.append(row);
           });
           const hideRow=document.createElement('button');
-          hideRow.className='row';hideRow.type='button';
-          hideRow.style.color='#8b949e';hideRow.style.borderTop='1px solid rgba(255,255,255,0.1)';hideRow.style.marginTop='4px';
-          hideRow.textContent='🚫 Hide DownloadForge panel on this site';
+          hideRow.className='row hide';hideRow.type='button';
+          hideRow.textContent='Hide the button on this site';
           hideRow.onclick=event=>{
             event.preventDefault();event.stopPropagation();
             siteDisabled=true;
@@ -484,11 +567,14 @@
                 return api.storage.local.set({hidden_sites: Array.from(new Set([...current, location.hostname]))});
               }).catch(()=>{});
             } catch {}
-            for(const rec of records){rec.host.style.display='none';}
+            for(const rec of records){showHost(rec.host,false);}
           };
           chooser.append(hideRow);
           position();
-        } catch(error) {hint.textContent=error.message;}
+        } catch(error) {
+          hint.textContent=friendlyError(error.message);
+          setState(appMissing(error.message) ? 'error' : 'ready');
+        }
         return;
       }
     });
@@ -536,13 +622,13 @@
       const parent=fullscreen && fullscreen !== record.video && fullscreen.contains(record.video) ? fullscreen : document.documentElement;
       if(record.host.parentNode !== parent) parent.appendChild(record.host);
       const rect = record.video.getBoundingClientRect();
-      const visible = !siteDisabled && !scrolling && !record.dismissed && !/tiktok_web_login_static/i.test(record.video.currentSrc || record.video.src || '') && rect.width > 100 && rect.height > 60 && rect.top >= 0 && rect.top < innerHeight-30 && rect.right > 0 && rect.left < innerWidth;
-      record.host.style.display = visible ? 'block' : 'none';
+      const visible = buttonsOn() && !siteDisabled && !scrolling && !record.dismissed && !/tiktok_web_login_static/i.test(record.video.currentSrc || record.video.src || '') && rect.width > 100 && rect.height > 60 && rect.top >= 0 && rect.top < innerHeight-30 && rect.right > 0 && rect.left < innerWidth;
+      showHost(record.host, visible);
       if(!visible)continue;
       const width = record.host.offsetWidth || 180, height = record.host.offsetHeight || 27;
       const above = rect.top >= height + 6;
-      record.host.style.top = `${Math.max(5, Math.min(innerHeight - height - 5,above ? rect.top-height-4 : rect.top+4))}px`;
-      record.host.style.left = `${Math.max(5, Math.min(innerWidth - width - 5, rect.right - width - 8))}px`;
+      hostStyle(record.host, 'top', `${Math.max(5, Math.min(innerHeight - height - 5,above ? rect.top-height-4 : rect.top+4))}px`);
+      hostStyle(record.host, 'left', `${Math.max(5, Math.min(innerWidth - width - 5, rect.right - width - 8))}px`);
       const chooser=record.shadow.querySelector('.chooser');
       if(chooser){
         const chooserWidth=Math.min(410,innerWidth-10), chooserHeight=Math.min(chooser.scrollHeight||330,Math.min(330,innerHeight*.55));
@@ -583,4 +669,11 @@
     }
   }, {capture: true, signal: listeners.signal});
   scan();
+  // The stored switches arrive a moment later: theme the buttons and hide them if turned off.
+  prefsLoaded.then(() => {
+    for (const record of records) applyTheme(record.host);
+    if (playlistHost) applyTheme(playlistHost);
+    if (!buttonsOn() && playlistHost) { playlistHost.remove(); playlistHost = null; }
+    position();
+  });
 })();

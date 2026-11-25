@@ -6,14 +6,15 @@ Implemented by Claude Code on branch `phase-13-design` (the user asked Claude Co
 |---|---|
 | P13-0 desktop (tokens, generator, Dark/Light/System) | ✅ `b0fc5ee` |
 | P13-0 hex grep test | ✅ P13-3 session (`desktopSourcesDefineNoColours`) |
-| P13-0 extension and Android wiring | open |
+| P13-0 extension and Android wiring | ✅ extension (§8); Android open (session D) |
 | P13-1 logo and icons | ✅ `f915945` (§7) |
 | P13-2 main window layout | ✅ `440281b` (§7) |
 | P13-3 dialogs on the tokens, Dark and Light | ✅ colours, controls, live theme switch, screenshots |
 | P13-3 board layouts | ✅ 11 of 11 (§5, §6) |
 | P13-3 the plan's other screens | ✅ Download failed, File exists, Refresh address, Delete confirmation, Speed limiter, About, First run; ❌ Antivirus scan window (no engine event, §6) |
 | P13-3 menus, accessible names / Tab order, fonts | ✅ §6 (fonts bundled, user decision 2026-11-25) |
-| P13-4, P13-5, P13-6, P13-7 (i18n) | open |
+| P13-4 browser extension | ✅ `a8a2139` (§8), Chrome check by the user pending |
+| P13-5, P13-6, P13-7 (i18n) | open (session D) |
 
 ## 1. P13-3: what changed (2026-11-24)
 
@@ -243,3 +244,24 @@ grep for /run/media, /home/... in crates desktop/src include  nothing
 Screenshots: 32 views × Dark/Light = 64 files in `docs/reviews/media/phase13/`. No new crate, npm package or Gradle dependency; the generator uses an already-installed Qt plugin (user decision). No engine, FFI or IPC change (`DF_ABI_VERSION` 13).
 
 **Merge (user decision 2026-11-25):** `phase-13-design` merged into `main` with `--no-ff` as `0ae241d` (local; the user pushes). Verification on `main`: fmt/clippy clean, Rust 410/0/4 (two full runs), extension 110, ctest 5/5, `desktop_units` 117, tokens ok, path grep empty. One run of the first pass failed `download-jni` `test_android_pause_resume_and_remove` (it pauses after a fixed 60 ms sleep); it passed 5 of 5 times alone and in both full runs after. Phase 13 changes no Rust code apart from the `appearance.theme` validator accepting `system` (`b0fc5ee`), so the flake predates it; worth a look in an engine phase. Next: session C (extension) and D (Android, final pass, translations), on a new branch from `main`.
+
+## 8. P13-4 browser extension (2026-11-25, session C)
+
+Branch `phase-13-extension` (from `main` `233a319`), commit `a8a2139`.
+
+| Board | What matches | Differences kept on purpose |
+|---|---|---|
+| Browser, BrowserStates (floating button) | pill "Download this video" on `primary` with the download icon; states **ready**, **finding qualities** (raised), **added to DownloadForge** (success), **open DownloadForge first** (warning, when the native host or the app is missing); "Choose quality" menu with one row per choice: quality \| format · audio · bitrate \| size, then the playlist row and "Hide the button on this site"; × hides it on the page | no quality chip on the button before the menu opens (the app never picks a quality, and the qualities are only known after the lookup) |
+| ExtPopup | logo, "Connected to desktop app" with a dot, pause-capture button, ON THIS PAGE (the media remembered for the tab, extension badge, name, host, a download button each), SETTINGS (capture, cookies), footer | the main button is **"Extension options"**, not "Open DownloadForge": the bridge has no request that brings the desktop window up and Phase 13 changes no bridge/IPC protocol; the size column shows the host (the extension does not know sizes) |
+| CookiePrompt | "Allow cookies for this site?" with the site, Not now \| Allow; Allow is the user gesture that asks the browser for the optional permission | shown inside the popup |
+| ExtOptions | CAPTURE card (capture downloads, show the button, send cookies), IGNORE THESE SITES (field, Add, chips with ×), connection note | an APPEARANCE card (System / Dark / Light) added; the ignored sites add to the desktop's own list (Options > File types), which the extension cannot edit |
+| BrowserMenu | right-click "Download with DownloadForge" and "Download all links on page" | the multi-link panel is the desktop Link Picker (already on its board), not an in-page panel |
+
+- **Theme:** `design/generate-tokens.py` now also writes `extension/theme-tokens.js` (the tokens on `:host` for the closed Shadow DOM; the drift check covers it). `prefs.theme` in `storage.local` drives `data-theme` on the popup, the options page and every button host; System leaves it off so the OS setting applies. The bundled fonts stay desktop-only (the extension falls back to system fonts).
+- **Hostile page CSS:** the host gets `all:initial !important` plus `position`, `z-index`, `display`, `top`, `left` as inline `!important` (an inline `!important` beats any page rule); all looks live in the closed Shadow DOM, and custom properties are not reset by `all`. `fixtures/hostile-css.html` is a page for checking it in Chrome (not shipped).
+- **Extension switches:** `storage.local` `prefs` = `capture_enabled`, `show_button`, `ignored_sites`, `theme`. `background.js` combines the first and third with the desktop's rules (`withPrefs`), so "capture off" hands every download back to the browser.
+- **Tests:** `theme.test.cjs`, `floating-button.test.cjs` (closed Shadow DOM, tokens, stored theme, reset, the four states, the menu rows, the show-button switch), `options.test.cjs` (switches, ignored sites, cookies, connection, manifests: `options_ui`, no new permission), `popup.test.cjs` rewritten (prompt before the request, Not now, hide/show button, capture, page list, theme), `interception.test.cjs` (prefs, menu wording); `instagram-photo.test.cjs` reads a row's text from its spans now. Extension 110 → 124.
+- **Mutations:** 20 killed (tokens in the Shadow DOM, light theme, host reset, `!important` display, finding/sent/error states, show-button switch, size text, capture switch and ignored sites in the rules, cookie prompt, popup theme and capture, ignored-site case and duplicates, System attribute, `:host` selector in the generator, menu wording, the tab's media list).
+- **Not checked by me in a browser:** the user reloads the extension in Chrome (`chrome://extensions`, the reload icon on DownloadForge) and checks the popup, the options page (right-click the icon > Options), the button on a video page in Dark and Light, and `fixtures/hostile-css.html`.
+
+**Verification (2026-11-25):** fmt/clippy clean, Rust 410/0/4, extension 124 pass / 0 fail, ctest 5/5, `desktop_units` 117, tokens ok, path grep empty; `node build.mjs --no-zip` puts the options page and the theme files into `dist/chrome`, `dist/chrome-store` and `dist/firefox`. No new npm package, crate or tool; no new manifest permission; no bridge/IPC change.

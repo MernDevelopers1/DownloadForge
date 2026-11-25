@@ -1,0 +1,22 @@
+<!doctype html>
+<!-- Phase 13 (P13-4): a page whose CSS attacks everything. Serve it over http (content scripts do
+     not run on file://):  cd extension/fixtures && python3 -m http.server 8765
+     then open http://localhost:8765/hostile-css.html with the extension loaded. The floating
+     "Download this video" button must look exactly as on any other page. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Hostile CSS fixture</title>
+<style>
+  * { all: unset !important; font: 40px "Comic Sans MS", cursive !important; color: red !important;
+      background: yellow !important; border: 5px dotted lime !important; transform: rotate(3deg) !important; }
+  div, span, button, svg, p { display: none !important; visibility: hidden !important; opacity: 0 !important; }
+  html, body, video { display: block !important; }
+  video { width: 640px !important; height: 360px !important; margin: 80px !important; background: #000 !important; }
+  :root { --df-primary: hotpink !important; --df-background: lime !important; }
+</style>
+</head>
+<body>
+  <video controls width="640" height="360" src="https://media.example.invalid/hostile.mp4"></video>
+</body>
+</html>

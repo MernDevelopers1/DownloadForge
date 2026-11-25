@@ -1,0 +1,25 @@
+/* Phase 13 (P13-4, board ExtOptions): colours from theme.css (design/tokens.json). */
+*{box-sizing:border-box}
+body{margin:0;background:var(--df-background);color:var(--df-text);font:14px/1.45 var(--df-font-text)}
+main{max-width:760px;margin:0 auto;padding:30px 36px;display:flex;flex-direction:column;gap:14px}
+header{display:flex;align-items:center;gap:14px}header img{border-radius:12px}
+h1{margin:0;font-size:24px}
+.caps{margin:10px 0 0;font:500 11px var(--df-font-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--df-muted)}
+.card{border-radius:16px;background:var(--df-surface);border:1px solid var(--df-border)}
+.row{display:flex;align-items:center;gap:14px;min-height:60px;padding:8px 18px;border-bottom:1px solid var(--df-raised)}
+.row:last-child{border-bottom:0}
+label.row{cursor:pointer}
+.text{flex:1}.title{display:block;font-size:15px;font-weight:500}.sub{display:block;font-size:12px;color:var(--df-muted)}
+.row input{width:22px;height:22px;accent-color:var(--df-primary)}
+select,#ignoreInput{height:44px;border-radius:12px;border:1px solid var(--df-border);background:var(--df-raised);color:var(--df-text);padding:0 12px;font:14px var(--df-font-text)}
+#ignoreInput{flex:1;background:var(--df-background);font:500 13px var(--df-font-mono)}
+.add{display:flex;gap:8px}
+button.primary{height:44px;padding:0 18px;border:0;border-radius:12px;background:var(--df-primary);color:var(--df-on-primary);font:600 14px var(--df-font-text);cursor:pointer}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{height:32px;padding:0 6px 0 12px;border-radius:16px;background:var(--df-raised);display:inline-flex;align-items:center;gap:4px;font:500 12px var(--df-font-mono)}
+.chip .remove{width:24px;height:24px;border:0;border-radius:12px;background:transparent;color:var(--df-muted);cursor:pointer;font-size:15px}
+.chip .remove:hover{color:var(--df-danger-text)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--df-active);outline-offset:2px}
+.note{margin:12px 0 0;padding:12px 14px;border-radius:12px;background:var(--df-raised);color:var(--df-muted);font-size:13px}
+.note.ok{background:var(--df-success-bg);color:var(--df-success-text)}
+.note.warn{background:var(--df-warning-bg);color:var(--df-warning-text)}

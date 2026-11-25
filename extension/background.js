@@ -33,7 +33,23 @@ function parseRules(raw) {
   };
 }
 
-async function getRules() {
+// Phase 13 (P13-4): the extension's own switches (storage.local `prefs`, set in the popup and the
+// options page) on top of the desktop's rules: capture off, and sites the extension ignores.
+async function extensionPrefs() {
+  try {
+    const {prefs} = await api.storage.local.get('prefs');
+    return prefs && typeof prefs === 'object' ? prefs : {};
+  } catch { return {}; }
+}
+
+function withPrefs(rules, prefs) {
+  const ignored = (Array.isArray(prefs.ignored_sites) ? prefs.ignored_sites : [])
+    .map(site => String(site).trim().toLowerCase()).filter(Boolean);
+  return {...rules, browser_integration: rules.browser_integration && prefs.capture_enabled !== false,
+          excluded_sites: [...(rules.excluded_sites || []), ...ignored]};
+}
+
+async function desktopRules() {
   const now = Date.now();
   if (cachedRules && now - lastRulesFetch < 10000) {
     return cachedRules;
@@ -50,6 +66,10 @@ async function getRules() {
     cachedRules = parseRules(null);
   }
   return cachedRules;
+}
+
+async function getRules() {
+  return withPrefs(await desktopRules(), await extensionPrefs());
 }
 
 function matchHostPattern(hostname, pattern) {
@@ -474,7 +494,7 @@ api.runtime.onInstalled.addListener(async () => {
   try {
     await api.contextMenus.removeAll();
     api.contextMenus.create({id: 'downloadforge-link', title: 'Download with DownloadForge', contexts: ['link', 'video', 'audio']});
-    api.contextMenus.create({id: 'downloadforge-page', title: 'Find downloadable links on this page', contexts: ['page']});
+    api.contextMenus.create({id: 'downloadforge-page', title: 'Download all links on page', contexts: ['page']});
   } catch (error) { await api.storage.local.set({lastError: error.message}); }
 });
 api.contextMenus.onClicked.addListener(async (info, tab) => {
