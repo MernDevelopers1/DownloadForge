@@ -107,6 +107,7 @@ set(APP_SOURCES
     src/PlaylistDialog.cpp
     src/ConnectionBarsWidget.cpp
     src/SpeedChartWidget.cpp
+    src/DialogParts.cpp
 )
 
 set(SOURCES
@@ -127,6 +128,7 @@ set(HEADERS
     include/SegmentVisualizerWidget.h
     include/ConnectionBarsWidget.h
     include/SpeedChartWidget.h
+    include/DialogParts.h
     include/AddDownloadDialog.h
     include/DownloadStatusDialog.h
     include/SchedulerDialog.h

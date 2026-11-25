@@ -37,12 +37,18 @@
 #include "DownloadCompleteDialog.h"
 #include "PowerActionCountdownDialog.h"
 #include "SchedulerDialog.h"
+#include "DialogParts.h"
 #include "BrowserIntegration.h"
 #include "SiteManagerDialog.h"
 #include "LinkPickerDialog.h"
 #include "DashSelect.h"
 #include "JobOrigin.h"
 #include <QTimeEdit>
+#include <QAbstractButton>
+#include <QToolButton>
+#include <QMap>
+#include <QHeaderView>
+#include <QFrame>
 #include "MainWindow.h"
 #include "CategoryTreeView.h"
 #include "AppTheme.h"
@@ -125,6 +131,17 @@ std::unique_ptr<QLocalSocket> sendAsBridge(QJsonObject msg)
     socket->write(QJsonDocument(msg).toJson(QJsonDocument::Compact) + '\n');
     socket->waitForBytesWritten(2000);
     return socket;
+}
+
+// Selects a queue in the Scheduler's side list (board "Scheduler").
+bool selectQueue(QDialog& dlg, const QString& name)
+{
+    auto* list = dlg.findChild<QListWidget*>("listQueues");
+    if (!list) return false;
+    const auto found = list->findItems(name, Qt::MatchExactly);
+    if (found.isEmpty()) return false;
+    list->setCurrentItem(found.first());
+    return true;
 }
 
 template <typename Dialog>
@@ -854,15 +871,16 @@ private slots:
         TempEngine e;
         {
             SchedulerDialog dlg(e.h);
-            dlg.findChild<QComboBox*>("comboQueues")->setCurrentText("Main download queue");
+            QVERIFY(selectQueue(dlg, "Main download queue"));
             dlg.findChild<QCheckBox*>("chkStartAt")->setChecked(true);
             dlg.findChild<QTimeEdit*>("timeStartAt")->setTime(QTime(0, 0));
             dlg.findChild<QCheckBox*>("chkStopAt")->setChecked(true);
             dlg.findChild<QTimeEdit*>("timeStopAt")->setTime(QTime(2, 30));
-            dlg.findChild<QCheckBox*>("chkDay0")->setChecked(false); // Sunday
-            dlg.findChild<QCheckBox*>("chkDay6")->setChecked(false); // Saturday
+            dlg.findChild<QAbstractButton*>("chkDay0")->setChecked(false); // Sunday
+            dlg.findChild<QAbstractButton*>("chkDay6")->setChecked(false); // Saturday
             dlg.findChild<QSpinBox*>("spinRetries")->setValue(3);
-            dlg.findChild<QCheckBox*>("chkHibernate")->setChecked(true);
+            auto* whenDone = dlg.findChild<QComboBox*>("comboWhenDone");
+            whenDone->setCurrentIndex(whenDone->findData(int(DF_POWER_HIBERNATE)));
             QVERIFY(QMetaObject::invokeMethod(&dlg, "onApplyClicked"));
         }
         df_queue_info_t* list = nullptr;
@@ -883,12 +901,13 @@ private slots:
         QVERIFY(found);
 
         SchedulerDialog again(e.h);
-        again.findChild<QComboBox*>("comboQueues")->setCurrentText("Main download queue");
+        QVERIFY(selectQueue(again, "Main download queue"));
         QVERIFY(again.findChild<QCheckBox*>("chkStartAt")->isChecked());
         QCOMPARE(again.findChild<QTimeEdit*>("timeStartAt")->time(), QTime(0, 0));
-        QVERIFY(!again.findChild<QCheckBox*>("chkDay0")->isChecked());
-        QVERIFY(again.findChild<QCheckBox*>("chkDay1")->isChecked());
+        QVERIFY(!again.findChild<QAbstractButton*>("chkDay0")->isChecked());
+        QVERIFY(again.findChild<QAbstractButton*>("chkDay1")->isChecked());
         QCOMPARE(again.findChild<QSpinBox*>("spinRetries")->value(), 3);
+        QCOMPARE(again.findChild<QComboBox*>("comboWhenDone")->currentData().toInt(), int(DF_POWER_HIBERNATE));
     }
 
     // P4-9: no two actions share a shortcut (an ambiguous one fires neither), and the main
@@ -1041,13 +1060,13 @@ private slots:
 
         QCOMPARE(table->rowCount(), 4);
         QCOMPARE(dlg.selectedLinks().size(), 4);
-        QCOMPARE(lblSummary->text(), QString("4 / 4 links selected"));
+        QCOMPARE(lblSummary->text(), QString("4 of 4 selected"));
 
         // Extension filter
         editExt->setText("zip");
         // Hidden rows don't count towards selectedLinks
         QCOMPARE(dlg.selectedLinks().size(), 2);
-        QCOMPARE(lblSummary->text(), QString("2 / 2 links selected"));
+        QCOMPARE(lblSummary->text(), QString("2 of 2 selected"));
 
         // Clear ext filter, set regex filter
         editExt->clear();
@@ -1060,7 +1079,7 @@ private slots:
         // Deselect all
         btnDeselectAll->click();
         QCOMPARE(dlg.selectedLinks().size(), 0);
-        QCOMPARE(lblSummary->text(), QString("0 / 4 links selected"));
+        QCOMPARE(lblSummary->text(), QString("0 of 4 selected"));
 
         // Invert selection
         btnInvert->click();
@@ -1069,7 +1088,7 @@ private slots:
         // Deselect single row
         table->item(0, 0)->setCheckState(Qt::Unchecked);
         QCOMPARE(dlg.selectedLinks().size(), 3);
-        QCOMPARE(lblSummary->text(), QString("3 / 4 links selected"));
+        QCOMPARE(lblSummary->text(), QString("3 of 4 selected"));
     }
 
     // P6 review: "Download all links" sends links taken from a web page. They must keep the
@@ -3118,6 +3137,154 @@ private slots:
             QCOMPARE(img.pixelColor(4 + 266 + 100, y), QColor(c.border));
         }
         applyAppTheme(*app, Appearance::Dark);
+    }
+
+    // P13-3, board "Scheduler": queues in a side list on the deep background with a schedule
+    // summary per queue, day chips Monday first, a repeat preset, one "when the queue finishes"
+    // choice, caps labels as buddies, and Close | Apply (accent).
+    void schedulerDialogFollowsTheBoardLayout()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        TempEngine e;
+        SchedulerDialog dlg(e.h);
+        dlg.resize(700, 560);
+        dlg.show();
+        QApplication::processEvents();
+        QCOMPARE(dlg.findChild<QLabel*>("lblTitle")->text(), QString("Scheduler"));
+
+        auto* list = dlg.findChild<QListWidget*>("listQueues");
+        QVERIFY(list);
+        auto* side = dlg.findChild<QFrame*>("schedulerSide");
+        QVERIFY(side && side->isAncestorOf(list));
+        const QImage sideImg = side->grab().toImage();
+        QCOMPARE(sideImg.pixelColor(6, sideImg.height() - 4), QColor(ThemeTokens::kDark.backgroundDeep));
+        const auto subtitle = [list](const QString& name) {
+            const auto items = list->findItems(name, Qt::MatchExactly);
+            return items.isEmpty() ? QString("<missing>") : items.first()->data(TwoLineDelegate::SubtitleRole).toString();
+        };
+        QCOMPARE(subtitle("Main download queue"), QString("Off"));
+        QCOMPARE(subtitle("Synchronization queue"), QString("Off"));
+        QVERIFY(dlg.findChild<QPushButton*>("btnNewQueue"));
+
+        // Day chips: Monday first on screen, bit 0 = Sunday kept for the engine.
+        QList<QAbstractButton*> days;
+        for (int d = 0; d < 7; ++d) days << dlg.findChild<QAbstractButton*>(QString("chkDay%1").arg(d));
+        for (auto* b : days) QVERIFY(b && b->isCheckable());
+        QCOMPARE(days[1]->text(), QString("M"));
+        QCOMPARE(days[1]->accessibleName(), QString("Monday"));
+        QVERIFY(days[1]->mapTo(&dlg, QPoint()).x() < days[0]->mapTo(&dlg, QPoint()).x());
+        QVERIFY(days[6]->mapTo(&dlg, QPoint()).x() < days[0]->mapTo(&dlg, QPoint()).x());
+
+        // The repeat preset follows the chips and sets them.
+        QVERIFY(selectQueue(dlg, "Main download queue"));
+        auto* repeat = dlg.findChild<QComboBox*>("comboRepeat");
+        QVERIFY(repeat);
+        for (auto* b : days) b->setChecked(true);
+        QCOMPARE(repeat->currentText(), QString("Every day"));
+        days[0]->setChecked(false);
+        QCOMPARE(repeat->currentText(), QString("Chosen days"));
+        repeat->setCurrentIndex(repeat->findText("Weekdays"));
+        QVERIFY(!days[0]->isChecked() && !days[6]->isChecked());
+        for (int d = 1; d <= 5; ++d) QVERIFY(days[d]->isChecked());
+
+        // One choice for the end of the queue, named by its caps label.
+        auto* whenDone = dlg.findChild<QComboBox*>("comboWhenDone");
+        QVERIFY(whenDone);
+        QStringList actions;
+        for (int i = 0; i < whenDone->count(); ++i) actions << whenDone->itemText(i);
+        QCOMPARE(actions, (QStringList{"Do nothing", "Turn off computer", "Sleep", "Hibernate", "Exit DownloadForge"}));
+        QStringList caps;
+        for (QLabel* l : dlg.findChildren<QLabel*>())
+            if (l->property("dfCaps").toBool()) caps << l->text();
+        for (const char* want : {"&QUEUES", "ON DAYS", "WHEN THE QUEUE &FINISHES", "AT &ONCE", "&RETRIES"})
+            QVERIFY2(caps.contains(QLatin1String(want)), want);
+        for (QLabel* l : dlg.findChildren<QLabel*>())
+            if (l->text() == QLatin1String("WHEN THE QUEUE &FINISHES")) QCOMPARE(l->buddy(), whenDone);
+
+        // A daily schedule shows in the queue's summary after Apply.
+        dlg.findChild<QCheckBox*>("chkStartAt")->setChecked(true);
+        dlg.findChild<QTimeEdit*>("timeStartAt")->setTime(QTime(2, 0));
+        repeat->setCurrentIndex(repeat->findText("Every day"));
+        whenDone->setCurrentIndex(whenDone->findData(int(DF_POWER_SHUTDOWN)));
+        auto* apply = dlg.findChild<QPushButton*>("btnApply");
+        auto* close = dlg.findChild<QPushButton*>("btnClose");
+        QVERIFY(apply && close && apply->property("accent").toBool());
+        QVERIFY(close->mapTo(&dlg, QPoint()).x() < apply->mapTo(&dlg, QPoint()).x());
+        apply->click();
+        QCOMPARE(subtitle("Main download queue"), QString("Daily · 02:00"));
+        repeat->setCurrentIndex(repeat->findText("Weekdays"));
+        apply->click();
+        QCOMPARE(subtitle("Main download queue"), QString("Weekdays · 02:00"));
+        QVERIFY(list->currentItem() && list->currentItem()->text() == QLatin1String("Main download queue"));
+    }
+
+    // P13-3, board "LinkPicker": "Download all links" with the count found, filter chips by
+    // file kind, one row per link with an extension badge, "N of M selected" and
+    // Cancel | Download selected (accent). The extension/regex filters and select buttons stay.
+    void linkPickerFollowsTheBoardLayout()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        TempEngine e;
+        LinkPickerDialog dlg(e.h);
+        dlg.resize(700, 560);
+        QList<PickedLink> links;
+        links.append({"https://example.com/user-manual.pdf", "user-manual.pdf", "", true});
+        links.append({"https://example.com/quick-start.pdf", "quick-start.pdf", "", true});
+        links.append({"https://example.com/sample-project.zip", "sample-project.zip", "", true});
+        links.append({"https://example.com/drivers.7z", "drivers.7z", "", true});
+        links.append({"https://example.com/walkthrough.mp4", "walkthrough.mp4", "", true});
+        links.append({"https://example.com/installer-beta.exe", "installer-beta.exe", "", false});
+        dlg.setLinks(links);
+        dlg.show();
+        QApplication::processEvents();
+
+        QCOMPARE(dlg.findChild<QLabel*>("lblTitle")->text(), QString("Download all links"));
+        QCOMPARE(dlg.findChild<QLabel*>("lblFound")->text(), QString("6 FOUND ON THIS PAGE"));
+        auto* summary = dlg.findChild<QLabel*>("lblSummary");
+        QCOMPARE(summary->text(), QString("5 of 6 selected"));
+
+        QStringList chipNames;
+        QMap<QString, QToolButton*> chips;
+        for (auto* b : dlg.findChildren<QToolButton*>())
+            if (b->property("dfFilter").toBool()) { chipNames << b->text(); chips[b->text()] = b; }
+        QCOMPARE(chipNames, (QStringList{"All", "Documents", "Archives", "Media", "Programs"}));
+        QVERIFY(chips["All"]->isChecked());
+        auto* download = dlg.findChild<QPushButton*>("btnDownload");
+        chips["Documents"]->click();
+        QCOMPARE(dlg.selectedLinks().size(), 2);
+        QCOMPARE(summary->text(), QString("2 of 2 selected"));
+        QVERIFY(!chips["All"]->isChecked());
+        chips["Archives"]->click();
+        QCOMPARE(dlg.selectedLinks().size(), 2);
+        chips["Media"]->click();
+        QCOMPARE(dlg.selectedLinks().size(), 1);
+        chips["Programs"]->click();
+        QCOMPARE(summary->text(), QString("0 of 1 selected"));
+        QVERIFY(!download->isEnabled());
+        chips["All"]->click();
+        QCOMPARE(summary->text(), QString("5 of 6 selected"));
+        // The chip and the extension filter both apply.
+        dlg.findChild<QLineEdit*>("editExtFilter")->setText("zip");
+        chips["Documents"]->click();
+        QCOMPARE(dlg.selectedLinks().size(), 0);
+        chips["All"]->click();
+        dlg.findChild<QLineEdit*>("editExtFilter")->clear();
+
+        QVERIFY(download && download->isEnabled() && download->property("accent").toBool());
+        QCOMPARE(download->text(), QString("Download selected"));
+        auto* cancel = dlg.findChild<QPushButton*>("btnCancel");
+        QVERIFY(cancel->mapTo(&dlg, QPoint()).x() < download->mapTo(&dlg, QPoint()).x());
+
+        // Rows: no header or grid; the name column starts with the extension badge (raised).
+        auto* table = dlg.findChild<QTableWidget*>("tableLinks");
+        QVERIFY(table->horizontalHeader()->isHidden());
+        QVERIFY(!table->showGrid());
+        const QRect cell = table->visualRect(table->model()->index(0, 1));
+        const QImage img = table->viewport()->grab().toImage();
+        QCOMPARE(img.pixelColor(cell.left() + 8, cell.center().y()), QColor(ThemeTokens::kDark.raised));
+        QCOMPARE(img.pixelColor(cell.left() + 60, cell.top() + 3), QColor(ThemeTokens::kDark.background));
     }
 };
 
