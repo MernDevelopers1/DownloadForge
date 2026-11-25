@@ -84,6 +84,7 @@ void SchedulerDialog::setupUi()
     m_listQueues = new QListWidget(side);
     m_listQueues->setObjectName(QStringLiteral("listQueues"));
     m_listQueues->setProperty("dfSideList", true);
+    m_listQueues->setAccessibleName(tr("Queues")); // a buddy label does not name an item view
     m_listQueues->setItemDelegate(new TwoLineDelegate(false, m_listQueues));
     m_listQueues->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_listQueues->setMouseTracking(true);

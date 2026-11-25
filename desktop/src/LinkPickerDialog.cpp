@@ -186,6 +186,7 @@ void LinkPickerDialog::setupUi()
     m_table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_table->setTabKeyNavigation(false); // Tab leaves the list (arrows move between links)
     auto *rows = new LinkRowDelegate(m_table);
     m_table->setItemDelegateForColumn(1, rows);
     m_table->setItemDelegateForColumn(2, rows);

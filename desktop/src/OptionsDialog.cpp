@@ -11,6 +11,7 @@
 #include <QVBoxLayout>
 #include "DialogParts.h"
 #include <QSettings>
+#include <QButtonGroup>
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QScrollArea>
@@ -623,6 +624,9 @@ void OptionsDialog::createAppearanceTab()
 
     auto* cards = new QHBoxLayout();
     cards->setSpacing(12);
+    // One radio-style group: Tab reaches the chosen card, the arrow keys move between cards.
+    auto* cardGroup = new QButtonGroup(tab);
+    cardGroup->setExclusive(true);
     const struct { const char* value; const char* name; QString label; const ThemeTokens::Colours* tokens; } kinds[] = {
         {"system", "themeCardSystem", tr("System"), nullptr},
         {"dark", "themeCardDark", tr("Dark"), &ThemeTokens::kDark},
@@ -633,7 +637,7 @@ void OptionsDialog::createAppearanceTab()
         card->setObjectName(QLatin1String(kinds[i].name));
         card->setProperty("dfThemeCard", true);
         card->setCheckable(true);
-        card->setAutoExclusive(true);
+        cardGroup->addButton(card);
         card->setAccessibleName(kinds[i].label);
         card->setMinimumHeight(112);
         auto* inner = new QVBoxLayout(card);

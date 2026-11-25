@@ -52,6 +52,8 @@
 #include <QMap>
 #include <QMessageBox>
 #include <QHeaderView>
+#include <QAccessible>
+#include <QButtonGroup>
 #include <QMenu>
 #include <QMenuBar>
 #include <QInputDialog>
@@ -183,6 +185,104 @@ struct MessageBoxGuard {
         timer.start(50);
     }
 };
+
+// --- P13-3 accessibility: accessible names and Tab order --------------------------------------
+
+// Widgets a keyboard user reaches with Tab inside `root`: visible, enabled, Tab focus, and not the
+// inside of a spin box, combo box or item view.
+// The button that stands for an exclusive group in the Tab walk: the checked one (else the first).
+QWidget* groupStop(QAbstractButton* b)
+{
+    QButtonGroup* g = b->group();
+    if (!g || !g->exclusive()) return b;
+    if (g->checkedButton()) return g->checkedButton();
+    return g->buttons().value(0, b);
+}
+
+QList<QWidget*> tabStops(QWidget* root)
+{
+    QList<QWidget*> out;
+    for (QWidget* w : root->findChildren<QWidget*>()) {
+        if (!w->isVisibleTo(root) || !w->isEnabled() || !(w->focusPolicy() & Qt::TabFocus) || w->focusProxy()) continue;
+        // An exclusive QButtonGroup is one stop (Qt's radio pattern: Tab enters the group once,
+        // the arrow keys move inside it); its checked button stands for the group.
+        if (auto* b = qobject_cast<QAbstractButton*>(w)) {
+            if (b->group() && b->group()->exclusive() && b->isCheckable() && groupStop(b) != b) continue;
+        }
+        bool inner = false;
+        for (QWidget* p = w->parentWidget(); p && p != root; p = p->parentWidget())
+            if (qobject_cast<QAbstractSpinBox*>(p) || qobject_cast<QComboBox*>(p) || qobject_cast<QAbstractItemView*>(p)) inner = true;
+        if (!inner) out << w;
+    }
+    return out;
+}
+
+QString describe(QWidget* w)
+{
+    const QString text = qobject_cast<QAbstractButton*>(w) ? qobject_cast<QAbstractButton*>(w)->text() : QString();
+    return QStringLiteral("%1 \"%2\" (%3)").arg(QLatin1String(w->metaObject()->className()), text, w->objectName());
+}
+
+bool inFooter(QWidget* w, QWidget* root)
+{
+    for (QWidget* p = w->parentWidget(); p && p != root; p = p->parentWidget())
+        if (p->property("dfFooter").toBool()) return true;
+    return false;
+}
+
+// Every Tab stop has an accessible name (QAccessible, so a buddy label counts), Tab from the
+// first stop reaches every stop exactly once, and the footer buttons come after the body.
+QString accessibilityProblem(QWidget* root, const QString& who)
+{
+    const QList<QWidget*> stops = tabStops(root);
+    for (QWidget* w : stops) {
+        QAccessibleInterface* iface = QAccessible::queryAccessibleInterface(w);
+        const QString name = iface ? iface->text(QAccessible::Name).trimmed() : QString();
+        if (name.isEmpty()) return QStringLiteral("%1: %2 has no accessible name").arg(who, describe(w));
+    }
+    if (stops.isEmpty()) return {};
+    QWidget* win = root->window();
+    win->show();
+    win->activateWindow();
+    QApplication::setActiveWindow(win);
+    if (!QTest::qWaitForWindowActive(win)) return who + QStringLiteral(": window never became active");
+    // Start where Tab starts: the first stop in the window's focus chain.
+    QWidget* start = root->nextInFocusChain();
+    while (start != root && !stops.contains(start)) start = start->nextInFocusChain();
+    (start == root ? stops.first() : start)->setFocus(Qt::TabFocusReason);
+    QList<QWidget*> seen;
+    // A time edit takes one Tab per section before it moves on, so allow a few extra presses
+    // and treat staying on the same widget as progress inside it.
+    for (int i = 0; i < stops.size() * 3 && seen.size() < stops.size(); ++i) {
+        QWidget* f = QApplication::focusWidget();
+        if (auto* b = qobject_cast<QAbstractButton*>(f)) f = groupStop(b);
+        while (f && !stops.contains(f) && f != root) f = f->parentWidget();
+        if (!f || f == root) return QStringLiteral("%1: Tab left the controls after %2 (focus: %3)").arg(who, seen.isEmpty() ? QString("<start>") : describe(seen.last()),
+                                                                                                QApplication::focusWidget() ? describe(QApplication::focusWidget()) : QString("none"));
+        if (!seen.isEmpty() && seen.last() == f) {
+            QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
+            continue;
+        }
+        if (seen.contains(f)) {
+            QStringList missing;
+            for (QWidget* w : stops) if (!seen.contains(w)) missing << describe(w);
+            return QStringLiteral("%1: Tab came back to %2; never reached %3").arg(who, describe(f), missing.join(", "));
+        }
+        seen << f;
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
+    }
+    if (seen.size() < stops.size()) {
+        QStringList missing;
+        for (QWidget* w : stops) if (!seen.contains(w)) missing << describe(w);
+        return QStringLiteral("%1: Tab never reached %2").arg(who, missing.join(", "));
+    }
+    bool footerStarted = false;
+    for (QWidget* w : seen) {
+        if (inFooter(w, root)) footerStarted = true;
+        else if (footerStarted) return QStringLiteral("%1: Tab reaches %2 after the footer buttons").arg(who, describe(w));
+    }
+    return {};
+}
 
 // Selects exactly these jobs in the list (earlier tests leave jobs in the shared sandbox).
 void selectJobs(DownloadsTableView* table, const QStringList& ids)
@@ -3985,6 +4085,76 @@ private slots:
         QCOMPARE(manager->text(), QString("Open site manager"));
         QCOMPARE(dlg.findChild<QCheckBox*>("chkSoundsEnabled")->text(), QString("Play event sounds"));
         QSettings().remove("siteLogins");
+    }
+
+    // P13-3 Accept: "Every dialog has accessible names and a working Tab order."
+    void everyDialogHasAccessibleNamesAndATabOrder()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        TempEngine e;
+        QStringList bad;
+        const auto check = [&bad](QWidget* w, const QString& who) {
+            const QString problem = accessibilityProblem(w, who);
+            if (!problem.isEmpty()) bad << problem;
+            w->hide();
+        };
+        { AddDownloadDialog d(e.h); check(&d, "Add URL"); }
+        {
+            OptionsDialog d(e.h);
+            auto* nav = d.findChild<QListWidget*>("optionsNav");
+            for (int i = 0; i < nav->count(); ++i) {
+                nav->setCurrentRow(i);
+                check(&d, "Options/" + nav->item(i)->text());
+            }
+        }
+        { SiteManagerDialog d(e.h); check(&d, "Site logins"); }
+        { SchedulerDialog d(e.h); check(&d, "Scheduler"); }
+        { BatchDownloadDialog d(e.h); check(&d, "Batch"); }
+        {
+            LinkPickerDialog d(e.h);
+            d.setLinks({{"https://example.com/a.zip", "a.zip", "", true}, {"https://example.com/b.pdf", "b.pdf", "", true}});
+            check(&d, "Link picker");
+        }
+        {
+            SiteGrabberWizard d(e.h);
+            check(&d, "Site grabber/1");
+            d.findChild<QPushButton*>("btnNext")->click();
+            check(&d, "Site grabber/2");
+        }
+        { PowerActionCountdownDialog d(DF_POWER_SHUTDOWN, 30); check(&d, "Power"); }
+        { DownloadStatusDialog d(nullptr, "job-1", "clip.mp4"); check(&d, "Progress"); }
+        {
+            QTemporaryDir dir;
+            QFile f(dir.filePath("clip.mp4"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("x");
+            f.close();
+            DownloadCompleteDialog d(e.h, dir.filePath("clip.mp4"), "clip.mp4", 1);
+            check(&d, "Complete");
+        }
+        {
+            NoticeDialog d("Refresh download address", "Paste a fresh link.");
+            d.addField("NEW &ADDRESS", "https://example.com/a", "editNewAddress");
+            d.addCheckBox("Also delete the files", "chkDeleteFiles");
+            d.addButton("Cancel", NoticeDialog::Role::Normal, "btnCancel");
+            d.addButton("Refresh and resume", NoticeDialog::Role::Accent, "btnRefresh");
+            check(&d, "Notice");
+        }
+        { AboutDialog d; check(&d, "About"); }
+        { FirstRunDialog d(e.h); check(&d, "First run"); FirstRunDialog::markDone(); }
+        {
+            CategoryTreeView tree;
+            QTimer::singleShot(0, &tree, [&]() {
+                QTRY_VERIFY_WITH_TIMEOUT(qobject_cast<QDialog*>(QApplication::activeModalWidget()), 5000);
+                auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                const QString problem = accessibilityProblem(dlg, "Category");
+                if (!problem.isEmpty()) bad << problem;
+                dlg->reject();
+            });
+            QVERIFY(QMetaObject::invokeMethod(&tree, "onAddCategory", Qt::DirectConnection));
+        }
+        QVERIFY2(bad.isEmpty(), qPrintable(bad.join("\n")));
     }
 };
 
