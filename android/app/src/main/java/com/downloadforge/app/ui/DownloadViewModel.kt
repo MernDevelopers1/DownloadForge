@@ -153,7 +153,19 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     finished = ended
                 }
         }
+        // A playlist batch adds its entries one by one in the background: reload as it goes.
+        viewModelScope.launch {
+            androidx.work.WorkManager.getInstance(getApplication())
+                .getWorkInfosByTagFlow(com.downloadforge.app.service.PlaylistBatchWorker.TAG)
+                .collect { refresh() }
+        }
     }
+
+    /**
+     * The app came to the front: reload the list. Jobs added while it was away (a playlist batch,
+     * the TikTok fallback, a queued add) send no engine event until they start (phone run 2026-11-25).
+     */
+    fun onScreenShown() = refresh()
 
     /** Stops a running yt-dlp download (it cannot pause); its partial file stays out of the list. */
     private fun stopYtDlp(id: String) {
