@@ -135,6 +135,8 @@ QVariant DownloadsTableModel::data(const QModelIndex &index, int role) const
         return QVariant();
     }
 
+    if (role == PercentRole) return entry.percent;
+    if (role == StatusRole) return entry.status;
     if (role == Qt::ForegroundRole) {
         if (index.column() == ColStatus) {
             // The current theme's tokens, read at paint time so a theme switch shows at once.
@@ -437,6 +439,14 @@ bool DownloadsFilterProxyModel::filterAcceptsRow(int sourceRow, const QModelInde
     }
 
     return true;
+}
+
+QVariant DownloadsFilterProxyModel::headerData(int section, Qt::Orientation orientation, int role) const
+{
+    // Board "Desktop": caps column titles (the model keeps the plain names).
+    const QVariant v = QSortFilterProxyModel::headerData(section, orientation, role);
+    if (role == Qt::DisplayRole && orientation == Qt::Horizontal) return v.toString().toUpper();
+    return v;
 }
 
 bool DownloadsFilterProxyModel::lessThan(const QModelIndex &sourceLeft, const QModelIndex &sourceRight) const

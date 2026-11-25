@@ -32,6 +32,9 @@ QStringList bundledFontFamilies();
 // the current tokens: normal = muted, active/selected = text, disabled = border.
 QIcon themedIcon(const QString& name);
 
+// The same mask in one token colour ("onPrimary", "active", ...), for icons on coloured surfaces.
+QIcon tintedIcon(const QString& name, const char* token);
+
 // Emits changed() after every applyAppTheme, so widgets can re-tint their icons.
 class ThemeNotifier : public QObject {
     Q_OBJECT

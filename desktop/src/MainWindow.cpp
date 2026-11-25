@@ -21,6 +21,9 @@
 #include "DownloadCompleteDialog.h"
 #include "NoticeDialog.h"
 #include "AboutDialog.h"
+#include <QResizeEvent>
+#include <QStackedWidget>
+#include "DiskCard.h"
 #include "PowerActionCountdownDialog.h"
 #include "SoundManager.h"
 #include "EngineSettings.h"
@@ -107,10 +110,11 @@ void MainWindow::setupUi()
     createMenus();
 
     // Toolbar
-    m_toolbar = new ToolbarView(this);
-    addToolBar(Qt::TopToolBarArea, m_toolbar);
+    m_toolbar = new ToolbarView(this); // placed in the right pane below (board "Desktop")
 
     connect(m_toolbar, &ToolbarView::addUrlRequested, this, &MainWindow::onAddUrl);
+    for (QAction* a : m_toolbar->actions())
+        if (a->text() == tr("Add URL")) a->setVisible(false); // the Add URL pill does this (board "Desktop")
     connect(m_toolbar, &ToolbarView::resumeRequested, this, &MainWindow::onResumeSelected);
     connect(m_toolbar, &ToolbarView::pauseRequested, this, &MainWindow::onPauseSelected);
     connect(m_toolbar, &ToolbarView::stopRequested, this, &MainWindow::onStopSelected);
@@ -122,32 +126,110 @@ void MainWindow::setupUi()
     connect(m_toolbar, &ToolbarView::startQueueRequested, this, &MainWindow::onStartQueue);
     connect(m_toolbar, &ToolbarView::stopQueueRequested, this, &MainWindow::onStopQueue);
 
-    // Splitter with Categories and Downloads Table
-    m_splitter = new QSplitter(Qt::Horizontal, this);
+    // Board "Desktop": sidebar (tree + disk card) | right pane (Add URL pill + toolbar, the list
+    // or the empty state); search in the menu bar's corner; the footer is the status bar.
+    auto *central = new QWidget(this);
+    auto *row = new QHBoxLayout(central);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(0);
 
-    m_categoryTree = new CategoryTreeView(m_splitter);
-    m_categoryTree->setMinimumWidth(180);
+    m_sidebar = new QFrame(central);
+    m_sidebar->setObjectName(QStringLiteral("sidebar"));
+    m_sidebar->setProperty("dfSide", true);
+    m_sidebar->setFixedWidth(244);
+    auto *sideCol = new QVBoxLayout(m_sidebar);
+    sideCol->setContentsMargins(14, 14, 14, 14);
+    sideCol->setSpacing(12);
+    m_categoryTree = new CategoryTreeView(m_sidebar);
     connect(m_categoryTree, &CategoryTreeView::categorySelected, this, &MainWindow::onCategorySelected);
+    sideCol->addWidget(m_categoryTree, 1);
+    m_diskCard = new DiskCard(m_sidebar);
+    connect(m_diskCard, &DiskCard::openFolderRequested, this, [this]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(AppPaths::downloadsDir()));
+    });
+    sideCol->addWidget(m_diskCard);
+    row->addWidget(m_sidebar);
 
-    auto *tableContainer = new QWidget(m_splitter);
-    auto *tableLayout = new QVBoxLayout(tableContainer);
-    tableLayout->setContentsMargins(0, 0, 0, 0);
-    tableLayout->setSpacing(0);
+    auto *pane = new QWidget(central);
+    auto *paneCol = new QVBoxLayout(pane);
+    paneCol->setContentsMargins(0, 0, 0, 0);
+    paneCol->setSpacing(0);
+    auto *tools = new QFrame(pane);
+    tools->setObjectName(QStringLiteral("toolRow"));
+    tools->setProperty("dfHeader", true);
+    auto *toolsRow = new QHBoxLayout(tools);
+    toolsRow->setContentsMargins(18, 10, 18, 10);
+    toolsRow->setSpacing(8);
+    m_btnSidebar = new QToolButton(tools);
+    m_btnSidebar->setObjectName(QStringLiteral("btnSidebar"));
+    m_btnSidebar->setIcon(themedIcon(QStringLiteral("menu")));
+    m_btnSidebar->setIconSize(QSize(22, 22));
+    m_btnSidebar->setAccessibleName(tr("Show categories"));
+    m_btnSidebar->setToolTip(tr("Show categories"));
+    m_btnSidebar->setVisible(false);
+    connect(m_btnSidebar, &QToolButton::clicked, this, [this]() { m_sidebar->setVisible(!m_sidebar->isVisible()); });
+    toolsRow->addWidget(m_btnSidebar);
 
-    m_storageWarningBanner = new QLabel(tableContainer);
+    // The Add URL pill: paste a link, press Enter or the button.
+    auto *pill = new QFrame(tools);
+    pill->setObjectName(QStringLiteral("addUrlPill"));
+    pill->setProperty("dfPill", true);
+    pill->setFixedWidth(280);
+    auto *pillRow = new QHBoxLayout(pill);
+    pillRow->setContentsMargins(14, 4, 5, 4);
+    pillRow->setSpacing(8);
+    auto *linkIcon = new QLabel(pill);
+    linkIcon->setPixmap(themedIcon(QStringLiteral("add-url")).pixmap(18, 18));
+    pillRow->addWidget(linkIcon);
+    m_addUrlEdit = new QLineEdit(pill);
+    m_addUrlEdit->setObjectName(QStringLiteral("addUrlEdit"));
+    m_addUrlEdit->setPlaceholderText(tr("Add URL"));
+    m_addUrlEdit->setAccessibleName(tr("Address to download"));
+    m_addUrlEdit->setFrame(false);
+    pillRow->addWidget(m_addUrlEdit, 1);
+    auto *addButton = new QPushButton(pill);
+    addButton->setObjectName(QStringLiteral("btnAddUrl"));
+    addButton->setProperty("accent", true); // the window's main action (board "Desktop")
+    addButton->setProperty("dfRound", true);
+    addButton->setIcon(tintedIcon(QStringLiteral("download"), "onPrimary"));
+    addButton->setIconSize(QSize(20, 20));
+    addButton->setFixedSize(40, 40);
+    addButton->setAccessibleName(tr("Add a download"));
+    addButton->setToolTip(tr("Add a download (Ctrl+N)"));
+    pillRow->addWidget(addButton);
+    connect(addButton, &QPushButton::clicked, this, &MainWindow::addUrlFromPill);
+    connect(m_addUrlEdit, &QLineEdit::returnPressed, this, &MainWindow::addUrlFromPill);
+    connect(ThemeNotifier::instance(), &ThemeNotifier::changed, this, [this, linkIcon, addButton]() {
+        linkIcon->setPixmap(themedIcon(QStringLiteral("add-url")).pixmap(18, 18));
+        addButton->setIcon(tintedIcon(QStringLiteral("download"), "onPrimary"));
+        m_btnSidebar->setIcon(themedIcon(QStringLiteral("menu")));
+    });
+    toolsRow->addWidget(pill);
+    auto *divider = new QFrame(tools);
+    divider->setProperty("dfRule", true);
+    divider->setFixedSize(1, 36);
+    toolsRow->addWidget(divider);
+    toolsRow->addWidget(m_toolbar, 1);
+    paneCol->addWidget(tools);
+
+    m_storageWarningBanner = new QLabel(pane);
     m_storageWarningBanner->setProperty("dfBanner", "danger"); // styled by the app sheet (P13-3)
     m_storageWarningBanner->setWordWrap(true);
     m_storageWarningBanner->setVisible(false);
-    tableLayout->addWidget(m_storageWarningBanner);
+    paneCol->addWidget(m_storageWarningBanner);
 
-    m_searchEdit = new QLineEdit(tableContainer);
-    m_searchEdit->setPlaceholderText(tr("Search downloads (Ctrl+F)..."));
+    m_searchEdit = new QLineEdit(this);
+    m_searchEdit->setObjectName(QStringLiteral("searchPill"));
+    m_searchEdit->setPlaceholderText(tr("Search in the list"));
     m_searchEdit->setClearButtonEnabled(true);
-    m_searchEdit->setStyleSheet(QStringLiteral("QLineEdit { margin: 4px; }"));
     m_searchEdit->setAccessibleName(tr("Search downloads"));
-    tableLayout->addWidget(m_searchEdit);
+    m_searchEdit->setFixedWidth(300);
+    QAction *searchIcon = m_searchEdit->addAction(themedIcon(QStringLiteral("search")), QLineEdit::LeadingPosition);
+    connect(ThemeNotifier::instance(), &ThemeNotifier::changed, searchIcon,
+            [searchIcon]() { searchIcon->setIcon(themedIcon(QStringLiteral("search"))); });
+    menuBar()->setCornerWidget(m_searchEdit, Qt::TopRightCorner);
 
-    m_downloadsTable = new DownloadsTableView(tableContainer);
+    m_downloadsTable = new DownloadsTableView(this);
     connect(m_downloadsTable, &DownloadsTableView::downloadDoubleClicked, this, &MainWindow::onDownloadDoubleClicked);
     connect(m_searchEdit, &QLineEdit::textChanged, m_downloadsTable, &DownloadsTableView::setSearchFilter);
     connect(m_downloadsTable, &DownloadsTableView::searchShortcutTriggered, this, [this]() {
@@ -174,7 +256,17 @@ void MainWindow::setupUi()
     });
     m_downloadsTable->setAccessibleName(tr("Downloads"));
     m_categoryTree->setAccessibleName(tr("Categories and queues"));
-    tableLayout->addWidget(m_downloadsTable);
+    m_downloadsTable->setAccessibleName(tr("Downloads"));
+    m_categoryTree->setAccessibleName(tr("Categories and queues"));
+
+    // The list, or the empty state when there is nothing in it (board "EmptyMain").
+    m_centerStack = new QStackedWidget(pane);
+    m_centerStack->addWidget(m_downloadsTable);
+    m_emptyState = buildEmptyState(m_centerStack);
+    m_centerStack->addWidget(m_emptyState);
+    connect(m_downloadsTable, &DownloadsTableView::entryCountChanged, this, [this]() { updateEmptyState(); });
+    paneCol->addWidget(m_centerStack, 1);
+    row->addWidget(pane, 1);
 
     auto *findShortcut = new QShortcut(QKeySequence::Find, this);
     connect(findShortcut, &QShortcut::activated, this, [this]() {
@@ -184,17 +276,32 @@ void MainWindow::setupUi()
         }
     });
 
-    m_splitter->addWidget(m_categoryTree);
-    m_splitter->addWidget(tableContainer);
-    m_splitter->setStretchFactor(0, 0);
-    m_splitter->setStretchFactor(1, 1);
-    m_splitter->setSizes({210, 814});
+    setCentralWidget(central);
+    updateEmptyState();
 
-    setCentralWidget(m_splitter);
-
-    // Status Bar
-    m_statusActiveCount = new QLabel("Active: 0", this);
-    m_statusTotalSpeed = new QLabel("Speed: 0.00 B/s", this);
+    // Footer (board "Desktop"): Select all ... speed, active count, limiter, engine state.
+    m_chkSelectAll = new QCheckBox(tr("Select all"), this);
+    m_chkSelectAll->setObjectName(QStringLiteral("chkSelectAll"));
+    connect(m_chkSelectAll, &QCheckBox::clicked, this, [this](bool on) {
+        if (on) m_downloadsTable->selectAll(); else m_downloadsTable->clearSelection();
+    });
+    connect(m_downloadsTable->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this]() {
+        const int rows = m_downloadsTable->model()->rowCount();
+        const QSignalBlocker block(m_chkSelectAll);
+        m_chkSelectAll->setChecked(rows > 0 && m_downloadsTable->selectionModel()->selectedRows().size() == rows);
+    });
+    statusBar()->addWidget(m_chkSelectAll);
+    auto *speedIcon = new QLabel(this);
+    speedIcon->setPixmap(tintedIcon(QStringLiteral("download"), "active").pixmap(16, 16));
+    connect(ThemeNotifier::instance(), &ThemeNotifier::changed, speedIcon,
+            [speedIcon]() { speedIcon->setPixmap(tintedIcon(QStringLiteral("download"), "active").pixmap(16, 16)); });
+    m_statusTotalSpeed = new QLabel(this);
+    m_statusTotalSpeed->setObjectName(QStringLiteral("lblSpeed"));
+    m_statusTotalSpeed->setProperty("dfMono", true);
+    m_statusTotalSpeed->setStyleSheet(QStringLiteral("font-size: 14px;"));
+    m_statusTotalSpeed->setAccessibleName(tr("Total speed"));
+    m_statusActiveCount = new QLabel(this);
+    m_statusActiveCount->setObjectName(QStringLiteral("lblActive"));
 
     m_btnSpeedLimiterToggle = new QToolButton(this);
     m_btnSpeedLimiterToggle->setIcon(themedIcon(QStringLiteral("speed")));
@@ -221,10 +328,20 @@ void MainWindow::setupUi()
 
     m_statusEngineState = new QLabel("Engine: Ready (Rust C-ABI)", this);
 
-    statusBar()->addPermanentWidget(m_statusActiveCount, 1);
-    statusBar()->addPermanentWidget(m_statusTotalSpeed, 1);
-    statusBar()->addPermanentWidget(m_btnSpeedLimiterToggle, 0);
-    statusBar()->addPermanentWidget(m_statusEngineState, 2);
+    m_statusEngineState->setObjectName(QStringLiteral("lblEngine"));
+    setThemeRole(m_statusEngineState, "muted");
+
+    statusBar()->addPermanentWidget(speedIcon);
+    statusBar()->addPermanentWidget(m_statusTotalSpeed);
+    statusBar()->addPermanentWidget(m_statusActiveCount);
+    statusBar()->addPermanentWidget(m_btnSpeedLimiterToggle);
+    statusBar()->addPermanentWidget(m_statusEngineState);
+    updateStatusBarCounts();
+
+    // The disk card follows the drive as files arrive.
+    auto *diskTimer = new QTimer(this);
+    connect(diskTimer, &QTimer::timeout, m_diskCard, &DiskCard::refresh);
+    diskTimer->start(30000);
 
     setupSystemTray();
 }
@@ -686,7 +803,13 @@ void MainWindow::showDownloadFailed(const QString& jobId)
 
 void MainWindow::onAddUrl()
 {
+    openAddDialog(QString());
+}
+
+void MainWindow::openAddDialog(const QString& url)
+{
     AddDownloadDialog dlg(m_engineHandle, this);
+    if (!url.isEmpty()) dlg.setInitialUrl(url);
     if (dlg.exec() == QDialog::Accepted) {
         const QString u = dlg.url().trimmed();
         if (PlaylistDialog::isPlaylistUrl(u)) {
@@ -1166,14 +1289,7 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
 
             m_downloadsTable->upsertDownload(entry);
 
-            if (m_statusTotalSpeed) {
-                quint64 spd = entry.speedBytesPerSec;
-                if (spd > 1024 * 1024) m_statusTotalSpeed->setText(QString("Speed: %1 MB/s").arg(spd / (1024.0 * 1024.0), 0, 'f', 2));
-                else if (spd > 1024) m_statusTotalSpeed->setText(QString("Speed: %1 KB/s").arg(spd / 1024.0, 0, 'f', 1));
-                else if (spd > 0) m_statusTotalSpeed->setText(QString("Speed: %1 B/s").arg(spd));
-                else if (entry.status == 2) m_statusTotalSpeed->setText("Speed: 0.00 KB/s");
-                else if (entry.status == 5 || entry.status == 3 || entry.status == 7) m_statusTotalSpeed->setText("Speed: 0 KB/s");
-            }
+            updateStatusBarCounts();
 
             if (entry.status == 5 /* complete */) {
                 playCompletionSound();
@@ -1420,11 +1536,111 @@ void MainWindow::updateStatusBarCounts()
     uint64_t totalSpeed = m_downloadsTable->totalSpeedBytesPerSec();
 
     if (m_statusActiveCount) {
-        m_statusActiveCount->setText(QString("Active: %1").arg(count));
+        m_statusActiveCount->setText(tr("%1 active").arg(count));
     }
     if (m_statusTotalSpeed) {
-        m_statusTotalSpeed->setText(QString("Speed: %1").arg(DownloadsTableModel::formatSpeed(totalSpeed, 2)));
+        m_statusTotalSpeed->setText(DownloadsTableModel::formatSpeed(totalSpeed, 2));
     }
+    // Sidebar counts (board "Desktop").
+    if (m_categoryTree) {
+        QHash<QString, int> counts;
+        for (const TableDownloadEntry& e : m_downloadsTable->sourceModel()->entries()) {
+            ++counts[QStringLiteral("all")];
+            ++counts[categoryForFilename(e.filename).toLower()];
+            ++counts[e.status == 5 ? QStringLiteral("finished") : QStringLiteral("unfinished")];
+        }
+        if (counts != m_lastCounts) {
+            m_lastCounts = counts;
+            m_categoryTree->setCounts(counts);
+        }
+    }
+}
+
+void MainWindow::updateEmptyState()
+{
+    if (!m_centerStack) return;
+    m_centerStack->setCurrentWidget(m_downloadsTable->entryCount() == 0 ? m_emptyState
+                                                                         : static_cast<QWidget*>(m_downloadsTable));
+    updateStatusBarCounts();
+}
+
+QWidget* MainWindow::buildEmptyState(QWidget* parent)
+{
+    // Board "EmptyMain".
+    auto *page = new QWidget(parent);
+    page->setObjectName(QStringLiteral("emptyState"));
+    auto *col = new QVBoxLayout(page);
+    col->setSpacing(12);
+    col->addStretch(1);
+    auto *icon = new QLabel(page);
+    icon->setObjectName(QStringLiteral("lblEmptyIcon"));
+    icon->setPixmap(tintedIcon(QStringLiteral("empty-tray"), "active").pixmap(72, 72));
+    icon->setAlignment(Qt::AlignCenter);
+    connect(ThemeNotifier::instance(), &ThemeNotifier::changed, icon,
+            [icon]() { icon->setPixmap(tintedIcon(QStringLiteral("empty-tray"), "active").pixmap(72, 72)); });
+    col->addWidget(icon);
+    auto *title = new QLabel(tr("Nothing downloading yet"), page);
+    title->setObjectName(QStringLiteral("lblEmptyTitle"));
+    title->setProperty("dfTitle", true);
+    title->setStyleSheet(QStringLiteral("font-size: 22px;"));
+    title->setAlignment(Qt::AlignCenter);
+    col->addWidget(title);
+    auto *text = new QLabel(tr("Paste a link, drop one onto this window, or press the indigo button on any video in your browser."), page);
+    text->setWordWrap(true);
+    text->setAlignment(Qt::AlignCenter);
+    text->setFixedWidth(440); // wraps over two lines (a maximum width alone kept one clipped line)
+    text->setObjectName(QStringLiteral("lblEmptyText"));
+    setThemeRole(text, "muted");
+    // Centred with stretches: with an alignment flag Qt ignores the wrapped label's height.
+    auto *textRow = new QHBoxLayout();
+    textRow->addStretch(1);
+    textRow->addWidget(text);
+    textRow->addStretch(1);
+    col->addLayout(textRow);
+    auto *buttons = new QHBoxLayout();
+    buttons->setSpacing(10);
+    buttons->addStretch(1);
+    auto *add = new QPushButton(tr("Add URL"), page);
+    add->setObjectName(QStringLiteral("btnEmptyAdd"));
+    add->setProperty("accent", true);
+    connect(add, &QPushButton::clicked, this, &MainWindow::onAddUrl);
+    auto *ext = new QPushButton(tr("Install browser extension"), page);
+    ext->setObjectName(QStringLiteral("btnInstallExtension"));
+    connect(ext, &QPushButton::clicked, this, []() {
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/%1#browser-extension").arg(UpdateChecker::repository())));
+    });
+    buttons->addWidget(add);
+    buttons->addWidget(ext);
+    buttons->addStretch(1);
+    col->addLayout(buttons);
+    auto *tip = new QLabel(tr("Tip: Ctrl+N adds a download"), page);
+    tip->setObjectName(QStringLiteral("lblEmptyTip"));
+    tip->setProperty("dfMono", true);
+    tip->setAlignment(Qt::AlignCenter);
+    setThemeRole(tip, "muted");
+    col->addWidget(tip);
+    col->addStretch(2);
+    return page;
+}
+
+void MainWindow::addUrlFromPill()
+{
+    const QString url = m_addUrlEdit->text().trimmed();
+    m_addUrlEdit->clear();
+    openAddDialog(url);
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event)
+{
+    QMainWindow::resizeEvent(event);
+    // Board "DesktopNarrow": below 760 px the sidebar folds behind the menu button and the toolbar
+    // shows icons only.
+    const bool narrow = width() < 760;
+    if (narrow == m_narrow && m_btnSidebar && m_btnSidebar->isVisible() == narrow) return;
+    m_narrow = narrow;
+    if (m_btnSidebar) m_btnSidebar->setVisible(narrow);
+    if (m_sidebar) m_sidebar->setVisible(!narrow);
+    if (m_toolbar) m_toolbar->setToolButtonStyle(narrow ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextUnderIcon);
 }
 
 QString MainWindow::speedLimitLabel(uint64_t kbps)

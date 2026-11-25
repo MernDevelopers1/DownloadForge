@@ -110,6 +110,8 @@ set(APP_SOURCES
     src/DialogParts.cpp
     src/NoticeDialog.cpp
     src/AboutDialog.cpp
+    src/DownloadRowDelegate.cpp
+    src/DiskCard.cpp
 )
 
 set(SOURCES
@@ -133,6 +135,8 @@ set(HEADERS
     include/DialogParts.h
     include/NoticeDialog.h
     include/AboutDialog.h
+    include/DownloadRowDelegate.h
+    include/DiskCard.h
     include/AddDownloadDialog.h
     include/DownloadStatusDialog.h
     include/SchedulerDialog.h

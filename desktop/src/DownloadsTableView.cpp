@@ -1,5 +1,7 @@
 #include "DownloadsTableView.h"
 #include "NoticeDialog.h"
+#include "DownloadRowDelegate.h"
+#include <QMouseEvent>
 #include <QLineEdit>
 #include <QHeaderView>
 #include <QMenu>
@@ -28,6 +30,30 @@ DownloadsTableView::DownloadsTableView(QWidget *parent)
 
     connect(this, &QTableView::doubleClicked, this, &DownloadsTableView::onDoubleClicked);
     connect(this, &QTableView::customContextMenuRequested, this, &DownloadsTableView::onContextMenu);
+    for (auto signal : {&QAbstractItemModel::rowsInserted, &QAbstractItemModel::rowsRemoved})
+        connect(m_sourceModel, signal, this, [this]() { emit entryCountChanged(m_sourceModel->rowCount()); });
+    connect(m_sourceModel, &QAbstractItemModel::modelReset, this, [this]() { emit entryCountChanged(m_sourceModel->rowCount()); });
+}
+
+int DownloadsTableView::entryCount() const
+{
+    return m_sourceModel->rowCount();
+}
+
+void DownloadsTableView::mousePressEvent(QMouseEvent* event)
+{
+    // The checkbox at the start of a row (board "Desktop") toggles that row only.
+    const QModelIndex idx = indexAt(event->position().toPoint());
+    if (idx.isValid() && event->button() == Qt::LeftButton && idx.column() == Column::ColFileName) {
+        const QRect cell = visualRect(idx);
+        if (event->position().x() < cell.left() + 8 + DownloadRowDelegate::kCheckboxWidth) {
+            selectionModel()->select(idx, QItemSelectionModel::Toggle | QItemSelectionModel::Rows);
+            selectionModel()->setCurrentIndex(idx, QItemSelectionModel::NoUpdate);
+            event->accept();
+            return;
+        }
+    }
+    QTableView::mousePressEvent(event);
 }
 
 void DownloadsTableView::setupColumns()
@@ -51,8 +77,14 @@ void DownloadsTableView::setupColumns()
     setSelectionMode(QAbstractItemView::ExtendedSelection);
     setEditTriggers(QAbstractItemView::NoEditTriggers);
     verticalHeader()->setVisible(false);
-    setShowGrid(true);
-    setAlternatingRowColors(true);
+    // Board "Desktop": one painter for the rows, tall rows, no grid.
+    setItemDelegate(new DownloadRowDelegate(this));
+    verticalHeader()->setDefaultSectionSize(DownloadRowDelegate::kRowHeight);
+    verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    setShowGrid(false);
+    setAlternatingRowColors(false);
+    setMouseTracking(true);
+    setFrameShape(QFrame::NoFrame);
     setSortingEnabled(true);
     sortByColumn(Column::ColLastTryDate, Qt::DescendingOrder);
 

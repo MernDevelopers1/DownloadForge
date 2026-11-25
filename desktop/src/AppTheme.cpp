@@ -59,18 +59,25 @@ QPalette paletteFor(const ThemeTokens::Colours& c)
 // dynamic properties: `accent` (the dialog's main button), `dfRole` (status text colour) and
 // `dfChip` (checkable filter chips).
 const char* const kStyleTemplate = R"QSS(
-QToolBar { background-color: @surface; border-bottom: 1px solid @border; padding: 4px; spacing: 6px; }
-QToolButton { color: @text; font-weight: 500; padding: 4px 8px; border-radius: @radiuspx; }
-QToolButton:hover { background-color: @raised; border: 1px solid @active; }
+QToolBar { background-color: transparent; border: none; padding: 0px; spacing: 4px; }
+QToolButton { color: @muted; font-size: 12px; padding: 4px 8px; border: 1px solid transparent; border-radius: @radiuspx; }
+QToolButton:hover { background-color: @raised; color: @text; }
 QToolButton[dfChip="true"] { background-color: @raised; color: @text; border: 1px solid @border; border-radius: 10px; padding: 2px 10px; font-size: 11px; }
 QToolButton[dfChip="true"]:hover { border-color: @active; }
 QToolButton[dfChip="true"]:checked { background-color: @selection; border-color: @primary; color: @text; font-weight: bold; }
 QTreeWidget { background-color: @background; border: 1px solid @border; font-size: 13px; }
 QTreeWidget::item:selected { background-color: @selection; color: @text; }
+QTreeWidget#categoryTree { background-color: transparent; border: none; outline: none; color: @muted; }
+QTreeWidget#categoryTree::item { min-height: 36px; border-radius: 10px; padding-left: 4px; }
+QTreeWidget#categoryTree::item:selected { background-color: @selection; color: @text; }
+QTreeWidget#categoryTree::item:hover:!selected { background-color: @raised; color: @text; }
+QTreeWidget#categoryTree::branch { background: transparent; image: none; border: none; }
 QTableView { background-color: @background; alternate-background-color: @surface; gridline-color: @border; border: 1px solid @border; color: @text; }
 QTableView::item:selected { background-color: @selection; color: @text; }
-QHeaderView::section { background-color: @surface; color: @muted; border: 1px solid @border; padding: 4px; font-weight: bold; }
-QStatusBar { background-color: @surface; color: @muted; border-top: 1px solid @border; }
+QHeaderView::section { background-color: @background; color: @muted; border: none; border-bottom: 1px solid @border; padding: 10px 8px; font-family: "@fontMono", monospace; font-size: 11px; font-weight: 500; }
+QStatusBar { background-color: @backgroundDeep; color: @muted; border-top: 1px solid @border; padding: 4px 16px; }
+QStatusBar::item { border: none; }
+QStatusBar QLabel { padding: 0px 8px; }
 QProgressBar { background-color: @raised; border: 1px solid @border; border-radius: @radiuspx; text-align: center; color: @text; font-weight: bold; }
 QProgressBar::chunk { background-color: @primary; border-radius: @radiuspx; }
 QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
@@ -172,6 +179,15 @@ QFrame[dfStep="off"] { background-color: @border; border: none; border-radius: 3
 QFrame[dfHeroPanel="true"] { border: none; background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1, stop: 0 @hero, stop: 1 @background); }
 QLabel[dfStepNumber="true"] { background-color: @raised; color: @text; border-radius: 16px; font-weight: bold; }
 QPushButton[dfThemeChoice="true"]:checked { border: 2px solid @primary; }
+QFrame[dfPill="true"] { background-color: @surface; border: 1px solid @border; border-radius: 18px; }
+QFrame[dfPill="true"] QLineEdit { background: transparent; border: none; padding: 0px; font-size: 14px; }
+QPushButton[dfRound="true"] { border-radius: 16px; padding: 0px; }
+QLineEdit#searchPill { background-color: @surface; border-radius: 16px; padding: 8px 12px; margin: 4px 8px; min-width: 260px; }
+QFrame[dfDiskCard="true"] { background-color: @surface; border: 1px solid @border; border-radius: 16px; }
+QPushButton[dfPillButton="true"] { background-color: @primary; color: @onPrimary; border: 1px solid @primary; border-radius: 16px; font-weight: 600; }
+QMenuBar { background-color: @background; color: @muted; padding: 4px 12px; }
+QMenuBar::item { padding: 6px 10px; border-radius: 8px; background: transparent; }
+QMenuBar::item:selected { background-color: @raised; color: @text; }
 QLabel[dfBadge="true"] { background-color: @raised; color: @warningText; border-radius: @radiuspx; font-family: "@fontMono", monospace; font-size: 13px; font-weight: 600; }
 
 *[dfRole="muted"] { color: @muted; }
@@ -330,6 +346,26 @@ QIcon themedIcon(const QString& name)
     icon.addPixmap(tinted(c.border), QIcon::Disabled);
     cache.insert(key, icon);
     return icon;
+}
+
+QIcon tintedIcon(const QString& name, const char* token)
+{
+    const ThemeTokens::Colours& c = currentThemeColours();
+    const std::pair<const char*, const char*> table[] = {
+        {"onPrimary", c.onPrimary}, {"active", c.active}, {"primary", c.primary}, {"text", c.text},
+        {"muted", c.muted}, {"warningText", c.warningText}, {"dangerText", c.dangerText}, {"successText", c.successText},
+    };
+    const char* colour = c.text;
+    for (const auto& [key, value] : table) if (qstrcmp(key, token) == 0) colour = value;
+    const QImage mask(QStringLiteral(":/icons/%1.png").arg(name));
+    if (mask.isNull()) return {};
+    QImage out(mask.size(), QImage::Format_ARGB32_Premultiplied);
+    out.fill(QColor(colour));
+    QPainter p(&out);
+    p.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+    p.drawImage(0, 0, mask);
+    p.end();
+    return QIcon(QPixmap::fromImage(out));
 }
 
 ThemeNotifier* ThemeNotifier::instance()

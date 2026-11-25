@@ -2,6 +2,10 @@
 #define MAINWINDOW_H
 
 #include <QMainWindow>
+#include <QLineEdit>
+#include <QToolButton>
+#include <QHash>
+#include <QFrame>
 #include <QJsonArray>
 #include <QSplitter>
 #include <QStatusBar>
@@ -69,6 +73,9 @@ signals:
         QString finalPath = QString()
     );
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private slots:
     void onAddUrl();
     // Board "ErrorDialog": the watched download's progress window hands over to "Download failed".
@@ -134,6 +141,10 @@ private:
     );
 
     void updateStatusBarCounts();
+    void updateEmptyState();
+    QWidget* buildEmptyState(QWidget* parent);
+    void addUrlFromPill();
+    void openAddDialog(const QString& url);
     void removeJob(const QString& jobId);
     DownloadStatusDialog* statusDialogFor(const QString& jobId, const QString& filename);
 
@@ -146,7 +157,15 @@ private:
     df_engine_handle_t m_engineHandle{nullptr};
 
     ToolbarView *m_toolbar{nullptr};
-    QSplitter *m_splitter{nullptr};
+    QFrame *m_sidebar{nullptr};
+    class DiskCard *m_diskCard{nullptr};
+    QToolButton *m_btnSidebar{nullptr};
+    QLineEdit *m_addUrlEdit{nullptr};
+    class QStackedWidget *m_centerStack{nullptr};
+    QWidget *m_emptyState{nullptr};
+    class QCheckBox *m_chkSelectAll{nullptr};
+    bool m_narrow{false};
+    QHash<QString, int> m_lastCounts;
     CategoryTreeView *m_categoryTree{nullptr};
     class QLineEdit *m_searchEdit{nullptr};
     DownloadsTableView *m_downloadsTable{nullptr};

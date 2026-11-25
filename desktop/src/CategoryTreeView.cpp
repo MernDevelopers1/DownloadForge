@@ -14,12 +14,36 @@
 #include <QPushButton>
 #include <QFileDialog>
 #include <QTreeWidgetItemIterator>
+#include <QPainter>
+#include <QStyledItemDelegate>
 #include <QMessageBox>
 #include <algorithm>
 
 // Phase 13 (P13-1): tree icons from design/icons, tinted from the tokens; the name is kept on the
 // item (IconRole) so a theme switch re-tints it.
 static constexpr int IconRole = Qt::UserRole + 2;
+
+namespace {
+// Paints the row as the style sheet says, then its count on the right in muted mono.
+class CountDelegate : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    void paint(QPainter* p, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        QStyledItemDelegate::paint(p, option, index);
+        const QVariant count = index.data(CategoryTreeView::CountRole);
+        if (!count.isValid()) return;
+        QFont f = option.font;
+        f.setFamilies({QString::fromLatin1(ThemeTokens::kFontMono), QStringLiteral("monospace")});
+        f.setPixelSize(12);
+        p->save();
+        p->setFont(f);
+        p->setPen(QColor(currentThemeColours().muted));
+        p->drawText(option.rect.adjusted(0, 0, -12, 0), Qt::AlignRight | Qt::AlignVCenter, QString::number(count.toInt()));
+        p->restore();
+    }
+};
+} // namespace
 static void setTreeIcon(QTreeWidgetItem* item, const char* name)
 {
     item->setData(0, IconRole, QString::fromLatin1(name));
@@ -33,6 +57,12 @@ CategoryTreeView::CategoryTreeView(QWidget *parent)
     setColumnCount(1);
     setAnimated(true);
     setContextMenuPolicy(Qt::CustomContextMenu);
+    setObjectName(QStringLiteral("categoryTree"));
+    setItemDelegate(new CountDelegate(this));
+    setIndentation(16);
+    setRootIsDecorated(false);
+    setFrameShape(QFrame::NoFrame);
+    setIconSize(QSize(18, 18));
     populateTree();
 
     connect(this, &QTreeWidget::itemSelectionChanged, this, &CategoryTreeView::onItemSelectionChanged);
@@ -152,6 +182,17 @@ void CategoryTreeView::populateTree()
     queues->setExpanded(true);
 
     setCurrentItem(itemToSelect);
+    setCounts(m_counts);
+}
+
+void CategoryTreeView::setCounts(const QHash<QString, int>& counts)
+{
+    m_counts = counts;
+    for (QTreeWidgetItemIterator it(this); *it; ++it) {
+        const QString key = (*it)->data(0, Qt::UserRole).toString();
+        if (key == QLatin1String("queues") || key.startsWith(QLatin1String("queue_"))) continue;
+        (*it)->setData(0, CountRole, counts.value(key, 0));
+    }
 }
 
 void CategoryTreeView::onItemSelectionChanged()

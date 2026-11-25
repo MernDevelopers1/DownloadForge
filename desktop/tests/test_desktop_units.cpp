@@ -41,6 +41,8 @@
 #include "DialogParts.h"
 #include "NoticeDialog.h"
 #include "AboutDialog.h"
+#include <QStorageInfo>
+#include "DownloadRowDelegate.h"
 #include <QTreeWidgetItem>
 #include "ToolbarView.h"
 #include "BrowserIntegration.h"
@@ -4241,6 +4243,192 @@ private slots:
         QCOMPARE(inkOf(resumeAction->icon(), QIcon::Normal), QString(ThemeTokens::kLight.muted));
         QCOMPARE(inkOf(all->icon(0), QIcon::Normal), QString(ThemeTokens::kLight.muted));
         applyAppTheme(*app, Appearance::Dark);
+    }
+
+    // P13-2, board "Desktop": sidebar on the deep background (tree + disk card), the Add URL pill
+    // (a field and the primary button), the icon toolbar in the right pane, search in the menu
+    // bar corner, and the footer (Select all, speed, active count). A pasted link opens Add URL.
+    void mainWindowFollowsTheDesktopBoard()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        MainWindow win;
+        win.resize(1180, 720);
+        win.show();
+        QApplication::processEvents();
+        auto* sidebar = win.findChild<QFrame*>("sidebar");
+        QVERIFY(sidebar && sidebar->isVisible());
+        QVERIFY(sidebar->isAncestorOf(win.findChild<CategoryTreeView*>()));
+        QVERIFY(sidebar->isAncestorOf(win.findChild<QWidget*>("diskCard")));
+        const QImage side = sidebar->grab().toImage();
+        QCOMPARE(side.pixelColor(side.width() - 4, 4), QColor(ThemeTokens::kDark.backgroundDeep));
+
+        auto* pill = win.findChild<QFrame*>("addUrlPill");
+        auto* field = win.findChild<QLineEdit*>("addUrlEdit");
+        auto* go = win.findChild<QPushButton*>("btnAddUrl");
+        QVERIFY(pill && field && go && pill->isAncestorOf(field) && pill->isAncestorOf(go));
+        QCOMPARE(field->placeholderText(), QString("Add URL"));
+        QVERIFY(go->property("accent").toBool());
+        auto* toolbar = win.findChild<ToolbarView*>();
+        QVERIFY(toolbar && win.toolBarArea(toolbar) == Qt::NoToolBarArea); // in the right pane
+        for (QAction* a : toolbar->actions())
+            if (a->text() == QLatin1String("Add URL")) QVERIFY2(!a->isVisible(), "the pill replaces the toolbar's Add URL");
+        auto* search = qobject_cast<QLineEdit*>(win.menuBar()->cornerWidget(Qt::TopRightCorner));
+        QVERIFY(search && search->accessibleName() == QLatin1String("Search downloads"));
+        QVERIFY(win.statusBar()->findChild<QCheckBox*>("chkSelectAll"));
+        QVERIFY(win.statusBar()->findChild<QLabel*>("lblSpeed"));
+        QVERIFY(win.statusBar()->findChild<QLabel*>("lblActive")->text().endsWith(" active"));
+
+        bool seen = false;
+        QString got;
+        QTimer::singleShot(0, [&]() {
+            if (auto* dlg = qobject_cast<AddDownloadDialog*>(QApplication::activeModalWidget())) {
+                seen = true;
+                got = dlg->findChild<QLineEdit*>("editUrl")->text();
+                dlg->reject();
+            }
+        });
+        field->setText("https://example.com/big.iso");
+        go->click();
+        QVERIFY(seen);
+        QCOMPARE(got, QString("https://example.com/big.iso"));
+        QVERIFY(field->text().isEmpty());
+    }
+
+    // P13-2 table rows: no grid, tall rows, one row painter (name with its category, status with a
+    // 16-block mini segment bar: finished = primary, in progress = secondary, waiting = border), and
+    // a checkbox at the start of each row that toggles that row's selection.
+    void downloadRowsFollowTheBoard()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        DownloadsTableView view;
+        view.resize(1100, 400);
+        TableDownloadEntry a;
+        a.jobId = "row-a"; a.filename = "movie.mp4"; a.status = 2; a.percent = 50.0; a.totalBytes = 1000; a.downloadedBytes = 500;
+        a.lastTryDate = "2026-11-25 10:00:00";
+        TableDownloadEntry b;
+        b.jobId = "row-b"; b.filename = "song.mp3"; b.status = 5; b.percent = 100.0; b.totalBytes = 10; b.downloadedBytes = 10;
+        b.lastTryDate = "2026-11-24 10:00:00";
+        view.upsertDownload(a);
+        view.upsertDownload(b);
+        view.show();
+        QApplication::processEvents();
+        QVERIFY(!view.showGrid());
+        QVERIFY(view.verticalHeader()->defaultSectionSize() >= 56);
+        QVERIFY(qobject_cast<DownloadRowDelegate*>(view.itemDelegate()));
+        QCOMPARE(view.model()->headerData(DownloadsTableModel::ColFileName, Qt::Horizontal).toString(), QString("FILE NAME"));
+
+        // Row of the half-done download: blocks 0..7 primary, 8..9 secondary, the rest border.
+        int row = -1;
+        for (int r = 0; r < view.model()->rowCount(); ++r)
+            if (view.model()->index(r, 0).data(DownloadsTableModel::JobIdRole).toString() == "row-a") row = r;
+        QVERIFY(row >= 0);
+        const QRect cell = view.visualRect(view.model()->index(row, DownloadsTableModel::ColStatus));
+        const QRect bar = DownloadRowDelegate::segmentBarRect(cell);
+        const QImage img = view.viewport()->grab().toImage();
+        const int blockW = bar.width() / 16;
+        const auto block = [&](int i) { return img.pixelColor(bar.left() + i * blockW + blockW / 2 - 1, bar.center().y()); };
+        QCOMPARE(block(2), QColor(ThemeTokens::kDark.primary));
+        QCOMPARE(block(8), QColor(ThemeTokens::kDark.secondary));
+        QCOMPARE(block(14), QColor(ThemeTokens::kDark.border));
+
+        // The checkbox toggles one row and keeps the others selected.
+        view.selectRowByJobId("row-a");
+        int other = row == 0 ? 1 : 0;
+        const QRect nameCell = view.visualRect(view.model()->index(other, DownloadsTableModel::ColFileName));
+        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(nameCell.left() + 16, nameCell.center().y()));
+        QCOMPARE(view.selectedJobIds().size(), 2);
+        QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(nameCell.left() + 16, nameCell.center().y()));
+        QCOMPARE(view.selectedJobIds(), QStringList{"row-a"});
+    }
+
+    // P13-2 sidebar: each tree row shows its count (board "Desktop"), and the disk card shows the
+    // download folder's used space from QStorageInfo.
+    void sidebarShowsCountsAndTheDiskCard()
+    {
+        MainWindow win;
+        auto* table = win.findChild<DownloadsTableView*>();
+        for (const QString& id : table->jobIdsWithStatus(5) + table->jobIdsWithStatus(0) + table->jobIdsWithStatus(3)
+                                     + table->jobIdsWithStatus(6) + table->jobIdsWithStatus(7) + table->jobIdsWithStatus(2))
+            table->removeDownload(id);
+        emit win.progressReceived("cnt-1", 10, 10, 0, 100.0, 5, 0, {}, QString(), QString(), "clip.mp4", QString());
+        emit win.progressReceived("cnt-2", 10, 5, 0, 50.0, 3, 0, {}, QString(), QString(), "talk.mp4", QString());
+        emit win.progressReceived("cnt-3", 10, 10, 0, 100.0, 5, 0, {}, QString(), QString(), "song.mp3", QString());
+        QTRY_COMPARE(table->model()->rowCount(), 3);
+        auto* tree = win.findChild<CategoryTreeView*>();
+        const auto count = [tree](const QString& key) {
+            for (QTreeWidgetItemIterator it(tree); *it; ++it)
+                if ((*it)->data(0, Qt::UserRole).toString() == key) return (*it)->data(0, CategoryTreeView::CountRole).toInt();
+            return -1;
+        };
+        QTRY_COMPARE(count("all"), 3);
+        QCOMPARE(count("video"), 2);
+        QCOMPARE(count("music"), 1);
+        QCOMPARE(count("finished"), 2);
+        QCOMPARE(count("unfinished"), 1);
+
+        auto* disk = win.findChild<QWidget*>("diskCard");
+        QVERIFY(disk);
+        const QStorageInfo info(AppPaths::downloadsDir());
+        const int used = info.bytesTotal() > 0 ? int(qRound(100.0 * (info.bytesTotal() - info.bytesAvailable()) / info.bytesTotal())) : 0;
+        QCOMPARE(disk->findChild<QLabel*>("lblDiskPercent")->text(), QString("%1%").arg(used));
+        QVERIFY(disk->findChild<QPushButton*>("btnOpenFolder"));
+    }
+
+    // P13-2, board "DesktopNarrow": below 760 px the sidebar folds away behind a menu button and the
+    // toolbar shows icons only; a wide window brings both back.
+    void narrowWindowFoldsTheSidebar()
+    {
+        MainWindow win;
+        win.resize(1180, 700);
+        win.show();
+        QApplication::processEvents();
+        auto* sidebar = win.findChild<QFrame*>("sidebar");
+        auto* menuButton = win.findChild<QToolButton*>("btnSidebar");
+        auto* toolbar = win.findChild<ToolbarView*>();
+        QVERIFY(sidebar && menuButton && toolbar);
+        QVERIFY(sidebar->isVisible() && !menuButton->isVisible());
+        QCOMPARE(toolbar->toolButtonStyle(), Qt::ToolButtonTextUnderIcon);
+        win.resize(700, 700);
+        QTRY_VERIFY(!sidebar->isVisible());
+        QVERIFY(menuButton->isVisible());
+        QCOMPARE(toolbar->toolButtonStyle(), Qt::ToolButtonIconOnly);
+        menuButton->click();
+        QVERIFY(sidebar->isVisible());
+        menuButton->click();
+        QVERIFY(!sidebar->isVisible());
+        win.resize(1180, 700);
+        QTRY_VERIFY(sidebar->isVisible());
+        QVERIFY(!menuButton->isVisible());
+        QCOMPARE(toolbar->toolButtonStyle(), Qt::ToolButtonTextUnderIcon);
+    }
+
+    // P13-2, board "EmptyMain": with no downloads the list gives way to the empty state (icon,
+    // "Nothing downloading yet", Add URL as the main action, the extension link, the Ctrl+N tip).
+    void emptyStateShowsWithoutDownloads()
+    {
+        MainWindow win;
+        win.resize(1180, 700);
+        win.show();
+        auto* table = win.findChild<DownloadsTableView*>();
+        for (int status : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+            for (const QString& id : table->jobIdsWithStatus(status)) table->removeDownload(id);
+        QApplication::processEvents();
+        auto* empty = win.findChild<QWidget*>("emptyState");
+        QVERIFY(empty);
+        QTRY_VERIFY(empty->isVisible());
+        QVERIFY(!table->isVisible());
+        QCOMPARE(empty->findChild<QLabel*>("lblEmptyTitle")->text(), QString("Nothing downloading yet"));
+        QVERIFY(empty->findChild<QPushButton*>("btnEmptyAdd")->property("accent").toBool());
+        QVERIFY(empty->findChild<QPushButton*>("btnInstallExtension"));
+        QCOMPARE(empty->findChild<QLabel*>("lblEmptyTip")->text(), QString("Tip: Ctrl+N adds a download"));
+        // The description wraps instead of being cut to one line (first capture showed it cut).
+        auto* text = empty->findChild<QLabel*>("lblEmptyText");
+        QVERIFY(text->height() >= text->heightForWidth(text->width()));
+        emit win.progressReceived("empty-1", 10, 1, 0, 10.0, 3, 0, {}, QString(), QString(), "first.zip", QString());
+        QTRY_VERIFY(table->isVisible());
+        QVERIFY(!empty->isVisible());
     }
 };
 

@@ -40,6 +40,9 @@
 #include "DownloadsTableView.h"
 #include "NoticeDialog.h"
 #include <QMenu>
+#include <QIcon>
+#include <QPainter>
+#include <QLabel>
 #include <QPushButton>
 #include <QTableView>
 
@@ -180,6 +183,13 @@ int main(int argc, char* argv[])
         });
     };
     bool ok = true;
+    // Phase 13 (P13-2): the empty state, before any download exists (board "EmptyMain").
+    for (int pass = 0; pass < 2; ++pass) {
+        applyAppTheme(app, pass == 0 ? Appearance::Dark : Appearance::Light);
+        g_suffix = pass == 0 ? QStringLiteral("_dark") : QStringLiteral("_light");
+        pump(300);
+        ok &= save(&win, outDir, "p13_empty_state.png");
+    }
     for (int pass = 0; pass < 2; ++pass) {
         applyAppTheme(app, pass == 0 ? Appearance::Dark : Appearance::Light);
         g_suffix = pass == 0 ? QStringLiteral("_dark") : QStringLiteral("_light");
@@ -213,6 +223,12 @@ int main(int argc, char* argv[])
         pump(400);
         win.raise();
         ok &= save(&win, outDir, "p4_mainwindow.png");
+        // Narrow window (board "DesktopNarrow").
+        win.resize(700, 640);
+        pump(400);
+        ok &= save(&win, outDir, "p13_mainwindow_narrow.png");
+        win.resize(1180, 640);
+        pump(300);
 
         // 4. Download File Info dialog after its live probe of a new URL.
         throughAddDialog(win, [&](AddDownloadDialog* dlg) {
@@ -459,6 +475,37 @@ int main(int argc, char* argv[])
             });
             QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
         }
+    }
+
+    // P13-1 acceptance: the app icon, the tray states and the UI icons at 16 and 24 px, on both
+    // theme backgrounds (the icons as the app loads them from its resources).
+    for (int pass = 0; pass < 2; ++pass) {
+        applyAppTheme(app, pass == 0 ? Appearance::Dark : Appearance::Light);
+        g_suffix = pass == 0 ? QStringLiteral("_dark") : QStringLiteral("_light");
+        QLabel sheet;
+        QPixmap pix(760, 120);
+        pix.fill(QColor(currentThemeColours().background));
+        QPainter p(&pix);
+        int x = 12;
+        for (int size : {16, 24}) {
+            int y = size == 16 ? 20 : 66;
+            x = 12;
+            p.drawPixmap(x, y, QIcon(":/branding/app-logo.png").pixmap(size, size));
+            x += 40;
+            for (const char* t : {"tray-idle", "tray-downloading", "tray-paused"}) {
+                p.drawPixmap(x, y, QPixmap(QStringLiteral(":/branding/%1.png").arg(QLatin1String(t))).scaled(size, size, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                x += size + 12;
+            }
+            x += 16;
+            for (const char* n : {"resume", "pause", "stop", "stop-all", "delete", "options", "schedule", "all", "video", "music", "documents", "compressed", "programs", "unfinished", "finished"}) {
+                p.drawPixmap(x, y, themedIcon(QLatin1String(n)).pixmap(size, size));
+                x += size + 8;
+            }
+        }
+        p.end();
+        sheet.setPixmap(pix);
+        sheet.resize(pix.size());
+        ok &= save(&sheet, outDir, "p13_icons_small.png");
     }
 
     slow.setDelay(0); // let the transfers finish so the engine shuts down quickly
