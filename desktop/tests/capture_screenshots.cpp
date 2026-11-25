@@ -36,6 +36,12 @@
 #include "SiteGrabberWizard.h"
 #include "PowerActionCountdownDialog.h"
 #include "TestHttpServer.h"
+#include "AboutDialog.h"
+#include "DownloadsTableView.h"
+#include "NoticeDialog.h"
+#include <QMenu>
+#include <QPushButton>
+#include <QTableView>
 
 namespace {
 
@@ -87,6 +93,34 @@ void throughAddDialog(MainWindow& win, const std::function<void(AddDownloadDialo
         if (auto* dlg = qobject_cast<AddDownloadDialog*>(QApplication::activeModalWidget())) fill(dlg);
     });
     QMetaObject::invokeMethod(&win, "onAddUrl", Qt::DirectConnection);
+}
+
+// Grabs the modal dialog `invoke` opens (after it settles), then closes it.
+void grabModal(const QString& dir, const QString& name, bool& ok, const std::function<void()>& invoke)
+{
+    bool seen = false;
+    QTimer::singleShot(0, [&]() {
+        if (auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+            seen = true;
+            QTimer::singleShot(300, dlg, [&, dlg]() {
+                ok &= save(dlg, dir, name);
+                dlg->reject();
+            });
+        }
+    });
+    invoke();
+    if (!seen) ok &= save(nullptr, dir, name);
+}
+
+// Shows `menu` next to `anchor`, grabs it, closes it.
+void grabMenu(QMenu* menu, QWidget* anchor, const QString& dir, const QString& name, bool& ok)
+{
+    if (!menu) { ok &= save(nullptr, dir, name); return; }
+    emit menu->aboutToShow();
+    menu->popup(anchor->mapToGlobal(QPoint(40, 40)));
+    pump(300);
+    ok &= save(menu, dir, name);
+    menu->close();
 }
 
 } // namespace
@@ -314,6 +348,13 @@ int main(int argc, char* argv[])
         {
             auto* sites = new SiteManagerDialog(win.engineHandle(), &win);
             sites->show();
+            if (sites->listWidget()->count() == 0) { // pass 1: save one login (memory keyring)
+                sites->findChild<QLineEdit*>("editPattern")->setText("files.example.com");
+                sites->findChild<QLineEdit*>("editUsername")->setText("max");
+                sites->findChild<QLineEdit*>("editPassword")->setText("hunter2hunter");
+                sites->findChild<QPushButton*>("btnSave")->click();
+                pump(800);
+            }
             pump(300);
             ok &= save(sites, outDir, "p7_site_manager.png");
             sites->close();
@@ -345,6 +386,79 @@ int main(int argc, char* argv[])
             delete grabber;
         }
 
+
+        // 17. Phase 13 (P13-3): the plan's other screens, through their real entry points.
+        auto* table = win.findChild<DownloadsTableView*>();
+        const QStringList running = table ? table->jobIdsWithStatus(2) : QStringList();
+        if (table && !running.isEmpty()) {
+            const QString jobId = running.first();
+            df_download_pause(win.engineHandle(), jobId.toUtf8().constData());
+            for (int i = 0; i < 50 && table->findEntry(jobId) && table->findEntry(jobId)->status != 3; ++i) pump(100);
+            pump(1500);
+            // Refresh address on the paused job (Cancel: nothing changes).
+            grabModal(outDir, "p13_refresh_address.png", ok, [&]() {
+                QMetaObject::invokeMethod(table, "onRefreshAddress", Qt::DirectConnection, Q_ARG(QString, jobId));
+            });
+            // Download failed: the job's progress window hands over when the engine reports an
+            // error (here a connection reset event for the paused job).
+            QMetaObject::invokeMethod(&win, "onDownloadDoubleClicked", Qt::DirectConnection, Q_ARG(QString, jobId));
+            pump(300);
+            if (const TableDownloadEntry* row = table->findEntry(jobId)) {
+                emit win.progressReceived(jobId, row->totalBytes, row->downloadedBytes, 0, row->percent, DF_STATUS_ERROR, 0, {},
+                                          QString(), "connection reset by the server (code 7)", row->filename, QString());
+            }
+            pump(400);
+            auto* failed = visibleTopLevel<NoticeDialog>([](NoticeDialog* d) { return d->objectName() == "downloadFailedDialog"; });
+            ok &= save(failed, outDir, "p13_download_failed.png");
+            if (failed) failed->close();
+            // Delete confirmation for two selected downloads (Cancel).
+            table->clearSelection();
+            for (int r = 0; r < qMin(2, table->model()->rowCount()); ++r)
+                table->selectionModel()->select(table->model()->index(r, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+            grabModal(outDir, "p13_delete_confirm.png", ok, [&]() {
+                QMetaObject::invokeMethod(&win, "onDeleteSelected", Qt::DirectConnection);
+            });
+            // Right-click menu on the first row.
+            const QRect cell = table->visualRect(table->model()->index(0, 1));
+            QTimer::singleShot(0, [&]() {
+                QTimer::singleShot(300, [&]() {
+                    if (auto* m = qobject_cast<QMenu*>(QApplication::activePopupWidget())) {
+                        ok &= save(m, outDir, "p13_context_menu.png");
+                        m->close();
+                    } else {
+                        ok &= save(nullptr, outDir, "p13_context_menu.png");
+                    }
+                });
+            });
+            QMetaObject::invokeMethod(table, "onContextMenu", Qt::DirectConnection, Q_ARG(QPoint, cell.center()));
+        } else {
+            for (const char* n : {"p13_refresh_address.png", "p13_download_failed.png", "p13_delete_confirm.png", "p13_context_menu.png"})
+                ok &= save(nullptr, outDir, QLatin1String(n));
+        }
+        // File already exists (the Add URL "ask" prompt), for a finished file in Downloads.
+        grabModal(outDir, "p13_file_exists.png", ok, [&]() {
+            NoticeDialog::askFileExists(&win, "release-notes.pdf", downloads, 3 * 1024 * 1024);
+        });
+        // About (Help > About) and First run.
+        grabModal(outDir, "p13_about.png", ok, [&]() { AboutDialog dlg(&win); dlg.exec(); });
+        grabModal(outDir, "p13_first_run.png", ok, [&]() { FirstRunDialog dlg(win.engineHandle(), &win); dlg.exec(); });
+        // Speed limiter and tray menus.
+        grabMenu(win.findChild<QMenu*>("limiterMenu"), &win, outDir, "p13_speed_limiter_menu.png", ok);
+        grabMenu(win.findChild<QMenu*>("trayMenu"), &win, outDir, "p13_tray_menu.png", ok);
+        // Options pages without group boxes.
+        for (const auto& [page, file] : {std::pair<QString, QString>{"General", "p13_options_general.png"},
+                                         {"Save to", "p13_options_save_to.png"}, {"Sounds", "p13_options_sounds.png"}}) {
+            QTimer::singleShot(0, [&, page = page, file = file]() {
+                if (auto* dlg = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget())) {
+                    showOptionsPage(dlg, page);
+                    QTimer::singleShot(300, dlg, [&, dlg, file]() {
+                        ok &= save(dlg, outDir, file);
+                        dlg->reject();
+                    });
+                }
+            });
+            QMetaObject::invokeMethod(&win, "onOptions", Qt::DirectConnection);
+        }
     }
 
     slow.setDelay(0); // let the transfers finish so the engine shuts down quickly

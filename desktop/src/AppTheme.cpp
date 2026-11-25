@@ -71,6 +71,13 @@ QHeaderView::section { background-color: @surface; color: @muted; border: 1px so
 QStatusBar { background-color: @surface; color: @muted; border-top: 1px solid @border; }
 QProgressBar { background-color: @raised; border: 1px solid @border; border-radius: @radiuspx; text-align: center; color: @text; font-weight: bold; }
 QProgressBar::chunk { background-color: @primary; border-radius: @radiuspx; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+QScrollBar::handle:vertical { background-color: @muted; border-radius: 3px; min-height: 24px; }
+QScrollBar::handle:horizontal { background-color: @muted; border-radius: 3px; min-width: 24px; }
+QScrollBar::handle:hover { background-color: @text; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0px; height: 0px; border: none; background: none; }
+QScrollBar::add-page, QScrollBar::sub-page { background: none; }
 QToolTip { background-color: @raised; color: @text; border: 1px solid @border; padding: 4px; }
 QMenu { background-color: @surface; color: @text; border: 1px solid @border; border-radius: @radiuspx; padding: 4px; }
 QMenu::item { padding: 6px 22px; border-radius: 8px; }

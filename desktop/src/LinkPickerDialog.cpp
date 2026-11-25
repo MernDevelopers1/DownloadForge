@@ -178,7 +178,7 @@ void LinkPickerDialog::setupUi()
     m_table->verticalHeader()->setDefaultSectionSize(48);
     m_table->setShowGrid(false);
     m_table->setFrameShape(QFrame::NoFrame);
-    m_table->setStyleSheet(QStringLiteral("QTableWidget { border: none; border-radius: 0px; }"));
+    m_table->setStyleSheet(QStringLiteral("QTableWidget { border: none; border-radius: 0px; background-color: transparent; }"));
     m_table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
     m_table->horizontalHeader()->resizeSection(0, 44);
     m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
@@ -190,7 +190,11 @@ void LinkPickerDialog::setupUi()
     auto *rows = new LinkRowDelegate(m_table);
     m_table->setItemDelegateForColumn(1, rows);
     m_table->setItemDelegateForColumn(2, rows);
-    mainLayout->addWidget(m_table, 1);
+    auto *rowsBox = new QWidget(this);
+    auto *rowsLayout = new QHBoxLayout(rowsBox);
+    rowsLayout->setContentsMargins(14, 4, 14, 0);
+    rowsLayout->addWidget(m_table);
+    mainLayout->addWidget(rowsBox, 1);
 
     // Footer: "N of M selected" | Cancel | Download selected.
     QHBoxLayout *btnLayout = nullptr;

@@ -246,8 +246,7 @@ QString accessibilityProblem(QWidget* root, const QString& who)
     QWidget* win = root->window();
     win->show();
     win->activateWindow();
-    QApplication::setActiveWindow(win);
-    if (!QTest::qWaitForWindowActive(win)) return who + QStringLiteral(": window never became active");
+    if (!QTest::qWaitForWindowFocused(win)) return who + QStringLiteral(": window never got the focus");
     // Start where Tab starts: the first stop in the window's focus chain.
     QWidget* start = root->nextInFocusChain();
     while (start != root && !stops.contains(start)) start = start->nextInFocusChain();
@@ -3376,7 +3375,7 @@ private slots:
         QStringList caps;
         for (QLabel* l : dlg.findChildren<QLabel*>())
             if (l->property("dfCaps").toBool()) caps << l->text();
-        for (const char* want : {"&QUEUES", "ON DAYS", "WHEN THE QUEUE &FINISHES", "AT &ONCE", "&RETRIES"})
+        for (const char* want : {"&QUEUES", "ON DAYS", "WHEN THE QUEUE &FINISHES", "FILES AT &ONCE", "&RETRIES"})
             QVERIFY2(caps.contains(QLatin1String(want)), want);
         for (QLabel* l : dlg.findChildren<QLabel*>())
             if (l->text() == QLatin1String("WHEN THE QUEUE &FINISHES")) QCOMPARE(l->buddy(), whenDone);
@@ -3461,9 +3460,12 @@ private slots:
         QVERIFY(table->horizontalHeader()->isHidden());
         QVERIFY(!table->showGrid());
         const QRect cell = table->visualRect(table->model()->index(0, 1));
-        const QImage img = table->viewport()->grab().toImage();
-        QCOMPARE(img.pixelColor(cell.left() + 8, cell.center().y()), QColor(ThemeTokens::kDark.raised));
-        QCOMPARE(img.pixelColor(cell.left() + 60, cell.top() + 3), QColor(ThemeTokens::kDark.background));
+        const QImage img = dlg.grab().toImage();
+        const auto at = [&](int x, int y) { return img.pixelColor(table->viewport()->mapTo(&dlg, QPoint(x, y))); };
+        QCOMPARE(at(cell.left() + 8, cell.center().y()), QColor(ThemeTokens::kDark.raised));
+        QCOMPARE(at(cell.left() + 60, cell.top() + 3), QColor(ThemeTokens::kDark.surface));
+        // The rows sit inset from the dialog edge, as on the board.
+        QVERIFY(table->mapTo(&dlg, QPoint()).x() >= 12);
     }
 
     // P13-3, board "SiteManager": "Site logins" with the saved sites in a side list (address,
@@ -3999,6 +4001,9 @@ private slots:
         emit tray->aboutToShow();
         auto* trayHeader = qobject_cast<QWidgetAction*>(tray->actions().value(0));
         QVERIFY(trayHeader);
+        // Enabled: a disabled widget action greys the name and the speed (first capture showed it).
+        QVERIFY(trayHeader->isEnabled());
+        QVERIFY(trayHeader->defaultWidget()->minimumWidth() >= 240);
         auto* speed = trayHeader->defaultWidget()->findChild<QLabel*>("lblTraySpeed");
         QVERIFY(speed);
         QVERIFY2(speed->text().endsWith(" · 0 active") || speed->text().contains(" active"), qPrintable(speed->text()));
@@ -4096,10 +4101,11 @@ private slots:
         applyAppTheme(*app, Appearance::Dark);
         TempEngine e;
         QStringList bad;
+        // Each window is checked while it stays shown (offscreen does not re-activate a window
+        // that was hidden and shown again).
         const auto check = [&bad](QWidget* w, const QString& who) {
             const QString problem = accessibilityProblem(w, who);
             if (!problem.isEmpty()) bad << problem;
-            w->hide();
         };
         { AddDownloadDialog d(e.h); check(&d, "Add URL"); }
         {

@@ -252,9 +252,9 @@ void MainWindow::setupSystemTray()
     headerText->addWidget(name);
     headerText->addWidget(speed);
     headerRow->addLayout(headerText, 1);
-    auto *headerAction = new QWidgetAction(trayMenu);
+    header->setMinimumWidth(250);
+    auto *headerAction = new QWidgetAction(trayMenu); // enabled: a disabled one greys its labels
     headerAction->setDefaultWidget(header);
-    headerAction->setEnabled(false);
     trayMenu->addAction(headerAction);
     trayMenu->addSeparator();
     trayMenu->addAction(tr("Show DownloadForge"), this, &MainWindow::bringToFront);

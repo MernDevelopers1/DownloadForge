@@ -197,12 +197,11 @@ void SchedulerDialog::setupUi()
     m_spinSimultaneous->setObjectName(QStringLiteral("spinSimultaneous"));
     m_spinSimultaneous->setRange(1, 32);
     m_spinSimultaneous->setValue(1);
-    m_spinSimultaneous->setSuffix(tr(" files"));
     m_spinRetries = new QSpinBox(pane);
     m_spinRetries->setObjectName(QStringLiteral("spinRetries"));
     m_spinRetries->setRange(0, 10);
     auto *colOnce = new QVBoxLayout();
-    field(colOnce, tr("AT &ONCE"), m_spinSimultaneous);
+    field(colOnce, tr("FILES AT &ONCE"), m_spinSimultaneous);
     auto *colRetries = new QVBoxLayout();
     field(colRetries, tr("&RETRIES"), m_spinRetries);
     limits->addLayout(colOnce, 1);
