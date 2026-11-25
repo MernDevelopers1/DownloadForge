@@ -1,4 +1,6 @@
 #include "DownloadsTableView.h"
+#include "NoticeDialog.h"
+#include <QLineEdit>
 #include <QHeaderView>
 #include <QMenu>
 #include <QDesktopServices>
@@ -7,7 +9,6 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QClipboard>
-#include <QInputDialog>
 #include <QMessageBox>
 #include <QPushButton>
 #include "JobOrigin.h"
@@ -340,18 +341,22 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
         return;
     }
 
-    bool ok = false;
-    QString newUrl = QInputDialog::getText(
-        this,
-        tr("Refresh Download Address"),
-        tr("Enter the new URL for this download:"),
-        QLineEdit::Normal,
-        entry->description,
-        &ok
-    );
-
-    if (!ok || newUrl.trimmed().isEmpty()) return;
-    newUrl = newUrl.trimmed();
+    // Board "RefreshAddr": the progress kept, the new link, Cancel | Refresh and resume.
+    const QString kept = entry->downloadedBytes > 0
+        ? tr("the %1 already downloaded is kept").arg(DownloadsTableModel::formatBytes(entry->downloadedBytes))
+        : tr("the download starts again from the new link");
+    NoticeDialog dlg(tr("Refresh download address"),
+                     tr("The old link may have expired. Paste a fresh link to the same file and %1.").arg(kept), this);
+    dlg.setObjectName(QStringLiteral("refreshDialog"));
+    QLineEdit* edit = dlg.addField(tr("NEW &ADDRESS"), entry->description, QStringLiteral("editNewAddress"));
+    dlg.addNote(tr("DownloadForge checks that the new link gives the same file and size before it resumes."), "muted");
+    dlg.addButton(tr("Cancel"), NoticeDialog::Role::Normal, QStringLiteral("btnCancel"));
+    QPushButton* go = dlg.addButton(tr("Refresh and resume"), NoticeDialog::Role::Accent, QStringLiteral("btnRefresh"));
+    edit->selectAll();
+    edit->setFocus();
+    if (dlg.exec() != QDialog::Accepted || dlg.clickedButton() != go) return;
+    const QString newUrl = edit->text().trimmed();
+    if (newUrl.isEmpty()) return;
 
     if (!m_engineHandle) {
         QMessageBox::warning(this, tr("Engine Error"), tr("Engine handle is not available."));
@@ -366,13 +371,12 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
     );
 
     if (rc == DF_OK) {
-        // Keep the table's address in step with the engine's.
+        // Keep the table's address in step with the engine's, then resume (the button says so).
         TableDownloadEntry updated = *entry;
         updated.description = newUrl;
         updated.status = 0; // DF_STATUS_QUEUED
         m_sourceModel->upsertDownload(updated);
-        QMessageBox::information(this, tr("Address Refreshed"),
-            tr("Download address was successfully refreshed. You can now resume the download."));
+        df_download_start(m_engineHandle, jobId.toUtf8().constData());
     } else if (rc == DF_ERR_ALREADY_RUNNING) {
         QMessageBox::warning(this, tr("Download Active"),
             tr("Cannot refresh address while the download is running. Please pause the job first."));

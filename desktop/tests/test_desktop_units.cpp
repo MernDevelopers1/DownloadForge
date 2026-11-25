@@ -30,6 +30,7 @@
 #include "PlaylistDialog.h"
 #include "AddDownloadDialog.h"
 #include <algorithm>
+#include <functional>
 #include <vector>
 #include "OptionsDialog.h"
 #include "DownloadStatusDialog.h"
@@ -38,6 +39,7 @@
 #include "PowerActionCountdownDialog.h"
 #include "SchedulerDialog.h"
 #include "DialogParts.h"
+#include "NoticeDialog.h"
 #include "BrowserIntegration.h"
 #include "SiteManagerDialog.h"
 #include "LinkPickerDialog.h"
@@ -47,6 +49,7 @@
 #include <QAbstractButton>
 #include <QToolButton>
 #include <QMap>
+#include <QMessageBox>
 #include <QHeaderView>
 #include <QSlider>
 #include <QFrame>
@@ -132,6 +135,74 @@ std::unique_ptr<QLocalSocket> sendAsBridge(QJsonObject msg)
     socket->write(QJsonDocument(msg).toJson(QJsonDocument::Compact) + '\n');
     socket->waitForBytesWritten(2000);
     return socket;
+}
+
+// Runs `act` on the next modal NoticeDialog named `name` once it is up (from inside its exec()).
+// `*seen` is set when it ran; the dialog is rejected after 5 s if it never appears.
+void onNextNotice(const QString& name, std::function<void(NoticeDialog*)> act, bool* seen)
+{
+    auto* timer = new QTimer();
+    auto* elapsed = new QElapsedTimer();
+    elapsed->start();
+    QObject::connect(timer, &QTimer::timeout, [=]() {
+        auto* d = qobject_cast<NoticeDialog*>(QApplication::activeModalWidget());
+        if (d && d->objectName() == name) {
+            timer->stop();
+            *seen = true;
+            act(d);
+        } else if (elapsed->elapsed() > 5000) {
+            timer->stop();
+            if (auto* other = qobject_cast<QDialog*>(QApplication::activeModalWidget())) other->reject();
+        } else {
+            return;
+        }
+        timer->deleteLater();
+        delete elapsed;
+    });
+    timer->start(20);
+}
+
+// Closes any QMessageBox that opens while it lives and records its text, so an unexpected box
+// fails the test with its message instead of blocking an offscreen run forever.
+struct MessageBoxGuard {
+    QTimer timer;
+    QStringList seen;
+    MessageBoxGuard()
+    {
+        QObject::connect(&timer, &QTimer::timeout, [this]() {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                seen << box->windowTitle() + ": " + box->text();
+                box->done(QMessageBox::Cancel);
+            }
+        });
+        timer.start(50);
+    }
+};
+
+// Selects exactly these jobs in the list (earlier tests leave jobs in the shared sandbox).
+void selectJobs(DownloadsTableView* table, const QStringList& ids)
+{
+    QList<int> rows;
+    for (const QString& id : ids) {
+        table->selectRowByJobId(id);
+        for (const QModelIndex& i : table->selectionModel()->selectedRows()) rows << i.row();
+    }
+    table->clearSelection();
+    for (int r : rows)
+        table->selectionModel()->select(table->model()->index(r, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+}
+
+// Left-to-right order of the named buttons inside `w`.
+QStringList buttonOrder(QWidget* w)
+{
+    QList<QPushButton*> buttons;
+    for (auto* b : w->findChildren<QPushButton*>()) if (b->isVisibleTo(w)) buttons << b;
+    std::sort(buttons.begin(), buttons.end(), [w](QPushButton* a, QPushButton* b) {
+        return a->mapTo(w, QPoint()).x() < b->mapTo(w, QPoint()).x();
+    });
+    QStringList names;
+    for (auto* b : buttons) names << b->objectName();
+    return names;
 }
 
 // Selects a queue in the Scheduler's side list (board "Scheduler").
@@ -3461,6 +3532,218 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(wiz.statusLabel()->text().contains("Blocked"), 5000);
         QCOMPARE(start->text(), QString("Scan again"));
         QVERIFY(start->isVisible() && start->isEnabled());
+    }
+
+    // P13-3, board "DeleteConfirm": "Delete 2 downloads?", what happens to the files, an "Also
+    // delete the files" box, Cancel | Delete (filled danger). Through the real slot; the box
+    // decides whether finished files leave the disk (unfinished data is always removed).
+    void deleteConfirmationFollowsTheBoard()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        QTemporaryDir dir;
+        const auto makeFile = [&dir](const QString& name) {
+            QFile f(dir.filePath(name));
+            if (f.open(QIODevice::WriteOnly)) f.write("done");
+            return dir.filePath(name);
+        };
+        const QString keep = makeFile("keep.iso"), gone = makeFile("gone.iso");
+        MainWindow win;
+        auto* table = win.findChild<DownloadsTableView*>();
+        QVERIFY(table);
+        const auto add = [table](const QString& id, const QString& name, int status, const QString& path) {
+            TableDownloadEntry entry;
+            entry.jobId = id;
+            entry.filename = name;
+            entry.status = status;
+            entry.finalPath = path;
+            table->upsertDownload(entry);
+        };
+        add("job-del-keep", "keep.iso", 5, keep);
+        add("job-del-part", "part.iso", 3, QString());
+        selectJobs(table, {"job-del-keep", "job-del-part"});
+
+        bool seen = false;
+        QString bad;
+        onNextNotice("deleteDialog", [&bad](NoticeDialog* d) {
+            const auto fail = [&bad](const QString& why) { if (bad.isEmpty()) bad = why; };
+            if (d->findChild<QLabel*>("lblTitle")->text() != QLatin1String("Delete 2 downloads?")) fail("title");
+            if (!d->findChild<QLabel*>("lblMessage")->text().contains("stay on disk")) fail("message");
+            auto* box = d->findChild<QCheckBox*>("chkDeleteFiles");
+            if (!box || box->isChecked() || box->text() != QLatin1String("Also delete the files")) fail("box");
+            auto* del = d->findChild<QPushButton*>("btnDelete");
+            if (!del || !del->property("dangerFill").toBool()) fail("delete button");
+            if (buttonOrder(d) != QStringList{"btnCancel", "btnDelete"}) fail("order " + buttonOrder(d).join('|'));
+            // Filled danger: dangerText background (the label colour is `background`, 4.5:1).
+            const QImage img = del->grab().toImage();
+            if (img.pixelColor(4, img.height() / 2) != QColor(currentThemeColours().dangerText)) fail("delete colour");
+            del->click(); // the box stays unticked
+        }, &seen);
+        QVERIFY(QMetaObject::invokeMethod(&win, "onDeleteSelected", Qt::DirectConnection));
+        QVERIFY(seen);
+        QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        QVERIFY(!table->findEntry("job-del-keep") && !table->findEntry("job-del-part"));
+        QVERIFY2(QFile::exists(keep), "an unticked box must keep the finished file");
+
+        // One finished download, box ticked: its file goes too.
+        add("job-del-gone", "gone.iso", 5, gone);
+        selectJobs(table, {"job-del-gone"});
+        seen = false;
+        onNextNotice("deleteDialog", [&bad](NoticeDialog* d) {
+            if (d->findChild<QLabel*>("lblTitle")->text() != QLatin1String("Delete \"gone.iso\"?")) bad = "single title";
+            d->findChild<QCheckBox*>("chkDeleteFiles")->setChecked(true);
+            d->findChild<QPushButton*>("btnDelete")->click();
+        }, &seen);
+        QVERIFY(QMetaObject::invokeMethod(&win, "onDeleteSelected", Qt::DirectConnection));
+        QVERIFY(seen);
+        QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        QVERIFY(!table->findEntry("job-del-gone"));
+        QVERIFY2(!QFile::exists(gone), "a ticked box deletes the finished file");
+    }
+
+    // P13-3, board "FileExists": under the "ask" policy Add URL shows "File already exists" with
+    // the name and size, Overwrite (danger) | Cancel | Keep both (accent); Keep both numbers the copy.
+    void fileExistsDialogFollowsTheBoard()
+    {
+        TempEngine e;
+        QCOMPARE(EngineSettings::set(e.h, "downloads.duplicate_policy", "ask"), DF_OK);
+        const QString dir = e.dir.filePath("out");
+        QDir().mkpath(dir);
+        QFile f(dir + "/file.bin");
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QByteArray(2048, 'x'));
+        f.close();
+        AddDownloadDialog dlg(e.h);
+        dlg.setInitialUrl("http://127.0.0.1:9/file.bin");
+        dlg.findChild<QLineEdit*>("editSaveTo")->setText(dir);
+        dlg.findChild<QCheckBox*>("chkRememberCategory")->setChecked(false);
+        bool seen = false;
+        QString bad;
+        onNextNotice("fileExistsDialog", [&bad](NoticeDialog* d) {
+            const auto fail = [&bad](const QString& why) { if (bad.isEmpty()) bad = why; };
+            if (d->findChild<QLabel*>("lblTitle")->text() != QLatin1String("File already exists")) fail("title");
+            if (d->findChild<QLabel*>("lblDetail")->text() != QLatin1String("file.bin")) fail("name");
+            if (d->findChild<QLabel*>("lblDetailRight")->text() != DownloadsTableModel::formatBytes(2048)) fail("size");
+            if (buttonOrder(d) != QStringList{"btnOverwrite", "btnCancel", "btnKeepBoth"}) fail("order " + buttonOrder(d).join('|'));
+            if (!d->findChild<QPushButton*>("btnOverwrite")->property("danger").toBool()) fail("overwrite");
+            auto* keep = d->findChild<QPushButton*>("btnKeepBoth");
+            if (!keep->property("accent").toBool()) fail("keep both");
+            keep->click();
+        }, &seen);
+        QVERIFY(dlg.confirm(true));
+        QVERIFY(seen);
+        QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        QCOMPARE(dlg.requestedFilename(), QString("file (1).bin"));
+    }
+
+    // P13-3, board "RefreshAddr": "Refresh download address" with a NEW ADDRESS field, Cancel |
+    // Refresh and resume (accent). The real path: a paused job gets the new link and finishes.
+    void refreshAddressDialogRefreshesAndResumes()
+    {
+#if defined(Q_OS_UNIX)
+        MessageBoxGuard boxes;
+        ThrottledServer srv(4 * 1024 * 1024, 15); // ~4 s: the pause lands mid-transfer
+        QTemporaryDir dir;
+        MainWindow win;
+        auto* table = win.findChild<DownloadsTableView*>();
+        char id[64] = {0};
+        const QString oldUrl = srv.url("clip.bin?token=old");
+        QCOMPARE(df_download_add(win.engineHandle(), oldUrl.toUtf8().constData(), "clip.bin",
+                                 dir.path().toUtf8().constData(), 1, id, sizeof(id)), DF_OK);
+        QCOMPARE(df_download_start(win.engineHandle(), id), DF_OK);
+        const QString jobId = QString::fromUtf8(id);
+        QTRY_VERIFY_WITH_TIMEOUT(table->findEntry(jobId) && table->findEntry(jobId)->downloadedBytes > 0, 10000);
+        QCOMPARE(df_download_pause(win.engineHandle(), id), DF_OK);
+        QTRY_VERIFY_WITH_TIMEOUT(table->findEntry(jobId)->status == DF_STATUS_PAUSED, 10000);
+        TableDownloadEntry row = *table->findEntry(jobId);
+        row.description = oldUrl;
+        table->upsertDownload(row);
+        srv.setDelay(0);
+
+        bool seen = false;
+        QString bad;
+        const QString newUrl = srv.url("clip.bin?token=new");
+        onNextNotice("refreshDialog", [&](NoticeDialog* d) {
+            const auto fail = [&bad](const QString& why) { if (bad.isEmpty()) bad = why; };
+            if (d->findChild<QLabel*>("lblTitle")->text() != QLatin1String("Refresh download address")) fail("title");
+            auto* edit = d->findChild<QLineEdit*>("editNewAddress");
+            if (!edit || edit->text() != oldUrl) { fail("field"); d->reject(); return; }
+            bool named = false;
+            for (QLabel* l : d->findChildren<QLabel*>()) named = named || (l->buddy() == edit && l->text() == QLatin1String("NEW &ADDRESS"));
+            if (!named) fail("caps label");
+            if (buttonOrder(d) != QStringList{"btnCancel", "btnRefresh"}) fail("order " + buttonOrder(d).join('|'));
+            auto* go = d->findChild<QPushButton*>("btnRefresh");
+            if (go->text() != QLatin1String("Refresh and resume") || !go->property("accent").toBool()) fail("button");
+            edit->setText(newUrl);
+            go->click();
+        }, &seen);
+        QVERIFY(QMetaObject::invokeMethod(table, "onRefreshAddress", Qt::DirectConnection, Q_ARG(QString, jobId)));
+        QVERIFY(seen);
+        QVERIFY2(bad.isEmpty(), qPrintable(bad));
+        QTRY_VERIFY2_WITH_TIMEOUT(table->findEntry(jobId)->status == DF_STATUS_COMPLETE,
+                                  qPrintable(QString("not complete (status %1, %2); message boxes: %3")
+                                             .arg(table->findEntry(jobId)->status).arg(table->findEntry(jobId)->errorMessage, boxes.seen.join(" | "))), 20000);
+        QCOMPARE(QFileInfo(dir.filePath("clip.bin")).size(), qint64(4 * 1024 * 1024));
+#else
+        QSKIP("POSIX test server");
+#endif
+    }
+
+    // P13-3, board "ErrorDialog": when a download the user is watching fails, its progress window
+    // hands over to "Download failed" (warning tile, saved progress, the error in a mono card,
+    // Close | Refresh address | Retry now). Retry restarts the real job, which then finishes.
+    void downloadFailedDialogReplacesTheProgressWindow()
+    {
+#if defined(Q_OS_UNIX)
+        MessageBoxGuard boxes;
+        ThrottledServer srv(4 * 1024 * 1024, 15); // ~4 s: the pause lands mid-transfer
+        QTemporaryDir dir;
+        MainWindow win;
+        auto* table = win.findChild<DownloadsTableView*>();
+        char id[64] = {0};
+        QCOMPARE(df_download_add(win.engineHandle(), srv.url("movie.bin").toUtf8().constData(), "movie.bin",
+                                 dir.path().toUtf8().constData(), 1, id, sizeof(id)), DF_OK);
+        QCOMPARE(df_download_start(win.engineHandle(), id), DF_OK);
+        const QString jobId = QString::fromUtf8(id);
+        QTRY_VERIFY_WITH_TIMEOUT(table->findEntry(jobId) && table->findEntry(jobId)->downloadedBytes > 0, 10000);
+        QCOMPARE(df_download_pause(win.engineHandle(), id), DF_OK);
+        QTRY_VERIFY_WITH_TIMEOUT(table->findEntry(jobId)->status == DF_STATUS_PAUSED, 10000);
+        srv.setDelay(0);
+        QVERIFY(QMetaObject::invokeMethod(&win, "onDownloadDoubleClicked", Qt::DirectConnection, Q_ARG(QString, jobId)));
+        DownloadStatusDialog* progress = nullptr;
+        for (auto* d : win.findChildren<DownloadStatusDialog*>()) if (d->jobId() == jobId) progress = d;
+        QVERIFY(progress && progress->isVisible());
+
+        const TableDownloadEntry row = *table->findEntry(jobId);
+        emit win.progressReceived(jobId, row.totalBytes, row.downloadedBytes, 0, row.percent, DF_STATUS_ERROR, 0, {},
+                                  QString(), "connection reset", "movie.bin", QString());
+        NoticeDialog* failed = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((failed = [&]() -> NoticeDialog* {
+            for (QWidget* w : QApplication::topLevelWidgets())
+                if (auto* d = qobject_cast<NoticeDialog*>(w); d && d->isVisible() && d->objectName() == "downloadFailedDialog") return d;
+            return nullptr;
+        }()) != nullptr, 3000);
+        QVERIFY(!progress->isVisible());
+        QCOMPARE(failed->findChild<QLabel*>("lblTitle")->text(), QString("Download failed"));
+        const QString expectSaved = QString("Your progress is saved: %1 of %2.")
+            .arg(DownloadsTableModel::formatBytes(row.downloadedBytes), DownloadsTableModel::formatBytes(row.totalBytes));
+        QVERIFY2(failed->findChild<QLabel*>("lblMessage")->text().contains(expectSaved),
+                 qPrintable(failed->findChild<QLabel*>("lblMessage")->text()));
+        const QString detail = failed->findChild<QLabel*>("lblDetail")->text();
+        QVERIFY2(detail.startsWith("movie.bin") && detail.contains("connection reset"), qPrintable(detail));
+        QVERIFY(failed->findChild<QWidget*>("glyphTile")->isVisible());
+        QCOMPARE(buttonOrder(failed), (QStringList{"btnClose", "btnRefresh", "btnRetry"}));
+        auto* retry = failed->findChild<QPushButton*>("btnRetry");
+        QVERIFY(retry->property("accent").toBool());
+        QCOMPARE(retry->text(), QString("Retry now"));
+        retry->click();
+        QTRY_VERIFY2_WITH_TIMEOUT(table->findEntry(jobId)->status == DF_STATUS_COMPLETE,
+                                  qPrintable(QString("not complete (status %1, %2); message boxes: %3")
+                                             .arg(table->findEntry(jobId)->status).arg(table->findEntry(jobId)->errorMessage, boxes.seen.join(" | "))), 20000);
+        QCOMPARE(QFileInfo(dir.filePath("movie.bin")).size(), qint64(4 * 1024 * 1024));
+#else
+        QSKIP("POSIX test server");
+#endif
     }
 };
 

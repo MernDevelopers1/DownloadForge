@@ -34,6 +34,7 @@ CONTRAST_PAIRS = [
     ("muted", "raised"), ("muted", "backgroundDeep"),
     ("dangerText", "raised"), ("text", "backgroundDeep"),
     ("warningText", "raised"),  # the file-type badge
+    ("background", "dangerText"),  # the filled Delete button (board "DeleteConfirm")
 ]
 
 

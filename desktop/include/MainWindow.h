@@ -69,6 +69,8 @@ signals:
 
 private slots:
     void onAddUrl();
+    // Board "ErrorDialog": the watched download's progress window hands over to "Download failed".
+    void showDownloadFailed(const QString& jobId);
     void onResumeSelected();
     void onPauseSelected();
     void onStopSelected();

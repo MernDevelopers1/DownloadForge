@@ -19,6 +19,7 @@
 #include "LinkPickerDialog.h"
 #include "OptionsDialog.h"
 #include "DownloadCompleteDialog.h"
+#include "NoticeDialog.h"
 #include "PowerActionCountdownDialog.h"
 #include "SoundManager.h"
 #include "EngineSettings.h"
@@ -46,6 +47,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QFile>
+#include <QCheckBox>
 #include <QFileInfo>
 #include <QCoreApplication>
 #include <QUuid>
@@ -585,6 +587,8 @@ void MainWindow::onProgressEvent(
         }
     }
 
+    if (becameError) showDownloadFailed(jobId);
+
     if (becameComplete) {
         const TableDownloadEntry* row = m_downloadsTable->findEntry(jobId);
         const QString name = row && !row->filename.isEmpty() ? row->filename : jobId;
@@ -627,6 +631,43 @@ void MainWindow::onProgressEvent(
         }
         m_transferStartedAt.erase(jobId);
     }
+}
+
+void MainWindow::showDownloadFailed(const QString& jobId)
+{
+    // Like "Download complete": only a download the user is watching (its progress window is
+    // open) gets a window; queue downloads report a failure in the list and the tray.
+    auto dlgIt = m_statusDialogs.find(jobId);
+    if (dlgIt == m_statusDialogs.end() || !dlgIt->second || !dlgIt->second->isVisible()) return;
+    const TableDownloadEntry* row = m_downloadsTable->findEntry(jobId);
+    if (!row) return;
+    dlgIt->second->hide();
+
+    // Board "ErrorDialog".
+    const QString saved = row->downloadedBytes > 0
+        ? tr("Your progress is saved: %1 of %2.").arg(DownloadsTableModel::formatBytes(row->downloadedBytes),
+                                                      row->totalBytes > 0 ? DownloadsTableModel::formatBytes(row->totalBytes) : tr("unknown size"))
+        : tr("Nothing was saved yet.");
+    auto* dlg = new NoticeDialog(tr("Download failed"),
+                                 tr("DownloadForge could not finish this download.") + QLatin1Char(' ') + saved, this);
+    dlg->setObjectName(QStringLiteral("downloadFailedDialog"));
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setGlyph(NoticeDialog::Glyph::Warning);
+    dlg->setDetail((row->filename.isEmpty() ? jobId : row->filename) + QLatin1Char('\n')
+                   + tr("Error: %1").arg(row->errorMessage));
+    dlg->addButton(tr("Close"), NoticeDialog::Role::Normal, QStringLiteral("btnClose"));
+    QPushButton* refresh = dlg->addButton(tr("Refresh address"), NoticeDialog::Role::Normal, QStringLiteral("btnRefresh"));
+    QPushButton* retry = dlg->addButton(tr("Retry now"), NoticeDialog::Role::Accent, QStringLiteral("btnRetry"));
+    connect(dlg, &QDialog::finished, this, [this, dlg, refresh, retry, jobId]() {
+        if (dlg->clickedButton() == retry) {
+            onResumeJob(jobId);
+        } else if (dlg->clickedButton() == refresh) {
+            QMetaObject::invokeMethod(m_downloadsTable, "onRefreshAddress", Qt::QueuedConnection, Q_ARG(QString, jobId));
+        }
+    });
+    dlg->show();
+    dlg->raise();
+    dlg->activateWindow();
 }
 
 void MainWindow::onAddUrl()
@@ -825,29 +866,42 @@ void MainWindow::onDeleteSelected()
     const QStringList jobIds = m_downloadsTable->selectedJobIds();
     if (jobIds.isEmpty()) return;
 
-    if (jobIds.size() == 1) {
-        const QString jobId = jobIds.first();
-        const TableDownloadEntry* entry = m_downloadsTable->findEntry(jobId);
-        const QString name = entry ? entry->filename : jobId;
-        const bool finished = entry && entry->status == 5;
-        QMessageBox box(QMessageBox::Question, "Delete download",
-            finished ? QString("Remove \"%1\" from the list?\nThe downloaded file stays on disk.").arg(name)
-                     : QString("Delete \"%1\"?\nIts partially downloaded data will be deleted.").arg(name),
-            QMessageBox::Yes | QMessageBox::No, this);
-        box.setDefaultButton(QMessageBox::No);
-        if (box.exec() == QMessageBox::Yes) {
-            removeJob(jobId);
+    // Board "DeleteConfirm". Unfinished data always goes with the entry; finished files stay
+    // unless the box is ticked.
+    QStringList finishedFiles;
+    bool anyUnfinished = false;
+    QString singleName;
+    for (const QString& id : jobIds) {
+        const TableDownloadEntry* entry = m_downloadsTable->findEntry(id);
+        if (entry && entry->status == 5) {
+            if (!entry->finalPath.isEmpty()) finishedFiles << entry->finalPath;
+        } else {
+            anyUnfinished = true;
         }
-    } else {
-        QMessageBox box(QMessageBox::Question, "Delete downloads",
-            QString("Delete/remove the %1 selected download(s)?").arg(jobIds.size()),
-            QMessageBox::Yes | QMessageBox::No, this);
-        box.setDefaultButton(QMessageBox::No);
-        if (box.exec() == QMessageBox::Yes) {
-            for (const QString& id : jobIds) {
-                removeJob(id);
-            }
-        }
+        if (jobIds.size() == 1) singleName = entry && !entry->filename.isEmpty() ? entry->filename : id;
+    }
+    const bool one = jobIds.size() == 1;
+    QString message = one ? tr("It is removed from the list.") : tr("They are removed from the list.");
+    if (!finishedFiles.isEmpty())
+        message += QLatin1Char(' ') + tr("Saved files stay on disk unless you tick the box below.");
+    if (anyUnfinished)
+        message += QLatin1Char(' ') + tr("Partly downloaded data is deleted.");
+    NoticeDialog box(one ? tr("Delete \"%1\"?").arg(singleName) : tr("Delete %1 downloads?").arg(jobIds.size()),
+                     message, this);
+    box.setObjectName(QStringLiteral("deleteDialog"));
+    QCheckBox* deleteFiles = finishedFiles.isEmpty()
+        ? nullptr : box.addCheckBox(tr("Also delete the files"), QStringLiteral("chkDeleteFiles"));
+    box.addButton(tr("Cancel"), NoticeDialog::Role::Normal, QStringLiteral("btnCancel"));
+    QPushButton* del = box.addButton(tr("Delete"), NoticeDialog::Role::DangerFilled, QStringLiteral("btnDelete"));
+    if (box.exec() != QDialog::Accepted || box.clickedButton() != del) return;
+
+    for (const QString& id : jobIds) removeJob(id);
+    if (deleteFiles && deleteFiles->isChecked()) {
+        int failed = 0;
+        for (const QString& path : finishedFiles)
+            if (QFile::exists(path) && !QFile::remove(path)) ++failed;
+        if (failed > 0)
+            statusBar()->showMessage(tr("Could not delete %1 of the files from the disk").arg(failed), 6000);
     }
 }
 

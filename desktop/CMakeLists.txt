@@ -108,6 +108,7 @@ set(APP_SOURCES
     src/ConnectionBarsWidget.cpp
     src/SpeedChartWidget.cpp
     src/DialogParts.cpp
+    src/NoticeDialog.cpp
 )
 
 set(SOURCES
@@ -129,6 +130,7 @@ set(HEADERS
     include/ConnectionBarsWidget.h
     include/SpeedChartWidget.h
     include/DialogParts.h
+    include/NoticeDialog.h
     include/AddDownloadDialog.h
     include/DownloadStatusDialog.h
     include/SchedulerDialog.h

@@ -1,4 +1,5 @@
 #include "AddDownloadDialog.h"
+#include "NoticeDialog.h"
 #include "AppTheme.h"
 #include "AppPaths.h"
 #include "Categories.h"
@@ -531,19 +532,12 @@ void AddDownloadDialog::handleProbeResult(bool success, quint64 totalBytes, bool
 AddDownloadDialog::ExistsChoice AddDownloadDialog::askExists(const QString& name, const QString& dir)
 {
     if (m_existsPrompt) return m_existsPrompt(name, dir);
-
-    QMessageBox msgBox(this);
-    msgBox.setWindowTitle(tr("File Already Exists"));
-    msgBox.setText(tr("A file named '%1' already exists in '%2'.\nWhat would you like to do?").arg(name, dir));
-    auto *btnOverwrite = msgBox.addButton(tr("Overwrite"), QMessageBox::ActionRole);
-    auto *btnRename = msgBox.addButton(tr("Rename"), QMessageBox::ActionRole);
-    auto *btnCancel = msgBox.addButton(tr("Cancel"), QMessageBox::RejectRole);
-    msgBox.setDefaultButton(btnRename);
-    msgBox.exec();
-    if (msgBox.clickedButton() == btnOverwrite) return ExistsChoice::Overwrite;
-    if (msgBox.clickedButton() == btnRename) return ExistsChoice::Rename;
-    Q_UNUSED(btnCancel);
-    return ExistsChoice::Cancel;
+    // Board "FileExists": Overwrite | Cancel | Keep both ("name (1).ext").
+    switch (NoticeDialog::askFileExists(this, name, dir, QFileInfo(QDir(dir).filePath(name)).size())) {
+    case 1: return ExistsChoice::Overwrite;
+    case 2: return ExistsChoice::Rename;
+    default: return ExistsChoice::Cancel;
+    }
 }
 
 bool AddDownloadDialog::checkDuplicateAndAsk()
