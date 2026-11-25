@@ -5,7 +5,7 @@
 // This is like creating a React Modal Component: `<SchedulerModal isOpen={isOpen} onClose={handleClose} />`
 // QDialog is the base modal window class in Qt.
 #include <QDialog>
-#include <QTabWidget>
+#include <QAbstractButton>
 #include <QCheckBox>
 #include <QTimeEdit>
 #include <QSpinBox>
@@ -34,16 +34,23 @@ private slots:
     void onStartNowClicked();
     void onStopClicked();
     void onQueueSelectionChanged(const QString& queueName);
+    void onNewQueueClicked();
 
 private:
     void setupUi();
+    QString currentQueue() const;
+    // Shows the repeat preset that matches the day chips (board "Scheduler").
+    void syncRepeatFromDays();
+    // Re-reads every queue's schedule summary (the second line of each side-list row).
+    void refreshSummaries();
 
     // Engine handle pointer from Rust C-ABI
     df_engine_handle_t m_engineHandle{nullptr};
 
     // UI elements (like form inputs in React: `<input type="time" />`, `<input type="checkbox" />`)
-    QComboBox *m_comboQueues{nullptr};
-    QTabWidget *m_tabWidget{nullptr};
+    QListWidget *m_listQueues{nullptr};
+    QPushButton *m_btnNewQueue{nullptr};
+    QComboBox *m_comboRepeat{nullptr};
 
     // Schedule Tab Controls
     QCheckBox *m_chkStartAt{nullptr};
@@ -52,14 +59,11 @@ private:
     QTimeEdit *m_timeStopAt{nullptr};
     QSpinBox *m_spinSimultaneous{nullptr};
     QSpinBox *m_spinRetries{nullptr};
-    // Days the window may open on (bit 0 = Sunday); all seven = daily.
-    QCheckBox *m_chkDays[7]{};
+    // Days the window may open on (bit 0 = Sunday); all seven = daily. Shown Monday first.
+    QAbstractButton *m_chkDays[7]{};
 
-    // Post-completion Power Action Controls
-    QCheckBox *m_chkShutdown{nullptr};
-    QCheckBox *m_chkSleep{nullptr};
-    QCheckBox *m_chkExitApp{nullptr};
-    QCheckBox *m_chkHibernate{nullptr};
+    // What happens when the queue finishes (DF_POWER_* as item data).
+    QComboBox *m_comboWhenDone{nullptr};
 
     // Action Buttons
     QPushButton *m_btnApply{nullptr};

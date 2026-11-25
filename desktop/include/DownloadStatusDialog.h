@@ -3,12 +3,11 @@
 
 #include <QDialog>
 #include <QLabel>
-#include <QProgressBar>
 #include <QPushButton>
 #include <QCheckBox>
 #include <QSpinBox>
-#include <QTabWidget>
-#include "SegmentVisualizerWidget.h"
+#include "ConnectionBarsWidget.h"
+#include "SpeedChartWidget.h"
 #include <downloadforge.h>
 #include <vector>
 
@@ -44,6 +43,8 @@ public:
     bool turnOffComputerOnComplete() const;
     // Where the finished file is; used by the completion view's Open / Open folder buttons.
     void setFinalPath(const QString& path) { m_finalPath = path; }
+    // The job's address; the header shows its host (board "Progress").
+    void setSourceUrl(const QString& url);
 
 signals:
     void pauseRequested(const QString& jobId);
@@ -59,9 +60,10 @@ private slots:
 
 private:
     void setupUi();
-    void createConnectionsTab();
-    void createSpeedLimiterTab();
-    void createOnCompletionTab();
+    QWidget* createHeader();
+    QWidget* createBody();
+    QWidget* createFooter();
+    void setCancelIsDanger(bool danger);
 
     void applySpeedLimit();
     QString formatBytes(uint64_t bytes) const;
@@ -72,32 +74,30 @@ private:
     QString m_filename;
     bool m_isPaused{false};
 
-    // Header progress overview
+    // Header: file type, name, host.
+    QLabel *m_lblFileType{nullptr};
     QLabel *m_lblFileName{nullptr};
-    QLabel *m_lblStatus{nullptr};
-    QLabel *m_lblFileSize{nullptr};
-    QLabel *m_lblDownloaded{nullptr};
+    QLabel *m_lblHost{nullptr};
+
+    // Large readout, connections, cards.
+    QLabel *m_lblPercent{nullptr};
     QLabel *m_lblTransferRate{nullptr};
     QLabel *m_lblTimeLeft{nullptr};
     QLabel *m_lblConnections{nullptr};
-    QProgressBar *m_progressBar{nullptr};
+    QLabel *m_lblDownloaded{nullptr};
+    QLabel *m_lblFileSize{nullptr};
+    QLabel *m_lblStatus{nullptr};
+    ConnectionBarsWidget *m_bars{nullptr};
+    SpeedChartWidget *m_chart{nullptr};
 
-    // Tabbed container
-    QTabWidget *m_tabWidget{nullptr};
-
-    // Tab 1: Connections visualizer
-    SegmentVisualizerWidget *m_visualizer{nullptr};
-
-    // Tab 2: Speed limiter
+    // Per-job limit and completion actions.
     QCheckBox *m_chkSpeedLimit{nullptr};
     QSpinBox *m_spinSpeedLimit{nullptr};
-
-    // Tab 3: On completion
     QCheckBox *m_chkOpenFileOnDone{nullptr};
     QCheckBox *m_chkOpenFolderOnDone{nullptr};
     QCheckBox *m_chkTurnOffComputer{nullptr};
 
-    // Bottom action buttons
+    // Footer: Hide | Cancel (danger), Pause (accent).
     QPushButton *m_btnPauseResume{nullptr};
     QPushButton *m_btnCancel{nullptr};
     QPushButton *m_btnHide{nullptr};

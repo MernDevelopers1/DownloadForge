@@ -35,5 +35,17 @@ else
     echo "SKIP shlib depends: no desktop binary given"
 fi
 
+# 4. Phase 13 (P13-1): every generated hicolor size lands in its own folder (the 1024 px master
+#    used to be installed as the 128x128 icon) and the scalable SVG is the generated master.
+icons="$(mktemp -d)"
+( df_install_icons "${LINUX}/../.." "${icons}" ) >/dev/null 2>&1; rc=$?
+check "icons installed (was ${rc})" '[ "${rc}" -eq 0 ]'
+for s in 16 24 32 48 64 128 256 512; do
+    f="${icons}/usr/share/icons/hicolor/${s}x${s}/apps/downloadforge.png"
+    check "hicolor ${s}x${s} is ${s} px" 'file "${f}" 2>/dev/null | grep -q "${s} x ${s}"'
+done
+check "scalable icon installed" '[ -s "${icons}/usr/share/icons/hicolor/scalable/apps/downloadforge.svg" ]'
+rm -rf "${icons}"
+
 [ "${fails}" -eq 0 ] || { echo "${fails} packaging check(s) failed"; exit 1; }
 echo "all packaging checks passed"

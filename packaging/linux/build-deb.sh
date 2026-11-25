@@ -34,8 +34,6 @@ cp -a "${PROJECT_ROOT}/packaging/linux/debian/." "${TEMP_STAGING}/"
 mkdir -p "${TEMP_STAGING}/usr/bin"
 mkdir -p "${TEMP_STAGING}/usr/lib"
 mkdir -p "${TEMP_STAGING}/usr/share/applications"
-mkdir -p "${TEMP_STAGING}/usr/share/icons/hicolor/128x128/apps"
-mkdir -p "${TEMP_STAGING}/usr/share/icons/hicolor/scalable/apps"
 
 # Copy downloadforge-bridge (native messaging host binary)
 cp "${PROJECT_ROOT}/target/release/downloadforge-bridge" "${TEMP_STAGING}/usr/bin/"
@@ -60,16 +58,8 @@ echo "[3/5] Staging branding assets and desktop entry..."
 cp "${PROJECT_ROOT}/packaging/linux/downloadforge.desktop" "${TEMP_STAGING}/usr/share/applications/"
 chmod 644 "${TEMP_STAGING}/usr/share/applications/downloadforge.desktop"
 
-# Copy PNG and SVG app logos
-if [ -f "${PROJECT_ROOT}/assets/branding/app-logo.png" ]; then
-    cp "${PROJECT_ROOT}/assets/branding/app-logo.png" "${TEMP_STAGING}/usr/share/icons/hicolor/128x128/apps/downloadforge.png"
-    chmod 644 "${TEMP_STAGING}/usr/share/icons/hicolor/128x128/apps/downloadforge.png"
-fi
-
-if [ -f "${PROJECT_ROOT}/assets/branding/app-logo.svg" ]; then
-    cp "${PROJECT_ROOT}/assets/branding/app-logo.svg" "${TEMP_STAGING}/usr/share/icons/hicolor/scalable/apps/downloadforge.svg"
-    chmod 644 "${TEMP_STAGING}/usr/share/icons/hicolor/scalable/apps/downloadforge.svg"
-fi
+# App icons: every generated hicolor size and the scalable SVG (Phase 13, P13-1).
+df_install_icons "${PROJECT_ROOT}" "${TEMP_STAGING}"
 
 # Ensure permissions on control directory and files (dpkg-deb requires 0755)
 chmod 755 "${TEMP_STAGING}/DEBIAN"

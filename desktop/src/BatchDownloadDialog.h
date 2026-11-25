@@ -27,6 +27,8 @@ public:
 
 private slots:
     void onPatternChanged();
+    // "Add N to queue" / "Download N files" (board "Batch"), disabled with nothing to add.
+    void updateMainButton();
     void onBrowseDirectory();
     void onAccept();
 

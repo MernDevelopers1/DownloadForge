@@ -1,5 +1,7 @@
 # DownloadForge — Graphics Asset Pipeline & Master Design System
 
+> **Phase 13 (2026-11-25) supersedes the Cyber-Industrial assets below for the logo and every icon.** The master is `design/canvas/logo.svg` (globe with DF and a download badge, from the design canvas) plus the 24-unit UI icons in `design/icons/*.svg`. `desktop/build/icon_generator .` (run from `downloadforge/`; Qt's SVG image plugin, user decision 2026-11-25) writes every file from them: `assets/branding/app-logo.png` (1024), `app-logo.svg`, `hicolor/<N>x<N>/downloadforge.png` (16–512, the letters drop out at 16 and 24 px), `app-logo.ico` (16–256, PNG entries), the tray states `tray-idle/downloading/paused.png`, `extension/icons/icon{16,32,48,128}.png` (and `assets/extension-icons/`), the Android launcher mipmaps with adaptive foreground/background layers, and white masks in `assets/icons/` that the desktop tints from the theme tokens at run time. A second run changes nothing; ctest `icons_generated` fails when a committed file drifts from the masters (skipped where the plugin is missing). The sections below are kept as history.
+
 > **Document Version:** 1.0.0  
 > **Target Project:** DownloadForge (Native High-Speed Download Accelerator)  
 > **Base Storage Directory:** `downloadforge/assets/`  

@@ -25,7 +25,9 @@ public:
 
     enum CustomRoles {
         JobIdRole = Qt::UserRole,
-        SortRawRole = Qt::UserRole + 1
+        SortRawRole = Qt::UserRole + 1,
+        PercentRole = Qt::UserRole + 2, // 0..100, for the row's mini segment bar (P13-2)
+        StatusRole = Qt::UserRole + 3   // DF_STATUS_*
     };
 
     explicit DownloadsTableModel(QObject *parent = nullptr);
@@ -71,6 +73,7 @@ public:
 
     void setSearchFilter(const QString& text);
     QString searchFilter() const { return m_searchFilter; }
+    QVariant headerData(int section, Qt::Orientation orientation, int role = Qt::DisplayRole) const override;
 
 protected:
     bool filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const override;

@@ -40,6 +40,9 @@ private:
     df_engine_handle_t m_engineHandle{nullptr};
     QList<PickedLink> m_allLinks;
 
+    // Board filter chips: "" (All), "Documents", "Compressed", "Media" (Video + Music), "Programs".
+    QString m_kindFilter;
+    QLabel *m_lblFound{nullptr};
     QLineEdit *m_editExtFilter{nullptr};
     QLineEdit *m_editRegexFilter{nullptr};
     QTableWidget *m_table{nullptr};

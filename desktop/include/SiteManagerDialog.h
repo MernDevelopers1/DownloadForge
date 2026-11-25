@@ -40,6 +40,9 @@ private slots:
 
 private:
     void setupUi();
+    // The desktop index of saved sites (address -> user name; no password), QSettings.
+    void rememberSite(const QString& pattern, const QString& username);
+    void forgetSite(const QString& pattern);
 
     df_engine_handle_t m_engineHandle{nullptr};
 
@@ -50,6 +53,7 @@ private:
     QLineEdit *m_editPassword{nullptr};
     QTextEdit *m_editHeadersJson{nullptr};
     QCheckBox *m_chkAllowInsecureBasic{nullptr};
+    QLabel *m_lblKeyringNote{nullptr};
 
     QPushButton *m_btnNew{nullptr};
     QPushButton *m_btnSave{nullptr};

@@ -105,6 +105,13 @@ set(APP_SOURCES
     src/ClipboardMonitor.cpp
     src/SiteGrabberWizard.cpp
     src/PlaylistDialog.cpp
+    src/ConnectionBarsWidget.cpp
+    src/SpeedChartWidget.cpp
+    src/DialogParts.cpp
+    src/NoticeDialog.cpp
+    src/AboutDialog.cpp
+    src/DownloadRowDelegate.cpp
+    src/DiskCard.cpp
 )
 
 set(SOURCES
@@ -123,6 +130,13 @@ set(HEADERS
     include/DownloadsTableModel.h
     include/DownloadsTableView.h
     include/SegmentVisualizerWidget.h
+    include/ConnectionBarsWidget.h
+    include/SpeedChartWidget.h
+    include/DialogParts.h
+    include/NoticeDialog.h
+    include/AboutDialog.h
+    include/DownloadRowDelegate.h
+    include/DiskCard.h
     include/AddDownloadDialog.h
     include/DownloadStatusDialog.h
     include/SchedulerDialog.h
@@ -134,6 +148,7 @@ set(HEADERS
     include/SoundManager.h
     include/DownloadSubmit.h
     include/AppTheme.h
+    include/ThemeTokens.h
     include/UpdateChecker.h
     include/PlaylistDialog.h
     src/BatchDownloadDialog.h
@@ -219,6 +234,22 @@ if (UNIX AND NOT APPLE)
                      $<TARGET_FILE:downloadforge-desktop>)
 endif()
 
+# Phase 13 (P13-0): the generated theme files match design/tokens.json and every text pair
+# reaches 4.5:1 contrast in both themes.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if (Python3_Interpreter_FOUND)
+    add_test(NAME design_tokens
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../design/generate-tokens.py --check)
+endif()
+
+# Phase 13 (P13-1): every icon comes from design/canvas/logo.svg and design/icons/*.svg. The
+# generator reads them through Qt's SVG image plugin (qt6-svg-plugins, approved 2026-11-25) and is
+# not linked into the app; the outputs are committed. Without the plugin the check is skipped.
+add_executable(icon_generator tools/icon_generator.cpp)
+target_link_libraries(icon_generator PRIVATE Qt6::Gui)
+add_test(NAME icons_generated COMMAND icon_generator ${CMAKE_CURRENT_SOURCE_DIR}/.. --check)
+set_tests_properties(icons_generated PROPERTIES SKIP_RETURN_CODE 77)
+
 add_executable(capture_screenshots tests/capture_screenshots.cpp ${CORE_SOURCES} ${APP_SOURCES} ${HEADERS} resources.qrc)
 target_link_directories(capture_screenshots PRIVATE ${DOWNLOADFORGE_LIB_DIR})
 target_link_libraries(capture_screenshots PRIVATE ${QT_LIBRARIES} download_ffi pthread dl m)
@@ -233,6 +264,8 @@ if (Qt6Test_FOUND)
     target_link_libraries(test_desktop_units PRIVATE ${QT_LIBRARIES} Qt6::Test download_ffi pthread dl m)
     set_target_properties(test_desktop_units PROPERTIES BUILD_RPATH "${DOWNLOADFORGE_LIB_DIR}")
     add_dependencies(test_desktop_units download_ffi_rust)
+    # P13-0: the colour grep test scans the desktop sources.
+    target_compile_definitions(test_desktop_units PRIVATE DF_DESKTOP_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME desktop_units COMMAND test_desktop_units)
     set_tests_properties(desktop_units PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
 endif()

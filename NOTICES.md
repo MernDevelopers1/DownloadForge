@@ -59,3 +59,19 @@ DownloadForge uses standard Rust crates and C/C++ libraries licensed under permi
 - **Google Material Design Icons:** Apache-2.0
 - **librqbit (BitTorrent engine):** Apache-2.0 ([https://github.com/ikatson/rqbit](https://github.com/ikatson/rqbit))
 
+
+---
+
+## 6. SIL Open Font License 1.1 (OFL-1.1) Components
+
+Bundled unmodified in the desktop app (`assets/fonts/`, loaded from the Qt resources at start; Phase 13, user decision 2026-11-25). The full licence texts ship next to the fonts.
+
+### Google Sans Flex
+- **Component:** `GoogleSansFlex.ttf` (variable font, from `google/fonts`: `ofl/googlesansflex/GoogleSansFlex[ROND,opsz,slnt,wdth,wght].ttf`)
+- **License:** SIL Open Font License 1.1 (`assets/fonts/GoogleSansFlex-OFL.txt`), Copyright 2015 The Google Sans Flex Authors
+- **Source:** [https://github.com/googlefonts/googlesans-flex](https://github.com/googlefonts/googlesans-flex)
+
+### Source Code Pro
+- **Component:** `SourceCodePro.ttf` (variable font, from `google/fonts`: `ofl/sourcecodepro/SourceCodePro[wght].ttf`)
+- **License:** SIL Open Font License 1.1 (`assets/fonts/SourceCodePro-OFL.txt`), Copyright 2010, 2012 Adobe Systems Incorporated, Reserved Font Name "Source"
+- **Source:** [https://github.com/adobe-fonts/source-code-pro](https://github.com/adobe-fonts/source-code-pro)

@@ -105,6 +105,12 @@ private:
     QLabel *m_lblFileSize{nullptr};
     QLabel *m_lblResumable{nullptr};
     QLabel *m_lblProbeStatus{nullptr};
+    // Board "AddUrl": the file card (type badge, name) and its status chip.
+    QLabel *m_lblFileType{nullptr};
+    QLabel *m_lblCardName{nullptr};
+    QLabel *m_lblProbeChip{nullptr};
+    void setProbeState(const char* role);
+    void updateFileCard();
 
     QPushButton *m_btnBrowse{nullptr};
     QPushButton *m_btnDownloadNow{nullptr};

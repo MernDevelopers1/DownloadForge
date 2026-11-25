@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "AppTheme.h"
 #include "JobOrigin.h"
 #include "DashSelect.h"
 #include "UpdateChecker.h"
@@ -18,6 +19,11 @@
 #include "LinkPickerDialog.h"
 #include "OptionsDialog.h"
 #include "DownloadCompleteDialog.h"
+#include "NoticeDialog.h"
+#include "AboutDialog.h"
+#include <QResizeEvent>
+#include <QStackedWidget>
+#include "DiskCard.h"
 #include "PowerActionCountdownDialog.h"
 #include "SoundManager.h"
 #include "EngineSettings.h"
@@ -45,6 +51,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QFile>
+#include <QCheckBox>
+#include <QActionGroup>
+#include <QWidgetAction>
 #include <QFileInfo>
 #include <QCoreApplication>
 #include <QUuid>
@@ -101,10 +110,11 @@ void MainWindow::setupUi()
     createMenus();
 
     // Toolbar
-    m_toolbar = new ToolbarView(this);
-    addToolBar(Qt::TopToolBarArea, m_toolbar);
+    m_toolbar = new ToolbarView(this); // placed in the right pane below (board "Desktop")
 
     connect(m_toolbar, &ToolbarView::addUrlRequested, this, &MainWindow::onAddUrl);
+    for (QAction* a : m_toolbar->actions())
+        if (a->text() == tr("Add URL")) a->setVisible(false); // the Add URL pill does this (board "Desktop")
     connect(m_toolbar, &ToolbarView::resumeRequested, this, &MainWindow::onResumeSelected);
     connect(m_toolbar, &ToolbarView::pauseRequested, this, &MainWindow::onPauseSelected);
     connect(m_toolbar, &ToolbarView::stopRequested, this, &MainWindow::onStopSelected);
@@ -116,36 +126,110 @@ void MainWindow::setupUi()
     connect(m_toolbar, &ToolbarView::startQueueRequested, this, &MainWindow::onStartQueue);
     connect(m_toolbar, &ToolbarView::stopQueueRequested, this, &MainWindow::onStopQueue);
 
-    // Splitter with Categories and Downloads Table
-    m_splitter = new QSplitter(Qt::Horizontal, this);
+    // Board "Desktop": sidebar (tree + disk card) | right pane (Add URL pill + toolbar, the list
+    // or the empty state); search in the menu bar's corner; the footer is the status bar.
+    auto *central = new QWidget(this);
+    auto *row = new QHBoxLayout(central);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(0);
 
-    m_categoryTree = new CategoryTreeView(m_splitter);
-    m_categoryTree->setMinimumWidth(180);
+    m_sidebar = new QFrame(central);
+    m_sidebar->setObjectName(QStringLiteral("sidebar"));
+    m_sidebar->setProperty("dfSide", true);
+    m_sidebar->setFixedWidth(244);
+    auto *sideCol = new QVBoxLayout(m_sidebar);
+    sideCol->setContentsMargins(14, 14, 14, 14);
+    sideCol->setSpacing(12);
+    m_categoryTree = new CategoryTreeView(m_sidebar);
     connect(m_categoryTree, &CategoryTreeView::categorySelected, this, &MainWindow::onCategorySelected);
+    sideCol->addWidget(m_categoryTree, 1);
+    m_diskCard = new DiskCard(m_sidebar);
+    connect(m_diskCard, &DiskCard::openFolderRequested, this, [this]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(AppPaths::downloadsDir()));
+    });
+    sideCol->addWidget(m_diskCard);
+    row->addWidget(m_sidebar);
 
-    auto *tableContainer = new QWidget(m_splitter);
-    auto *tableLayout = new QVBoxLayout(tableContainer);
-    tableLayout->setContentsMargins(0, 0, 0, 0);
-    tableLayout->setSpacing(0);
+    auto *pane = new QWidget(central);
+    auto *paneCol = new QVBoxLayout(pane);
+    paneCol->setContentsMargins(0, 0, 0, 0);
+    paneCol->setSpacing(0);
+    auto *tools = new QFrame(pane);
+    tools->setObjectName(QStringLiteral("toolRow"));
+    tools->setProperty("dfHeader", true);
+    auto *toolsRow = new QHBoxLayout(tools);
+    toolsRow->setContentsMargins(18, 10, 18, 10);
+    toolsRow->setSpacing(8);
+    m_btnSidebar = new QToolButton(tools);
+    m_btnSidebar->setObjectName(QStringLiteral("btnSidebar"));
+    m_btnSidebar->setIcon(themedIcon(QStringLiteral("menu")));
+    m_btnSidebar->setIconSize(QSize(22, 22));
+    m_btnSidebar->setAccessibleName(tr("Show categories"));
+    m_btnSidebar->setToolTip(tr("Show categories"));
+    m_btnSidebar->setVisible(false);
+    connect(m_btnSidebar, &QToolButton::clicked, this, [this]() { m_sidebar->setVisible(!m_sidebar->isVisible()); });
+    toolsRow->addWidget(m_btnSidebar);
 
-    m_storageWarningBanner = new QLabel(tableContainer);
-    m_storageWarningBanner->setStyleSheet("background-color: #B71C1C; color: #FFFFFF; font-weight: bold; padding: 8px; border-bottom: 1px solid #E57373;");
+    // The Add URL pill: paste a link, press Enter or the button.
+    auto *pill = new QFrame(tools);
+    pill->setObjectName(QStringLiteral("addUrlPill"));
+    pill->setProperty("dfPill", true);
+    pill->setFixedWidth(280);
+    auto *pillRow = new QHBoxLayout(pill);
+    pillRow->setContentsMargins(14, 4, 5, 4);
+    pillRow->setSpacing(8);
+    auto *linkIcon = new QLabel(pill);
+    linkIcon->setPixmap(themedIcon(QStringLiteral("add-url")).pixmap(18, 18));
+    pillRow->addWidget(linkIcon);
+    m_addUrlEdit = new QLineEdit(pill);
+    m_addUrlEdit->setObjectName(QStringLiteral("addUrlEdit"));
+    m_addUrlEdit->setPlaceholderText(tr("Add URL"));
+    m_addUrlEdit->setAccessibleName(tr("Address to download"));
+    m_addUrlEdit->setFrame(false);
+    pillRow->addWidget(m_addUrlEdit, 1);
+    auto *addButton = new QPushButton(pill);
+    addButton->setObjectName(QStringLiteral("btnAddUrl"));
+    addButton->setProperty("accent", true); // the window's main action (board "Desktop")
+    addButton->setProperty("dfRound", true);
+    addButton->setIcon(tintedIcon(QStringLiteral("download"), "onPrimary"));
+    addButton->setIconSize(QSize(20, 20));
+    addButton->setFixedSize(40, 40);
+    addButton->setAccessibleName(tr("Add a download"));
+    addButton->setToolTip(tr("Add a download (Ctrl+N)"));
+    pillRow->addWidget(addButton);
+    connect(addButton, &QPushButton::clicked, this, &MainWindow::addUrlFromPill);
+    connect(m_addUrlEdit, &QLineEdit::returnPressed, this, &MainWindow::addUrlFromPill);
+    connect(ThemeNotifier::instance(), &ThemeNotifier::changed, this, [this, linkIcon, addButton]() {
+        linkIcon->setPixmap(themedIcon(QStringLiteral("add-url")).pixmap(18, 18));
+        addButton->setIcon(tintedIcon(QStringLiteral("download"), "onPrimary"));
+        m_btnSidebar->setIcon(themedIcon(QStringLiteral("menu")));
+    });
+    toolsRow->addWidget(pill);
+    auto *divider = new QFrame(tools);
+    divider->setProperty("dfRule", true);
+    divider->setFixedSize(1, 36);
+    toolsRow->addWidget(divider);
+    toolsRow->addWidget(m_toolbar, 1);
+    paneCol->addWidget(tools);
+
+    m_storageWarningBanner = new QLabel(pane);
+    m_storageWarningBanner->setProperty("dfBanner", "danger"); // styled by the app sheet (P13-3)
     m_storageWarningBanner->setWordWrap(true);
     m_storageWarningBanner->setVisible(false);
-    tableLayout->addWidget(m_storageWarningBanner);
+    paneCol->addWidget(m_storageWarningBanner);
 
-    m_searchEdit = new QLineEdit(tableContainer);
-    m_searchEdit->setPlaceholderText(tr("Search downloads (Ctrl+F)..."));
+    m_searchEdit = new QLineEdit(this);
+    m_searchEdit->setObjectName(QStringLiteral("searchPill"));
+    m_searchEdit->setPlaceholderText(tr("Search in the list"));
     m_searchEdit->setClearButtonEnabled(true);
-    m_searchEdit->setStyleSheet(
-        "QLineEdit { background-color: #161B22; color: #FFFFFF; border: 1px solid #30363D; "
-        "border-radius: 4px; padding: 5px 8px; margin: 4px; font-size: 13px; }"
-        "QLineEdit:focus { border: 1px solid #00E5FF; }"
-    );
     m_searchEdit->setAccessibleName(tr("Search downloads"));
-    tableLayout->addWidget(m_searchEdit);
+    m_searchEdit->setFixedWidth(300);
+    QAction *searchIcon = m_searchEdit->addAction(themedIcon(QStringLiteral("search")), QLineEdit::LeadingPosition);
+    connect(ThemeNotifier::instance(), &ThemeNotifier::changed, searchIcon,
+            [searchIcon]() { searchIcon->setIcon(themedIcon(QStringLiteral("search"))); });
+    menuBar()->setCornerWidget(m_searchEdit, Qt::TopRightCorner);
 
-    m_downloadsTable = new DownloadsTableView(tableContainer);
+    m_downloadsTable = new DownloadsTableView(this);
     connect(m_downloadsTable, &DownloadsTableView::downloadDoubleClicked, this, &MainWindow::onDownloadDoubleClicked);
     connect(m_searchEdit, &QLineEdit::textChanged, m_downloadsTable, &DownloadsTableView::setSearchFilter);
     connect(m_downloadsTable, &DownloadsTableView::searchShortcutTriggered, this, [this]() {
@@ -156,6 +240,8 @@ void MainWindow::setupUi()
     });
     connect(m_downloadsTable, &DownloadsTableView::deleteRequested, this, &MainWindow::onDeleteSelected);
     connect(m_downloadsTable, &DownloadsTableView::redownloadRequested, this, &MainWindow::onRedownload);
+    connect(m_downloadsTable, &DownloadsTableView::pauseRequested, this, &MainWindow::onPauseJob);
+    connect(m_downloadsTable, &DownloadsTableView::resumeRequested, this, &MainWindow::onResumeJob);
     connect(m_downloadsTable, &DownloadsTableView::moveToQueueRequested, this, [this](const QString& jobId, const QString& queueName) {
         if (!m_engineHandle) return;
         const int rc = df_queue_add_job(m_engineHandle, queueName.toUtf8().constData(), jobId.toUtf8().constData());
@@ -170,7 +256,17 @@ void MainWindow::setupUi()
     });
     m_downloadsTable->setAccessibleName(tr("Downloads"));
     m_categoryTree->setAccessibleName(tr("Categories and queues"));
-    tableLayout->addWidget(m_downloadsTable);
+    m_downloadsTable->setAccessibleName(tr("Downloads"));
+    m_categoryTree->setAccessibleName(tr("Categories and queues"));
+
+    // The list, or the empty state when there is nothing in it (board "EmptyMain").
+    m_centerStack = new QStackedWidget(pane);
+    m_centerStack->addWidget(m_downloadsTable);
+    m_emptyState = buildEmptyState(m_centerStack);
+    m_centerStack->addWidget(m_emptyState);
+    connect(m_downloadsTable, &DownloadsTableView::entryCountChanged, this, [this]() { updateEmptyState(); });
+    paneCol->addWidget(m_centerStack, 1);
+    row->addWidget(pane, 1);
 
     auto *findShortcut = new QShortcut(QKeySequence::Find, this);
     connect(findShortcut, &QShortcut::activated, this, [this]() {
@@ -180,49 +276,49 @@ void MainWindow::setupUi()
         }
     });
 
-    m_splitter->addWidget(m_categoryTree);
-    m_splitter->addWidget(tableContainer);
-    m_splitter->setStretchFactor(0, 0);
-    m_splitter->setStretchFactor(1, 1);
-    m_splitter->setSizes({210, 814});
+    setCentralWidget(central);
+    updateEmptyState();
 
-    setCentralWidget(m_splitter);
-
-    // Status Bar
-    m_statusActiveCount = new QLabel("Active: 0", this);
-    m_statusTotalSpeed = new QLabel("Speed: 0.00 B/s", this);
+    // Footer (board "Desktop"): Select all ... speed, active count, limiter, engine state.
+    m_chkSelectAll = new QCheckBox(tr("Select all"), this);
+    m_chkSelectAll->setObjectName(QStringLiteral("chkSelectAll"));
+    connect(m_chkSelectAll, &QCheckBox::clicked, this, [this](bool on) {
+        if (on) m_downloadsTable->selectAll(); else m_downloadsTable->clearSelection();
+    });
+    connect(m_downloadsTable->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this]() {
+        const int rows = m_downloadsTable->model()->rowCount();
+        const QSignalBlocker block(m_chkSelectAll);
+        m_chkSelectAll->setChecked(rows > 0 && m_downloadsTable->selectionModel()->selectedRows().size() == rows);
+    });
+    statusBar()->addWidget(m_chkSelectAll);
+    auto *speedIcon = new QLabel(this);
+    speedIcon->setPixmap(tintedIcon(QStringLiteral("download"), "active").pixmap(16, 16));
+    connect(ThemeNotifier::instance(), &ThemeNotifier::changed, speedIcon,
+            [speedIcon]() { speedIcon->setPixmap(tintedIcon(QStringLiteral("download"), "active").pixmap(16, 16)); });
+    m_statusTotalSpeed = new QLabel(this);
+    m_statusTotalSpeed->setObjectName(QStringLiteral("lblSpeed"));
+    m_statusTotalSpeed->setProperty("dfMono", true);
+    m_statusTotalSpeed->setStyleSheet(QStringLiteral("font-size: 14px;"));
+    m_statusTotalSpeed->setAccessibleName(tr("Total speed"));
+    m_statusActiveCount = new QLabel(this);
+    m_statusActiveCount->setObjectName(QStringLiteral("lblActive"));
 
     m_btnSpeedLimiterToggle = new QToolButton(this);
-    m_btnSpeedLimiterToggle->setIcon(QIcon(":/toolbar/tb-speed-limiter.png"));
+    m_btnSpeedLimiterToggle->setIcon(themedIcon(QStringLiteral("speed")));
+    connect(ThemeNotifier::instance(), &ThemeNotifier::changed, m_btnSpeedLimiterToggle,
+            [this]() { m_btnSpeedLimiterToggle->setIcon(themedIcon(QStringLiteral("speed"))); });
     m_btnSpeedLimiterToggle->setText("Limiter: Off");
     m_btnSpeedLimiterToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     m_btnSpeedLimiterToggle->setCheckable(true);
     m_btnSpeedLimiterToggle->setAccessibleName(tr("Speed limiter"));
     m_btnSpeedLimiterToggle->setPopupMode(QToolButton::MenuButtonPopup);
     m_btnSpeedLimiterToggle->setToolTip(tr("Speed Limiter: Click to toggle global download bandwidth throttling"));
-    m_btnSpeedLimiterToggle->setStyleSheet(
-        "QToolButton { background-color: #161B22; color: #C9D1D9; border: 1px solid #30363D; border-radius: 3px; padding: 2px 6px; font-size: 11px; }"
-        "QToolButton:hover { border-color: #00E5FF; color: #FFFFFF; }"
-        "QToolButton:checked { background-color: #0D2D3A; border-color: #00E5FF; color: #00E5FF; font-weight: bold; }"
-    );
+    m_btnSpeedLimiterToggle->setProperty("dfChip", true); // a checkable chip from the app sheet
 
     auto *limiterMenu = new QMenu(m_btnSpeedLimiterToggle);
-    limiterMenu->addAction(tr("Turn Off (Unlimited)"), [this]() { applyGlobalSpeedLimit(0); });
-    limiterMenu->addSeparator();
-    limiterMenu->addAction("50 KB/s", [this]() { applyGlobalSpeedLimit(50); });
-    limiterMenu->addAction("100 KB/s", [this]() { applyGlobalSpeedLimit(100); });
-    limiterMenu->addAction("250 KB/s", [this]() { applyGlobalSpeedLimit(250); });
-    limiterMenu->addAction("500 KB/s", [this]() { applyGlobalSpeedLimit(500); });
-    limiterMenu->addAction("1000 KB/s (1 MB/s)", [this]() { applyGlobalSpeedLimit(1000); });
-    limiterMenu->addAction("2000 KB/s (2 MB/s)", [this]() { applyGlobalSpeedLimit(2000); });
-    limiterMenu->addSeparator();
-    limiterMenu->addAction(tr("Custom limit..."), [this]() {
-        bool ok = false;
-        int val = QInputDialog::getInt(this, tr("Global Speed Limit"), tr("Speed limit in KB/s (0 = unlimited):"), 500, 0, 1000000, 50, &ok);
-        if (ok) {
-            applyGlobalSpeedLimit(static_cast<uint64_t>(val));
-        }
-    });
+    limiterMenu->setObjectName(QStringLiteral("limiterMenu"));
+    connect(limiterMenu, &QMenu::aboutToShow, this, [this, limiterMenu]() { fillSpeedLimitMenu(limiterMenu); });
+    fillSpeedLimitMenu(limiterMenu);
     m_btnSpeedLimiterToggle->setMenu(limiterMenu);
 
     connect(m_btnSpeedLimiterToggle, &QToolButton::clicked, this, [this](bool checked) {
@@ -232,10 +328,20 @@ void MainWindow::setupUi()
 
     m_statusEngineState = new QLabel("Engine: Ready (Rust C-ABI)", this);
 
-    statusBar()->addPermanentWidget(m_statusActiveCount, 1);
-    statusBar()->addPermanentWidget(m_statusTotalSpeed, 1);
-    statusBar()->addPermanentWidget(m_btnSpeedLimiterToggle, 0);
-    statusBar()->addPermanentWidget(m_statusEngineState, 2);
+    m_statusEngineState->setObjectName(QStringLiteral("lblEngine"));
+    setThemeRole(m_statusEngineState, "muted");
+
+    statusBar()->addPermanentWidget(speedIcon);
+    statusBar()->addPermanentWidget(m_statusTotalSpeed);
+    statusBar()->addPermanentWidget(m_statusActiveCount);
+    statusBar()->addPermanentWidget(m_btnSpeedLimiterToggle);
+    statusBar()->addPermanentWidget(m_statusEngineState);
+    updateStatusBarCounts();
+
+    // The disk card follows the drive as files arrive.
+    auto *diskTimer = new QTimer(this);
+    connect(diskTimer, &QTimer::timeout, m_diskCard, &DiskCard::refresh);
+    diskTimer->start(30000);
 
     setupSystemTray();
 }
@@ -244,33 +350,52 @@ void MainWindow::setupUi()
 void MainWindow::setupSystemTray()
 {
     m_trayIcon = new QSystemTrayIcon(QIcon(":/branding/tray-idle.png"), this);
+    // Board "TrayMenu": a header with the live speed, then the actions.
     auto *trayMenu = new QMenu(this);
-    trayMenu->addAction(tr("Show DownloadForge"), this, &MainWindow::bringToFront);
+    trayMenu->setObjectName(QStringLiteral("trayMenu"));
+    auto *header = new QWidget(trayMenu);
+    auto *headerRow = new QHBoxLayout(header);
+    headerRow->setContentsMargins(12, 10, 12, 10);
+    headerRow->setSpacing(10);
+    auto *logo = new QLabel(header);
+    logo->setPixmap(QPixmap(QStringLiteral(":/branding/app-logo.png")).scaled(32, 32, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    headerRow->addWidget(logo);
+    auto *headerText = new QVBoxLayout();
+    headerText->setSpacing(0);
+    auto *name = new QLabel(QStringLiteral("DownloadForge"), header);
+    name->setStyleSheet(QStringLiteral("font-size: 15px; font-weight: bold;"));
+    auto *speed = new QLabel(header);
+    speed->setObjectName(QStringLiteral("lblTraySpeed"));
+    speed->setProperty("dfMono", true);
+    setThemeRole(speed, "accent");
+    headerText->addWidget(name);
+    headerText->addWidget(speed);
+    headerRow->addLayout(headerText, 1);
+    header->setMinimumWidth(250);
+    auto *headerAction = new QWidgetAction(trayMenu); // enabled: a disabled one greys its labels
+    headerAction->setDefaultWidget(header);
+    trayMenu->addAction(headerAction);
     trayMenu->addSeparator();
+    trayMenu->addAction(tr("Show DownloadForge"), this, &MainWindow::bringToFront);
+    trayMenu->addAction(tr("Add URL..."), this, [this]() { bringToFront(); onAddUrl(); });
     trayMenu->addAction(tr("Pause all"), this, &MainWindow::onStopAll);
     trayMenu->addAction(tr("Resume all"), this, &MainWindow::onResumeAll);
     trayMenu->addSeparator();
-
     auto *speedMenu = trayMenu->addMenu(tr("Speed limit"));
-    speedMenu->addAction(tr("Turn Off (Unlimited)"), [this]() { applyGlobalSpeedLimit(0); });
-    speedMenu->addSeparator();
-    speedMenu->addAction("50 KB/s", [this]() { applyGlobalSpeedLimit(50); });
-    speedMenu->addAction("100 KB/s", [this]() { applyGlobalSpeedLimit(100); });
-    speedMenu->addAction("250 KB/s", [this]() { applyGlobalSpeedLimit(250); });
-    speedMenu->addAction("500 KB/s", [this]() { applyGlobalSpeedLimit(500); });
-    speedMenu->addAction("1000 KB/s (1 MB/s)", [this]() { applyGlobalSpeedLimit(1000); });
-    speedMenu->addAction("2000 KB/s (2 MB/s)", [this]() { applyGlobalSpeedLimit(2000); });
-    speedMenu->addSeparator();
-    speedMenu->addAction(tr("Custom limit..."), [this]() {
-        bool ok = false;
-        int val = QInputDialog::getInt(this, tr("Global Speed Limit"), tr("Speed limit in KB/s (0 = unlimited):"), 500, 0, 1000000, 50, &ok);
-        if (ok) {
-            applyGlobalSpeedLimit(static_cast<uint64_t>(val));
-        }
-    });
-
+    speedMenu->setObjectName(QStringLiteral("traySpeedMenu"));
+    connect(speedMenu, &QMenu::aboutToShow, this, [this, speedMenu]() { fillSpeedLimitMenu(speedMenu); });
+    fillSpeedLimitMenu(speedMenu);
+    trayMenu->addAction(tr("Options..."), this, [this]() { bringToFront(); onOptions(); });
     trayMenu->addSeparator();
     trayMenu->addAction(tr("Exit"), this, &MainWindow::quitApplication);
+    connect(trayMenu, &QMenu::aboutToShow, this, [this, speed, speedMenu]() {
+        if (!m_downloadsTable) return;
+        speed->setText(tr("%1 · %2 active")
+                           .arg(DownloadsTableModel::formatSpeed(m_downloadsTable->totalSpeedBytesPerSec(), 2))
+                           .arg(m_downloadsTable->activeDownloadCount()));
+        const uint64_t limit = EngineSettings::get(m_engineHandle, "connection.global_speed_limit_kbps", "0").toULongLong();
+        speedMenu->setTitle(tr("Speed limit: %1").arg(limit > 0 ? speedLimitLabel(limit) : tr("Off")));
+    });
     m_trayIcon->setContextMenu(trayMenu);
     m_trayIcon->setToolTip("DownloadForge - Idle");
 
@@ -323,16 +448,9 @@ void MainWindow::createMenus()
 
     auto *helpMenu = menuBar->addMenu("&Help");
     helpMenu->addAction("Check for &Updates...", this, &MainWindow::onCheckForUpdates);
-    helpMenu->addAction("&About DownloadForge...", [this]() {
-        QMessageBox::about(
-            this,
-            "About DownloadForge",
-            QString("<h2>DownloadForge %1</h2>"
-                    "<p>Native High-Speed Internet Download Manager Clone.</p>"
-                    "<p>Built with <b>Rust Tokio Engine</b> + <b>Native C++ Qt Interface</b>.</p>"
-                    "<p>Features dynamic byte range re-splitting, WebExtension integration, and lossless media muxing.</p>")
-            .arg(df_version())
-        );
+    helpMenu->addAction("&About DownloadForge...", this, [this]() {
+        AboutDialog dlg(this); // board "About": the real version, not [VERSION]
+        dlg.exec();
     });
 }
 
@@ -495,6 +613,10 @@ void MainWindow::onProgressEvent(
     QString filename,
     QString finalPath)
 {
+    // When this session first saw the job transfer; the "Download complete" summary uses it.
+    if (status == 2 /* DF_STATUS_DOWNLOADING */ && !m_transferStartedAt.count(jobId))
+        m_transferStartedAt[jobId] = QDateTime::currentMSecsSinceEpoch();
+
     TableDownloadEntry entry;
     entry.jobId = jobId;
     if (!filename.isEmpty()) {
@@ -588,6 +710,8 @@ void MainWindow::onProgressEvent(
         }
     }
 
+    if (becameError) showDownloadFailed(jobId);
+
     if (becameComplete) {
         const TableDownloadEntry* row = m_downloadsTable->findEntry(jobId);
         const QString name = row && !row->filename.isEmpty() ? row->filename : jobId;
@@ -621,17 +745,71 @@ void MainWindow::onProgressEvent(
             const bool statusWasVisible = dlgIt != m_statusDialogs.end() && dlgIt->second && dlgIt->second->isVisible();
             if (statusWasVisible) dlgIt->second->hide();
             auto *compDlg = new DownloadCompleteDialog(m_engineHandle, path, name, row ? row->totalBytes : totalBytes, this);
+            if (auto started = m_transferStartedAt.find(jobId); started != m_transferStartedAt.end())
+                compDlg->setTransferTime(QDateTime::currentMSecsSinceEpoch() - started->second);
             compDlg->setAttribute(Qt::WA_DeleteOnClose);
             compDlg->show();
             compDlg->raise();
             compDlg->activateWindow();
         }
+        m_transferStartedAt.erase(jobId);
     }
+}
+
+void MainWindow::showFirstRunIfPending()
+{
+    if (!FirstRunDialog::isPending()) return;
+    FirstRunDialog dlg(m_engineHandle, this);
+    connect(&dlg, &FirstRunDialog::settingsApplied, this, &MainWindow::applyUiSettings);
+    dlg.exec();
+}
+
+void MainWindow::showDownloadFailed(const QString& jobId)
+{
+    // Like "Download complete": only a download the user is watching (its progress window is
+    // open) gets a window; queue downloads report a failure in the list and the tray.
+    auto dlgIt = m_statusDialogs.find(jobId);
+    if (dlgIt == m_statusDialogs.end() || !dlgIt->second || !dlgIt->second->isVisible()) return;
+    const TableDownloadEntry* row = m_downloadsTable->findEntry(jobId);
+    if (!row) return;
+    dlgIt->second->hide();
+
+    // Board "ErrorDialog".
+    const QString saved = row->downloadedBytes > 0
+        ? tr("Your progress is saved: %1 of %2.").arg(DownloadsTableModel::formatBytes(row->downloadedBytes),
+                                                      row->totalBytes > 0 ? DownloadsTableModel::formatBytes(row->totalBytes) : tr("unknown size"))
+        : tr("Nothing was saved yet.");
+    auto* dlg = new NoticeDialog(tr("Download failed"),
+                                 tr("DownloadForge could not finish this download.") + QLatin1Char(' ') + saved, this);
+    dlg->setObjectName(QStringLiteral("downloadFailedDialog"));
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setGlyph(NoticeDialog::Glyph::Warning);
+    dlg->setDetail((row->filename.isEmpty() ? jobId : row->filename) + QLatin1Char('\n')
+                   + tr("Error: %1").arg(row->errorMessage));
+    dlg->addButton(tr("Close"), NoticeDialog::Role::Normal, QStringLiteral("btnClose"));
+    QPushButton* refresh = dlg->addButton(tr("Refresh address"), NoticeDialog::Role::Normal, QStringLiteral("btnRefresh"));
+    QPushButton* retry = dlg->addButton(tr("Retry now"), NoticeDialog::Role::Accent, QStringLiteral("btnRetry"));
+    connect(dlg, &QDialog::finished, this, [this, dlg, refresh, retry, jobId]() {
+        if (dlg->clickedButton() == retry) {
+            onResumeJob(jobId);
+        } else if (dlg->clickedButton() == refresh) {
+            QMetaObject::invokeMethod(m_downloadsTable, "onRefreshAddress", Qt::QueuedConnection, Q_ARG(QString, jobId));
+        }
+    });
+    dlg->show();
+    dlg->raise();
+    dlg->activateWindow();
 }
 
 void MainWindow::onAddUrl()
 {
+    openAddDialog(QString());
+}
+
+void MainWindow::openAddDialog(const QString& url)
+{
     AddDownloadDialog dlg(m_engineHandle, this);
+    if (!url.isEmpty()) dlg.setInitialUrl(url);
     if (dlg.exec() == QDialog::Accepted) {
         const QString u = dlg.url().trimmed();
         if (PlaylistDialog::isPlaylistUrl(u)) {
@@ -825,29 +1003,42 @@ void MainWindow::onDeleteSelected()
     const QStringList jobIds = m_downloadsTable->selectedJobIds();
     if (jobIds.isEmpty()) return;
 
-    if (jobIds.size() == 1) {
-        const QString jobId = jobIds.first();
-        const TableDownloadEntry* entry = m_downloadsTable->findEntry(jobId);
-        const QString name = entry ? entry->filename : jobId;
-        const bool finished = entry && entry->status == 5;
-        QMessageBox box(QMessageBox::Question, "Delete download",
-            finished ? QString("Remove \"%1\" from the list?\nThe downloaded file stays on disk.").arg(name)
-                     : QString("Delete \"%1\"?\nIts partially downloaded data will be deleted.").arg(name),
-            QMessageBox::Yes | QMessageBox::No, this);
-        box.setDefaultButton(QMessageBox::No);
-        if (box.exec() == QMessageBox::Yes) {
-            removeJob(jobId);
+    // Board "DeleteConfirm". Unfinished data always goes with the entry; finished files stay
+    // unless the box is ticked.
+    QStringList finishedFiles;
+    bool anyUnfinished = false;
+    QString singleName;
+    for (const QString& id : jobIds) {
+        const TableDownloadEntry* entry = m_downloadsTable->findEntry(id);
+        if (entry && entry->status == 5) {
+            if (!entry->finalPath.isEmpty()) finishedFiles << entry->finalPath;
+        } else {
+            anyUnfinished = true;
         }
-    } else {
-        QMessageBox box(QMessageBox::Question, "Delete downloads",
-            QString("Delete/remove the %1 selected download(s)?").arg(jobIds.size()),
-            QMessageBox::Yes | QMessageBox::No, this);
-        box.setDefaultButton(QMessageBox::No);
-        if (box.exec() == QMessageBox::Yes) {
-            for (const QString& id : jobIds) {
-                removeJob(id);
-            }
-        }
+        if (jobIds.size() == 1) singleName = entry && !entry->filename.isEmpty() ? entry->filename : id;
+    }
+    const bool one = jobIds.size() == 1;
+    QString message = one ? tr("It is removed from the list.") : tr("They are removed from the list.");
+    if (!finishedFiles.isEmpty())
+        message += QLatin1Char(' ') + tr("Saved files stay on disk unless you tick the box below.");
+    if (anyUnfinished)
+        message += QLatin1Char(' ') + tr("Partly downloaded data is deleted.");
+    NoticeDialog box(one ? tr("Delete \"%1\"?").arg(singleName) : tr("Delete %1 downloads?").arg(jobIds.size()),
+                     message, this);
+    box.setObjectName(QStringLiteral("deleteDialog"));
+    QCheckBox* deleteFiles = finishedFiles.isEmpty()
+        ? nullptr : box.addCheckBox(tr("Also delete the files"), QStringLiteral("chkDeleteFiles"));
+    box.addButton(tr("Cancel"), NoticeDialog::Role::Normal, QStringLiteral("btnCancel"));
+    QPushButton* del = box.addButton(tr("Delete"), NoticeDialog::Role::DangerFilled, QStringLiteral("btnDelete"));
+    if (box.exec() != QDialog::Accepted || box.clickedButton() != del) return;
+
+    for (const QString& id : jobIds) removeJob(id);
+    if (deleteFiles && deleteFiles->isChecked()) {
+        int failed = 0;
+        for (const QString& path : finishedFiles)
+            if (QFile::exists(path) && !QFile::remove(path)) ++failed;
+        if (failed > 0)
+            statusBar()->showMessage(tr("Could not delete %1 of the files from the disk").arg(failed), 6000);
     }
 }
 
@@ -928,7 +1119,10 @@ DownloadStatusDialog* MainWindow::statusDialogFor(const QString& jobId, const QS
     connect(dlg, &DownloadStatusDialog::openFolderRequested, this, [](const QString& path) {
         if (!path.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
     });
-    if (const TableDownloadEntry* row = m_downloadsTable->findEntry(jobId)) dlg->setFinalPath(row->finalPath);
+    if (const TableDownloadEntry* row = m_downloadsTable->findEntry(jobId)) {
+        dlg->setFinalPath(row->finalPath);
+        dlg->setSourceUrl(row->description); // the job's address (tableEntryFromJobInfo)
+    }
     m_statusDialogs[jobId] = dlg;
     return dlg;
 }
@@ -1095,14 +1289,7 @@ void MainWindow::handleIpcMessage(const QByteArray& line)
 
             m_downloadsTable->upsertDownload(entry);
 
-            if (m_statusTotalSpeed) {
-                quint64 spd = entry.speedBytesPerSec;
-                if (spd > 1024 * 1024) m_statusTotalSpeed->setText(QString("Speed: %1 MB/s").arg(spd / (1024.0 * 1024.0), 0, 'f', 2));
-                else if (spd > 1024) m_statusTotalSpeed->setText(QString("Speed: %1 KB/s").arg(spd / 1024.0, 0, 'f', 1));
-                else if (spd > 0) m_statusTotalSpeed->setText(QString("Speed: %1 B/s").arg(spd));
-                else if (entry.status == 2) m_statusTotalSpeed->setText("Speed: 0.00 KB/s");
-                else if (entry.status == 5 || entry.status == 3 || entry.status == 7) m_statusTotalSpeed->setText("Speed: 0 KB/s");
-            }
+            updateStatusBarCounts();
 
             if (entry.status == 5 /* complete */) {
                 playCompletionSound();
@@ -1349,11 +1536,156 @@ void MainWindow::updateStatusBarCounts()
     uint64_t totalSpeed = m_downloadsTable->totalSpeedBytesPerSec();
 
     if (m_statusActiveCount) {
-        m_statusActiveCount->setText(QString("Active: %1").arg(count));
+        m_statusActiveCount->setText(tr("%1 active").arg(count));
     }
     if (m_statusTotalSpeed) {
-        m_statusTotalSpeed->setText(QString("Speed: %1").arg(DownloadsTableModel::formatSpeed(totalSpeed, 2)));
+        m_statusTotalSpeed->setText(DownloadsTableModel::formatSpeed(totalSpeed, 2));
     }
+    // Sidebar counts (board "Desktop").
+    if (m_categoryTree) {
+        QHash<QString, int> counts;
+        for (const TableDownloadEntry& e : m_downloadsTable->sourceModel()->entries()) {
+            ++counts[QStringLiteral("all")];
+            ++counts[categoryForFilename(e.filename).toLower()];
+            ++counts[e.status == 5 ? QStringLiteral("finished") : QStringLiteral("unfinished")];
+        }
+        if (counts != m_lastCounts) {
+            m_lastCounts = counts;
+            m_categoryTree->setCounts(counts);
+        }
+    }
+}
+
+void MainWindow::updateEmptyState()
+{
+    if (!m_centerStack) return;
+    m_centerStack->setCurrentWidget(m_downloadsTable->entryCount() == 0 ? m_emptyState
+                                                                         : static_cast<QWidget*>(m_downloadsTable));
+    updateStatusBarCounts();
+}
+
+QWidget* MainWindow::buildEmptyState(QWidget* parent)
+{
+    // Board "EmptyMain".
+    auto *page = new QWidget(parent);
+    page->setObjectName(QStringLiteral("emptyState"));
+    auto *col = new QVBoxLayout(page);
+    col->setSpacing(12);
+    col->addStretch(1);
+    auto *icon = new QLabel(page);
+    icon->setObjectName(QStringLiteral("lblEmptyIcon"));
+    icon->setPixmap(tintedIcon(QStringLiteral("empty-tray"), "active").pixmap(72, 72));
+    icon->setAlignment(Qt::AlignCenter);
+    connect(ThemeNotifier::instance(), &ThemeNotifier::changed, icon,
+            [icon]() { icon->setPixmap(tintedIcon(QStringLiteral("empty-tray"), "active").pixmap(72, 72)); });
+    col->addWidget(icon);
+    auto *title = new QLabel(tr("Nothing downloading yet"), page);
+    title->setObjectName(QStringLiteral("lblEmptyTitle"));
+    title->setProperty("dfTitle", true);
+    title->setStyleSheet(QStringLiteral("font-size: 22px;"));
+    title->setAlignment(Qt::AlignCenter);
+    col->addWidget(title);
+    auto *text = new QLabel(tr("Paste a link, drop one onto this window, or press the indigo button on any video in your browser."), page);
+    text->setWordWrap(true);
+    text->setAlignment(Qt::AlignCenter);
+    text->setFixedWidth(440); // wraps over two lines (a maximum width alone kept one clipped line)
+    text->setObjectName(QStringLiteral("lblEmptyText"));
+    setThemeRole(text, "muted");
+    // Centred with stretches: with an alignment flag Qt ignores the wrapped label's height.
+    auto *textRow = new QHBoxLayout();
+    textRow->addStretch(1);
+    textRow->addWidget(text);
+    textRow->addStretch(1);
+    col->addLayout(textRow);
+    auto *buttons = new QHBoxLayout();
+    buttons->setSpacing(10);
+    buttons->addStretch(1);
+    auto *add = new QPushButton(tr("Add URL"), page);
+    add->setObjectName(QStringLiteral("btnEmptyAdd"));
+    add->setProperty("accent", true);
+    connect(add, &QPushButton::clicked, this, &MainWindow::onAddUrl);
+    auto *ext = new QPushButton(tr("Install browser extension"), page);
+    ext->setObjectName(QStringLiteral("btnInstallExtension"));
+    connect(ext, &QPushButton::clicked, this, []() {
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/%1#browser-extension").arg(UpdateChecker::repository())));
+    });
+    buttons->addWidget(add);
+    buttons->addWidget(ext);
+    buttons->addStretch(1);
+    col->addLayout(buttons);
+    auto *tip = new QLabel(tr("Tip: Ctrl+N adds a download"), page);
+    tip->setObjectName(QStringLiteral("lblEmptyTip"));
+    tip->setProperty("dfMono", true);
+    tip->setAlignment(Qt::AlignCenter);
+    setThemeRole(tip, "muted");
+    col->addWidget(tip);
+    col->addStretch(2);
+    return page;
+}
+
+void MainWindow::addUrlFromPill()
+{
+    const QString url = m_addUrlEdit->text().trimmed();
+    m_addUrlEdit->clear();
+    openAddDialog(url);
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event)
+{
+    QMainWindow::resizeEvent(event);
+    // Board "DesktopNarrow": below 760 px the sidebar folds behind the menu button and the toolbar
+    // shows icons only.
+    const bool narrow = width() < 760;
+    if (narrow == m_narrow && m_btnSidebar && m_btnSidebar->isVisible() == narrow) return;
+    m_narrow = narrow;
+    if (m_btnSidebar) m_btnSidebar->setVisible(narrow);
+    if (m_sidebar) m_sidebar->setVisible(!narrow);
+    if (m_toolbar) m_toolbar->setToolButtonStyle(narrow ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextUnderIcon);
+}
+
+QString MainWindow::speedLimitLabel(uint64_t kbps)
+{
+    if (kbps > 0 && kbps % 1024 == 0) return tr("%1 MB/s").arg(kbps / 1024);
+    return tr("%1 KB/s").arg(kbps);
+}
+
+void MainWindow::fillSpeedLimitMenu(QMenu* menu)
+{
+    // Board "SpeedLimiter": a caps header, the presets with their value on the right, a check on
+    // the limit in force, and Custom... (checked with its value when the limit is not a preset).
+    menu->clear();
+    auto *caption = new QLabel(tr("GLOBAL SPEED LIMIT"), menu);
+    caption->setProperty("dfCaps", true);
+    caption->setContentsMargins(12, 8, 12, 6);
+    auto *header = new QWidgetAction(menu);
+    header->setDefaultWidget(caption);
+    header->setEnabled(false);
+    menu->addAction(header);
+    const uint64_t current = m_engineHandle
+        ? EngineSettings::get(m_engineHandle, "connection.global_speed_limit_kbps", "0").toULongLong() : 0;
+    auto *group = new QActionGroup(menu);
+    group->setExclusive(true);
+    bool preset = false;
+    const uint64_t presets[] = {0, 1024, 2048, 5120};
+    for (uint64_t kbps : presets) {
+        const QString text = kbps == 0 ? tr("Off (unlimited)")
+                                       : speedLimitLabel(kbps) + QLatin1Char('\t') + tr("%1 KB/s").arg(kbps);
+        QAction *a = menu->addAction(text, this, [this, kbps]() { applyGlobalSpeedLimit(kbps); });
+        a->setCheckable(true);
+        a->setChecked(kbps == current);
+        preset = preset || kbps == current;
+        group->addAction(a);
+    }
+    QAction *custom = menu->addAction(preset ? tr("Custom...") : tr("Custom...") + QLatin1Char('\t') + tr("%1 KB/s").arg(current),
+                                      this, [this, current]() {
+        bool ok = false;
+        const int val = QInputDialog::getInt(this, tr("Global speed limit"), tr("Speed limit in KB/s (0 = unlimited):"),
+                                             current > 0 ? int(current) : 500, 0, 1000000, 50, &ok);
+        if (ok) applyGlobalSpeedLimit(static_cast<uint64_t>(val));
+    });
+    custom->setCheckable(true);
+    custom->setChecked(!preset);
+    group->addAction(custom);
 }
 
 void MainWindow::applyGlobalSpeedLimit(uint64_t kbps)
@@ -1381,6 +1713,11 @@ void MainWindow::applyUiSettings()
 {
     if (!m_engineHandle) return;
     applyClipboardSettings();
+    // Phase 13 (P13-0): Dark / Light / System from the stored appearance.
+    if (auto* app = qobject_cast<QApplication*>(QCoreApplication::instance())) {
+        const Appearance wanted = appearanceFromSetting(EngineSettings::get(m_engineHandle, "appearance.theme", "dark"));
+        if (wanted != currentAppearance()) applyAppTheme(*app, wanted);
+    }
     // Download folder: the browser path and the dialogs read it through AppPaths.
     const QString dir = EngineSettings::get(m_engineHandle, "downloads.default_directory").trimmed();
     AppPaths::setDownloadsDir(dir);

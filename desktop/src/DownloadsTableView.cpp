@@ -1,4 +1,8 @@
 #include "DownloadsTableView.h"
+#include "NoticeDialog.h"
+#include "DownloadRowDelegate.h"
+#include <QMouseEvent>
+#include <QLineEdit>
 #include <QHeaderView>
 #include <QMenu>
 #include <QDesktopServices>
@@ -7,7 +11,6 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QClipboard>
-#include <QInputDialog>
 #include <QMessageBox>
 #include <QPushButton>
 #include "JobOrigin.h"
@@ -27,6 +30,30 @@ DownloadsTableView::DownloadsTableView(QWidget *parent)
 
     connect(this, &QTableView::doubleClicked, this, &DownloadsTableView::onDoubleClicked);
     connect(this, &QTableView::customContextMenuRequested, this, &DownloadsTableView::onContextMenu);
+    for (auto signal : {&QAbstractItemModel::rowsInserted, &QAbstractItemModel::rowsRemoved})
+        connect(m_sourceModel, signal, this, [this]() { emit entryCountChanged(m_sourceModel->rowCount()); });
+    connect(m_sourceModel, &QAbstractItemModel::modelReset, this, [this]() { emit entryCountChanged(m_sourceModel->rowCount()); });
+}
+
+int DownloadsTableView::entryCount() const
+{
+    return m_sourceModel->rowCount();
+}
+
+void DownloadsTableView::mousePressEvent(QMouseEvent* event)
+{
+    // The checkbox at the start of a row (board "Desktop") toggles that row only.
+    const QModelIndex idx = indexAt(event->position().toPoint());
+    if (idx.isValid() && event->button() == Qt::LeftButton && idx.column() == Column::ColFileName) {
+        const QRect cell = visualRect(idx);
+        if (event->position().x() < cell.left() + 8 + DownloadRowDelegate::kCheckboxWidth) {
+            selectionModel()->select(idx, QItemSelectionModel::Toggle | QItemSelectionModel::Rows);
+            selectionModel()->setCurrentIndex(idx, QItemSelectionModel::NoUpdate);
+            event->accept();
+            return;
+        }
+    }
+    QTableView::mousePressEvent(event);
 }
 
 void DownloadsTableView::setupColumns()
@@ -50,8 +77,14 @@ void DownloadsTableView::setupColumns()
     setSelectionMode(QAbstractItemView::ExtendedSelection);
     setEditTriggers(QAbstractItemView::NoEditTriggers);
     verticalHeader()->setVisible(false);
-    setShowGrid(true);
-    setAlternatingRowColors(true);
+    // Board "Desktop": one painter for the rows, tall rows, no grid.
+    setItemDelegate(new DownloadRowDelegate(this));
+    verticalHeader()->setDefaultSectionSize(DownloadRowDelegate::kRowHeight);
+    verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    setShowGrid(false);
+    setAlternatingRowColors(false);
+    setMouseTracking(true);
+    setFrameShape(QFrame::NoFrame);
     setSortingEnabled(true);
     sortByColumn(Column::ColLastTryDate, Qt::DescendingOrder);
 
@@ -237,13 +270,17 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
     const TableDownloadEntry* entry = m_sourceModel->findEntry(jobId);
     if (!entry) return;
 
+    // Board "ContextMenu". Shortcut hints only for keys the list really handles.
     QMenu menu(this);
+    menu.setObjectName(QStringLiteral("downloadContextMenu"));
     QAction* openAction = menu.addAction(tr("Open"));
     QAction* openFolderAction = menu.addAction(tr("Open containing folder"));
     menu.addSeparator();
-    QAction* copyUrlAction = menu.addAction(tr("Copy URL"));
-    QAction* redownloadAction = menu.addAction(tr("Redownload"));
+    QAction* pauseAction = menu.addAction(tr("Pause"));
+    QAction* resumeAction = menu.addAction(tr("Resume"));
     QAction* refreshAddressAction = menu.addAction(tr("Refresh address..."));
+    QAction* redownloadAction = menu.addAction(tr("Redownload"));
+    menu.addSeparator();
 
     // Every queue the engine knows, including user-created ones.
     QMenu* queueMenu = menu.addMenu(tr("Move to queue"));
@@ -266,9 +303,10 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
         queueActions << a;
     }
 
+    QAction* copyUrlAction = menu.addAction(tr("Copy URL"));
+    QAction* propertiesAction = menu.addAction(tr("Properties") + QStringLiteral("\tEnter"));
     menu.addSeparator();
-    QAction* propertiesAction = menu.addAction(tr("Properties"));
-    QAction* deleteAction = menu.addAction(tr("Delete"));
+    QAction* deleteAction = menu.addAction(tr("Delete") + QStringLiteral("\tDel"));
 
     bool hasFinalPath = !entry->finalPath.isEmpty();
     bool fileExists = hasFinalPath && QFile::exists(entry->finalPath);
@@ -278,6 +316,8 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
     bool isRunning = (entry->status == 1 || entry->status == 2 || entry->status == 4
                       || entry->status == 8 || entry->status == 9);
     refreshAddressAction->setEnabled(!isRunning && entry->status != 5);
+    pauseAction->setEnabled(isRunning || entry->status == 0);
+    resumeAction->setEnabled(entry->status == 3 || entry->status == 6 || entry->status == 7 || entry->status == 0);
 
     QAction* selected = menu.exec(viewport()->mapToGlobal(pos));
     if (!selected) return;
@@ -287,6 +327,10 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
     } else if (selected == openFolderAction && hasFinalPath) {
         QFileInfo fi(entry->finalPath);
         QDesktopServices::openUrl(QUrl::fromLocalFile(fi.absolutePath()));
+    } else if (selected == pauseAction) {
+        emit pauseRequested(jobId);
+    } else if (selected == resumeAction) {
+        emit resumeRequested(jobId);
     } else if (selected == copyUrlAction) {
         QGuiApplication::clipboard()->setText(entry->description);
     } else if (selected == redownloadAction) {
@@ -340,18 +384,22 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
         return;
     }
 
-    bool ok = false;
-    QString newUrl = QInputDialog::getText(
-        this,
-        tr("Refresh Download Address"),
-        tr("Enter the new URL for this download:"),
-        QLineEdit::Normal,
-        entry->description,
-        &ok
-    );
-
-    if (!ok || newUrl.trimmed().isEmpty()) return;
-    newUrl = newUrl.trimmed();
+    // Board "RefreshAddr": the progress kept, the new link, Cancel | Refresh and resume.
+    const QString kept = entry->downloadedBytes > 0
+        ? tr("the %1 already downloaded is kept").arg(DownloadsTableModel::formatBytes(entry->downloadedBytes))
+        : tr("the download starts again from the new link");
+    NoticeDialog dlg(tr("Refresh download address"),
+                     tr("The old link may have expired. Paste a fresh link to the same file and %1.").arg(kept), this);
+    dlg.setObjectName(QStringLiteral("refreshDialog"));
+    QLineEdit* edit = dlg.addField(tr("NEW &ADDRESS"), entry->description, QStringLiteral("editNewAddress"));
+    dlg.addNote(tr("DownloadForge checks that the new link gives the same file and size before it resumes."), "muted");
+    dlg.addButton(tr("Cancel"), NoticeDialog::Role::Normal, QStringLiteral("btnCancel"));
+    QPushButton* go = dlg.addButton(tr("Refresh and resume"), NoticeDialog::Role::Accent, QStringLiteral("btnRefresh"));
+    edit->selectAll();
+    edit->setFocus();
+    if (dlg.exec() != QDialog::Accepted || dlg.clickedButton() != go) return;
+    const QString newUrl = edit->text().trimmed();
+    if (newUrl.isEmpty()) return;
 
     if (!m_engineHandle) {
         QMessageBox::warning(this, tr("Engine Error"), tr("Engine handle is not available."));
@@ -366,13 +414,12 @@ void DownloadsTableView::onRefreshAddress(const QString& jobId)
     );
 
     if (rc == DF_OK) {
-        // Keep the table's address in step with the engine's.
+        // Keep the table's address in step with the engine's, then resume (the button says so).
         TableDownloadEntry updated = *entry;
         updated.description = newUrl;
         updated.status = 0; // DF_STATUS_QUEUED
         m_sourceModel->upsertDownload(updated);
-        QMessageBox::information(this, tr("Address Refreshed"),
-            tr("Download address was successfully refreshed. You can now resume the download."));
+        df_download_start(m_engineHandle, jobId.toUtf8().constData());
     } else if (rc == DF_ERR_ALREADY_RUNNING) {
         QMessageBox::warning(this, tr("Download Active"),
             tr("Cannot refresh address while the download is running. Please pause the job first."));

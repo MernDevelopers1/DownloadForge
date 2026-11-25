@@ -93,6 +93,11 @@ fn test_typed_settings_defaults_and_round_trip() {
         .set_typed_setting("appearance.theme", "light")
         .unwrap()
         .is_ok());
+    // Phase 13 (P13-0): System follows the OS colour scheme.
+    assert!(storage
+        .set_typed_setting("appearance.theme", "system")
+        .unwrap()
+        .is_ok());
     assert!(storage
         .set_typed_setting("appearance.theme", "invalid_theme")
         .unwrap()

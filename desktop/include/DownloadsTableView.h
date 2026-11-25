@@ -29,6 +29,8 @@ public:
     void setSearchFilter(const QString& text);
 
     int activeDownloadCount() const;
+    // Every listed download, whatever the filters (the empty state, P13-2).
+    int entryCount() const;
     uint64_t totalSpeedBytesPerSec() const;
     QStringList jobIdsWithStatus(int status) const;
     const TableDownloadEntry* findEntry(const QString& jobId) const;
@@ -51,9 +53,12 @@ signals:
     void browserRefreshRequested(const QString& jobId);
     // focusJob() cleared the search/category filter to show a row.
     void filtersReset();
+    // A download was added to or removed from the list.
+    void entryCountChanged(int count);
 
 protected:
     void keyPressEvent(QKeyEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
 
 private slots:
     void onDoubleClicked(const QModelIndex &index);

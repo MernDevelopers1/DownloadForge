@@ -38,7 +38,6 @@ rm -rf "${APP_DIR}"
 mkdir -p "${APP_DIR}/usr/bin"
 mkdir -p "${APP_DIR}/usr/lib"
 mkdir -p "${APP_DIR}/usr/share/applications"
-mkdir -p "${APP_DIR}/usr/share/icons/hicolor/128x128/apps"
 
 # 2. Stage AppRun entrypoint
 if [ -f "${SCRIPT_DIR}/appimage/AppRun" ]; then
@@ -52,10 +51,11 @@ chmod 755 "${APP_DIR}/AppRun"
 cp "${PROJECT_ROOT}/packaging/linux/downloadforge.desktop" "${APP_DIR}/downloadforge.desktop"
 cp "${PROJECT_ROOT}/packaging/linux/downloadforge.desktop" "${APP_DIR}/usr/share/applications/"
 
-if [ -f "${PROJECT_ROOT}/assets/branding/app-logo.png" ]; then
-    cp "${PROJECT_ROOT}/assets/branding/app-logo.png" "${APP_DIR}/downloadforge.png"
-    cp "${PROJECT_ROOT}/assets/branding/app-logo.png" "${APP_DIR}/usr/share/icons/hicolor/128x128/apps/downloadforge.png"
-fi
+# App icons (Phase 13, P13-1): every hicolor size, and the 256 px one at the AppDir root.
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+df_install_icons "${PROJECT_ROOT}" "${APP_DIR}"
+cp "${PROJECT_ROOT}/assets/branding/hicolor/256x256/downloadforge.png" "${APP_DIR}/downloadforge.png"
 
 # 4. Copy Release Binaries & Libraries (with torrent feature enabled)
 cd "${PROJECT_ROOT}"

@@ -2,6 +2,10 @@
 #define MAINWINDOW_H
 
 #include <QMainWindow>
+#include <QLineEdit>
+#include <QToolButton>
+#include <QHash>
+#include <QFrame>
 #include <QJsonArray>
 #include <QSplitter>
 #include <QStatusBar>
@@ -25,6 +29,8 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 
 public:
+    // Board "FirstRun": shown once, after the window first appears (main.cpp).
+    void showFirstRunIfPending();
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override;
 
@@ -67,8 +73,13 @@ signals:
         QString finalPath = QString()
     );
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private slots:
     void onAddUrl();
+    // Board "ErrorDialog": the watched download's progress window hands over to "Download failed".
+    void showDownloadFailed(const QString& jobId);
     void onResumeSelected();
     void onPauseSelected();
     void onStopSelected();
@@ -130,6 +141,10 @@ private:
     );
 
     void updateStatusBarCounts();
+    void updateEmptyState();
+    QWidget* buildEmptyState(QWidget* parent);
+    void addUrlFromPill();
+    void openAddDialog(const QString& url);
     void removeJob(const QString& jobId);
     DownloadStatusDialog* statusDialogFor(const QString& jobId, const QString& filename);
 
@@ -142,7 +157,15 @@ private:
     df_engine_handle_t m_engineHandle{nullptr};
 
     ToolbarView *m_toolbar{nullptr};
-    QSplitter *m_splitter{nullptr};
+    QFrame *m_sidebar{nullptr};
+    class DiskCard *m_diskCard{nullptr};
+    QToolButton *m_btnSidebar{nullptr};
+    QLineEdit *m_addUrlEdit{nullptr};
+    class QStackedWidget *m_centerStack{nullptr};
+    QWidget *m_emptyState{nullptr};
+    class QCheckBox *m_chkSelectAll{nullptr};
+    bool m_narrow{false};
+    QHash<QString, int> m_lastCounts;
     CategoryTreeView *m_categoryTree{nullptr};
     class QLineEdit *m_searchEdit{nullptr};
     DownloadsTableView *m_downloadsTable{nullptr};
@@ -154,6 +177,9 @@ private:
     QLabel *m_statusEngineState{nullptr};
 
     void applyGlobalSpeedLimit(uint64_t kbps);
+    // Fills a speed-limit menu (status chip, tray) from the stored limit (board "SpeedLimiter").
+    void fillSpeedLimitMenu(QMenu* menu);
+    static QString speedLimitLabel(uint64_t kbps);
     // Re-applies the settings the desktop itself consumes (download folder, start on login,
     // limiter button) after start-up and after the Options dialog saved.
     void applyUiSettings();
@@ -186,6 +212,7 @@ private:
     uint64_t m_lastSpeedLimitKbps{500};
 
     std::map<QString, DownloadStatusDialog*> m_statusDialogs;
+    std::map<QString, qint64> m_transferStartedAt; // job id -> ms since epoch, first DOWNLOADING seen
 
     // In MERN / desktop terms: System Tray Icon (displays in the OS notification taskbar)
     class QSystemTrayIcon *m_trayIcon{nullptr};

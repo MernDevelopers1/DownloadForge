@@ -1,7 +1,9 @@
 #pragma once
 
 #include <QDialog>
-#include <QTabWidget>
+#include <QListWidget>
+#include <QStackedWidget>
+#include "AppTheme.h"
 #include <QCheckBox>
 #include <QSpinBox>
 #include <QLineEdit>
@@ -18,6 +20,8 @@ public:
     ~OptionsDialog() override = default;
 
     bool saveSettings();
+    // Closing without saving puts back the theme a card may have previewed.
+    void reject() override;
 
 signals:
     // Emitted after OK/Apply stored everything, so the main window can re-apply UI-side settings.
@@ -44,13 +48,19 @@ private:
     void createSiteLoginsTab();
     void createSoundsTab();
     void createAppearanceTab();
+    // A sidebar entry and its page (board "Options": no tabs, a title on each page).
+    void addPage(QWidget* content, const QString& title);
+    void onThemeCard(const QString& value);
 
     void loadSettings();
     QString readSetting(const char* key, const QString& defaultVal = QString());
     bool writeSetting(const char* key, const QString& val);
 
     df_engine_handle_t m_engineHandle{nullptr};
-    QTabWidget* m_tabWidget{nullptr};
+    QListWidget* m_nav{nullptr};
+    QStackedWidget* m_pages{nullptr};
+    Appearance m_appearanceAtOpen{Appearance::Dark};
+    QPushButton* m_themeCards[3]{nullptr, nullptr, nullptr}; // system, dark, light
 
     // General
     QCheckBox* m_chkBrowserIntegration{nullptr};

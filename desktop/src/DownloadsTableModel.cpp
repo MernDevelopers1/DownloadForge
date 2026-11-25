@@ -1,4 +1,5 @@
 #include "DownloadsTableModel.h"
+#include "AppTheme.h"
 #include "Categories.h"
 #include <QColor>
 #include <QBrush>
@@ -39,17 +40,15 @@ QIcon iconForFile(const QString& filename)
     }
 #endif
 
+    // The category icon (design/icons), tinted from the current theme; not cached here, so a
+    // theme switch re-tints it (themedIcon keeps its own cache per colour).
     const QString cat = categoryForFilename(filename);
-    QIcon fallback;
-    if (cat == "Compressed") fallback = QIcon(":/categories/cat-compressed.png");
-    else if (cat == "Documents") fallback = QIcon(":/categories/cat-documents.png");
-    else if (cat == "Music") fallback = QIcon(":/categories/cat-music.png");
-    else if (cat == "Programs") fallback = QIcon(":/categories/cat-programs.png");
-    else if (cat == "Video") fallback = QIcon(":/categories/cat-video.png");
-    else fallback = QIcon(":/categories/cat-all.png");
-
-    if (!ext.isEmpty()) s_cache.insert(ext, fallback);
-    return fallback;
+    if (cat == "Compressed") return themedIcon(QStringLiteral("compressed"));
+    if (cat == "Documents") return themedIcon(QStringLiteral("documents"));
+    if (cat == "Music") return themedIcon(QStringLiteral("music"));
+    if (cat == "Programs") return themedIcon(QStringLiteral("programs"));
+    if (cat == "Video") return themedIcon(QStringLiteral("video"));
+    return themedIcon(QStringLiteral("file"));
 }
 
 } // namespace
@@ -136,18 +135,22 @@ QVariant DownloadsTableModel::data(const QModelIndex &index, int role) const
         return QVariant();
     }
 
+    if (role == PercentRole) return entry.percent;
+    if (role == StatusRole) return entry.status;
     if (role == Qt::ForegroundRole) {
         if (index.column() == ColStatus) {
+            // The current theme's tokens, read at paint time so a theme switch shows at once.
+            const ThemeTokens::Colours& c = currentThemeColours();
             switch (entry.status) {
-                case 6: return QBrush(QColor("#FF5252")); // Error: Red
-                case 5: return QBrush(QColor("#4CAF50")); // Complete: Green
-                case 2: return QBrush(QColor("#00E5FF")); // Downloading: Cyan
-                case 3: return QBrush(QColor("#FFB74D")); // Paused: Amber
-                case 7: return QBrush(QColor("#EF5350")); // Stopped: Coral
+                case 6: return QBrush(QColor(c.dangerText));  // Error
+                case 5: return QBrush(QColor(c.successText)); // Complete
+                case 2: return QBrush(QColor(c.active));      // Downloading
+                case 3: return QBrush(QColor(c.warningText)); // Paused
+                case 7: return QBrush(QColor(c.dangerText));  // Stopped
                 default: break;
             }
         } else if (index.column() == ColDescription && entry.status == 6) {
-            return QBrush(QColor("#FF8A65"));
+            return QBrush(QColor(currentThemeColours().dangerText));
         }
     }
 
@@ -436,6 +439,14 @@ bool DownloadsFilterProxyModel::filterAcceptsRow(int sourceRow, const QModelInde
     }
 
     return true;
+}
+
+QVariant DownloadsFilterProxyModel::headerData(int section, Qt::Orientation orientation, int role) const
+{
+    // Board "Desktop": caps column titles (the model keeps the plain names).
+    const QVariant v = QSortFilterProxyModel::headerData(section, orientation, role);
+    if (role == Qt::DisplayRole && orientation == Qt::Horizontal) return v.toString().toUpper();
+    return v;
 }
 
 bool DownloadsFilterProxyModel::lessThan(const QModelIndex &sourceLeft, const QModelIndex &sourceRight) const

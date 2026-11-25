@@ -25,3 +25,14 @@ df_shlib_depends() {
     rm -rf "${tmp}"
     sed -n 's/^shlibs:Depends=//p' <<<"${out}"
 }
+
+# Installs the generated app icons (assets/branding/hicolor/<N>x<N>, from desktop/tools/
+# icon_generator) into <dest>/usr/share/icons/hicolor, one folder per size, plus the scalable SVG.
+df_install_icons() {
+    local root="$1" dest="$2" dir size
+    for dir in "${root}"/assets/branding/hicolor/*x*; do
+        size="$(basename "${dir}")"
+        install -D -m 644 "${dir}/downloadforge.png" "${dest}/usr/share/icons/hicolor/${size}/apps/downloadforge.png"
+    done
+    install -D -m 644 "${root}/assets/branding/app-logo.svg" "${dest}/usr/share/icons/hicolor/scalable/apps/downloadforge.svg"
+}
