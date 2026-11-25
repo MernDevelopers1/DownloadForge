@@ -3,6 +3,8 @@
 
 #include <QApplication>
 #include <QColor>
+#include <QFont>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QPalette>
 #include <QStyleFactory>
@@ -24,6 +26,7 @@ bool g_followingOs = false;
 const ThemeTokens::Colours* g_colours = &ThemeTokens::kDark;
 // The OS scheme from the last colorSchemeChanged signal (Unknown until one arrives).
 Qt::ColorScheme g_osScheme = Qt::ColorScheme::Unknown;
+QStringList g_bundledFonts;
 
 QPalette paletteFor(const ThemeTokens::Colours& c)
 {
@@ -263,6 +266,19 @@ bool appearanceIsDark(Appearance appearance)
 
 void applyAppTheme(QApplication& app, Appearance appearance)
 {
+    // Bundled fonts (SIL OFL, assets/fonts): loaded once, then the text font is the app font.
+    static const bool fontsLoaded = []() {
+        for (const char* path : {":/fonts/GoogleSansFlex.ttf", ":/fonts/SourceCodePro.ttf"}) {
+            const int id = QFontDatabase::addApplicationFont(QString::fromLatin1(path));
+            if (id >= 0) g_bundledFonts << QFontDatabase::applicationFontFamilies(id);
+        }
+        return true;
+    }();
+    Q_UNUSED(fontsLoaded);
+    QFont font = app.font();
+    font.setFamilies({QString::fromLatin1(ThemeTokens::kFontText), QStringLiteral("sans-serif")});
+    app.setFont(font);
+
     g_appearance = appearance;
     app.setStyle(QStyleFactory::create("Fusion"));
     const ThemeTokens::Colours& c = appearanceIsDark(appearance) ? ThemeTokens::kDark : ThemeTokens::kLight;
@@ -277,6 +293,11 @@ void applyAppTheme(QApplication& app, Appearance appearance)
             if (g_appearance == Appearance::System) applyAppTheme(app, Appearance::System);
         });
     }
+}
+
+QStringList bundledFontFamilies()
+{
+    return g_bundledFonts;
 }
 
 Appearance currentAppearance()

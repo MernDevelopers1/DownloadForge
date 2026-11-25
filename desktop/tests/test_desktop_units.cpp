@@ -52,6 +52,8 @@
 #include <QMap>
 #include <QMessageBox>
 #include <QHeaderView>
+#include <QFontDatabase>
+#include <QFontInfo>
 #include <QAccessible>
 #include <QButtonGroup>
 #include <QMenu>
@@ -4155,6 +4157,31 @@ private slots:
             QVERIFY(QMetaObject::invokeMethod(&tree, "onAddCategory", Qt::DirectConnection));
         }
         QVERIFY2(bad.isEmpty(), qPrintable(bad.join("\n")));
+    }
+
+    // P13 fonts (user decision 2026-11-25): Google Sans Flex and Source Code Pro ship in the
+    // resources with their OFL texts, are loaded by applyAppTheme, and are the app's fonts.
+    void bundledFontsAreLoadedAndUsed()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        const QStringList loaded = bundledFontFamilies();
+        QVERIFY2(loaded.contains(QLatin1String(ThemeTokens::kFontText)), qPrintable(loaded.join(", ")));
+        QVERIFY2(loaded.contains(QLatin1String(ThemeTokens::kFontMono)), qPrintable(loaded.join(", ")));
+        for (const char* licence : {":/fonts/GoogleSansFlex-OFL.txt", ":/fonts/SourceCodePro-OFL.txt"}) {
+            QFile f{QString::fromLatin1(licence)};
+            QVERIFY2(f.open(QIODevice::ReadOnly) && f.readAll().contains("SIL OPEN FONT LICENSE"), licence);
+        }
+        QCOMPARE(QApplication::font().family(), QString::fromLatin1(ThemeTokens::kFontText));
+        QCOMPARE(QFontInfo(QApplication::font()).family(), QString::fromLatin1(ThemeTokens::kFontText));
+        QFont mono;
+        mono.setFamilies({QString::fromLatin1(ThemeTokens::kFontMono)});
+        QCOMPARE(QFontInfo(mono).family(), QString::fromLatin1(ThemeTokens::kFontMono));
+        // A caps label (style sheet font-family) resolves to the bundled mono font.
+        QLabel caps("SAVE TO");
+        caps.setProperty("dfCaps", true);
+        caps.ensurePolished();
+        QCOMPARE(QFontInfo(caps.font()).family(), QString::fromLatin1(ThemeTokens::kFontMono));
     }
 };
 

@@ -2,6 +2,7 @@
 #define APPTHEME_H
 
 #include <QString>
+#include <QStringList>
 
 #include "ThemeTokens.h"
 
@@ -20,6 +21,10 @@ bool appearanceIsDark(Appearance appearance);
 // Applies the Fusion style, the token palette and the global style sheet. With System, the app
 // follows later OS colour-scheme changes too.
 void applyAppTheme(QApplication& app, Appearance appearance = Appearance::Dark);
+
+// The font families loaded from the app's resources (Google Sans Flex, Source Code Pro; loaded
+// once, by the first applyAppTheme). Empty until then.
+QStringList bundledFontFamilies();
 
 // The appearance last passed to applyAppTheme.
 Appearance currentAppearance();

@@ -26,6 +26,10 @@
     <file alias="toolbar/tb-stop-all.png">../assets/toolbar/tb-stop-all.png</file>
     <file alias="toolbar/tb-stop-queue.png">../assets/toolbar/tb-stop-queue.png</file>
     <file alias="toolbar/tb-stop.png">../assets/toolbar/tb-stop.png</file>
+    <file alias="fonts/GoogleSansFlex.ttf">../assets/fonts/GoogleSansFlex.ttf</file>
+    <file alias="fonts/GoogleSansFlex-OFL.txt">../assets/fonts/GoogleSansFlex-OFL.txt</file>
+    <file alias="fonts/SourceCodePro.ttf">../assets/fonts/SourceCodePro.ttf</file>
+    <file alias="fonts/SourceCodePro-OFL.txt">../assets/fonts/SourceCodePro-OFL.txt</file>
     <file alias="extension/allowed-ids.json">../extension/allowed-ids.json</file>
 </qresource>
 </RCC>
