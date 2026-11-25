@@ -9,8 +9,8 @@
 #include "BrowserIntegration.h"
 #include <QHBoxLayout>
 #include <QVBoxLayout>
-#include <QFormLayout>
-#include <QGroupBox>
+#include "DialogParts.h"
+#include <QSettings>
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QScrollArea>
@@ -124,16 +124,50 @@ void OptionsDialog::addPage(QWidget* content, const QString& title)
     m_nav->addItem(title);
 }
 
+namespace {
+
+// Board "Options": a page is a column of caps-labelled fields and plain checkboxes, no group
+// boxes. `section` starts a caps heading for the rows that follow.
+void section(QVBoxLayout* page, const QString& caption, QWidget* parent)
+{
+    if (page->count() > 0) page->addSpacing(8);
+    page->addWidget(DialogParts::caps(caption, nullptr, parent));
+}
+
+// A field with a Browse button on its right.
+QHBoxLayout* withBrowse(QLineEdit* edit, QPushButton* browse)
+{
+    auto* row = new QHBoxLayout();
+    row->setSpacing(8);
+    row->addWidget(edit, 1);
+    row->addWidget(browse);
+    return row;
+}
+
+// Two caps-labelled fields side by side (board "Connection").
+void pair(QVBoxLayout* page, const QString& c1, QWidget* w1, const QString& c2, QWidget* w2)
+{
+    auto* row = new QHBoxLayout();
+    row->setSpacing(16);
+    auto* a = new QVBoxLayout();
+    DialogParts::field(a, c1, w1);
+    auto* b = new QVBoxLayout();
+    DialogParts::field(b, c2, w2);
+    row->addLayout(a, 1);
+    row->addLayout(b, 1);
+    page->addLayout(row);
+}
+
+} // namespace
+
 void OptionsDialog::createGeneralTab()
 {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
+    layout->setSpacing(6);
 
-    auto* groupIntegration = new QGroupBox(tr("Integration && Startup"), tab);
-    auto* gLayout = new QVBoxLayout(groupIntegration);
-
-    m_chkBrowserIntegration = new QCheckBox(tr("Use advanced browser integration (capture clicks from Chrome, Firefox, Edge, Brave)"), groupIntegration);
-    m_btnRepairIntegration = new QPushButton(tr("Repair browser integration"), groupIntegration);
+    m_chkBrowserIntegration = new QCheckBox(tr("Capture downloads from Chrome, Firefox, Edge and Brave"), tab);
+    m_btnRepairIntegration = new QPushButton(tr("Repair browser integration"), tab);
     m_btnRepairIntegration->setObjectName("btnRepairIntegration");
     m_btnRepairIntegration->setToolTip(tr("Re-registers native messaging host manifests and registry keys for Chrome, Edge, Brave, and Firefox"));
 #if !defined(Q_OS_WIN)
@@ -151,28 +185,24 @@ void OptionsDialog::createGeneralTab()
         }
     });
 
-    m_chkStartOnLogin = new QCheckBox(tr("Launch DownloadForge on system startup"), groupIntegration);
-    m_chkShowFileInfoDialog = new QCheckBox(tr("Show 'Download File Info' dialog before downloading"), groupIntegration);
-    m_chkMonitorClipboard = new QCheckBox(tr("Monitor clipboard for downloadable URLs"), groupIntegration);
+    m_chkStartOnLogin = new QCheckBox(tr("Start DownloadForge when I sign in"), tab);
+    m_chkShowFileInfoDialog = new QCheckBox(tr("Show file info before each download starts"), tab);
+    m_chkMonitorClipboard = new QCheckBox(tr("Monitor the clipboard for downloadable links"), tab);
 
     m_chkBrowserIntegration->setObjectName("chkBrowserIntegration");
     m_chkStartOnLogin->setObjectName("chkStartOnLogin");
     m_chkShowFileInfoDialog->setObjectName("chkShowFileInfoDialog");
     m_chkMonitorClipboard->setObjectName("chkMonitorClipboard");
     m_chkShowFileInfoDialog->setToolTip(tr("Browser downloads open the Download File Info dialog instead of starting at once"));
-    m_chkMonitorClipboard->setToolTip(tr("Copying a link to a file of a monitored type (Downloads tab) offers to download it"));
+    m_chkMonitorClipboard->setToolTip(tr("Copying a link to a file of a monitored type (File types page) offers to download it"));
 
     auto* intRow = new QHBoxLayout();
-    intRow->addWidget(m_chkBrowserIntegration);
+    intRow->addWidget(m_chkBrowserIntegration, 1);
     intRow->addWidget(m_btnRepairIntegration);
-    gLayout->addLayout(intRow);
-
-    gLayout->addWidget(m_chkStartOnLogin);
-    gLayout->addWidget(m_chkShowFileInfoDialog);
-    gLayout->addWidget(m_chkMonitorClipboard);
-    gLayout->addStretch(1);
-
-    layout->addWidget(groupIntegration);
+    layout->addLayout(intRow);
+    layout->addWidget(m_chkStartOnLogin);
+    layout->addWidget(m_chkShowFileInfoDialog);
+    layout->addWidget(m_chkMonitorClipboard);
     layout->addStretch(1);
 
     addPage(tab, tr("General"));
@@ -182,33 +212,24 @@ void OptionsDialog::createFileTypesTab()
 {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
+    layout->setSpacing(12);
 
-    auto* groupExt = new QGroupBox(tr("Monitored File Types"), tab);
-    auto* extLayout = new QVBoxLayout(groupExt);
-    auto* lblExt = new QLabel(tr("Automatically start downloading the following file extensions (separated by space):"), groupExt);
-    lblExt->setWordWrap(true);
-    m_editMonitoredExtensions = new QLineEdit(groupExt);
-    extLayout->addWidget(lblExt);
-    extLayout->addWidget(m_editMonitoredExtensions);
+    m_editMonitoredExtensions = new QLineEdit(tab);
+    m_editMonitoredExtensions->setToolTip(tr("Separated by spaces"));
+    DialogParts::field(layout, tr("ALWAYS CAPTURE THESE &EXTENSIONS"), m_editMonitoredExtensions);
 
-    auto* lblMinSize = new QLabel(tr("Don't start downloading automatically files smaller than (bytes):"), groupExt);
-    m_spinMinFileSize = new QSpinBox(groupExt);
+    m_spinMinFileSize = new QSpinBox(tab);
     m_spinMinFileSize->setRange(0, 1000000000);
     m_spinMinFileSize->setSingleStep(1024);
-    extLayout->addWidget(lblMinSize);
-    extLayout->addWidget(m_spinMinFileSize);
+    DialogParts::field(layout, tr("IGNORE FILES SMALLER THAN (&BYTES)"), m_spinMinFileSize);
 
-    auto* lblExcluded = new QLabel(tr("Don't start downloading automatically from the following addresses:"), groupExt);
-    m_editExcludedSites = new QLineEdit(groupExt);
+    m_editExcludedSites = new QLineEdit(tab);
     m_editExcludedSites->setPlaceholderText(tr("e.g. *.internal.lan update.microsoft.com"));
-    extLayout->addWidget(lblExcluded);
-    extLayout->addWidget(m_editExcludedSites);
+    DialogParts::field(layout, tr("NEVER CAPTURE FROM THESE &ADDRESSES"), m_editExcludedSites);
 
     m_editMonitoredExtensions->setObjectName("editMonitoredExtensions");
     m_spinMinFileSize->setObjectName("spinMinFileSize");
     m_editExcludedSites->setObjectName("editExcludedSites");
-
-    layout->addWidget(groupExt);
     layout->addStretch(1);
 
     addPage(tab, tr("File types"));
@@ -218,56 +239,49 @@ void OptionsDialog::createSaveToTab()
 {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
+    layout->setSpacing(12);
 
-    auto* groupFolders = new QGroupBox(tr("Default Directories"), tab);
-    auto* formLayout = new QFormLayout(groupFolders);
-
-    auto* defLayout = new QHBoxLayout();
-    m_editDefaultDir = new QLineEdit(groupFolders);
-    auto* btnBrowseDef = new QPushButton(tr("Browse..."), groupFolders);
+    m_editDefaultDir = new QLineEdit(tab);
+    auto* btnBrowseDef = new QPushButton(tr("Browse..."), tab);
+    btnBrowseDef->setAccessibleName(tr("Browse for the default download folder"));
     connect(btnBrowseDef, &QPushButton::clicked, this, &OptionsDialog::onBrowseDefaultDir);
-    defLayout->addWidget(m_editDefaultDir);
-    defLayout->addWidget(btnBrowseDef);
-    formLayout->addRow(tr("Default Download Directory:"), defLayout);
+    DialogParts::field(layout, tr("DEFAULT DOWNLOAD &FOLDER"), m_editDefaultDir, withBrowse(m_editDefaultDir, btnBrowseDef));
 
-    auto* tempLayout = new QHBoxLayout();
-    m_editTempDir = new QLineEdit(groupFolders);
-    auto* btnBrowseTemp = new QPushButton(tr("Browse..."), groupFolders);
+    m_editTempDir = new QLineEdit(tab);
+    auto* btnBrowseTemp = new QPushButton(tr("Browse..."), tab);
+    btnBrowseTemp->setAccessibleName(tr("Browse for the temporary folder"));
     connect(btnBrowseTemp, &QPushButton::clicked, this, &OptionsDialog::onBrowseTempDir);
-    tempLayout->addWidget(m_editTempDir);
-    tempLayout->addWidget(btnBrowseTemp);
-    formLayout->addRow(tr("Temporary Directory:"), tempLayout);
+    DialogParts::field(layout, tr("&TEMPORARY FOLDER"), m_editTempDir, withBrowse(m_editTempDir, btnBrowseTemp));
     m_editDefaultDir->setObjectName("editDefaultDir");
     m_editTempDir->setObjectName("editTempDir");
     // The engine keeps partial files next to its database; moving them needs a migration.
     laterPhase(m_editTempDir, tr("Partial files stay in the app data folder for now (planned with Phase 11 hardening)"));
     laterPhase(btnBrowseTemp, m_editTempDir->toolTip());
 
-    layout->addWidget(groupFolders);
-
-    auto* groupCats = new QGroupBox(tr("Category Save Directories"), tab);
-    auto* catForm = new QFormLayout(groupCats);
-
+    section(layout, tr("CATEGORY FOLDERS"), tab);
     auto addCatRow = [&](const QString& label, QLineEdit*& edit) {
-        edit = new QLineEdit(groupCats);
+        edit = new QLineEdit(tab);
         auto* row = new QHBoxLayout();
-        auto* btn = new QPushButton(tr("Browse..."), groupCats);
+        row->setSpacing(10);
+        auto* name = new QLabel(label, tab);
+        name->setFixedWidth(110);
+        name->setBuddy(edit);
+        auto* btn = new QPushButton(tr("Browse..."), tab);
+        btn->setAccessibleName(tr("Browse for the %1 folder").arg(QString(label).remove(QLatin1Char('&'))));
         connect(btn, &QPushButton::clicked, this, [this, edit]() { onBrowseCategoryDir(edit); });
-        row->addWidget(edit);
+        row->addWidget(name);
+        row->addWidget(edit, 1);
         row->addWidget(btn);
-        catForm->addRow(label, row);
+        layout->addLayout(row);
     };
+    addCatRow(tr("&Compressed"), m_editCatCompressed);
+    addCatRow(tr("&Documents"), m_editCatDocuments);
+    addCatRow(tr("&Music"), m_editCatMusic);
+    addCatRow(tr("&Programs"), m_editCatPrograms);
+    addCatRow(tr("&Video"), m_editCatVideo);
 
-    addCatRow(tr("Compressed:"), m_editCatCompressed);
-    addCatRow(tr("Documents:"), m_editCatDocuments);
-    addCatRow(tr("Music:"), m_editCatMusic);
-    addCatRow(tr("Programs:"), m_editCatPrograms);
-    addCatRow(tr("Video:"), m_editCatVideo);
-
-    m_chkRememberCatFolder = new QCheckBox(tr("Remember download folder for category"), groupCats);
-    catForm->addRow(m_chkRememberCatFolder);
-
-    layout->addWidget(groupCats);
+    m_chkRememberCatFolder = new QCheckBox(tr("Remember the download folder for each category"), tab);
+    layout->addWidget(m_chkRememberCatFolder);
     layout->addStretch(1);
 
     addPage(tab, tr("Save to"));
@@ -277,53 +291,38 @@ void OptionsDialog::createDownloadsTab()
 {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
+    layout->setSpacing(6);
 
-    auto* groupBehavior = new QGroupBox(tr("Download Behavior"), tab);
-    auto* bLayout = new QVBoxLayout(groupBehavior);
-
-    m_chkStartImmediately = new QCheckBox(tr("Start browser downloads immediately (skip the Download File Info dialog)"), groupBehavior);
+    m_chkStartImmediately = new QCheckBox(tr("Start browser downloads immediately (skip the file info dialog)"), tab);
     m_chkStartImmediately->setObjectName("chkStartImmediately");
-    m_chkShowCompleteDialog = new QCheckBox(tr("Show 'Download Complete' dialog when download finishes"), groupBehavior);
-    m_chkOpenFileOnComplete = new QCheckBox(tr("Open file when download completes"), groupBehavior);
-    m_chkOpenFolderOnComplete = new QCheckBox(tr("Open containing folder when download completes"), groupBehavior);
+    m_chkShowCompleteDialog = new QCheckBox(tr("Show the Download complete dialog"), tab);
+    m_chkOpenFileOnComplete = new QCheckBox(tr("Open the file when the download completes"), tab);
+    m_chkOpenFolderOnComplete = new QCheckBox(tr("Open the containing folder when finished"), tab);
+    layout->addWidget(m_chkStartImmediately);
+    layout->addWidget(m_chkShowCompleteDialog);
+    layout->addWidget(m_chkOpenFileOnComplete);
+    layout->addWidget(m_chkOpenFolderOnComplete);
+    layout->addSpacing(8);
 
-    auto* polLayout = new QHBoxLayout();
-    polLayout->addWidget(new QLabel(tr("File already exists policy:"), groupBehavior));
-    m_comboDuplicatePolicy = new QComboBox(groupBehavior);
+    m_comboDuplicatePolicy = new QComboBox(tab);
     m_comboDuplicatePolicy->setObjectName("comboDuplicatePolicy");
-    m_comboDuplicatePolicy->addItem(tr("Rename (append numbering)"), "rename");
-    m_comboDuplicatePolicy->addItem(tr("Overwrite existing file"), "overwrite");
-    m_comboDuplicatePolicy->addItem(tr("Ask user what to do"), "ask");
-    polLayout->addWidget(m_comboDuplicatePolicy);
-    polLayout->addStretch(1);
+    m_comboDuplicatePolicy->addItem(tr("Keep both (add a number)"), "rename");
+    m_comboDuplicatePolicy->addItem(tr("Overwrite"), "overwrite");
+    m_comboDuplicatePolicy->addItem(tr("Ask me what to do"), "ask");
+    DialogParts::field(layout, tr("WHEN A FILE ALREADY &EXISTS"), m_comboDuplicatePolicy);
 
-    bLayout->addWidget(m_chkStartImmediately);
-    bLayout->addWidget(m_chkShowCompleteDialog);
-    bLayout->addWidget(m_chkOpenFileOnComplete);
-    bLayout->addWidget(m_chkOpenFolderOnComplete);
-    bLayout->addLayout(polLayout);
-
-    layout->addWidget(groupBehavior);
-
-    auto* groupAv = new QGroupBox(tr("Antivirus Scanner"), tab);
-    auto* avLayout = new QFormLayout(groupAv);
-    m_chkAntivirusEnabled = new QCheckBox(tr("Scan completed downloads with antivirus program"), groupAv);
-    avLayout->addRow(m_chkAntivirusEnabled);
-
-    auto* cmdLayout = new QHBoxLayout();
-    m_editAntivirusCommand = new QLineEdit(groupAv);
+    section(layout, tr("ANTIVIRUS"), tab);
+    m_chkAntivirusEnabled = new QCheckBox(tr("Scan completed downloads with an antivirus program"), tab);
+    layout->addWidget(m_chkAntivirusEnabled);
+    m_editAntivirusCommand = new QLineEdit(tab);
     m_editAntivirusCommand->setPlaceholderText(tr("/usr/bin/clamscan or C:\\Program Files\\..."));
-    auto* btnBrowseAv = new QPushButton(tr("Browse..."), groupAv);
+    auto* btnBrowseAv = new QPushButton(tr("Browse..."), tab);
+    btnBrowseAv->setAccessibleName(tr("Browse for the antivirus program"));
     connect(btnBrowseAv, &QPushButton::clicked, this, &OptionsDialog::onBrowseAntivirusCommand);
-    cmdLayout->addWidget(m_editAntivirusCommand);
-    cmdLayout->addWidget(btnBrowseAv);
-    avLayout->addRow(tr("Program Executable:"), cmdLayout);
-
-    m_editAntivirusArgs = new QLineEdit(groupAv);
-    m_editAntivirusArgs->setPlaceholderText(tr("Optional arguments (the file path is appended automatically)"));
-    avLayout->addRow(tr("Arguments:"), m_editAntivirusArgs);
-
-    layout->addWidget(groupAv);
+    DialogParts::field(layout, tr("&PROGRAM"), m_editAntivirusCommand, withBrowse(m_editAntivirusCommand, btnBrowseAv));
+    m_editAntivirusArgs = new QLineEdit(tab);
+    m_editAntivirusArgs->setPlaceholderText(tr("Optional (the file path is added at the end)"));
+    DialogParts::field(layout, tr("ARGU&MENTS"), m_editAntivirusArgs);
     layout->addStretch(1);
 
     addPage(tab, tr("Downloads"));
@@ -333,48 +332,48 @@ void OptionsDialog::createConnectionTab()
 {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
+    layout->setSpacing(14);
 
-    auto* groupConn = new QGroupBox(tr("Connection && Network Throttling"), tab);
-    auto* formLayout = new QFormLayout(groupConn);
-
-    m_spinMaxConnPerDownload = new QSpinBox(groupConn);
+    m_spinMaxConnPerDownload = new QSpinBox(tab);
     m_spinMaxConnPerDownload->setObjectName("spinMaxConnPerDownload");
     m_spinMaxConnPerDownload->setRange(1, 32);
-    formLayout->addRow(tr("Max connections per download (1..32):"), m_spinMaxConnPerDownload);
-
-    m_spinMaxConnPerServer = new QSpinBox(groupConn);
+    m_spinMaxConnPerServer = new QSpinBox(tab);
     m_spinMaxConnPerServer->setRange(1, 64);
-    formLayout->addRow(tr("Max connections per server (1..64):"), m_spinMaxConnPerServer);
+    pair(layout, tr("CONNECTIONS PER &DOWNLOAD"), m_spinMaxConnPerDownload,
+         tr("CONNECTIONS PER &SERVER"), m_spinMaxConnPerServer);
 
-    m_spinGlobalSpeedLimit = new QSpinBox(groupConn);
-    m_spinGlobalSpeedLimit->setObjectName("spinGlobalSpeedLimit");
-    m_spinGlobalSpeedLimit->setRange(0, 10000000);
-    m_spinGlobalSpeedLimit->setSingleStep(50);
-    m_spinGlobalSpeedLimit->setSuffix(tr(" KB/s (0 = unlimited)"));
-    formLayout->addRow(tr("Global speed limiter:"), m_spinGlobalSpeedLimit);
-
-    m_spinTimeoutSeconds = new QSpinBox(groupConn);
+    m_spinTimeoutSeconds = new QSpinBox(tab);
     m_spinTimeoutSeconds->setObjectName("spinTimeoutSeconds");
     m_spinTimeoutSeconds->setRange(1, 3600);
     m_spinTimeoutSeconds->setSuffix(tr(" sec"));
     m_spinTimeoutSeconds->setToolTip(tr("A connection that receives no data for this long is retried"));
-    formLayout->addRow(tr("Stall timeout:"), m_spinTimeoutSeconds);
-
-    m_spinMaxRetries = new QSpinBox(groupConn);
+    m_spinMaxRetries = new QSpinBox(tab);
     m_spinMaxRetries->setObjectName("spinMaxRetries");
     m_spinMaxRetries->setRange(0, 100);
     m_spinMaxRetries->setToolTip(tr("Retries per connection without progress before the download fails"));
-    formLayout->addRow(tr("Max retries on error:"), m_spinMaxRetries);
+    pair(layout, tr("&TIMEOUT"), m_spinTimeoutSeconds, tr("RETRIES ON &ERROR"), m_spinMaxRetries);
+
+    // Global speed limiter in a card (board "Connection").
+    auto* card = new QFrame(tab);
+    card->setObjectName("limiterCard");
+    card->setProperty("dfCard", true);
+    auto* cardCol = new QVBoxLayout(card);
+    cardCol->setContentsMargins(14, 12, 14, 12);
+    cardCol->setSpacing(6);
+    m_spinGlobalSpeedLimit = new QSpinBox(card);
+    m_spinGlobalSpeedLimit->setObjectName("spinGlobalSpeedLimit");
+    m_spinGlobalSpeedLimit->setRange(0, 10000000);
+    m_spinGlobalSpeedLimit->setSingleStep(50);
+    m_spinGlobalSpeedLimit->setSuffix(tr(" KB/s (0 = unlimited)"));
+    DialogParts::field(cardCol, tr("GLOBAL SPEED &LIMITER"), m_spinGlobalSpeedLimit);
+    layout->addWidget(card);
 
     // P7-6: yt-dlp for "extended site support". Empty: the copy next to the app (the Windows
     // package bundles one, approved 2026-11-21), else yt-dlp on PATH.
-    m_editYtdlpPath = new QLineEdit(groupConn);
+    m_editYtdlpPath = new QLineEdit(tab);
     m_editYtdlpPath->setObjectName("editYtdlpPath");
     m_editYtdlpPath->setPlaceholderText(tr("empty: bundled yt-dlp, else yt-dlp on PATH"));
-    m_editYtdlpPath->setAccessibleName(tr("yt-dlp program"));
-    formLayout->addRow(tr("yt-dlp program:"), m_editYtdlpPath);
-
-    layout->addWidget(groupConn);
+    DialogParts::field(layout, tr("&YT-DLP PROGRAM"), m_editYtdlpPath);
     layout->addStretch(1);
 
     addPage(tab, tr("Connection"));
@@ -384,53 +383,63 @@ void OptionsDialog::createProxyTab()
 {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
+    layout->setSpacing(12);
 
-    auto* groupProxy = new QGroupBox(tr("Proxy / SOCKS"), tab);
-    auto* pLayout = new QVBoxLayout(groupProxy);
-
-    m_comboProxyMode = new QComboBox(groupProxy);
+    m_comboProxyMode = new QComboBox(tab);
     m_comboProxyMode->setObjectName("comboProxyMode");
     m_comboProxyMode->addItem(tr("No proxy (direct connection)"), "direct");
     m_comboProxyMode->addItem(tr("Use the system proxy (http_proxy / https_proxy / all_proxy)"), "system");
     m_comboProxyMode->addItem(tr("Manual proxy configuration"), "manual");
-    pLayout->addWidget(m_comboProxyMode);
+    DialogParts::field(layout, tr("&CONNECTION"), m_comboProxyMode);
 
-    m_proxyManualBox = new QWidget(groupProxy);
-    auto* form = new QFormLayout(m_proxyManualBox);
+    m_proxyManualBox = new QWidget(tab);
+    auto* form = new QVBoxLayout(m_proxyManualBox);
+    form->setContentsMargins(0, 0, 0, 0);
+    form->setSpacing(12);
     m_comboProxyType = new QComboBox(m_proxyManualBox);
     m_comboProxyType->setObjectName("comboProxyType");
     m_comboProxyType->addItem(tr("HTTP"), "http");
     m_comboProxyType->addItem(tr("HTTPS"), "https");
     m_comboProxyType->addItem(tr("SOCKS5 (also used for FTP)"), "socks5");
-    form->addRow(tr("Type:"), m_comboProxyType);
     m_editProxyHost = new QLineEdit(m_proxyManualBox);
     m_editProxyHost->setObjectName("editProxyHost");
     m_editProxyHost->setPlaceholderText(tr("proxy.example.com"));
-    m_editProxyHost->setAccessibleName(tr("Proxy host"));
-    form->addRow(tr("Host:"), m_editProxyHost);
     m_spinProxyPort = new QSpinBox(m_proxyManualBox);
     m_spinProxyPort->setObjectName("spinProxyPort");
     m_spinProxyPort->setRange(1, 65535);
-    form->addRow(tr("Port:"), m_spinProxyPort);
+    auto* hostRow = new QHBoxLayout();
+    hostRow->setSpacing(12);
+    auto* typeCol = new QVBoxLayout();
+    DialogParts::field(typeCol, tr("T&YPE"), m_comboProxyType);
+    auto* hostCol = new QVBoxLayout();
+    DialogParts::field(hostCol, tr("&HOST"), m_editProxyHost);
+    auto* portCol = new QVBoxLayout();
+    DialogParts::field(portCol, tr("P&ORT"), m_spinProxyPort);
+    hostRow->addLayout(typeCol, 1);
+    hostRow->addLayout(hostCol, 2);
+    hostRow->addLayout(portCol, 1);
+    form->addLayout(hostRow);
+
     m_editProxyUser = new QLineEdit(m_proxyManualBox);
     m_editProxyUser->setObjectName("editProxyUser");
     m_editProxyUser->setPlaceholderText(tr("optional"));
-    m_editProxyUser->setAccessibleName(tr("Proxy user name"));
-    form->addRow(tr("User name:"), m_editProxyUser);
     // P7-5: the password goes to the system keyring and is never shown again.
-    auto* pwRow = new QWidget(m_proxyManualBox);
-    auto* pwLayout = new QHBoxLayout(pwRow);
-    pwLayout->setContentsMargins(0, 0, 0, 0);
-    m_editProxyPassword = new QLineEdit(pwRow);
+    m_editProxyPassword = new QLineEdit(m_proxyManualBox);
     m_editProxyPassword->setObjectName("editProxyPassword");
     m_editProxyPassword->setEchoMode(QLineEdit::Password);
-    m_editProxyPassword->setAccessibleName(tr("Proxy password"));
-    m_btnForgetProxyPassword = new QPushButton(tr("Forget"), pwRow);
+    m_btnForgetProxyPassword = new QPushButton(tr("Forget"), m_proxyManualBox);
     m_btnForgetProxyPassword->setObjectName("btnForgetProxyPassword");
     m_btnForgetProxyPassword->setToolTip(tr("Remove the saved proxy password from the system keyring"));
-    pwLayout->addWidget(m_editProxyPassword, 1);
-    pwLayout->addWidget(m_btnForgetProxyPassword);
-    form->addRow(tr("Password:"), pwRow);
+    m_btnForgetProxyPassword->setAccessibleName(tr("Forget the saved proxy password"));
+    auto* userRow = new QHBoxLayout();
+    userRow->setSpacing(12);
+    auto* userCol = new QVBoxLayout();
+    DialogParts::field(userCol, tr("&USER NAME"), m_editProxyUser);
+    auto* pwCol = new QVBoxLayout();
+    DialogParts::field(pwCol, tr("PASS&WORD"), m_editProxyPassword, withBrowse(m_editProxyPassword, m_btnForgetProxyPassword));
+    userRow->addLayout(userCol, 1);
+    userRow->addLayout(pwCol, 1);
+    form->addLayout(userRow);
     connect(m_btnForgetProxyPassword, &QPushButton::clicked, this, [this]() {
         m_forgetProxyPassword = true;
         m_editProxyPassword->clear();
@@ -440,21 +449,17 @@ void OptionsDialog::createProxyTab()
     m_editProxyBypass = new QLineEdit(m_proxyManualBox);
     m_editProxyBypass->setObjectName("editProxyBypass");
     m_editProxyBypass->setPlaceholderText(tr("localhost, *.intranet.example, 10.0.0.0/8"));
-    m_editProxyBypass->setAccessibleName(tr("Hosts that bypass the proxy"));
-    form->addRow(tr("Don't use the proxy for:"), m_editProxyBypass);
-    pLayout->addWidget(m_proxyManualBox);
+    DialogParts::field(form, tr("DON'T USE THE PROXY &FOR"), m_editProxyBypass);
+    layout->addWidget(m_proxyManualBox);
 
     auto* lblFtp = new QLabel(
-        tr("FTP downloads use the proxy only when it is SOCKS5. Browser links never reach "
-           "local or private addresses through a proxy."), groupProxy);
+        tr("The password is stored in your system keyring. FTP downloads use the proxy only when it "
+           "is SOCKS5. Browser links never reach local or private addresses through a proxy."), tab);
     lblFtp->setWordWrap(true);
     setThemeRole(lblFtp, "muted");
-    pLayout->addWidget(lblFtp);
+    layout->addWidget(lblFtp);
 
     connect(m_comboProxyMode, &QComboBox::currentIndexChanged, this, [this]() { updateProxyFields(); });
-
-    pLayout->addStretch(1);
-    layout->addWidget(groupProxy);
     layout->addStretch(1);
 
     addPage(tab, tr("Proxy"));
@@ -474,25 +479,36 @@ void OptionsDialog::createSiteLoginsTab()
 {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
+    layout->setSpacing(10);
 
-    auto* groupSite = new QGroupBox(tr("Site Logins && Server Passwords"), tab);
-    auto* sLayout = new QVBoxLayout(groupSite);
+    // The saved sites (the Site logins dialog's desktop index; no password is read here).
+    auto* list = new QListWidget(tab);
+    list->setObjectName("listSavedSites");
+    list->setAccessibleName(tr("Saved site logins"));
+    list->setItemDelegate(new TwoLineDelegate(true, list));
+    list->setSelectionMode(QAbstractItemView::NoSelection);
+    list->setFocusPolicy(Qt::NoFocus);
+    const QVariantMap index = QSettings().value(QStringLiteral("siteLogins/users")).toMap();
+    for (auto it = index.cbegin(); it != index.cend(); ++it) {
+        auto* item = new QListWidgetItem(it.key(), list);
+        item->setData(TwoLineDelegate::SubtitleRole, it.value().toString());
+    }
+    list->setVisible(!index.isEmpty());
+    layout->addWidget(list, 1);
+    auto* empty = new QLabel(tr("No saved logins yet. Passwords are stored in your system keyring."), tab);
+    empty->setObjectName("lblNoLogins");
+    empty->setWordWrap(true);
+    setThemeRole(empty, "muted");
+    empty->setVisible(index.isEmpty());
+    layout->addWidget(empty);
 
-    auto* lblDesc = new QLabel(
-        tr("DownloadForge securely stores server logins and custom authentication headers\n"
-           "in SQLite. Click the button below to view and manage saved website credentials."), groupSite);
-    lblDesc->setWordWrap(true);
-    lblDesc->setStyleSheet(QStringLiteral("margin-bottom: 15px;"));
-    sLayout->addWidget(lblDesc);
-
-    m_btnSiteManager = new QPushButton(tr("Open Site Manager..."), groupSite);
-    m_btnSiteManager->setFixedWidth(200);
+    m_btnSiteManager = new QPushButton(tr("Open site manager"), tab);
+    m_btnSiteManager->setObjectName("btnSiteManager");
+    m_btnSiteManager->setProperty("dfDashed", true);
+    m_btnSiteManager->setMinimumHeight(40);
     connect(m_btnSiteManager, &QPushButton::clicked, this, &OptionsDialog::onOpenSiteManager);
-    sLayout->addWidget(m_btnSiteManager);
-
-    sLayout->addStretch(1);
-    layout->addWidget(groupSite);
-    layout->addStretch(1);
+    layout->addWidget(m_btnSiteManager);
+    if (index.isEmpty()) layout->addStretch(1);
 
     addPage(tab, tr("Site logins"));
 }
@@ -501,30 +517,35 @@ void OptionsDialog::createSoundsTab()
 {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
+    layout->setSpacing(8);
 
-    auto* groupSounds = new QGroupBox(tr("Sound Events"), tab);
-    auto* sForm = new QFormLayout(groupSounds);
-
-    m_chkSoundsEnabled = new QCheckBox(tr("Enable event sounds"), groupSounds);
+    m_chkSoundsEnabled = new QCheckBox(tr("Play event sounds"), tab);
     m_chkSoundsEnabled->setObjectName("chkSoundsEnabled");
-    sForm->addRow(m_chkSoundsEnabled);
+    layout->addWidget(m_chkSoundsEnabled);
 
+    // One card per event (board "Sounds"): name, the file, Browse.
     auto addSoundRow = [&](const QString& label, QLineEdit*& edit) {
-        edit = new QLineEdit(groupSounds);
-        edit->setPlaceholderText(tr("System default or custom .wav/.ogg path"));
-        auto* row = new QHBoxLayout();
-        auto* btn = new QPushButton(tr("Browse..."), groupSounds);
+        auto* card = new QFrame(tab);
+        card->setProperty("dfCard", true);
+        auto* row = new QHBoxLayout(card);
+        row->setContentsMargins(12, 8, 8, 8);
+        row->setSpacing(10);
+        edit = new QLineEdit(card);
+        edit->setPlaceholderText(tr("system default, or a .wav/.ogg file"));
+        auto* name = new QLabel(label, card);
+        name->setFixedWidth(150);
+        name->setBuddy(edit);
+        auto* btn = new QPushButton(tr("Browse..."), card);
+        btn->setAccessibleName(tr("Browse for the %1 sound").arg(QString(label).remove(QLatin1Char('&'))));
         connect(btn, &QPushButton::clicked, this, [this, edit]() { onBrowseSound(edit); });
-        row->addWidget(edit);
+        row->addWidget(name);
+        row->addWidget(edit, 1);
         row->addWidget(btn);
-        sForm->addRow(label, row);
+        layout->addWidget(card);
     };
-
-    addSoundRow(tr("Download Complete:"), m_editSoundComplete);
-    addSoundRow(tr("Download Error:"), m_editSoundError);
-    addSoundRow(tr("Queue Finished:"), m_editSoundQueueFinished);
-
-    layout->addWidget(groupSounds);
+    addSoundRow(tr("Download &complete"), m_editSoundComplete);
+    addSoundRow(tr("Download &failed"), m_editSoundError);
+    addSoundRow(tr("&Queue finished"), m_editSoundQueueFinished);
     layout->addStretch(1);
 
     addPage(tab, tr("Sounds"));

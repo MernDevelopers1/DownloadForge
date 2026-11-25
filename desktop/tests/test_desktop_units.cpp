@@ -3944,6 +3944,48 @@ private slots:
         QCOMPARE(resumed.count(), 1);
         QCOMPARE(resumed.at(0).at(0).toString(), QString("job-ctx"));
     }
+
+    // P13-3, board "Options": the pages have no group boxes; each field is named by a caps label
+    // above it (its buddy), the speed limiter sits in a card, and Site logins lists the saved
+    // sites with "Open site manager".
+    void optionsPagesUseCapsLabelsNotGroupBoxes()
+    {
+        QSettings().setValue("siteLogins/users", QVariantMap{{"files.example.com", "max"}});
+        TempEngine e;
+        OptionsDialog dlg(e.h);
+        QVERIFY2(dlg.findChildren<QGroupBox*>().isEmpty(), "the board has no group boxes");
+        const struct { const char* caption; const char* field; } named[] = {
+            {"ALWAYS CAPTURE THESE &EXTENSIONS", "editMonitoredExtensions"},
+            {"IGNORE FILES SMALLER THAN (&BYTES)", "spinMinFileSize"},
+            {"DEFAULT DOWNLOAD &FOLDER", "editDefaultDir"},
+            {"WHEN A FILE ALREADY &EXISTS", "comboDuplicatePolicy"},
+            {"CONNECTIONS PER &DOWNLOAD", "spinMaxConnPerDownload"},
+            {"RETRIES ON &ERROR", "spinMaxRetries"},
+            {"GLOBAL SPEED &LIMITER", "spinGlobalSpeedLimit"},
+            {"&YT-DLP PROGRAM", "editYtdlpPath"},
+            {"&HOST", "editProxyHost"},
+            {"PASS&WORD", "editProxyPassword"},
+        };
+        for (const auto& n : named) {
+            QWidget* field = dlg.findChild<QWidget*>(QLatin1String(n.field));
+            QVERIFY2(field, n.field);
+            bool found = false;
+            for (QLabel* l : dlg.findChildren<QLabel*>())
+                found = found || (l->buddy() == field && l->text() == QLatin1String(n.caption) && l->property("dfCaps").toBool());
+            QVERIFY2(found, n.caption);
+        }
+        auto* card = dlg.findChild<QFrame*>("limiterCard");
+        QVERIFY(card && card->property("dfCard").toBool() && card->isAncestorOf(dlg.findChild<QWidget*>("spinGlobalSpeedLimit")));
+        auto* sites = dlg.findChild<QListWidget*>("listSavedSites");
+        QVERIFY(sites && sites->count() == 1);
+        QCOMPARE(sites->item(0)->text(), QString("files.example.com"));
+        QCOMPARE(sites->item(0)->data(TwoLineDelegate::SubtitleRole).toString(), QString("max"));
+        auto* manager = dlg.findChild<QPushButton*>("btnSiteManager");
+        QVERIFY(manager && manager->property("dfDashed").toBool());
+        QCOMPARE(manager->text(), QString("Open site manager"));
+        QCOMPARE(dlg.findChild<QCheckBox*>("chkSoundsEnabled")->text(), QString("Play event sounds"));
+        QSettings().remove("siteLogins");
+    }
 };
 
 QTEST_MAIN(DesktopUnits)
