@@ -10,8 +10,9 @@ Implemented by Claude Code on branch `phase-13-design` (the user asked Claude Co
 | P13-1 logo and icons | open |
 | P13-2 main window layout | open |
 | P13-3 dialogs on the tokens, Dark and Light | ✅ colours, controls, live theme switch, screenshots |
-| P13-3 board layouts | 🟡 6 of 11 done (Progress, Add URL, Complete, Power, Category, Options; §5) |
-| P13-3 menus, accessible names / Tab order, fonts | open |
+| P13-3 board layouts | ✅ 11 of 11 (§5, §6) |
+| P13-3 the plan's other screens | ✅ Download failed, File exists, Refresh address, Delete confirmation, Speed limiter, About, First run; ❌ Antivirus scan window (no engine event, §6) |
+| P13-3 menus, accessible names / Tab order, fonts | ✅ §6 (fonts bundled, user decision 2026-11-25) |
 | P13-4, P13-5, P13-6, P13-7 (i18n) | open |
 
 ## 1. P13-3: what changed (2026-11-24)
@@ -118,3 +119,67 @@ New style-sheet pieces (all from tokens): cards, caps and value labels, file-typ
 **Options test** `optionsDialogFollowsTheBoardLayout`: 7 mutants killed; `desktop_units` 93; screenshot `p13_options_appearance_*.png` added (34 files).
 
 **Left in P13-3:** Scheduler (queue list), Link Picker, Site Manager ("Site logins"), Batch, Site Grabber (4-step wizard); the plan's screens not yet checked (Download failed, File exists, Refresh address, Delete confirmation, Speed limiter, Antivirus scan, About with the build version, First run); menu screenshots; the accessible-name / Tab-order test; bundled fonts (ask first).
+
+## 6. P13-3 finished (2026-11-25, session A)
+
+Commits `8423fd5`, `01d09ac`, `3e52da3`, `a4d2c9c`, `876517e`, `dda2b91`, `9dac921`, `99a9c48` on `phase-13-design`.
+
+### 6.1 Board layouts (the last five)
+
+| Board | Commit | What matches the board | Differences kept on purpose |
+|---|---|---|---|
+| Scheduler | `8423fd5` | header; queues in a side list on `backgroundDeep` with a schedule summary per queue ("Off", "Daily · 02:00", "Weekdays · 02:00 · 4 files") and a dashed "New queue"; "Start this queue at" + time + repeat preset; day chips Monday first; "Stop at"; one "when the queue finishes" combo; Close \| Apply | "Start now" / "Stop" and FILES AT ONCE / RETRIES kept (real queue controls); the repeat combo is a preset for the chips (Every day, Weekdays, Weekends, Chosen days) |
+| Link Picker | `8423fd5` | "Download all links" with "N FOUND ON THIS PAGE"; file-kind chips All / Documents / Archives / Media (+ Programs); one row per link with an extension badge; "N of M selected"; Cancel \| Download selected | no size column or MB total (the browser does not send sizes); extension and regex filters and All / None / Invert kept |
+| Site Manager | `01d09ac` | "Site logins"; side list (address in mono, user name); SITE ADDRESS / USER NAME / PASSWORD; keyring note; Remove (danger) \| Close \| Save | the FFI cannot list logins, so the dialog keeps a desktop index (QSettings `siteLogins/users`: address and user name, never a password); sites saved before this change appear once saved again. Custom headers and plain-HTTP Basic kept |
+| Batch | `01d09ac` | "Batch download"; ADDRESS WITH WILDCARD with the help line; preview card with the count ("250 files", success); QUEUE \| SAVE TO; Cancel \| "Add 250 to queue" / "Download 250 files" | the help line's wildcard samples are mono but not accent-coloured (rich text would not follow a theme switch) |
+| Site Grabber | `01d09ac` | "Site grabber" with step bars and "STEP n OF 3"; step 1 "What should we collect?" (START PAGE, LINK DEPTH slider + value, file-type boxes, Custom..., Stay on this site only) | 3 steps, not 4: step 2 holds the limits and filters (include, exclude, max pages/files, delay, robots.txt), step 3 scans; the file choice that follows is the Link Picker |
+
+### 6.2 The plan's other screens
+
+| Screen | Commit | Entry point | Notes |
+|---|---|---|---|
+| Download failed | `3e52da3` | the watched job's progress window hands over to it on an ERROR event (like Download complete) | warning tile, saved progress, mono error card, Close \| Refresh address \| Retry now; queue downloads still report only in the list and the tray |
+| File already exists | `3e52da3` | Add URL under the "ask" policy | Overwrite (danger) \| Cancel \| Keep both (= the numbered copy) |
+| Refresh address | `3e52da3` | right-click > Refresh address | NEW ADDRESS field; "Refresh and resume" restarts the job after a successful refresh; instead of the board's green "same file and size" line a muted note says the engine checks this (the check happens on the click) |
+| Delete confirmation | `3e52da3` | Delete key / menu / toolbar | "Delete N downloads?", "Also delete the files" (finished files leave the disk only when ticked; unfinished data always goes), Cancel \| Delete (filled danger: `dangerText` with `background` text, new contrast pair) |
+| Speed limiter | `a4d2c9c` | the status-bar chip and the tray | caps header, Off / 1 / 2 / 5 MB/s with the KB/s value in the shortcut column, check on the limit in force, Custom... with its value. The old 50–500 KB/s presets are gone (Custom covers them) |
+| About | `a4d2c9c` | Help > About | the real version (`df_version()`) and `df_abi_version()` instead of `[VERSION]`; the update check answers in a note |
+| First run | `a4d2c9c` | `main.cpp`, once (QSettings `ui/firstRunDone`) | folder (Change...), browser (informative: the extension is installed from the browser), start at sign-in, theme preview; Skip saves nothing |
+| Antivirus scan | — | — | ❌ **not built**: the engine runs the scanner inside its post-download hooks and reports no scan progress, so a progress window needs an engine/FFI event, which Phase 13 does not change. The Options > Downloads page holds the scanner settings |
+
+Menus (`a4d2c9c`): the right-click menu follows the board order and gains Pause / Resume (wired to the window); only working shortcut hints are shown (Enter = Properties, Del = Delete). The tray menu has a header with the live speed and active count, then the board's actions and "Speed limit: <current>". **Kept:** Delete and Exit are not red (a `QMenu` style sheet cannot colour one item).
+
+### 6.3 Options pages, accessibility, fonts
+
+- **Options without group boxes** (`876517e`): every page is caps-labelled fields (buddies, mnemonics kept) and plain checkboxes; paired fields and the limiter card on Connection; category folders and sounds as named rows / cards; Site logins lists the saved sites and has a dashed "Open site manager". The sound rows have no play button (the board's ▶; no preview feature).
+- **Accessible names and Tab order** (`dda2b91`): `everyDialogHasAccessibleNamesAndATabOrder` checks 15 dialogs (each Options page, both grabber steps, Category through its slot): every Tab stop has a `QAccessible` name, Tab reaches each stop exactly once, the footer comes after the body; an exclusive button group is one stop (Qt's radio pattern, arrows inside). Found and fixed: the Scheduler queue list had no name, the Link Picker table kept Tab in its cells, the Options theme cards took a stop each (now one group).
+- **Fonts** (`9dac921`, user decision 2026-11-25): Google Sans Flex and Source Code Pro, unmodified variable TTFs from `google/fonts` with their OFL texts, in `assets/fonts` and the Qt resources; `applyAppTheme` loads them once and makes Google Sans Flex the app font. **Size: 4.1 MB together** (Google Sans Flex alone is 3.9 MB; the question estimated 1–2 MB). NOTICES.md §6.
+
+### 6.4 Tests and mutations
+
+17 tests added (`desktop_units` 93 → 110): `schedulerDialogFollowsTheBoardLayout`, `linkPickerFollowsTheBoardLayout`, `siteManagerFollowsTheBoardLayout`, `batchDialogFollowsTheBoardLayout`, `siteGrabberFollowsTheBoardLayout`, `deleteConfirmationFollowsTheBoard`, `fileExistsDialogFollowsTheBoard`, `refreshAddressDialogRefreshesAndResumes` and `downloadFailedDialogReplacesTheProgressWindow` (real paused jobs from the local test server finish after the refresh / the retry), `aboutDialogShowsTheRealVersion`, `helpAboutOpensTheAboutDialog`, `firstRunDialogFollowsTheBoardAndRunsOnce`, `speedLimiterAndTrayMenusFollowTheBoards`, `downloadContextMenuFollowsTheBoard`, `optionsPagesUseCapsLabelsNotGroupBoxes`, `everyDialogHasAccessibleNamesAndATabOrder`, `bundledFontsAreLoadedAndUsed`. Adapted: the Scheduler round trip (side list, day chips, when-done combo), the Link Picker filter test (new summary wording). Each test was seen failing against the old code first.
+
+**Mutations** (scratch script, separate build directory, restored files touched so make rebuilds them; a mutant that only breaks the build does not count): **101 killed**. Scheduler 10, Link Picker 9, Site Manager 9, Batch / Site Grabber / dashed button 18, message screens 16, About / First run / menus 20, Options pages 6, accessibility 9, fonts 4. Not counted: 5 mutants that only broke the build (my concurrent edits, re-run), one survivor (Batch: Cancel moved out of the footer passed the position check; the test now also checks the footer and the re-run killed it), one mutant equivalent for the accessibility test (a day chip without an accessible name is still named by its letter; the board test kills it).
+
+**Seen on the way (not changed):** pausing a 512 KiB test download right before its end left the engine job not idle (`INVALID_STATE` on resume, refresh refused) while the desktop had shown Paused; the tests now use a 4 MiB transfer. Probably the pause landing during assembly; worth a look in an engine phase.
+
+### 6.5 Screenshots
+
+`capture_screenshots` now also takes Refresh address, Download failed, Delete confirmation and the right-click menu through their real slots (Download failed from a connection-reset event for a paused job), File exists, About, First run, the speed-limit and tray menus and three more Options pages: 29 views × Dark/Light = 58 files in `docs/reviews/media/phase13/`. Compared with the boards; the review fixed a greyed, cut-off tray header, "1 files", the Link Picker's missing inset and Fusion-grey scroll bars (`99a9c48`). The logo in About, First run and the tray is still the old asset (P13-1, session B).
+
+### 6.6 Verification (2026-11-25, tree as committed)
+
+```
+cargo fmt --all -- --check                                  ok
+cargo clippy --workspace --all-targets -- -D warnings       ok
+cargo test --workspace                                      410 passed 0 failed 4 ignored
+(cd extension && npm test)                                  110 pass, 0 fail
+ctest --test-dir desktop/build                              4/4 (c_abi, packaging_linux, design_tokens, desktop_units)
+test_desktop_units                                          110 passed, 0 failed (93 before; 3 runs in a row)
+python3 design/generate-tokens.py --check                   ok (contrast pairs 22 -> 23)
+grep for /run/media, /home/... in crates desktop/src include  nothing
+```
+
+No new crate, npm package, Gradle dependency or tool; one approved asset (the two fonts). No engine, FFI or IPC change (`DF_ABI_VERSION` 13).
+
+**Next: session B** (P13-1 logo and icons, ask about the icon tool first; P13-2 main window), then ask to merge into `main`.
