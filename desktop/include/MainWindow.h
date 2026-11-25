@@ -25,6 +25,8 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 
 public:
+    // Board "FirstRun": shown once, after the window first appears (main.cpp).
+    void showFirstRunIfPending();
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override;
 
@@ -156,6 +158,9 @@ private:
     QLabel *m_statusEngineState{nullptr};
 
     void applyGlobalSpeedLimit(uint64_t kbps);
+    // Fills a speed-limit menu (status chip, tray) from the stored limit (board "SpeedLimiter").
+    void fillSpeedLimitMenu(QMenu* menu);
+    static QString speedLimitLabel(uint64_t kbps);
     // Re-applies the settings the desktop itself consumes (download folder, start on login,
     // limiter button) after start-up and after the Options dialog saved.
     void applyUiSettings();

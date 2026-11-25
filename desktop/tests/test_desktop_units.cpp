@@ -40,6 +40,7 @@
 #include "SchedulerDialog.h"
 #include "DialogParts.h"
 #include "NoticeDialog.h"
+#include "AboutDialog.h"
 #include "BrowserIntegration.h"
 #include "SiteManagerDialog.h"
 #include "LinkPickerDialog.h"
@@ -51,6 +52,10 @@
 #include <QMap>
 #include <QMessageBox>
 #include <QHeaderView>
+#include <QMenu>
+#include <QMenuBar>
+#include <QInputDialog>
+#include <QWidgetAction>
 #include <QSlider>
 #include <QFrame>
 #include "MainWindow.h"
@@ -3744,6 +3749,200 @@ private slots:
 #else
         QSKIP("POSIX test server");
 #endif
+    }
+
+    // P13-3, board "About": logo, name, the real version and engine ABI (not the board's
+    // [VERSION]), the description, the update result in a note, Check for updates | Close.
+    void aboutDialogShowsTheRealVersion()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        AboutDialog dlg;
+        dlg.show();
+        QApplication::processEvents();
+        QCOMPARE(dlg.findChild<QLabel*>("lblTitle")->text(), QString("DownloadForge"));
+        const QString version = dlg.findChild<QLabel*>("lblVersion")->text();
+        QCOMPARE(version, QString("Version %1 · Engine ABI %2").arg(QString::fromUtf8(df_version())).arg(DF_ABI_VERSION));
+        QVERIFY(!version.contains("[VERSION]"));
+        QVERIFY(!dlg.findChild<QLabel*>("lblLogo")->pixmap().isNull());
+        QCOMPARE(buttonOrder(&dlg), (QStringList{"btnCheck", "btnClose"}));
+        QVERIFY(dlg.findChild<QPushButton*>("btnClose")->property("accent").toBool());
+        auto* note = dlg.findChild<QLabel*>("lblUpdate");
+        QVERIFY(!note->isVisible());
+        // The checker's answers land in the note (no network here: the signal stands in).
+        emit dlg.updateChecker()->alreadyLatest(QString::fromUtf8(df_version()));
+        QVERIFY(note->isVisible());
+        QCOMPARE(note->text(), QString("You are up to date"));
+        const QImage img = note->grab().toImage();
+        QCOMPARE(img.pixelColor(img.width() / 2, 2), QColor(ThemeTokens::kDark.successBg));
+        emit dlg.updateChecker()->updateAvailable("v9.9.9", "notes", "https://github.com/x/y/releases/tag/v9.9.9");
+        QCOMPARE(note->text(), QString("Version v9.9.9 is available"));
+        QCOMPARE(dlg.findChild<QPushButton*>("btnCheck")->text(), QString("Open release page"));
+    }
+
+    // Help > About opens the board dialog, not a plain message box.
+    void helpAboutOpensTheAboutDialog()
+    {
+        MainWindow win;
+        QAction* about = nullptr;
+        for (QAction* a : win.menuBar()->actions())
+            if (a->menu()) for (QAction* sub : a->menu()->actions()) if (sub->text().contains("About")) about = sub;
+        QVERIFY(about);
+        bool seen = false;
+        QTimer::singleShot(200, [&seen]() {
+            QWidget* modal = QApplication::activeModalWidget();
+            seen = qobject_cast<AboutDialog*>(modal) != nullptr;
+            if (auto* d = qobject_cast<QDialog*>(modal)) d->done(0); // whatever opened, close it
+        });
+        about->trigger();
+        QVERIFY(seen);
+    }
+
+    // P13-3, board "FirstRun": shown once; folder, browser and sign-in steps, theme buttons that
+    // preview at once, Skip | Get started. Get started saves; Skip saves nothing and undoes the preview.
+    void firstRunDialogFollowsTheBoardAndRunsOnce()
+    {
+        auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+        applyAppTheme(*app, Appearance::Dark);
+        QSettings().remove("ui/firstRunDone");
+        TempEngine e;
+        QVERIFY(FirstRunDialog::isPending());
+        {
+            FirstRunDialog dlg(e.h);
+            dlg.show();
+            QApplication::processEvents();
+            for (int n = 1; n <= 3; ++n) QVERIFY(dlg.findChild<QFrame*>(QString("step%1").arg(n)));
+            QCOMPARE(dlg.findChild<QLabel*>("lblFolder")->text(), QDir::toNativeSeparators(AppPaths::downloadsDir()));
+            auto* hero = dlg.findChild<QFrame*>("firstRunHero");
+            const QImage heroImg = hero->grab().toImage();
+            QCOMPARE(heroImg.pixelColor(2, 2), QColor(ThemeTokens::kDark.hero));
+            auto* skip = dlg.findChild<QPushButton*>("btnSkip");
+            auto* start = dlg.findChild<QPushButton*>("btnStart");
+            QCOMPARE(skip->mapTo(&dlg, QPoint()).y(), start->mapTo(&dlg, QPoint()).y());
+            QVERIFY(skip->mapTo(&dlg, QPoint()).x() < start->mapTo(&dlg, QPoint()).x());
+            QVERIFY(dlg.findChild<QPushButton*>("btnStart")->property("accent").toBool());
+            auto* dark = dlg.findChild<QPushButton*>("btnThemeDark");
+            auto* light = dlg.findChild<QPushButton*>("btnThemeLight");
+            QVERIFY(dark->isChecked());
+            light->click();
+            QCOMPARE(app->palette().color(QPalette::Window), QColor(ThemeTokens::kLight.background));
+            dlg.findChild<QPushButton*>("btnSkip")->click();
+            QCOMPARE(app->palette().color(QPalette::Window), QColor(ThemeTokens::kDark.background));
+            QCOMPARE(e.get("appearance.theme"), QString("dark"));
+        }
+        QVERIFY(!FirstRunDialog::isPending());
+        QSettings().remove("ui/firstRunDone");
+        {
+            FirstRunDialog dlg(e.h);
+            QSignalSpy applied(&dlg, &FirstRunDialog::settingsApplied);
+            dlg.findChild<QPushButton*>("btnThemeLight")->click();
+            dlg.findChild<QCheckBox*>("chkStartOnLogin")->setChecked(false);
+            dlg.findChild<QPushButton*>("btnStart")->click();
+            QCOMPARE(applied.count(), 1);
+            QCOMPARE(e.get("appearance.theme"), QString("light"));
+            QCOMPARE(e.get("general.start_on_login"), QString("false"));
+        }
+        QVERIFY(!FirstRunDialog::isPending());
+        applyAppTheme(*app, Appearance::Dark);
+    }
+
+    // P13-3, boards "SpeedLimiter" and "TrayMenu": the limit menu has a caps header, presets
+    // with their value on the right, a check on the limit in force and Custom...; the tray menu
+    // has a header with the live speed and the board's actions.
+    void speedLimiterAndTrayMenusFollowTheBoards()
+    {
+        MainWindow win;
+        auto* menu = win.findChild<QMenu*>("limiterMenu");
+        QVERIFY(menu);
+        const auto items = [](QMenu* m) {
+            QStringList out;
+            for (QAction* a : m->actions()) if (!a->isSeparator() && !qobject_cast<QWidgetAction*>(a)) out << a->text();
+            return out;
+        };
+        const auto checkedText = [](QMenu* m) {
+            for (QAction* a : m->actions()) if (a->isChecked()) return a->text();
+            return QString("<none>");
+        };
+        const auto action = [](QMenu* m, const QString& text) -> QAction* {
+            for (QAction* a : m->actions()) if (a->text() == text) return a;
+            return nullptr;
+        };
+        emit menu->aboutToShow();
+        auto* header = qobject_cast<QWidgetAction*>(menu->actions().value(0));
+        QVERIFY(header);
+        QCOMPARE(qobject_cast<QLabel*>(header->defaultWidget())->text(), QString("GLOBAL SPEED LIMIT"));
+        action(menu, "Off (unlimited)")->trigger();
+        emit menu->aboutToShow();
+        QCOMPARE(items(menu), (QStringList{"Off (unlimited)", "1 MB/s\t1024 KB/s", "2 MB/s\t2048 KB/s",
+                                           "5 MB/s\t5120 KB/s", "Custom..."}));
+        QCOMPARE(checkedText(menu), QString("Off (unlimited)"));
+        action(menu, "2 MB/s\t2048 KB/s")->trigger();
+        QCOMPARE(EngineSettings::get(win.engineHandle(), "connection.global_speed_limit_kbps"), QString("2048"));
+        emit menu->aboutToShow();
+        QCOMPARE(checkedText(menu), QString("2 MB/s\t2048 KB/s"));
+        // Custom: the value comes from the input dialog and shows on the item.
+        QTimer::singleShot(0, []() {
+            QTRY_VERIFY_WITH_TIMEOUT(qobject_cast<QInputDialog*>(QApplication::activeModalWidget()), 3000);
+            auto* input = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+            input->setIntValue(300);
+            input->accept();
+        });
+        action(menu, "Custom...")->trigger();
+        QCOMPARE(EngineSettings::get(win.engineHandle(), "connection.global_speed_limit_kbps"), QString("300"));
+        emit menu->aboutToShow();
+        QCOMPARE(checkedText(menu), QString("Custom...\t300 KB/s"));
+
+        auto* tray = win.findChild<QMenu*>("trayMenu");
+        QVERIFY(tray);
+        emit tray->aboutToShow();
+        auto* trayHeader = qobject_cast<QWidgetAction*>(tray->actions().value(0));
+        QVERIFY(trayHeader);
+        auto* speed = trayHeader->defaultWidget()->findChild<QLabel*>("lblTraySpeed");
+        QVERIFY(speed);
+        QVERIFY2(speed->text().endsWith(" · 0 active") || speed->text().contains(" active"), qPrintable(speed->text()));
+        QCOMPARE(items(tray), (QStringList{"Show DownloadForge", "Add URL...", "Pause all", "Resume all",
+                                           "Speed limit: 300 KB/s", "Options...", "Exit"}));
+        action(menu, "Off (unlimited)")->trigger();
+    }
+
+    // P13-3, board "ContextMenu": the board's order, Pause / Resume reach the window, and only
+    // working shortcuts are shown (Enter = Properties, Del = Delete).
+    void downloadContextMenuFollowsTheBoard()
+    {
+        MainWindow win;
+        win.show();
+        auto* table = win.findChild<DownloadsTableView*>();
+        TableDownloadEntry entry;
+        entry.jobId = "job-ctx";
+        entry.filename = "ctx.iso";
+        entry.status = 3; // paused
+        table->upsertDownload(entry);
+        table->selectRowByJobId("job-ctx");
+        const QModelIndex idx = table->selectionModel()->selectedRows().value(0);
+        QVERIFY(idx.isValid());
+        const QPoint pos = table->visualRect(idx).center();
+        QSignalSpy resumed(table, &DownloadsTableView::resumeRequested);
+        QStringList texts, enabled;
+        QTimer::singleShot(200, [&]() {
+            auto* m = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!m) return;
+            QAction* resume = nullptr;
+            for (QAction* a : m->actions()) {
+                texts << (a->isSeparator() ? QString("-") : a->text());
+                if (a->isEnabled() && !a->isSeparator()) enabled << a->text();
+                if (a->text() == QLatin1String("Resume")) resume = a;
+            }
+            if (!resume || !resume->isEnabled()) { m->close(); return; }
+            m->setActiveAction(resume);
+            QTest::keyClick(m, Qt::Key_Return);
+            if (m->isVisible()) m->close();
+        });
+        QVERIFY(QMetaObject::invokeMethod(table, "onContextMenu", Qt::DirectConnection, Q_ARG(QPoint, pos)));
+        QCOMPARE(texts, (QStringList{"Open", "Open containing folder", "-", "Pause", "Resume", "Refresh address...",
+                                     "Redownload", "-", "Move to queue", "Copy URL", "Properties\tEnter", "-", "Delete\tDel"}));
+        QVERIFY(enabled.contains("Resume") && !enabled.contains("Pause"));
+        QCOMPARE(resumed.count(), 1);
+        QCOMPARE(resumed.at(0).at(0).toString(), QString("job-ctx"));
     }
 };
 

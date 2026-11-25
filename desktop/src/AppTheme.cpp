@@ -157,6 +157,9 @@ QLabel[dfNote="warning"] { background-color: @warningBg; color: @warningText; bo
 QLabel[dfMono="true"] { font-family: "@fontMono", monospace; font-size: 12px; }
 QFrame[dfStep="on"] { background-color: @primary; border: none; border-radius: 3px; }
 QFrame[dfStep="off"] { background-color: @border; border: none; border-radius: 3px; }
+QFrame[dfHeroPanel="true"] { border: none; background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1, stop: 0 @hero, stop: 1 @background); }
+QLabel[dfStepNumber="true"] { background-color: @raised; color: @text; border-radius: 16px; font-weight: bold; }
+QPushButton[dfThemeChoice="true"]:checked { border: 2px solid @primary; }
 QLabel[dfBadge="true"] { background-color: @raised; color: @warningText; border-radius: @radiuspx; font-family: "@fontMono", monospace; font-size: 13px; font-weight: 600; }
 
 *[dfRole="muted"] { color: @muted; }

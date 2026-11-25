@@ -90,6 +90,7 @@ int main(int argc, char *argv[])
 
     MainWindow window;
     window.show();
+    QMetaObject::invokeMethod(&window, [&window]() { window.showFirstRunIfPending(); }, Qt::QueuedConnection);
 
     // This launch started the app: hand the download to the window directly (the IPC path
     // needs the token, which only the running window knows).

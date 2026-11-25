@@ -238,13 +238,17 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
     const TableDownloadEntry* entry = m_sourceModel->findEntry(jobId);
     if (!entry) return;
 
+    // Board "ContextMenu". Shortcut hints only for keys the list really handles.
     QMenu menu(this);
+    menu.setObjectName(QStringLiteral("downloadContextMenu"));
     QAction* openAction = menu.addAction(tr("Open"));
     QAction* openFolderAction = menu.addAction(tr("Open containing folder"));
     menu.addSeparator();
-    QAction* copyUrlAction = menu.addAction(tr("Copy URL"));
-    QAction* redownloadAction = menu.addAction(tr("Redownload"));
+    QAction* pauseAction = menu.addAction(tr("Pause"));
+    QAction* resumeAction = menu.addAction(tr("Resume"));
     QAction* refreshAddressAction = menu.addAction(tr("Refresh address..."));
+    QAction* redownloadAction = menu.addAction(tr("Redownload"));
+    menu.addSeparator();
 
     // Every queue the engine knows, including user-created ones.
     QMenu* queueMenu = menu.addMenu(tr("Move to queue"));
@@ -267,9 +271,10 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
         queueActions << a;
     }
 
+    QAction* copyUrlAction = menu.addAction(tr("Copy URL"));
+    QAction* propertiesAction = menu.addAction(tr("Properties") + QStringLiteral("\tEnter"));
     menu.addSeparator();
-    QAction* propertiesAction = menu.addAction(tr("Properties"));
-    QAction* deleteAction = menu.addAction(tr("Delete"));
+    QAction* deleteAction = menu.addAction(tr("Delete") + QStringLiteral("\tDel"));
 
     bool hasFinalPath = !entry->finalPath.isEmpty();
     bool fileExists = hasFinalPath && QFile::exists(entry->finalPath);
@@ -279,6 +284,8 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
     bool isRunning = (entry->status == 1 || entry->status == 2 || entry->status == 4
                       || entry->status == 8 || entry->status == 9);
     refreshAddressAction->setEnabled(!isRunning && entry->status != 5);
+    pauseAction->setEnabled(isRunning || entry->status == 0);
+    resumeAction->setEnabled(entry->status == 3 || entry->status == 6 || entry->status == 7 || entry->status == 0);
 
     QAction* selected = menu.exec(viewport()->mapToGlobal(pos));
     if (!selected) return;
@@ -288,6 +295,10 @@ void DownloadsTableView::onContextMenu(const QPoint& pos)
     } else if (selected == openFolderAction && hasFinalPath) {
         QFileInfo fi(entry->finalPath);
         QDesktopServices::openUrl(QUrl::fromLocalFile(fi.absolutePath()));
+    } else if (selected == pauseAction) {
+        emit pauseRequested(jobId);
+    } else if (selected == resumeAction) {
+        emit resumeRequested(jobId);
     } else if (selected == copyUrlAction) {
         QGuiApplication::clipboard()->setText(entry->description);
     } else if (selected == redownloadAction) {

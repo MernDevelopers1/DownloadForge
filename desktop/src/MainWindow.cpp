@@ -20,6 +20,7 @@
 #include "OptionsDialog.h"
 #include "DownloadCompleteDialog.h"
 #include "NoticeDialog.h"
+#include "AboutDialog.h"
 #include "PowerActionCountdownDialog.h"
 #include "SoundManager.h"
 #include "EngineSettings.h"
@@ -48,6 +49,8 @@
 #include <QJsonObject>
 #include <QFile>
 #include <QCheckBox>
+#include <QActionGroup>
+#include <QWidgetAction>
 #include <QFileInfo>
 #include <QCoreApplication>
 #include <QUuid>
@@ -155,6 +158,8 @@ void MainWindow::setupUi()
     });
     connect(m_downloadsTable, &DownloadsTableView::deleteRequested, this, &MainWindow::onDeleteSelected);
     connect(m_downloadsTable, &DownloadsTableView::redownloadRequested, this, &MainWindow::onRedownload);
+    connect(m_downloadsTable, &DownloadsTableView::pauseRequested, this, &MainWindow::onPauseJob);
+    connect(m_downloadsTable, &DownloadsTableView::resumeRequested, this, &MainWindow::onResumeJob);
     connect(m_downloadsTable, &DownloadsTableView::moveToQueueRequested, this, [this](const QString& jobId, const QString& queueName) {
         if (!m_engineHandle) return;
         const int rc = df_queue_add_job(m_engineHandle, queueName.toUtf8().constData(), jobId.toUtf8().constData());
@@ -202,22 +207,9 @@ void MainWindow::setupUi()
     m_btnSpeedLimiterToggle->setProperty("dfChip", true); // a checkable chip from the app sheet
 
     auto *limiterMenu = new QMenu(m_btnSpeedLimiterToggle);
-    limiterMenu->addAction(tr("Turn Off (Unlimited)"), [this]() { applyGlobalSpeedLimit(0); });
-    limiterMenu->addSeparator();
-    limiterMenu->addAction("50 KB/s", [this]() { applyGlobalSpeedLimit(50); });
-    limiterMenu->addAction("100 KB/s", [this]() { applyGlobalSpeedLimit(100); });
-    limiterMenu->addAction("250 KB/s", [this]() { applyGlobalSpeedLimit(250); });
-    limiterMenu->addAction("500 KB/s", [this]() { applyGlobalSpeedLimit(500); });
-    limiterMenu->addAction("1000 KB/s (1 MB/s)", [this]() { applyGlobalSpeedLimit(1000); });
-    limiterMenu->addAction("2000 KB/s (2 MB/s)", [this]() { applyGlobalSpeedLimit(2000); });
-    limiterMenu->addSeparator();
-    limiterMenu->addAction(tr("Custom limit..."), [this]() {
-        bool ok = false;
-        int val = QInputDialog::getInt(this, tr("Global Speed Limit"), tr("Speed limit in KB/s (0 = unlimited):"), 500, 0, 1000000, 50, &ok);
-        if (ok) {
-            applyGlobalSpeedLimit(static_cast<uint64_t>(val));
-        }
-    });
+    limiterMenu->setObjectName(QStringLiteral("limiterMenu"));
+    connect(limiterMenu, &QMenu::aboutToShow, this, [this, limiterMenu]() { fillSpeedLimitMenu(limiterMenu); });
+    fillSpeedLimitMenu(limiterMenu);
     m_btnSpeedLimiterToggle->setMenu(limiterMenu);
 
     connect(m_btnSpeedLimiterToggle, &QToolButton::clicked, this, [this](bool checked) {
@@ -239,33 +231,52 @@ void MainWindow::setupUi()
 void MainWindow::setupSystemTray()
 {
     m_trayIcon = new QSystemTrayIcon(QIcon(":/branding/tray-idle.png"), this);
+    // Board "TrayMenu": a header with the live speed, then the actions.
     auto *trayMenu = new QMenu(this);
-    trayMenu->addAction(tr("Show DownloadForge"), this, &MainWindow::bringToFront);
+    trayMenu->setObjectName(QStringLiteral("trayMenu"));
+    auto *header = new QWidget(trayMenu);
+    auto *headerRow = new QHBoxLayout(header);
+    headerRow->setContentsMargins(12, 10, 12, 10);
+    headerRow->setSpacing(10);
+    auto *logo = new QLabel(header);
+    logo->setPixmap(QPixmap(QStringLiteral(":/branding/app-logo.png")).scaled(32, 32, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    headerRow->addWidget(logo);
+    auto *headerText = new QVBoxLayout();
+    headerText->setSpacing(0);
+    auto *name = new QLabel(QStringLiteral("DownloadForge"), header);
+    name->setStyleSheet(QStringLiteral("font-size: 15px; font-weight: bold;"));
+    auto *speed = new QLabel(header);
+    speed->setObjectName(QStringLiteral("lblTraySpeed"));
+    speed->setProperty("dfMono", true);
+    setThemeRole(speed, "accent");
+    headerText->addWidget(name);
+    headerText->addWidget(speed);
+    headerRow->addLayout(headerText, 1);
+    auto *headerAction = new QWidgetAction(trayMenu);
+    headerAction->setDefaultWidget(header);
+    headerAction->setEnabled(false);
+    trayMenu->addAction(headerAction);
     trayMenu->addSeparator();
+    trayMenu->addAction(tr("Show DownloadForge"), this, &MainWindow::bringToFront);
+    trayMenu->addAction(tr("Add URL..."), this, [this]() { bringToFront(); onAddUrl(); });
     trayMenu->addAction(tr("Pause all"), this, &MainWindow::onStopAll);
     trayMenu->addAction(tr("Resume all"), this, &MainWindow::onResumeAll);
     trayMenu->addSeparator();
-
     auto *speedMenu = trayMenu->addMenu(tr("Speed limit"));
-    speedMenu->addAction(tr("Turn Off (Unlimited)"), [this]() { applyGlobalSpeedLimit(0); });
-    speedMenu->addSeparator();
-    speedMenu->addAction("50 KB/s", [this]() { applyGlobalSpeedLimit(50); });
-    speedMenu->addAction("100 KB/s", [this]() { applyGlobalSpeedLimit(100); });
-    speedMenu->addAction("250 KB/s", [this]() { applyGlobalSpeedLimit(250); });
-    speedMenu->addAction("500 KB/s", [this]() { applyGlobalSpeedLimit(500); });
-    speedMenu->addAction("1000 KB/s (1 MB/s)", [this]() { applyGlobalSpeedLimit(1000); });
-    speedMenu->addAction("2000 KB/s (2 MB/s)", [this]() { applyGlobalSpeedLimit(2000); });
-    speedMenu->addSeparator();
-    speedMenu->addAction(tr("Custom limit..."), [this]() {
-        bool ok = false;
-        int val = QInputDialog::getInt(this, tr("Global Speed Limit"), tr("Speed limit in KB/s (0 = unlimited):"), 500, 0, 1000000, 50, &ok);
-        if (ok) {
-            applyGlobalSpeedLimit(static_cast<uint64_t>(val));
-        }
-    });
-
+    speedMenu->setObjectName(QStringLiteral("traySpeedMenu"));
+    connect(speedMenu, &QMenu::aboutToShow, this, [this, speedMenu]() { fillSpeedLimitMenu(speedMenu); });
+    fillSpeedLimitMenu(speedMenu);
+    trayMenu->addAction(tr("Options..."), this, [this]() { bringToFront(); onOptions(); });
     trayMenu->addSeparator();
     trayMenu->addAction(tr("Exit"), this, &MainWindow::quitApplication);
+    connect(trayMenu, &QMenu::aboutToShow, this, [this, speed, speedMenu]() {
+        if (!m_downloadsTable) return;
+        speed->setText(tr("%1 · %2 active")
+                           .arg(DownloadsTableModel::formatSpeed(m_downloadsTable->totalSpeedBytesPerSec(), 2))
+                           .arg(m_downloadsTable->activeDownloadCount()));
+        const uint64_t limit = EngineSettings::get(m_engineHandle, "connection.global_speed_limit_kbps", "0").toULongLong();
+        speedMenu->setTitle(tr("Speed limit: %1").arg(limit > 0 ? speedLimitLabel(limit) : tr("Off")));
+    });
     m_trayIcon->setContextMenu(trayMenu);
     m_trayIcon->setToolTip("DownloadForge - Idle");
 
@@ -318,16 +329,9 @@ void MainWindow::createMenus()
 
     auto *helpMenu = menuBar->addMenu("&Help");
     helpMenu->addAction("Check for &Updates...", this, &MainWindow::onCheckForUpdates);
-    helpMenu->addAction("&About DownloadForge...", [this]() {
-        QMessageBox::about(
-            this,
-            "About DownloadForge",
-            QString("<h2>DownloadForge %1</h2>"
-                    "<p>Native High-Speed Internet Download Manager Clone.</p>"
-                    "<p>Built with <b>Rust Tokio Engine</b> + <b>Native C++ Qt Interface</b>.</p>"
-                    "<p>Features dynamic byte range re-splitting, WebExtension integration, and lossless media muxing.</p>")
-            .arg(df_version())
-        );
+    helpMenu->addAction("&About DownloadForge...", this, [this]() {
+        AboutDialog dlg(this); // board "About": the real version, not [VERSION]
+        dlg.exec();
     });
 }
 
@@ -631,6 +635,14 @@ void MainWindow::onProgressEvent(
         }
         m_transferStartedAt.erase(jobId);
     }
+}
+
+void MainWindow::showFirstRunIfPending()
+{
+    if (!FirstRunDialog::isPending()) return;
+    FirstRunDialog dlg(m_engineHandle, this);
+    connect(&dlg, &FirstRunDialog::settingsApplied, this, &MainWindow::applyUiSettings);
+    dlg.exec();
 }
 
 void MainWindow::showDownloadFailed(const QString& jobId)
@@ -1411,6 +1423,51 @@ void MainWindow::updateStatusBarCounts()
     if (m_statusTotalSpeed) {
         m_statusTotalSpeed->setText(QString("Speed: %1").arg(DownloadsTableModel::formatSpeed(totalSpeed, 2)));
     }
+}
+
+QString MainWindow::speedLimitLabel(uint64_t kbps)
+{
+    if (kbps > 0 && kbps % 1024 == 0) return tr("%1 MB/s").arg(kbps / 1024);
+    return tr("%1 KB/s").arg(kbps);
+}
+
+void MainWindow::fillSpeedLimitMenu(QMenu* menu)
+{
+    // Board "SpeedLimiter": a caps header, the presets with their value on the right, a check on
+    // the limit in force, and Custom... (checked with its value when the limit is not a preset).
+    menu->clear();
+    auto *caption = new QLabel(tr("GLOBAL SPEED LIMIT"), menu);
+    caption->setProperty("dfCaps", true);
+    caption->setContentsMargins(12, 8, 12, 6);
+    auto *header = new QWidgetAction(menu);
+    header->setDefaultWidget(caption);
+    header->setEnabled(false);
+    menu->addAction(header);
+    const uint64_t current = m_engineHandle
+        ? EngineSettings::get(m_engineHandle, "connection.global_speed_limit_kbps", "0").toULongLong() : 0;
+    auto *group = new QActionGroup(menu);
+    group->setExclusive(true);
+    bool preset = false;
+    const uint64_t presets[] = {0, 1024, 2048, 5120};
+    for (uint64_t kbps : presets) {
+        const QString text = kbps == 0 ? tr("Off (unlimited)")
+                                       : speedLimitLabel(kbps) + QLatin1Char('\t') + tr("%1 KB/s").arg(kbps);
+        QAction *a = menu->addAction(text, this, [this, kbps]() { applyGlobalSpeedLimit(kbps); });
+        a->setCheckable(true);
+        a->setChecked(kbps == current);
+        preset = preset || kbps == current;
+        group->addAction(a);
+    }
+    QAction *custom = menu->addAction(preset ? tr("Custom...") : tr("Custom...") + QLatin1Char('\t') + tr("%1 KB/s").arg(current),
+                                      this, [this, current]() {
+        bool ok = false;
+        const int val = QInputDialog::getInt(this, tr("Global speed limit"), tr("Speed limit in KB/s (0 = unlimited):"),
+                                             current > 0 ? int(current) : 500, 0, 1000000, 50, &ok);
+        if (ok) applyGlobalSpeedLimit(static_cast<uint64_t>(val));
+    });
+    custom->setCheckable(true);
+    custom->setChecked(!preset);
+    group->addAction(custom);
 }
 
 void MainWindow::applyGlobalSpeedLimit(uint64_t kbps)
