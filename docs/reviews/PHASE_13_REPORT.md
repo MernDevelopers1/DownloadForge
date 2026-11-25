@@ -7,8 +7,8 @@ Implemented by Claude Code on branch `phase-13-design` (the user asked Claude Co
 | P13-0 desktop (tokens, generator, Dark/Light/System) | ✅ `b0fc5ee` |
 | P13-0 hex grep test | ✅ P13-3 session (`desktopSourcesDefineNoColours`) |
 | P13-0 extension and Android wiring | open |
-| P13-1 logo and icons | open |
-| P13-2 main window layout | open |
+| P13-1 logo and icons | ✅ `f915945` (§7) |
+| P13-2 main window layout | ✅ `440281b` (§7) |
 | P13-3 dialogs on the tokens, Dark and Light | ✅ colours, controls, live theme switch, screenshots |
 | P13-3 board layouts | ✅ 11 of 11 (§5, §6) |
 | P13-3 the plan's other screens | ✅ Download failed, File exists, Refresh address, Delete confirmation, Speed limiter, About, First run; ❌ Antivirus scan window (no engine event, §6) |
@@ -183,3 +183,63 @@ grep for /run/media, /home/... in crates desktop/src include  nothing
 No new crate, npm package, Gradle dependency or tool; one approved asset (the two fonts). No engine, FFI or IPC change (`DF_ABI_VERSION` 13).
 
 **Next: session B** (P13-1 logo and icons, ask about the icon tool first; P13-2 main window), then ask to merge into `main`.
+
+## 7. P13-1 and P13-2 (2026-11-25, session B)
+
+### 7.1 P13-1 logo and icons (`f915945`)
+
+User decision 2026-11-25: an in-house Qt generator. `desktop/tools/icon_generator` (QtGui only, not linked into the app) reads `design/canvas/logo.svg` and `design/icons/*.svg` through Qt's SVG image plugin (qt6-svg-plugins, already installed; no new package) and writes every file; the outputs are committed, so CI and Windows need nothing new.
+
+| Output | From |
+|---|---|
+| `assets/branding/app-logo.png` (1024), `app-logo.svg` (master without the C2PA metadata) | the master |
+| `assets/branding/hicolor/<N>x<N>/downloadforge.png`, 16–512 | the master; 16 and 24 px use a variant without the "DF" group (board "Logo": the letters drop out) |
+| `assets/branding/app-logo.ico`, 16–256 (PNG entries, written by the tool) | as above |
+| `extension/icons/icon{16,32,48,128}.png`, `assets/extension-icons/` | as above |
+| Android `mipmap-*/ic_launcher.png`, `ic_launcher_foreground/background.png`, `mipmap-anydpi-v26/ic_launcher.xml`; manifest `@mipmap/ic_launcher` (was a system drawable) | the master split into the tile and the mark (inside the 66 % safe zone) |
+| `assets/branding/tray-{idle,downloading,paused}.png` | board "BrandIcons": grey arrow, `active` arrow, amber bars |
+| `assets/icons/*.png` (27 white masks, 48 px) | `design/icons/*.svg`: toolbar, tree, footer, empty state; paths from the Desktop / DesktopNarrow / EmptyMain boards, 6 in the same style |
+
+- **Run-time tint:** `themedIcon(name)` tints a mask from the tokens (normal `muted`, active/selected `text`, disabled `border`; cached per colour); `ThemeNotifier::changed()` after every `applyAppTheme` re-tints the toolbar, tree, limiter chip, pill and search icons. `tintedIcon(name, token)` for icons on coloured surfaces. The old toolbar/category PNGs are removed.
+- **Packaging:** `lib.sh` `df_install_icons` installs every hicolor size and the SVG (the .deb used to put the 1024 px master into `128x128`); the AppImage uses the 256 px icon at its root.
+- **Tests:** ctest `icons_generated` (`--check`: a second run changes nothing; pixel comparison with a small tolerance; exit 77 = skipped without the plugin, as in CI), `brandLogoIsGeneratedFromTheMaster`, `uiIconsAreTintedFromTheTheme`, 9 packaging checks (each size in its own folder and of its size). Android: `./gradlew :app:processDebugResources` passes with the new mipmaps. Screenshot `p13_icons_small_*.png`: app icon, tray states and UI icons at 16 and 24 px on both backgrounds, readable.
+- **Mutations:** 10 killed (tint roles, re-tint on theme switch, cache key, letters at 16 px, tray colour, Android layer position, packaging folder).
+- **Kept:** `assets/branding/wordmark-banner.*` (old anvil wordmark) is unused and left in place; the first-run hero and About show the new logo PNG.
+
+### 7.2 P13-2 main window (`440281b`)
+
+| Board element | Implementation | Differences kept on purpose |
+|---|---|---|
+| Sidebar tree with counts | `CategoryTreeView` on `backgroundDeep` (`#categoryTree` rules), new icons, a count per row (`CountRole`, painted in muted mono) from `MainWindow::updateStatusBarCounts` | queue rows stay under the tree (the board has none) |
+| Disk card | `DiskCard`: `QStorageInfo` of the download folder, ring (border track, primary used share), percent, folder (`~`-shortened, middle-elided), refreshed every 30 s | the button reads "Open folder" (opens the folder); the board's "Free up space" has no feature behind it |
+| Add URL pill | field + primary round button; Enter or the button opens Add URL with the pasted link; the toolbar's own Add URL is hidden | — |
+| Icon toolbar | `ToolbarView` in the right pane, labels under icons, tinted icons | Pause, Del Complete, Start/Stop Queue kept (board: Resume, Stop, Stop all, Delete, Options, Queues, Schedule) |
+| List rows | `DownloadRowDelegate` for every cell: 60 px rows, rounded selection band, checkbox (toggles that row's selection), category icon, name over category, status over a 16-block mini segment bar, muted mono numbers; caps column titles; no grid | the checkbox is the row's selection, not a separate "checked" state; all IDM columns stay (Downloaded, Transfer rate, Last try, Description; hideable from the header menu) |
+| Search | pill in the menu bar's corner | — |
+| Footer | Select all, download icon + speed (mono), "N active", limiter chip, engine state, on `backgroundDeep` | "Browser extension connected" is not shown: the app does not know whether the extension is installed; the engine state stays |
+| Narrow (< 760 px) | sidebar folds behind a menu button, icon-only toolbar | the sidebar opens in place, not as an overlay; no "⋯" overflow menu (the toolbar's own extension arrow) |
+| Empty state | icon, "Nothing downloading yet", text, Add URL (accent), Install browser extension (opens the project page), "Tip: Ctrl+N adds a download" | — |
+| Window frame | — | the native frame and title bar stay (no custom rounded window or title row) |
+
+- **Stall check** (`eventLoopStaysResponsiveWithTenDownloads`, the row painter at work): p99 11 ms, worst 13–16 ms over three runs (gate 16 ms).
+- **Tests:** `mainWindowFollowsTheDesktopBoard`, `downloadRowsFollowTheBoard` (block colours from pixels, checkbox toggle), `sidebarShowsCountsAndTheDiskCard`, `narrowWindowFoldsTheSidebar`, `emptyStateShowsWithoutDownloads`. Written before the code; the mutation run shows they bite.
+- **Mutations:** 17 killed (sidebar background, pill accent and link hand-over, breakpoint, toolbar style, empty-state switch, counts, disk percent, block colours, checkbox toggle, caps titles, grid, search corner, toolbar Add URL, the empty-state text wrap fixed after the screenshot review).
+- **Screenshot review fixes:** the disk card's percent was missing (a negative margin does nothing on a QLabel) and its path cut at the left; the empty-state text was cut to one line.
+
+### 7.3 Verification (2026-11-25, tree as committed)
+
+```
+cargo fmt --all -- --check                                  ok
+cargo clippy --workspace --all-targets -- -D warnings       ok
+cargo test --workspace                                      410 passed 0 failed 4 ignored
+(cd extension && npm test)                                  110 pass, 0 fail
+ctest --test-dir desktop/build                              5/5 (c_abi, packaging_linux, design_tokens, icons_generated, desktop_units)
+test_desktop_units                                          117 passed, 0 failed (110 before)
+android ./gradlew :app:processDebugResources                ok
+python3 design/generate-tokens.py --check                   ok
+grep for /run/media, /home/... in crates desktop/src include  nothing
+```
+
+Screenshots: 32 views × Dark/Light = 64 files in `docs/reviews/media/phase13/`. No new crate, npm package or Gradle dependency; the generator uses an already-installed Qt plugin (user decision). No engine, FFI or IPC change (`DF_ABI_VERSION` 13).
+
+**Merge:** the user decided (2026-11-24) that `phase-13-design` stays unmerged until the layouts and the new icons land; both are done, so the merge into `main` (`--no-ff`) waits for the user's OK. Then session C (extension) and D (Android, final pass, translations).
