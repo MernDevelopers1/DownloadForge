@@ -29,6 +29,7 @@
     <string name="meta_done">Saved to %1$s · %2$s</string>
     <string name="folder_downloads">Downloads</string>
     <string name="failed_line">Failed: %1$s. %2$d%% saved.</string>
+    <string name="failed_line_short">Failed: %1$s.</string>
     <string name="failed_unknown">unknown error</string>
     <string name="action_pause">Pause</string>
     <string name="action_start">Start</string>
@@ -85,7 +86,10 @@
     <!-- Queues (board MobQueues) -->
     <string name="queues_title">Queues</string>
     <string name="main_queue">Main queue</string>
-    <string name="queue_summary">%1$d files · %2$s</string>
+    <plurals name="queue_summary">
+        <item quantity="one">%1$d file · %2$s</item>
+        <item quantity="other">%1$d files · %2$s</item>
+    </plurals>
     <string name="chip_running">Running</string>
     <string name="chip_idle">Idle</string>
     <string name="pause_queue">Pause queue</string>

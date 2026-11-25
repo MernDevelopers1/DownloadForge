@@ -237,6 +237,8 @@ class ScreensTest {
         }
         bothThemes { c ->
             rule.onNodeWithText("Main queue").assertIsDisplayed()
+            // Two waiting/running files here; "1 files" was seen on the phone, so plurals are used.
+            rule.onNodeWithText("2 files · 2.5 GB").assertIsDisplayed()
             rule.onNodeWithText("Running").assertIsDisplayed()
             rule.onNodeWithTag("start-time", useUnmergedTree = true).assertIsDisplayed()
             assertColour(c.background, pixel("queues-screen", 0.01f, 0.995f), "background")

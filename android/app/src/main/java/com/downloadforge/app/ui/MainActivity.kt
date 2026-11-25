@@ -96,6 +96,7 @@ import com.downloadforge.app.ui.theme.DownloadForgeTheme
 import com.downloadforge.app.ui.theme.LocalDfColours
 import com.downloadforge.app.ui.theme.LocalDfDark
 import com.downloadforge.app.ui.theme.dfColours
+import com.downloadforge.app.ui.theme.navRoles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
@@ -299,8 +300,9 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
         if (maxWidth >= 600.dp) {
             // Board "MobTablet": rail, list, detail side by side.
             Row(Modifier.fillMaxSize().safeDrawingPadding()) {
+                val nav = navRoles(c)
                 NavigationRail(
-                    containerColor = c.backgroundDeep,
+                    containerColor = nav.container,
                     header = {
                         DfLogo(44.dp, Modifier.padding(top = 8.dp))
                         Spacer(Modifier.height(12.dp))
@@ -318,8 +320,8 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
                             icon = { Icon(navIcon(s), contentDescription = null) },
                             label = { Text(stringResource(navLabel(s))) },
                             colors = NavigationRailItemDefaults.colors(
-                                selectedIconColor = c.active, selectedTextColor = c.active, indicatorColor = c.selection,
-                                unselectedIconColor = c.muted, unselectedTextColor = c.muted
+                                selectedIconColor = nav.selectedIcon, selectedTextColor = nav.selectedLabel, indicatorColor = nav.indicator,
+                                unselectedIconColor = nav.unselected, unselectedTextColor = nav.unselected
                             )
                         )
                     }
@@ -353,15 +355,16 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
             Scaffold(
                 containerColor = c.background,
                 bottomBar = {
-                    NavigationBar(containerColor = c.backgroundDeep, modifier = Modifier.testTag("nav-bar")) {
+                    val nav = navRoles(c)
+                    NavigationBar(containerColor = nav.container, modifier = Modifier.testTag("nav-bar")) {
                         for (s in Screen.entries) {
                             NavigationBarItem(
                                 selected = s == screen, onClick = { screen = s },
                                 icon = { Icon(navIcon(s), contentDescription = null) },
                                 label = { Text(stringResource(navLabel(s))) },
                                 colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = c.active, selectedTextColor = c.active, indicatorColor = c.selection,
-                                    unselectedIconColor = c.muted, unselectedTextColor = c.muted
+                                    selectedIconColor = nav.selectedIcon, selectedTextColor = nav.selectedLabel, indicatorColor = nav.indicator,
+                                    unselectedIconColor = nav.unselected, unselectedTextColor = nav.unselected
                                 )
                             )
                         }
@@ -392,7 +395,11 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
     if (addOpen) {
         val defaultConnections by viewModel.defaultConnections.collectAsState()
         val folder by viewModel.downloadDirectory.collectAsState()
-        ModalBottomSheet(onDismissRequest = { addOpen = false }, containerColor = c.surface) {
+        // Fully open at once: half open, its bottom sat under the system buttons (phone check).
+        ModalBottomSheet(
+            onDismissRequest = { addOpen = false }, containerColor = c.surface,
+            sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ) {
             val pasted = remember(addPaste) { if (addPaste) clipboard.getText()?.text?.trim().orEmpty() else "" }
             AddDownloadContent(
                 defaultConnections = defaultConnections,

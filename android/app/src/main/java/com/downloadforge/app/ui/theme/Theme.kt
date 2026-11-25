@@ -38,6 +38,15 @@ val DfCardShape = RoundedCornerShape(DF_RADIUS_CARD_DP.dp)
 val DfCapsStyle = TextStyle(fontFamily = DfMono, fontSize = 11.sp, letterSpacing = 0.08.sp * 11)
 val DfMonoStyle = TextStyle(fontFamily = DfMono, fontSize = 12.sp)
 
+/** The navigation bar and rail roles (board: bg2 bar, accent icon on the selection pill). */
+data class NavRoles(val container: androidx.compose.ui.graphics.Color, val selectedIcon: androidx.compose.ui.graphics.Color, val selectedLabel: androidx.compose.ui.graphics.Color, val indicator: androidx.compose.ui.graphics.Color, val unselected: androidx.compose.ui.graphics.Color)
+
+/**
+ * P13-6: the selected label is `text`, not the board's accent: `active` on `backgroundDeep` is
+ * 4.31:1 in Light (below AA). The icon keeps the accent (3:1 for non-text is enough).
+ */
+fun navRoles(c: DfColours) = NavRoles(c.backgroundDeep, c.active, c.text, c.selection, c.muted)
+
 /** Material 3 colours from the design tokens (plan P13-5). */
 fun dfColorScheme(c: DfColours, dark: Boolean): ColorScheme {
     val base = if (dark) darkColorScheme() else lightColorScheme()

@@ -155,6 +155,16 @@ class DownloadRowsTest {
         assertEquals(listOf("run2", "run", "ytdlp-failed:1", "p", "new", "ytdlp:/v.mp4", "old"), sorted.map { it.id })
     }
 
+    // Seen on the phone: "Try again in a minute.. 0% saved." (doubled stop, and nothing was saved).
+    @Test
+    fun failureTextHasOneStopAndSavedShareOnlyWhenSomethingWasSaved() {
+        assertEquals("Try again in a minute", DownloadRows.cleanError(" Try again in a minute. "))
+        assertEquals("no connection", DownloadRows.cleanError("no connection"))
+        assertEquals(null, DownloadRows.cleanError("  ..  "))
+        assertEquals(31, DownloadRows.build(jobs, progress).first { it.id == "e" }.savedPercent)
+        assertEquals(null, DownloadRows.build(listOf(job("z", "z.zip", "error", 0, 100, err = "x")), emptyMap()).single().savedPercent)
+    }
+
     @Test
     fun savedFolderIsDownloadsInsideThePublicDownloadsTree() {
         assertNull(DownloadRows.folderName("/storage/emulated/0/Download/DownloadForge/Video"))

@@ -131,7 +131,7 @@ fun DetailScreen(row: DownloadRow, actions: DetailActions, modifier: Modifier = 
             }
             if (row.kind == RowKind.FAILED) {
                 Text(
-                    stringResource(R.string.failed_line, row.error ?: stringResource(R.string.failed_unknown), row.percent),
+                    failureText(row),
                     color = c.warningText, fontSize = 14.sp,
                     modifier = Modifier.fillMaxWidth().background(c.warningBg, com.downloadforge.app.ui.theme.DfCardShape).padding(14.dp)
                 )

@@ -30,6 +30,8 @@ class LinkPreviewTest {
         assertFalse(LinkPreview.of("not a link")!!.valid)
         assertFalse(LinkPreview.of("file:///sdcard/secret")!!.valid)
         assertFalse(LinkPreview.of("https://")!!.valid)
+        // Parses as a URI but has no host: still not a link to download.
+        assertFalse(LinkPreview.of("http:///file.zip")!!.valid)
     }
 
     @Test

@@ -44,7 +44,10 @@ data class DownloadRow(
     val timeLeft: String?,
     val error: String?,
     val segments: List<AndroidSegment>,
-)
+) {
+    /** The saved share of a failed download, or null when nothing was saved. */
+    val savedPercent: Int? get() = percent.takeIf { it > 0 }
+}
 
 data class Totals(val speedBytes: Long, val active: Int, val queued: Int)
 
@@ -103,7 +106,7 @@ object DownloadRows {
             sizeText = sizeText,
             speedText = if (ytdlpRun) "yt-dlp" else Units.speed(speed),
             timeLeft = if (total > 0) Units.timeLeft(total - done, speed) else null,
-            error = if (kind == RowKind.FAILED) (live?.errorMessage ?: job.errorMessage)?.ifBlank { null } else null,
+            error = if (kind == RowKind.FAILED) cleanError(live?.errorMessage ?: job.errorMessage) else null,
             segments = live?.segments ?: emptyList(),
         )
     }
@@ -171,6 +174,9 @@ object DownloadRows {
         val e = name.substringAfterLast('.', "")
         return if (e.isEmpty() || e.length > 4 || e.contains(' ')) "FILE" else e.uppercase(Locale.ROOT)
     }
+
+    /** An error for "Failed: <error>." without a doubled stop; null when there is nothing to say. */
+    fun cleanError(e: String?): String? = e?.trim()?.trimEnd('.', ' ')?.ifBlank { null }
 
     /** The folder a finished file is in: null for the public Downloads tree (the UI says "Downloads"). */
     fun folderName(directory: String): String? {

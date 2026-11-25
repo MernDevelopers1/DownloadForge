@@ -94,7 +94,7 @@ fun QueuesScreen(
                 Column(Modifier.weight(1f)) {
                     Text(stringResource(R.string.main_queue), fontSize = 17.sp, fontWeight = FontWeight.Bold, color = c.text)
                     Text(
-                        stringResource(R.string.queue_summary, inQueue.size, Units.size(inQueue.sumOf { it.totalBytes.coerceAtLeast(0) })),
+                        androidx.compose.ui.res.pluralStringResource(R.plurals.queue_summary, inQueue.size, inQueue.size, Units.size(inQueue.sumOf { it.totalBytes.coerceAtLeast(0) })),
                         fontFamily = DfMono, fontSize = 12.sp, color = c.muted
                     )
                 }
@@ -120,7 +120,11 @@ fun QueuesScreen(
                 Text(stringResource(R.string.scheduled_start), color = c.text, fontSize = 15.sp, modifier = Modifier.weight(1f))
                 Switch(
                     checked = schedule.enabled, onCheckedChange = null,
-                    colors = SwitchDefaults.colors(checkedTrackColor = c.primary, checkedThumbColor = c.onPrimary)
+                    // Off: a muted thumb and outline on raised, visible in both themes (phone check).
+                    colors = SwitchDefaults.colors(
+                        checkedTrackColor = c.primary, checkedThumbColor = c.onPrimary,
+                        uncheckedTrackColor = c.raised, uncheckedThumbColor = c.muted, uncheckedBorderColor = c.muted
+                    )
                 )
             }
             CardDivider()
@@ -149,13 +153,15 @@ fun QueuesScreen(
             CheckRow(stringResource(R.string.only_while_charging), schedule.whileCharging, { onSchedule(schedule.copy(whileCharging = it)) })
             CheckRow(stringResource(R.string.wifi_only), schedule.wifiOnly, { onSchedule(schedule.copy(wifiOnly = it)) })
             CardDivider()
-            val next = schedule.nextRun(now)
-            Text(
-                if (schedule.enabled) stringResource(R.string.next_start, next.format(DateTimeFormatter.ofPattern("EEE HH:mm", Locale.getDefault())))
-                else "",
-                fontFamily = DfMono, fontSize = 12.sp, color = c.muted,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).testTag("next-start")
-            )
+            if (schedule.enabled) {
+                val next = schedule.nextRun(now)
+                Text(
+                    stringResource(R.string.next_start, next.format(DateTimeFormatter.ofPattern("EEE HH:mm", Locale.getDefault()))),
+                    fontFamily = DfMono, fontSize = 12.sp, color = c.muted,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp).testTag("next-start")
+                )
+            }
+            Spacer(Modifier.height(8.dp))
             if (!schedule.repeats) {
                 Text(stringResource(R.string.schedule_once), fontSize = 12.sp, color = c.muted, modifier = Modifier.padding(horizontal = 16.dp))
             }

@@ -193,7 +193,14 @@ fun rowMeta(row: DownloadRow): String = when (row.kind) {
     RowKind.QUEUED -> if (row.sizeText.isEmpty()) stringResource(R.string.meta_queued_only) else stringResource(R.string.meta_queued, row.sizeText)
     RowKind.PAUSED -> stringResource(R.string.meta_paused, row.sizeText)
     RowKind.DONE -> stringResource(R.string.meta_done, folderLabel(row.directory), row.sizeText)
-    RowKind.FAILED -> stringResource(R.string.failed_line, row.error ?: stringResource(R.string.failed_unknown), row.percent)
+    RowKind.FAILED -> failureText(row)
+}
+
+/** "Failed: no connection. 31% saved." or, with nothing saved, "Failed: no connection." */
+@Composable
+fun failureText(row: DownloadRow): String {
+    val error = row.error ?: stringResource(R.string.failed_unknown)
+    return row.savedPercent?.let { stringResource(R.string.failed_line, error, it) } ?: stringResource(R.string.failed_line_short, error)
 }
 
 @Composable
