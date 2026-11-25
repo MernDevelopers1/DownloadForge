@@ -1,6 +1,8 @@
 package com.downloadforge.app.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -8,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.assertIsDisplayed
@@ -309,6 +312,41 @@ class ScreensTest {
         }
         rule.onNodeWithText("Start download").performClick()
         assertTrue(started)
+    }
+
+    /**
+     * The README and report screenshots: each screen with the sample data above (never the
+     * user's own downloads), phone size, Dark and Light. Pulled from the app's external files.
+     */
+    @Test
+    fun capturesTheScreensForTheDocs() {
+        var screen by mutableStateOf(0)
+        val names = listOf("downloads", "detail", "queues", "settings", "add", "share", "permission")
+        show {
+            Box(Modifier.requiredSize(384.dp, 820.dp).testTag("doc-frame")) {
+                androidx.compose.foundation.layout.Column(
+                    Modifier.fillMaxSize().background(com.downloadforge.app.ui.theme.LocalDfColours.current.background)
+                ) {
+                    when (screen) {
+                        0 -> DownloadsScreen(rows, Tab.ALL, "", false, DownloadsActions())
+                        1 -> DetailScreen(rows.first { it.id == "a" }, DetailActions())
+                        2 -> QueuesScreen(rows, QueueSchedule(true, 2, 0, setOf(DayOfWeek.MONDAY, DayOfWeek.WEDNESDAY, DayOfWeek.FRIDAY), wifiOnly = true), {}, {}, {}, now = LocalDateTime.of(2026, 11, 23, 1, 0))
+                        3 -> SettingsScreen(SettingsUi(appearance, false, 8, 0, "/storage/emulated/0/Download/DownloadForge", true, true, false, false), SettingsActions())
+                        4 -> AddDownloadContent(8, "Downloads / DownloadForge", { _, _, _, _ -> }, initialUrl = "https://files.example.com/project-files.zip")
+                        5 -> Box(Modifier.requiredSize(384.dp, 820.dp), contentAlignment = androidx.compose.ui.Alignment.BottomCenter) {
+                            ShareSheet("https://files.example.com/project-files.zip", "Chrome", {}, {})
+                        }
+                        else -> PermissionScreen(notificationsGranted = true, backgroundAllowed = false, onAllow = {}, onNotNow = {})
+                    }
+                }
+            }
+        }
+        for (i in names.indices) {
+            screen = i
+            bothThemes { _ ->
+                save(rule.onNodeWithTag("doc-frame").captureToImage(), "doc-${names[i]}-${appearance.key}")
+            }
+        }
     }
 
     @Test

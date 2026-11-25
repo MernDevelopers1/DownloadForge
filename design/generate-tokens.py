@@ -38,6 +38,8 @@ CONTRAST_PAIRS = [
     ("dangerText", "raised"), ("text", "backgroundDeep"),
     ("warningText", "raised"),  # the file-type badge
     ("background", "dangerText"),  # the filled Delete button (board "DeleteConfirm")
+    # P13-6 Android: the total-speed card, the failed card, a selected list card.
+    ("muted", "hero"), ("text", "hero"), ("text", "warningBg"), ("muted", "selection"),
 ]
 
 

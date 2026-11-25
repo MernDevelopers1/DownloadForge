@@ -265,3 +265,76 @@ Branch `phase-13-extension` (from `main` `233a319`), commit `a8a2139`.
 - **Not checked by me in a browser:** the user reloads the extension in Chrome (`chrome://extensions`, the reload icon on DownloadForge) and checks the popup, the options page (right-click the icon > Options), the button on a video page in Dark and Light, and `fixtures/hostile-css.html`.
 
 **Verification (2026-11-25):** fmt/clippy clean, Rust 410/0/4, extension 124 pass / 0 fail, ctest 5/5, `desktop_units` 117, tokens ok, path grep empty; `node build.mjs --no-zip` puts the options page and the theme files into `dist/chrome`, `dist/chrome-store` and `dist/firefox`. No new npm package, crate or tool; no new manifest permission; no bridge/IPC change.
+
+## 9. P13-0 Android, P13-5 and P13-6 (2026-11-25, session D)
+
+Branch `phase-13-android` (from `main` `ea02e12`, the extension merge): `617edd1` (Android app), `76ab357` (fixes from the phone run), `414958b` (list reload), and the docs commit. User decisions 2026-11-25: **SharedPreferences, not DataStore** (no new dependency, read synchronously so the first frame has the right theme); **Compose ui-test** for androidTest (`ui-test-junit4` + `ui-test-manifest`, BOM-versioned, test-only); **Source Code Pro only** in the APK (+0.2 MB; text uses the phone's font); **P13-7 translations dropped** (the user does not need Urdu; no session E).
+
+### 9.1 Boards
+
+| Board | Implementation | Differences kept on purpose |
+|---|---|---|
+| Theme (P13-0) | `DownloadForgeTheme(appearance, dynamicColour)`: Material scheme mapped from the generated `Tokens.kt` (`dfColorScheme`), tokens for custom drawing via `LocalDfColours`; Dark / Light / System (`isSystemInDarkTheme`); wallpaper colours (Android 12+) a setting, off by default; window background and status-bar icons follow the choice from the first frame | — |
+| MobDownloads | header with logo and search, total-speed card (hero gradient), All / Active / Queued / Done, a card per download: file-type badge, name, mono line, round action, 16-block bar (done primary, active edge secondary, empty border); Add button | Active = running and failed, Queued = queued and paused (the engine's statuses); the list is newest first with downloads in progress on top (user request) |
+| MobEmpty | failed card in the warning colours with Retry / Remove; empty state | — |
+| MobAdd | bottom sheet: link + Paste, file card from the link (badge, name, host, Ready / Check the link), SAVE TO, connections stepper, Start now, Start download | no size or "resume supported" (no probe call in the Android engine API; Phase 13 changes no FFI); an optional FILE NAME field kept; "Start now" instead of the board's "Wi-Fi only" (no such engine rule; unticked = Add to queue) |
+| MobDetail | badge, name, host, big percentage, speed and time left, one cell per connection filled from the bottom (8 per row), DOWNLOADED / TOTAL / STATUS / SAVES TO, buttons by state (Cancel \| Pause, Cancel \| Resume, Delete \| Open, Remove \| Retry), menu Open / Share / Copy link / Delete | STATUS instead of RESUME (as on the desktop); the Pause button is primary, not the board's light violet with white text (1.9:1) |
+| MobQueues | main queue (count, size, Running / Idle, Start or Pause queue), schedule: on/off, start time (time picker), day chips Monday first, only while charging, Wi-Fi only, next start | no "Sync queue" (Android has none). The schedule is new on Android: WorkManager with charging / unmetered constraints, the next run chained after the current one; it replaces the old "start in N minutes" presets |
+| MobSettings | Appearance (Dark / Light / System cards, wallpaper colours), transfers (connections, speed limit, now saved across restarts), storage (save location, sort into category folders, new switch), notifications (speed in notification, sound when finished), video sites (sign in, update yt-dlp), sharing note | no "Wi-Fi only" and no "Resume after reboot" rows (no engine rule; interrupted downloads already resume when the app starts) |
+| MobShare | sheet over the sending app: logo, "Download this link?", SHARED FROM <app> (the referrer), link card with the "Public link" chip, Cancel / Start download; the app then looks the link up (quality choice as before) | no size (no probe) |
+| MobPermission | first start: notifications (system request) and run in background (opens the app's settings page for Battery > Unrestricted; no new permission), Allow / Not now, "Allowed" chips | — |
+| MobNotification | ongoing 1001: total speed as title (or the file when the setting is off), "file · 62%", progress, Pause all / Cancel / Open; "Download complete" (Open / Share, sound per setting) and "Download failed" (Retry), one per job in a "Finished downloads" channel; yt-dlp completions use the same notifier | no segmented bar inside the notification (custom notification layouts are cut by Android 12+) |
+| MobWidget | downloads widget (logo, "speed · N active", +, up to three downloads with %) and quick actions (Paste link, Pause all), Dark / Light layouts from `df_tokens.xml` following the app's appearance | — |
+| MobTablet | from 600 dp: navigation rail with logo and +, list and detail side by side | — |
+
+The quality and playlist dialogs moved to `ui/Dialogs.kt` on the tokens; their logic is unchanged.
+
+### 9.2 User report fixed in this session
+
+"Sometimes a download finishes but the list has no task for it, and the file cannot be opened from the app" (2026-11-25). Causes found on the phone and fixed test-first:
+
+1. **yt-dlp downloads had no row** while running and the list was not reloaded when they finished. Now a running yt-dlp job is a row (title, percentage from the worker's progress data, Cancel), and the list reloads when one ends; the "Downloading with yt-dlp" popup is gone (user request).
+2. **New downloads sank to the bottom:** the engine lists oldest first and yt-dlp files were appended after it. The list is now newest first with downloads in progress on top (user request); a new top row scrolls into view.
+3. **Jobs added outside the screen** (playlist batch, TikTok fallback, a queued add) sent no engine event, so they never appeared and Start queue worked from a stale list. The list reloads when the app comes back and as a playlist batch progresses.
+4. **Playlist entries saved without an extension** (`034 - Purani Jeans - Ali Haider _pakipop.com_`): no app could open them. A given name now gets the format's extension. Files already saved this way keep their names (rename by hand, e.g. add `.mp3`).
+
+### 9.3 Accessibility (P13-6)
+
+- Contrast: `ContrastTest` checks the roles the Android screens use in both themes. It found the selected navigation label (accent on `backgroundDeep`, 4.31:1 in Light): the label is now `text`, the icon keeps the accent (non-text, 3:1). The total speed (accent on hero, 3.96:1 in Light) is 30 sp bold, large text (3:1). New generator pairs: muted/text on hero, text on warningBg, muted on selection.
+- The desktop progress-bar note (~4.1:1) no longer applies: no `QProgressBar` is created any more, and the segment visualizer picks its label colour per fill (`onPrimary` on `primary` 4.62:1).
+- TalkBack: every icon button has a name (with the file name on row actions), whole-row checkboxes and switches are one control with their label, tabs and theme cards report "selected", day chips are checkboxes named by the full day, headings are marked; touch targets ≥ 48 dp (Material's minimum interactive size).
+- Dark / Light / System: checked on the phone (System follows the OS switch live), on the desktop (session A) and in the extension (session C).
+
+### 9.4 Tests and mutations
+
+- **Unit (JVM):** 51 → 87: `ThemeTest`, `NoHardCodedColoursTest`, `DownloadRowsTest`, `LinkPreviewTest`, `QueueScheduleTest`, `NotificationModelTest`, `WidgetModelTest`, `ContrastTest`, plus `FileCategoriesTest` and `QualityOptionsTest` cases.
+- **Device (Compose ui-test on the phone, `am instrument`, apps stay installed):** `ScreensTest` (12: each screen in Dark and Light with real pixels against the tokens, actions, the tablet breakpoint with the real `DownloadForgeApp`, the doc captures), `WidgetAndNotificationTest` (3: RemoteViews in both themes, finished / failed notifications), `ListRefreshTest` (1, needs `-e testkit_url`). 16/16, twice in a row (with the testkit server; without it `ListRefreshTest` is skipped by an assumption).
+- **Mutations:** 51 killed, 0 counted survivors: 34 + 2 + 2 JVM (each by a named failing test; one first survivor, a link with a scheme but no host, was killed after its test was added), 11 + 1 + 1 on the device (each by the test aimed at it).
+
+### 9.5 Device run (Galaxy S21 Ultra, Android 15, debug build next to the release app)
+
+First start permission screen and the system request; Downloads list and the redesigned dialogs; YouTube through yt-dlp (row while running, top of Done when finished, Open with the chooser, "Download complete"); share flow (a loopback link refused, A5.15); engine download from the testkit at 64 MiB: notification 1001 with speed and Pause all, Pause all from the shade, Start queue, SHA-256 equal to the server's after pause and resume; Queues schedule screen; tablet layout in landscape; System theme following the OS switch; both widgets on the home screen (live row, Pause all from the widget). The phone's settings were restored (dark mode, rotation, stay-awake).
+
+### 9.6 Not done / left
+
+- P13-7 translations: dropped by the user (2026-11-25).
+- The release app on the phone is the old one; the new UI is in the debug build only until a release APK is built (the user pushes; CI builds it).
+- Old Android dialogs (quality, playlist, duplicate) keep their English literals; new screens use `strings.xml`.
+
+## 10. Verification (2026-11-25, `phase-13-android`, tree as committed)
+
+```
+cargo fmt --all -- --check                                  ok
+cargo clippy --workspace --all-targets -- -D warnings       ok
+cargo test --workspace                                      410 passed 0 failed 4 ignored
+(cd extension && npm test)                                  124 pass, 0 fail
+ctest --test-dir desktop/build                              5/5 (c_abi, packaging_linux, design_tokens, icons_generated, desktop_units)
+test_desktop_units                                          117 passed, 0 failed
+(cd android && ./gradlew --no-watch-fs testDebugUnitTest)   87 passed, 0 failed (51 before)
+device tests (am instrument, Galaxy S21 Ultra)              16/16, twice
+python3 design/generate-tokens.py --check                   ok (contrast pairs 23 -> 27)
+icon_generator --check                                      all icons up to date (df_logo.png added)
+grep for /run/media, /home/... in crates desktop/src include  nothing
+```
+
+No new crate, npm package or tool. New with the user's OK: the Compose ui-test artifacts (androidTest / debug only, BOM-versioned) and Source Code Pro in the APK. No engine, FFI or IPC change (`DF_ABI_VERSION` 13). Mutations: 51 killed (§9.4).

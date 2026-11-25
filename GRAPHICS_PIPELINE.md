@@ -172,10 +172,24 @@ graph TD
 GRAPHICS PIPELINE STATE: 100% COMPLETE & VERIFIED
 Total Assets Generated: 30 / 30
 External Scraping:      0% (All in-house proprietary creation)
-Design System:          Cyber-Industrial Forge (#00E5FF, #FF9100, #0D1117)
+Design System:          Phase 13 tokens (design/tokens.json), see §5; the
+                        Cyber-Industrial palette above is superseded
 Status:                 ALL TIERS FULLY DEPLOYED
 ============================================================
 ```
+
+---
+
+## 5. Phase 13: generated design system (2026-11-25)
+
+Every look now comes from two masters; nothing is drawn by hand per platform.
+
+| Master | Generator | Writes |
+|---|---|---|
+| `design/tokens.json` (Dark and Light colours in oklch, radii, fonts) | `python3 design/generate-tokens.py` (`--check`: drift and WCAG AA contrast pairs; ctest `design_tokens`) | `desktop/include/ThemeTokens.h`, `extension/theme.css`, `extension/theme-tokens.js`, Android `ui/theme/Tokens.kt` and `res/values/df_tokens.xml` (window background, widget layouts, notification accent) |
+| `design/canvas/logo.svg`, `design/icons/*.svg` | `desktop/build/icon_generator .` (`--check`; ctest `icons_generated`) | app icons 16–1024, `.ico`, hicolor sizes, tray states, the 27 desktop UI icon masks, extension icons, Android launcher layers and the in-app logo `res/drawable-nodpi/df_logo.png` |
+
+Rules: no colour outside the generated files (desktop grep test, Android `NoHardCodedColoursTest` over Kotlin and resources); the Android nav label uses `text` where the accent is under 4.5:1 (`ContrastTest`). Small Android vector icons (status bar, widget tiles) reuse the board paths of `design/icons/download.svg` and reference token colours only. The boards themselves are in `design/canvas/*.dc.html` (README there).
 
 ---
 

@@ -64,7 +64,7 @@ DownloadForge uses standard Rust crates and C/C++ libraries licensed under permi
 
 ## 6. SIL Open Font License 1.1 (OFL-1.1) Components
 
-Bundled unmodified in the desktop app (`assets/fonts/`, loaded from the Qt resources at start; Phase 13, user decision 2026-11-25). The full licence texts ship next to the fonts.
+Bundled unmodified in the desktop app (`assets/fonts/`, loaded from the Qt resources at start; Phase 13, user decision 2026-11-25). The full licence texts ship next to the fonts. Source Code Pro is also bundled unmodified in the Android app (`android/app/src/main/res/font/source_code_pro.ttf`, for speeds, sizes and links; user decision 2026-11-25); its licence and copyright are in the font's own name table and in this file.
 
 ### Google Sans Flex
 - **Component:** `GoogleSansFlex.ttf` (variable font, from `google/fonts`: `ofl/googlesansflex/GoogleSansFlex[ROND,opsz,slnt,wdth,wght].ttf`)
