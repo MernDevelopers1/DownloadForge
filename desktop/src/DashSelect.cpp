@@ -24,6 +24,44 @@ bool isVideo(const QXmlStreamAttributes& attrs)
 }
 }
 
+namespace {
+
+/**
+ * Copies one token with its names exactly as written. QXmlStreamWriter::writeCurrentToken applies
+ * namespace processing, and Qt 6.4 (Ubuntu 24.04, the .deb's Qt) then rewrites the default DASH
+ * namespace as an invented prefix: <n1:MPD xmlns:n1="urn:mpeg:..."> instead of <MPD xmlns=...>.
+ * Writing the qualified names and the declarations as plain text keeps the manifest as it came.
+ */
+void copyToken(const QXmlStreamReader& reader, QXmlStreamWriter& writer)
+{
+    switch (reader.tokenType()) {
+    case QXmlStreamReader::StartElement:
+        writer.writeStartElement(reader.qualifiedName().toString());
+        for (const QXmlStreamNamespaceDeclaration& ns : reader.namespaceDeclarations()) {
+            const QString prefix = ns.prefix().toString();
+            writer.writeAttribute(prefix.isEmpty() ? QStringLiteral("xmlns") : QStringLiteral("xmlns:") + prefix,
+                                  ns.namespaceUri().toString());
+        }
+        for (const QXmlStreamAttribute& a : reader.attributes()) {
+            writer.writeAttribute(a.qualifiedName().toString(), a.value().toString());
+        }
+        break;
+    case QXmlStreamReader::EndElement:
+        writer.writeEndElement();
+        break;
+    case QXmlStreamReader::Characters:
+        if (reader.isCDATA()) writer.writeCDATA(reader.text().toString());
+        else writer.writeCharacters(reader.text().toString());
+        break;
+    default:
+        // The document start, comments, processing instructions, DTD: no element names involved.
+        writer.writeCurrentToken(reader);
+        break;
+    }
+}
+
+} // namespace
+
 QString DashSelect::keepShortSide(const QString& mpd, int shortSide)
 {
     if (shortSide <= 0) return QString();
@@ -49,7 +87,7 @@ QString DashSelect::keepShortSide(const QString& mpd, int shortSide)
                 ++kept;
             }
         }
-        writer.writeCurrentToken(reader);
+        copyToken(reader, writer);
     }
     if (reader.hasError() || kept == 0) return QString();
     return out;

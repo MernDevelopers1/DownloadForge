@@ -250,7 +250,12 @@ QString accessibilityProblem(QWidget* root, const QString& who)
     QWidget* win = root->window();
     win->show();
     win->activateWindow();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
     if (!QTest::qWaitForWindowFocused(win)) return who + QStringLiteral(": window never got the focus");
+#else
+    // qWaitForWindowFocused is Qt 6.7+; Ubuntu 24.04 (the CI runner) has Qt 6.4.
+    if (!QTest::qWaitForWindowActive(win)) return who + QStringLiteral(": window never got the focus");
+#endif
     // Start where Tab starts: the first stop in the window's focus chain.
     QWidget* start = root->nextInFocusChain();
     while (start != root && !stops.contains(start)) start = start->nextInFocusChain();
@@ -2389,6 +2394,10 @@ private slots:
         const QString at540 = DashSelect::keepShortSide(mpd, 540);
         QVERIFY(at540.contains("v223054"));
         QVERIFY(at540.contains("<Initialization range=\"0-1\"/>"));
+        // The default namespace stays as it came on every Qt: Qt 6.4's writeCurrentToken wrote
+        // <n1:MPD xmlns:n1="..."> (found on the Ubuntu 24.04 CI runner).
+        QVERIFY(at540.contains("<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\""));
+        QVERIFY(!at540.contains("n1:"));
         QVERIFY(!at540.contains("v1250889"));
 
         // A row that is not in the manifest is an error, never "the best one instead".
@@ -2550,8 +2559,9 @@ private slots:
         applyAppTheme(*app, Appearance::System);
         QCOMPARE(window(), QColor(appearanceIsDark(Appearance::System) ? ThemeTokens::kDark.background
                                                                        : ThemeTokens::kLight.background));
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
         // System follows a later OS change: the platform emits colorSchemeChanged (the offscreen
-        // test platform never does, so the test emits what the OS would).
+        // test platform never does, so the test emits what the OS would). Needs Qt 6.5.
         auto* hints = QGuiApplication::styleHints();
         emit hints->colorSchemeChanged(Qt::ColorScheme::Light);
         QCOMPARE(window(), QColor(ThemeTokens::kLight.background));
@@ -2561,6 +2571,7 @@ private slots:
         applyAppTheme(*app, Appearance::Light);
         emit hints->colorSchemeChanged(Qt::ColorScheme::Dark);
         QCOMPARE(window(), QColor(ThemeTokens::kLight.background));
+#endif
 
         QCOMPARE(appearanceFromSetting("light"), Appearance::Light);
         QCOMPARE(appearanceFromSetting(" System "), Appearance::System);

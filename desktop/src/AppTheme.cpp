@@ -21,13 +21,25 @@
 #include <QWidget>
 #include <utility>
 
+// Qt::ColorScheme and QStyleHints::colorSchemeChanged arrived in Qt 6.5; Ubuntu 24.04 (the CI
+// runner and the .deb's target) has Qt 6.4.
+#define DF_HAS_COLOR_SCHEME (QT_VERSION >= QT_VERSION_CHECK(6, 5, 0))
+
 namespace {
 
 Appearance g_appearance = Appearance::Dark;
+#if DF_HAS_COLOR_SCHEME
 bool g_followingOs = false;
+#endif
 const ThemeTokens::Colours* g_colours = &ThemeTokens::kDark;
+#if DF_HAS_COLOR_SCHEME
 // The OS scheme from the last colorSchemeChanged signal (Unknown until one arrives).
 Qt::ColorScheme g_osScheme = Qt::ColorScheme::Unknown;
+#else
+// Qt < 6.5 has no colour-scheme API (Ubuntu 24.04 ships Qt 6.4): the platform palette, read once
+// before the token palette replaces it, decides System. -1 = not read yet, 0 = light, 1 = dark.
+int g_osDarkFromPalette = -1;
+#endif
 QStringList g_bundledFonts;
 
 QPalette paletteFor(const ThemeTokens::Colours& c)
@@ -276,6 +288,26 @@ Appearance appearanceFromSetting(const QString& value)
     return Appearance::Dark;
 }
 
+namespace {
+
+bool osPrefersDark()
+{
+#if DF_HAS_COLOR_SCHEME
+    // An OS without a preference (Unknown) gets the brand default, Dark.
+    const Qt::ColorScheme os = g_osScheme != Qt::ColorScheme::Unknown ? g_osScheme
+                                                                     : QGuiApplication::styleHints()->colorScheme();
+    return os != Qt::ColorScheme::Light;
+#else
+    if (g_osDarkFromPalette < 0) {
+        const QColor window = QGuiApplication::palette().color(QPalette::Window);
+        g_osDarkFromPalette = window.lightness() < 128 ? 1 : 0;
+    }
+    return g_osDarkFromPalette == 1;
+#endif
+}
+
+} // namespace
+
 bool appearanceIsDark(Appearance appearance)
 {
     switch (appearance) {
@@ -283,10 +315,7 @@ bool appearanceIsDark(Appearance appearance)
     case Appearance::Light: return false;
     case Appearance::System: break;
     }
-    // An OS without a preference (Unknown) gets the brand default, Dark.
-    const Qt::ColorScheme os = g_osScheme != Qt::ColorScheme::Unknown ? g_osScheme
-                                                                     : QGuiApplication::styleHints()->colorScheme();
-    return os != Qt::ColorScheme::Light;
+    return osPrefersDark();
 }
 
 void applyAppTheme(QApplication& app, Appearance appearance)
@@ -305,6 +334,9 @@ void applyAppTheme(QApplication& app, Appearance appearance)
     app.setFont(font);
 
     g_appearance = appearance;
+    // Read the OS preference before the token palette below replaces the platform's (Qt < 6.5).
+    const bool osDark = osPrefersDark();
+    Q_UNUSED(osDark);
     app.setStyle(QStyleFactory::create("Fusion"));
     const ThemeTokens::Colours& c = appearanceIsDark(appearance) ? ThemeTokens::kDark : ThemeTokens::kLight;
     g_colours = &c;
@@ -313,6 +345,8 @@ void applyAppTheme(QApplication& app, Appearance appearance)
 
     emit ThemeNotifier::instance()->changed();
 
+#if DF_HAS_COLOR_SCHEME
+    // Following a later OS change needs Qt 6.5; on older Qt, System is decided at start.
     if (!g_followingOs) {
         g_followingOs = true;
         QObject::connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, &app, [&app](Qt::ColorScheme scheme) {
@@ -320,6 +354,7 @@ void applyAppTheme(QApplication& app, Appearance appearance)
             if (g_appearance == Appearance::System) applyAppTheme(app, Appearance::System);
         });
     }
+#endif
 }
 
 QIcon themedIcon(const QString& name)
