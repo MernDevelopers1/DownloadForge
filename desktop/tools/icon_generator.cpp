@@ -135,6 +135,28 @@ QByteArray icoBytes(const std::vector<QImage>& images)
     return out;
 }
 
+// The .ico gets the same tolerance as the PNGs: its entries are PNGs, and a byte compare failed on
+// the Ubuntu 24.04 CI runner (Qt 6.4: a hair different rasterising and PNG compression) although
+// every entry was the same picture. Same layout (count, sizes) and same pixels per entry.
+bool sameIco(const QByteArray& old, const std::vector<QImage>& images)
+{
+    if (old.size() < 6) return false;
+    const uchar* d = reinterpret_cast<const uchar*>(old.constData());
+    if (qFromLittleEndian<quint16>(d) != 0 || qFromLittleEndian<quint16>(d + 2) != 1) return false;
+    if (qFromLittleEndian<quint16>(d + 4) != images.size()) return false;
+    if (old.size() < 6 + 16 * int(images.size())) return false;
+    for (size_t i = 0; i < images.size(); ++i) {
+        const uchar* e = d + 6 + 16 * int(i);
+        const int s = images[i].width();
+        if (e[0] != uchar(s >= 256 ? 0 : s) || e[1] != uchar(s >= 256 ? 0 : s)) return false;
+        const quint32 len = qFromLittleEndian<quint32>(e + 8), at = qFromLittleEndian<quint32>(e + 12);
+        if (quint64(at) + len > quint64(old.size())) return false;
+        const QImage entry = QImage::fromData(old.mid(int(at), int(len)), "PNG");
+        if (entry.isNull() || !samePixels(entry, images[i])) return false;
+    }
+    return true;
+}
+
 QByteArray strokeIcon(const QByteArray& d, const char* colour, double width)
 {
     return QByteArray("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"24\" height=\"24\">"
@@ -202,7 +224,7 @@ int main(int argc, char** argv)
         for (int s : {16, 24, 32, 48, 64, 128, 256}) sizes.push_back(logoAt(s));
         const QByteArray ico = icoBytes(sizes);
         QFile old(QDir(g_root).filePath("assets/branding/app-logo.ico"));
-        writeBytes("assets/branding/app-logo.ico", ico, old.open(QIODevice::ReadOnly) && old.readAll() == ico);
+        writeBytes("assets/branding/app-logo.ico", ico, old.open(QIODevice::ReadOnly) && sameIco(old.readAll(), sizes));
     }
     // Browser extension (manifest names) and the source pack.
     for (int s : {16, 32, 48, 128}) {
