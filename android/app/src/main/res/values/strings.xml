@@ -25,6 +25,9 @@
     <string name="meta_running">%1$s · %2$s</string>
     <string name="meta_queued">Queued · %1$s</string>
     <string name="meta_queued_only">Queued</string>
+    <string name="meta_pending">Pending · waiting its turn in the playlist</string>
+    <string name="parallel_downloads">Parallel downloads</string>
+    <string name="parallel_downloads_hint">How many downloads run at once (1 to %1$d). The others wait as queued and start as each one finishes.</string>
     <string name="meta_paused">Paused · %1$s</string>
     <string name="meta_done">Saved to %1$s · %2$s</string>
     <string name="folder_downloads">Downloads</string>
@@ -124,7 +127,7 @@
     <string name="speed_limit">Speed limit</string>
     <string name="speed_off">Off</string>
     <string name="speed_kbps">%1$d KB/s</string>
-    <string name="speed_limit_hint">KB/s, 0 = off</string>
+    <string name="speed_limit_hint">KB/s for all downloads together, 0 = off. Each video gets an equal share (the limit divided by Parallel downloads) so the total never goes over.</string>
     <string name="label_storage">STORAGE</string>
     <string name="save_location">Save location</string>
     <string name="sort_into_folders">Sort into category folders</string>

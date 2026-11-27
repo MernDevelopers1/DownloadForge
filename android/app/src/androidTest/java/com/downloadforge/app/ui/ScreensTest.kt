@@ -138,7 +138,7 @@ class ScreensTest {
             rule.onNodeWithText("TOTAL SPEED").assertIsDisplayed()
             rule.onNodeWithText("1 active").assertIsDisplayed()
             rule.onNodeWithText("1 queued").assertIsDisplayed()
-            rule.onNodeWithText("255 / 412 MB · 13 MB/s").assertIsDisplayed()
+            rule.onNodeWithText("61% · 255 / 412 MB · 13 MB/s").assertIsDisplayed()
             rule.onNodeWithText("Queued · 2.1 GB").assertIsDisplayed()
             rule.onNodeWithText("Saved to Downloads · 142 MB").assertIsDisplayed()
             rule.onNodeWithText("Failed: no connection. 31% saved.").assertIsDisplayed()
@@ -269,6 +269,8 @@ class ScreensTest {
         }
         rule.onNodeWithText("APPEARANCE").assertIsDisplayed()
         rule.onNodeWithText("Connections per download").assertIsDisplayed()
+        rule.onNodeWithText("Parallel downloads").assertIsDisplayed()
+        rule.onNodeWithText("3").assertIsDisplayed()
         rule.onNodeWithText("Off").assertIsDisplayed()
         rule.onNodeWithText("Downloads / DownloadForge").assertIsDisplayed()
         assertColour(DfDarkColours.primary, pixel("theme-dark", 0.04f, 0.5f), "selected card (dark)")

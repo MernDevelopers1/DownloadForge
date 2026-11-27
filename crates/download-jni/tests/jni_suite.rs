@@ -485,3 +485,331 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+/// Counts completions per job and remembers every status a job was reported in.
+struct CountingListener {
+    completed: Arc<Mutex<Vec<String>>>,
+    statuses: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl AndroidDownloadListener for CountingListener {
+    fn on_progress(&self, progress: AndroidJobProgress) {
+        self.statuses
+            .lock()
+            .unwrap()
+            .push((progress.job_id, progress.status));
+    }
+    fn on_complete(&self, job_id: String, _final_path: String) {
+        self.completed.lock().unwrap().push(job_id);
+    }
+    fn on_error(&self, _job_id: String, _error_code: String, _error_message: String) {}
+}
+
+type Seen = (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<(String, String)>>>);
+
+fn counting(engine: &AndroidDownloadEngine) -> Seen {
+    let completed = Arc::new(Mutex::new(Vec::new()));
+    let statuses = Arc::new(Mutex::new(Vec::new()));
+    engine.add_listener(Box::new(CountingListener {
+        completed: Arc::clone(&completed),
+        statuses: Arc::clone(&statuses),
+    }));
+    (completed, statuses)
+}
+
+fn status_of(engine: &AndroidDownloadEngine, id: &str) -> String {
+    engine
+        .list_downloads()
+        .unwrap()
+        .into_iter()
+        .find(|j| j.id == id)
+        .map(|j| j.status)
+        .unwrap_or_default()
+}
+
+fn temp_engine(tag: &str) -> (Arc<AndroidDownloadEngine>, std::path::PathBuf, String) {
+    let tmp_dir = std::env::temp_dir()
+        .join(tag)
+        .join(uuid::Uuid::new_v4().to_string());
+    let out_dir = tmp_dir.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let engine = AndroidDownloadEngine::new(tmp_dir.to_str().unwrap().to_string()).unwrap();
+    (engine, tmp_dir, out_dir.to_str().unwrap().to_string())
+}
+
+/// About 0.5 s per download on one connection, so the runs overlap long enough to count them.
+async fn slow_server(body: &[u8]) -> MockServer {
+    MockServer::start(
+        body.to_vec(),
+        Faults {
+            throttle_per_64k: Some(Duration::from_millis(60)),
+            ..Faults::default()
+        },
+    )
+    .await
+}
+
+/// User request 2026-11-27: the user picks how many downloads run at once. With a limit of 2,
+/// four started downloads never run more than two at a time, the others wait as "queued" and
+/// start as slots free up, and every file still matches byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_limit_queues_the_rest_and_every_file_matches_sha256() {
+    let body = fixture(512 * 1024);
+    let expected = to_hex(&Sha256::digest(&body));
+    let server = slow_server(&body).await;
+    let (engine, tmp_dir, out) = temp_engine("df_android_parallel");
+    let (completed, statuses) = counting(&engine);
+    engine.set_max_parallel_downloads(2);
+    assert_eq!(engine.max_parallel_downloads(), 2);
+
+    let ids: Vec<String> = (0..4)
+        .map(|i| {
+            engine
+                .add_download(
+                    server.url.clone(),
+                    Some(format!("p{i}.bin")),
+                    out.clone(),
+                    1,
+                    false,
+                )
+                .unwrap()
+        })
+        .collect();
+    for id in &ids {
+        engine.start_download(id.clone()).unwrap();
+    }
+    assert_eq!(engine.running_downloads(), 2);
+    assert_eq!(status_of(&engine, &ids[2]), "queued");
+    assert_eq!(status_of(&engine, &ids[3]), "queued");
+    // Starting a waiting job again changes nothing (it keeps its place).
+    engine.start_download(ids[3].clone()).unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut most = 0;
+    while completed.lock().unwrap().len() < 4 && std::time::Instant::now() < deadline {
+        most = most.max(engine.running_downloads());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        completed.lock().unwrap().len(),
+        4,
+        "not every download finished"
+    );
+    assert!(most <= 2, "{most} downloads ran at once with a limit of 2");
+    assert_eq!(engine.running_downloads(), 0);
+    // The waiting ones told the listeners they were queued (the app shows them as such).
+    assert!(statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(id, s)| id == &ids[3] && s == "queued"));
+    for i in 0..4 {
+        let bytes = std::fs::read(std::path::Path::new(&out).join(format!("p{i}.bin"))).unwrap();
+        assert_eq!(
+            to_hex(&Sha256::digest(&bytes)),
+            expected,
+            "p{i}.bin differs"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// yt-dlp downloads run outside the engine but count against the same limit: while one holds
+/// the only slot, an engine job waits; when it lets go, the job starts and matches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_runs_share_the_parallel_slots() {
+    let body = fixture(128 * 1024);
+    let expected = to_hex(&Sha256::digest(&body));
+    let server = MockServer::start(body.clone(), Faults::default()).await;
+    let (engine, tmp_dir, out) = temp_engine("df_android_external");
+    let (completed, _) = counting(&engine);
+    engine.set_max_parallel_downloads(1);
+
+    assert!(engine.acquire_external_slot("ytdlp-1".into()));
+    // The same run asking again keeps its slot; another run must wait.
+    assert!(engine.acquire_external_slot("ytdlp-1".into()));
+    assert!(!engine.acquire_external_slot("ytdlp-2".into()));
+    assert_eq!(engine.running_downloads(), 1);
+
+    let id = engine
+        .add_download(
+            server.url.clone(),
+            Some("e.bin".into()),
+            out.clone(),
+            2,
+            false,
+        )
+        .unwrap();
+    engine.start_download(id.clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(status_of(&engine, &id), "queued");
+    assert!(completed.lock().unwrap().is_empty());
+
+    engine.release_external_slot("ytdlp-1".into());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while completed.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(*completed.lock().unwrap(), vec![id.clone()]);
+    let bytes = std::fs::read(std::path::Path::new(&out).join("e.bin")).unwrap();
+    assert_eq!(to_hex(&Sha256::digest(&bytes)), expected);
+    // The slot is free again for the next video.
+    assert!(engine.acquire_external_slot("ytdlp-2".into()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// A waiting job that is paused or removed leaves the line; raising the limit starts the rest
+/// at once; 0 means no limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_jobs_can_be_paused_removed_and_released_by_a_higher_limit() {
+    let body = fixture(512 * 1024);
+    let server = slow_server(&body).await;
+    let (engine, tmp_dir, out) = temp_engine("df_android_waiting");
+    let (completed, statuses) = counting(&engine);
+    engine.set_max_parallel_downloads(1);
+    let ids: Vec<String> = (0..4)
+        .map(|i| {
+            engine
+                .add_download(
+                    server.url.clone(),
+                    Some(format!("w{i}.bin")),
+                    out.clone(),
+                    1,
+                    false,
+                )
+                .unwrap()
+        })
+        .collect();
+    for id in &ids {
+        engine.start_download(id.clone()).unwrap();
+    }
+    assert_eq!(engine.running_downloads(), 1);
+
+    engine.pause_download(ids[1].clone()).unwrap();
+    assert_eq!(status_of(&engine, &ids[1]), "paused");
+    assert!(statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(id, s)| id == &ids[1] && s == "paused"));
+    engine.remove_download(ids[2].clone(), true).unwrap();
+
+    // Raising the limit starts the one still waiting without waiting for the first to end.
+    engine.set_max_parallel_downloads(0);
+    assert_eq!(engine.running_downloads(), 2);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while completed.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut done = completed.lock().unwrap().clone();
+    done.sort();
+    let mut want = vec![ids[0].clone(), ids[3].clone()];
+    want.sort();
+    assert_eq!(done, want, "the paused and the removed job must not start");
+    assert_eq!(status_of(&engine, &ids[1]), "paused");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// Waiting jobs start in the order they were asked for: with one slot each starts only after
+/// the one before it ended, so they finish in that order too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_jobs_start_in_the_order_they_were_asked_for() {
+    let body = fixture(192 * 1024);
+    let server = slow_server(&body).await;
+    let (engine, tmp_dir, out) = temp_engine("df_android_order");
+    let (completed, _) = counting(&engine);
+    engine.set_max_parallel_downloads(1);
+    let ids: Vec<String> = (0..3)
+        .map(|i| {
+            engine
+                .add_download(
+                    server.url.clone(),
+                    Some(format!("o{i}.bin")),
+                    out.clone(),
+                    1,
+                    false,
+                )
+                .unwrap()
+        })
+        .collect();
+    for id in &ids {
+        engine.start_download(id.clone()).unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while completed.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(completed.lock().unwrap().clone(), ids);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// User report 2026-11-27: with a 370 KB/s limit a video downloaded at full speed (yt-dlp never
+/// got the limit). User decision: never go over. Each video run gets limit / parallel downloads
+/// (fixed when it starts, yt-dlp cannot change it later) and engine jobs share what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_shares_never_push_the_total_over_the_speed_limit() {
+    let body = fixture(384 * 1024);
+    let expected = to_hex(&Sha256::digest(&body));
+    let server = MockServer::start(body.clone(), Faults::default()).await;
+    let (engine, tmp_dir, out) = temp_engine("df_android_shares");
+    let (completed, _) = counting(&engine);
+    engine.set_max_parallel_downloads(2);
+    engine.set_global_speed_limit(256);
+    assert_eq!(engine.engine_speed_limit(), 256);
+
+    // A video takes its share; the engine keeps the rest.
+    assert!(engine.acquire_external_slot("v1".into()));
+    assert_eq!(engine.external_speed_limit("v1".into()), 128);
+    assert_eq!(engine.engine_speed_limit(), 128);
+
+    // An engine download beside it really stays within that rest, and matches byte for byte.
+    let id = engine
+        .add_download(
+            server.url.clone(),
+            Some("s.bin".into()),
+            out.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+    let start = std::time::Instant::now();
+    engine.start_download(id.clone()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while completed.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(*completed.lock().unwrap(), vec![id.clone()]);
+    let kbps = 384.0 / start.elapsed().as_secs_f64();
+    assert!(
+        kbps <= 128.0 * 1.25,
+        "engine ran at {kbps:.0} KB/s beside a 128 KB/s video, limit 256"
+    );
+    let bytes = std::fs::read(std::path::Path::new(&out).join("s.bin")).unwrap();
+    assert_eq!(to_hex(&Sha256::digest(&bytes)), expected);
+
+    // Every slot held by videos: the engine is held at the floor, never "0 = no limit".
+    assert!(engine.acquire_external_slot("v2".into()));
+    assert_eq!(engine.engine_speed_limit(), 1);
+
+    // A video that ends gives its share back.
+    engine.release_external_slot("v1".into());
+    engine.release_external_slot("v2".into());
+    assert_eq!(engine.engine_speed_limit(), 256);
+
+    // A changed limit applies to the engine at once and to the next video.
+    engine.set_global_speed_limit(300);
+    assert_eq!(engine.engine_speed_limit(), 300);
+    assert!(engine.acquire_external_slot("v3".into()));
+    assert_eq!(engine.external_speed_limit("v3".into()), 150);
+    assert_eq!(engine.engine_speed_limit(), 150);
+    engine.release_external_slot("v3".into());
+
+    // No limit: videos run free and so does the engine.
+    engine.set_global_speed_limit(0);
+    assert!(engine.acquire_external_slot("v4".into()));
+    assert_eq!(engine.external_speed_limit("v4".into()), 0);
+    assert_eq!(engine.engine_speed_limit(), 0);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

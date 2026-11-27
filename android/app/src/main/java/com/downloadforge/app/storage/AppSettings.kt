@@ -38,6 +38,10 @@ class AppSettings(private val prefs: SharedPreferences) {
     private val _speedLimitKbps = MutableStateFlow(prefs.getLong(KEY_SPEED_LIMIT, 0L))
     val speedLimitKbps: StateFlow<Long> = _speedLimitKbps.asStateFlow()
 
+    /** Most downloads running at once, engine and yt-dlp together (user request 2026-11-27). */
+    private val _maxParallel = MutableStateFlow(prefs.getInt(KEY_MAX_PARALLEL, DEFAULT_MAX_PARALLEL).coerceIn(1, MAX_PARALLEL))
+    val maxParallel: StateFlow<Int> = _maxParallel.asStateFlow()
+
     /** The first-start permission screen was answered (Allow or Not now). */
     private val _permissionsAsked = MutableStateFlow(prefs.getBoolean(KEY_PERMISSIONS_ASKED, false))
     val permissionsAsked: StateFlow<Boolean> = _permissionsAsked.asStateFlow()
@@ -84,6 +88,12 @@ class AppSettings(private val prefs: SharedPreferences) {
         _speedLimitKbps.value = v
     }
 
+    fun setMaxParallel(n: Int) {
+        val v = n.coerceIn(1, MAX_PARALLEL)
+        prefs.edit().putInt(KEY_MAX_PARALLEL, v).apply()
+        _maxParallel.value = v
+    }
+
     private fun putBoolean(key: String, on: Boolean, flow: MutableStateFlow<Boolean>) {
         prefs.edit().putBoolean(key, on).apply()
         flow.value = on
@@ -97,6 +107,9 @@ class AppSettings(private val prefs: SharedPreferences) {
         private const val KEY_SOUND_WHEN_FINISHED = "sound_when_finished"
         private const val KEY_SORT_INTO_FOLDERS = "sort_into_folders"
         private const val KEY_SPEED_LIMIT = "speed_limit_kbps"
+        private const val KEY_MAX_PARALLEL = "max_parallel"
+        const val DEFAULT_MAX_PARALLEL = 3
+        const val MAX_PARALLEL = 10
         private const val KEY_PERMISSIONS_ASKED = "permissions_asked"
         private const val KEY_SCHEDULE_ON = "schedule_on"
         private const val KEY_SCHEDULE_HOUR = "schedule_hour"

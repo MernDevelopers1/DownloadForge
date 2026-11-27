@@ -129,6 +129,14 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val _ytdlpRuns = MutableStateFlow<List<AndroidJobSummary>>(emptyList())
     val ytdlpRuns: StateFlow<List<AndroidJobSummary>> = _ytdlpRuns.asStateFlow()
 
+    /** Playlist entries not handed over yet: the whole playlist shows at once. */
+    private val _playlistPending = MutableStateFlow<List<AndroidJobSummary>>(emptyList())
+    val playlistPending: StateFlow<List<AndroidJobSummary>> = _playlistPending.asStateFlow()
+
+    /** Their live progress (percent, yt-dlp's speed, waiting for a slot), keyed like the rows. */
+    private val _ytdlpProgress = MutableStateFlow<Map<String, AndroidJobProgress>>(emptyMap())
+    val ytdlpProgress: StateFlow<Map<String, AndroidJobProgress>> = _ytdlpProgress.asStateFlow()
+
     init {
         refresh()
         // User report 2026-11-25: a finished yt-dlp download did not show until something else
@@ -138,26 +146,27 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             androidx.work.WorkManager.getInstance(getApplication())
                 .getWorkInfosByTagFlow(com.downloadforge.app.service.YtDlpDownloadWorker.TAG)
                 .collect { infos ->
-                    _ytdlpRuns.value = com.downloadforge.app.ui.model.YtDlpRuns.summaries(
-                        infos.filter { it.state == androidx.work.WorkInfo.State.RUNNING }.mapNotNull { info ->
-                            val url = info.progress.getString(com.downloadforge.app.service.YtDlpDownloadWorker.KEY_URL) ?: return@mapNotNull null
-                            com.downloadforge.app.ui.model.YtDlpRun(
-                                info.id.toString(), url,
-                                info.progress.getString(com.downloadforge.app.service.YtDlpDownloadWorker.KEY_TITLE),
-                                info.progress.getInt(com.downloadforge.app.service.YtDlpDownloadWorker.KEY_PERCENT, 0)
-                            )
-                        }
-                    )
+                    val runs = infos.filter { !it.state.isFinished }.mapNotNull { info ->
+                        com.downloadforge.app.service.YtDlpDownloadWorker.runOf(info)
+                    }
+                    _ytdlpRuns.value = com.downloadforge.app.ui.model.YtDlpRuns.summaries(runs)
+                    _ytdlpProgress.value = com.downloadforge.app.ui.model.YtDlpRuns.progress(runs)
                     val ended = infos.filter { it.state.isFinished }.map { it.id }.toSet()
                     if (!finished.containsAll(ended)) refresh()
                     finished = ended
                 }
         }
-        // A playlist batch adds its entries one by one in the background: reload as it goes.
+        // A playlist batch adds its entries one by one in the background: reload as it goes, and
+        // show the entries not handed over yet as pending rows (user request 2026-11-27).
         viewModelScope.launch {
             androidx.work.WorkManager.getInstance(getApplication())
                 .getWorkInfosByTagFlow(com.downloadforge.app.service.PlaylistBatchWorker.TAG)
-                .collect { refresh() }
+                .collect {
+                    refresh()
+                    _playlistPending.value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        com.downloadforge.app.service.PlaylistBatchWorker.pending(getApplication())
+                    }
+                }
         }
     }
 
@@ -166,6 +175,14 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
      * the TikTok fallback, a queued add) send no engine event until they start (phone run 2026-11-25).
      */
     fun onScreenShown() = refresh()
+
+    /** Takes a pending playlist entry off the batch; it is skipped when its turn comes. */
+    private fun cancelPending(id: String) {
+        val (file, index) = com.downloadforge.app.ui.model.PlaylistPending.parse(id) ?: return
+        val app = getApplication<android.app.Application>()
+        com.downloadforge.app.service.PlaylistBatchWorker.cancelEntry(app, file, index)
+        _playlistPending.value = _playlistPending.value.filter { it.id != id }
+    }
 
     /** Stops a running yt-dlp download (it cannot pause); its partial file stays out of the list. */
     private fun stopYtDlp(id: String) {
@@ -446,6 +463,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun pauseDownload(jobId: String) {
         if (jobId.startsWith(com.downloadforge.app.ui.model.YtDlpRuns.PREFIX)) return stopYtDlp(jobId)
+        if (jobId.startsWith(com.downloadforge.app.ui.model.PlaylistPending.PREFIX)) return cancelPending(jobId)
         try {
             engine.pauseDownload(jobId)
             val current = _activeProgress.value.toMutableMap()
@@ -459,6 +477,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun removeDownload(jobId: String, deleteFile: Boolean) {
         if (jobId.startsWith(com.downloadforge.app.ui.model.YtDlpRuns.PREFIX)) return stopYtDlp(jobId)
+        if (jobId.startsWith(com.downloadforge.app.ui.model.PlaylistPending.PREFIX)) return cancelPending(jobId)
         try {
             if (jobId.startsWith("ytdlp-failed:")) {
                 val id = jobId.removePrefix("ytdlp-failed:")
@@ -488,6 +507,11 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         } catch (e: Exception) {
             _errorMessage.value = e.message ?: "Failed to remove download"
         }
+    }
+
+    fun setMaxParallel(n: Int) {
+        settings.setMaxParallel(n)
+        engine.setMaxParallelDownloads(settings.maxParallel.value.toUInt())
     }
 
     fun setSpeedLimit(kbps: Long) {

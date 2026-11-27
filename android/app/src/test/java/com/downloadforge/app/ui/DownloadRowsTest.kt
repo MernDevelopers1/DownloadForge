@@ -123,11 +123,13 @@ class DownloadRowsTest {
     // refreshed the list. A running yt-dlp job is now a row of its own, with its percentage.
     @Test
     fun aRunningYtDlpJobIsARowWithItsPercentage() {
-        val runs = com.downloadforge.app.ui.model.YtDlpRuns.summaries(listOf(
+        val list = listOf(
             com.downloadforge.app.ui.model.YtDlpRun("w1", "https://www.youtube.com/watch?v=x", "Big Buck Bunny", 62),
             com.downloadforge.app.ui.model.YtDlpRun("w2", "https://www.tiktok.com/@a/video/1", null, 0),
-        ))
-        val rows = DownloadRows.build(runs + jobs, progress)
+        )
+        // The app passes the runs' live progress with them (the percentage travels there).
+        val runs = com.downloadforge.app.ui.model.YtDlpRuns.summaries(list)
+        val rows = DownloadRows.build(runs + jobs, progress + com.downloadforge.app.ui.model.YtDlpRuns.progress(list))
         val r = rows.first()
         assertEquals("ytdlp-run:w1", r.id); assertEquals("Big Buck Bunny", r.name)
         assertEquals(RowKind.RUNNING, r.kind); assertEquals(RowAction.STOP, r.action)
@@ -171,5 +173,92 @@ class DownloadRowsTest {
         assertNull(DownloadRows.folderName("/storage/emulated/0/Download"))
         assertEquals("Movies", DownloadRows.folderName("/storage/emulated/0/Movies"))
         assertEquals("films", DownloadRows.folderName("/sdcard/films/"))
+    }
+
+    // User report 2026-11-27: the total-speed card stayed at 0 while a video downloaded, and the
+    // row said "yt-dlp" instead of a speed. yt-dlp prints its speed; the row and the card show it.
+    @Test
+    fun ytDlpProgressLinesGiveTheSpeed() {
+        val y = com.downloadforge.app.ui.model.YtDlpRuns
+        assertEquals((2.34 * mb).toLong(), y.speedOf("[download]  23.5% of   45.67MiB at    2.34MiB/s ETA 00:15"))
+        assertEquals(512L * 1024, y.speedOf("[download]  50.0% of ~ 120.00MiB at  512.00KiB/s ETA 01:40 (frag 5/30)"))
+        assertEquals((1.5 * 1024 * mb).toLong(), y.speedOf("[download]  1.0% of 4.00GiB at 1.50GiB/s ETA 00:02"))
+        assertEquals(800L, y.speedOf("[download]   0.1% of 10.00MiB at  800.00B/s ETA 03:20"))
+        assertEquals(2_000_000L, y.speedOf("[download]  9.0% of 100MB at 2.00MB/s ETA 00:45"))
+        assertNull(y.speedOf("[download]   0.0% of   45.67MiB at  Unknown B/s ETA Unknown"))
+        assertNull(y.speedOf("[youtube] x: Downloading webpage"))
+        assertNull(y.speedOf(""))
+    }
+
+    @Test
+    fun aYtDlpRunShowsItsSpeedOnTheRowAndInTheTotal() {
+        val y = com.downloadforge.app.ui.model.YtDlpRuns
+        val runs = listOf(
+            com.downloadforge.app.ui.model.YtDlpRun("w1", "https://www.youtube.com/watch?v=x", "Clip", 40, speedBytes = 3 * mb),
+            com.downloadforge.app.ui.model.YtDlpRun("w2", "https://www.youtube.com/watch?v=y", "Starting", 0),
+        )
+        val rows = DownloadRows.build(y.summaries(runs) + jobs, progress + y.progress(runs)).associateBy { it.id }
+        val r = rows.getValue("ytdlp-run:w1")
+        assertEquals(RowKind.RUNNING, r.kind); assertEquals(40, r.percent); assertEquals("40%", r.sizeText)
+        assertEquals(3 * mb, r.speedBytes); assertEquals("3 MB/s", r.speedText); assertEquals("40%", r.progressText)
+        // The bytes left are unknown (the row counts percent), so no made-up time left.
+        assertNull(r.timeLeft)
+        // No speed printed yet: the row still says what is downloading it.
+        assertEquals("yt-dlp", rows.getValue("ytdlp-run:w2").speedText)
+        // Engine job "a" at 13 MB/s plus the video at 3 MB/s.
+        assertEquals(16 * mb, DownloadRows.totals(rows.values.toList()).speedBytes)
+    }
+
+    // A video waiting for a free slot (parallel downloads limit) is queued, not running.
+    @Test
+    fun aWaitingYtDlpRunIsQueued() {
+        val y = com.downloadforge.app.ui.model.YtDlpRuns
+        val runs = listOf(com.downloadforge.app.ui.model.YtDlpRun("w1", "https://www.youtube.com/watch?v=x", "Clip", 0, waiting = true))
+        val r = DownloadRows.build(y.summaries(runs), y.progress(runs)).single()
+        assertEquals(RowKind.QUEUED, r.kind); assertEquals(RowAction.STOP, r.action); assertEquals(0L, r.speedBytes)
+        assertEquals(1, DownloadRows.totals(listOf(r)).queued)
+    }
+
+    // User request 2026-11-27: each row says how far it is in percent and in MB.
+    @Test
+    fun rowsShowThePercentageAndTheSizes() {
+        val rows = DownloadRows.build(jobs, progress).associateBy { it.id }
+        assertEquals("61% · 255 / 412 MB", rows.getValue("a").progressText)
+        assertEquals("88% · 76 / 86 MB", rows.getValue("d").progressText)
+        // Unknown total: only what is saved so far.
+        val open = DownloadRows.build(listOf(job("u", "u.bin", "downloading")), mapOf("u" to prog("u", "downloading", 5 * mb, 0, mb))).single()
+        assertEquals("5 MB", open.progressText)
+        // A video whose size yt-dlp printed: real sizes, the percent from yt-dlp.
+        val y = com.downloadforge.app.ui.model.YtDlpRuns
+        val runs = listOf(com.downloadforge.app.ui.model.YtDlpRun("w", "https://www.youtube.com/watch?v=x", "Clip", 40, speedBytes = mb, totalBytes = 100 * mb))
+        val v = DownloadRows.build(y.summaries(runs), y.progress(runs)).single()
+        assertEquals("40% · 40 / 100 MB", v.progressText); assertEquals("40 / 100 MB", v.sizeText); assertEquals(40, v.percent)
+        assertEquals("01:00", v.timeLeft)
+        assertEquals(100L * mb, y.sizeOf("[download]  40.0% of ~ 100.00MiB at 1.00MiB/s ETA 01:00"))
+        assertNull(y.sizeOf("[download]  40.0% at 1.00MiB/s"))
+    }
+
+    // User request 2026-11-27: a whole playlist shows at once; entries not handed over yet wait as "pending".
+    @Test
+    fun playlistEntriesNotHandedOverYetArePendingRows() {
+        val batch = com.downloadforge.app.extractor.PlaylistBatch(
+            "Mix", "/sdcard/Download/DownloadForge/Mix", "720p", 4, true, true,
+            listOf(
+                com.downloadforge.app.extractor.PlaylistBatch.Item("https://www.youtube.com/watch?v=a", "001 - A", null),
+                com.downloadforge.app.extractor.PlaylistBatch.Item("https://www.youtube.com/watch?v=b", "002 - Private", "private"),
+                com.downloadforge.app.extractor.PlaylistBatch.Item("https://www.youtube.com/watch?v=c", "003 - C", null),
+                com.downloadforge.app.extractor.PlaylistBatch.Item("https://www.youtube.com/watch?v=d", "004 - D", null),
+            )
+        )
+        val p = com.downloadforge.app.ui.model.PlaylistPending
+        // Entry 1 was handed over (cursor 1), entry 2 is unavailable, entry 4 was cancelled.
+        val pending = p.summaries("x.batch", batch, cursor = 1, cancelled = setOf(3))
+        assertEquals(listOf("playlist-pending:x.batch#2"), pending.map { it.id })
+        assertEquals("x.batch" to 2, p.parse(pending.single().id))
+        assertNull(p.parse("ytdlp-run:1"))
+        val r = DownloadRows.build(pending, emptyMap()).single()
+        assertEquals("003 - C", r.name); assertEquals(RowKind.QUEUED, r.kind); assertEquals(RowAction.STOP, r.action)
+        assertEquals(true, r.pending); assertEquals(0L, r.speedBytes)
+        assertEquals(listOf("playlist-pending:x.batch#2"), DownloadRows.filter(listOf(r), Tab.QUEUED).map { it.id })
     }
 }

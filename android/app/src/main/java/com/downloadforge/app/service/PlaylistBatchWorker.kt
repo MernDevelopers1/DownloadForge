@@ -61,9 +61,12 @@ class PlaylistBatchWorker(private val appContext: Context, params: WorkerParamet
         }, save = { next, s ->
             prefs.edit().putInt(cursorKey, next).putInt("$cursorKey:ok", s.downloaded)
                 .putInt("$cursorKey:skip", s.skipped).commit()
-        })
+            // The list's pending rows follow the cursor.
+            setProgressAsync(workDataOf(KEY_CURSOR to next))
+        }, cancelled = { i -> i in cancelled(prefs, file.name) })
 
-        prefs.edit().remove(cursorKey).remove("$cursorKey:ok").remove("$cursorKey:skip").apply()
+        prefs.edit().remove(cursorKey).remove("$cursorKey:ok").remove("$cursorKey:skip")
+            .remove(CANCEL_PREFIX + file.name).apply()
         file.delete()
         nm.notify(notifyId + 1, NotificationCompat.Builder(appContext, DownloadForgeApplication.CHANNEL_DOWNLOADS)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
@@ -92,9 +95,37 @@ class PlaylistBatchWorker(private val appContext: Context, params: WorkerParamet
 
     companion object {
         const val KEY_FILE = "batch_file"
+        private const val KEY_CURSOR = "cursor"
+        private const val CANCEL_PREFIX = "cancel:"
         const val TAG = "downloadforge_playlist"
         private const val PREFS = "downloadforge_playlists"
         private const val NOTIFICATION_BASE = 14000
+
+        private fun cancelled(prefs: android.content.SharedPreferences, file: String): Set<Int> =
+            prefs.getStringSet(CANCEL_PREFIX + file, emptySet()).orEmpty().mapNotNull { it.toIntOrNull() }.toSet()
+
+        /**
+         * Every entry of every unfinished batch that is not handed over yet, in playlist order
+         * (user request 2026-11-27: the whole playlist shows in the list at once).
+         */
+        fun pending(context: Context): List<uniffi.download_jni.AndroidJobSummary> {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            return File(context.filesDir, "playlists").listFiles { f -> f.name.endsWith(".batch") }.orEmpty()
+                .sortedBy { it.lastModified() }
+                .flatMap { f ->
+                    val batch = runCatching { PlaylistBatch.decode(f.readText()) }.getOrNull() ?: return@flatMap emptyList()
+                    com.downloadforge.app.ui.model.PlaylistPending.summaries(
+                        f.name, batch, prefs.getInt("cursor:" + f.name, 0), cancelled(prefs, f.name)
+                    )
+                }
+        }
+
+        /** The user took a pending entry off the list: it is skipped when its turn comes. */
+        fun cancelEntry(context: Context, file: String, index: Int) {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val set = cancelled(prefs, file).map { it.toString() }.toSet() + index.toString()
+            prefs.edit().putStringSet(CANCEL_PREFIX + file, set).commit()
+        }
 
         /** Writes [batch] to the app's files and starts it; returns the file. */
         fun enqueue(context: Context, batch: PlaylistBatch): File {

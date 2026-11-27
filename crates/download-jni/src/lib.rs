@@ -11,10 +11,10 @@ use download_core::engine::{DownloadEngine, ProgressEvent};
 use download_core::persist::{iso8601_now, JobStore};
 use download_http::{HttpClient, RequestAuth};
 use download_storage::{DownloadKind, DownloadRecord, Storage};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -118,6 +118,17 @@ struct ActiveJob {
     stop_mode: Arc<AtomicU8>, // 0: None, 1: Pause, 2: Stop
 }
 
+/// The parallel-download slots (user request 2026-11-27). Engine jobs hold a slot while they are
+/// in `active_jobs`; downloads run outside the engine (yt-dlp) hold one in `external`, with the
+/// speed share (KB/s, 0 = none) they were given when they started.
+/// Lock order: `active_jobs`, then this.
+#[derive(Default)]
+struct Slots {
+    /// Jobs asked to start while every slot was taken, in the order they were asked for.
+    waiting: VecDeque<String>,
+    external: HashMap<String, u64>,
+}
+
 /// Primary Android engine entry point.
 #[derive(uniffi::Object)]
 pub struct AndroidDownloadEngine {
@@ -135,6 +146,14 @@ pub struct AndroidDownloadEngine {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     handle: tokio::runtime::Handle,
     parts_dir: PathBuf,
+    /// Itself, so a job that ends can start the next waiting one.
+    me: Weak<AndroidDownloadEngine>,
+    /// Most downloads running at once, engine jobs and external runs together; 0 = no limit.
+    max_parallel: AtomicU32,
+    slots: Mutex<Slots>,
+    /// The user's speed limit for everything together, KB/s (0 = none). Videos get fixed shares
+    /// of it; the engine's limiter gets the rest (user decision 2026-11-27: never go over).
+    speed_limit: AtomicU64,
 }
 
 impl Drop for AndroidDownloadEngine {
@@ -225,7 +244,7 @@ impl AndroidDownloadEngine {
             }
         }
 
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|me| Self {
             core,
             storage,
             http,
@@ -237,11 +256,89 @@ impl AndroidDownloadEngine {
             runtime: Mutex::new(Some(runtime)),
             handle,
             parts_dir,
+            me: me.clone(),
+            max_parallel: AtomicU32::new(0),
+            slots: Mutex::new(Slots::default()),
+            speed_limit: AtomicU64::new(0),
         }))
     }
 }
 
 impl AndroidDownloadEngine {
+    fn slot_free(&self, active: usize, slots: &Slots) -> bool {
+        let max = self.max_parallel.load(Ordering::SeqCst) as usize;
+        max == 0 || active + slots.external.len() < max
+    }
+
+    /// The engine's limiter gets the limit minus the running videos' shares, and at least
+    /// 1 KB/s while a limit is on (0 would mean no limit at all).
+    fn apply_engine_limit(&self, slots: &Slots) {
+        let total = self.speed_limit.load(Ordering::SeqCst);
+        let engine = if total == 0 {
+            0
+        } else {
+            total.saturating_sub(slots.external.values().sum()).max(1)
+        };
+        self.core.set_global_speed_limit(engine);
+    }
+
+    /// Starts waiting jobs, oldest first, while slots are free.
+    fn start_waiting(&self) {
+        loop {
+            let next = {
+                let active = self.active_jobs.lock().unwrap();
+                let mut slots = self.slots.lock().unwrap();
+                if !self.slot_free(active.len(), &slots) {
+                    return;
+                }
+                match slots.waiting.pop_front() {
+                    Some(id) => id,
+                    None => return,
+                }
+            };
+            // A job removed or finished meanwhile is dropped from the line; one that lost its
+            // slot to a race goes back to the front and the loop stops.
+            let _ = self.start_or_wait(next, true);
+        }
+    }
+
+    /// Records a job as waiting for a slot and tells the listeners, so the list says "queued".
+    fn report(&self, rec: &DownloadRecord, status: &str) {
+        if let Ok(st) = self.storage.lock() {
+            if let Ok(Some(mut r)) = st.get_download(&rec.id) {
+                r.status = status.to_string();
+                r.updated_at = iso8601_now();
+                let _ = st.upsert_download(&r);
+            }
+        }
+        let total = rec.total_bytes.unwrap_or(0);
+        let downloaded = self
+            .live_bytes
+            .lock()
+            .unwrap()
+            .get(&rec.id)
+            .copied()
+            .unwrap_or(0);
+        let p = AndroidJobProgress {
+            job_id: rec.id.clone(),
+            status: status.to_string(),
+            total_bytes: total,
+            downloaded_bytes: downloaded,
+            speed_bytes_per_sec: 0,
+            percent: if total > 0 {
+                downloaded as f64 / total as f64 * 100.0
+            } else {
+                0.0
+            },
+            filename: rec.filename.clone(),
+            final_path: None,
+            error_code: None,
+            error_message: None,
+            segments: Vec::new(),
+        };
+        emit(&self.listeners, |l| l.on_progress(p.clone()));
+    }
+
     fn block_on<F>(&self, future: F) -> F::Output
     where
         F: std::future::Future + Send + 'static,
@@ -400,8 +497,88 @@ impl AndroidDownloadEngine {
         Ok(job_id)
     }
 
-    /// Starts or resumes a download job.
+    /// Starts or resumes a download job. When the parallel-download limit is reached the job
+    /// waits as "queued" and starts by itself when a slot frees up.
     pub fn start_download(&self, job_id: String) -> Result<(), DownloadForgeError> {
+        self.start_or_wait(job_id, false)
+    }
+
+    /// Most downloads running at once (engine jobs and yt-dlp runs together); 0 = no limit.
+    /// Running downloads are never stopped by a lower limit; a higher one starts waiting jobs.
+    pub fn set_max_parallel_downloads(&self, limit: u32) {
+        self.max_parallel.store(limit, Ordering::SeqCst);
+        self.start_waiting();
+    }
+
+    pub fn max_parallel_downloads(&self) -> u32 {
+        self.max_parallel.load(Ordering::SeqCst)
+    }
+
+    /// Downloads holding a slot now: running engine jobs plus external runs.
+    pub fn running_downloads(&self) -> u32 {
+        let active = self.active_jobs.lock().unwrap();
+        let slots = self.slots.lock().unwrap();
+        (active.len() + slots.external.len()) as u32
+    }
+
+    /// A download run outside the engine (yt-dlp) asks for a slot; false means wait and ask
+    /// again. Asking again with the same `run_id` while holding a slot keeps it.
+    pub fn acquire_external_slot(&self, run_id: String) -> bool {
+        let active = self.active_jobs.lock().unwrap();
+        let mut slots = self.slots.lock().unwrap();
+        if slots.external.contains_key(&run_id) {
+            return true;
+        }
+        // Jobs already waiting go first.
+        if !slots.waiting.is_empty() || !self.slot_free(active.len(), &slots) {
+            return false;
+        }
+        // Its fixed share of the speed limit: limit / parallel downloads, so the slots together
+        // never go over it (yt-dlp cannot change its rate once it runs).
+        let total = self.speed_limit.load(Ordering::SeqCst);
+        let max = u64::from(self.max_parallel.load(Ordering::SeqCst));
+        let share = if total == 0 {
+            0
+        } else {
+            (total / max.max(1)).max(1)
+        };
+        slots.external.insert(run_id, share);
+        self.apply_engine_limit(&slots);
+        true
+    }
+
+    /// The speed limit (KB/s) an external run must keep to, given when it took its slot; 0 = none.
+    pub fn external_speed_limit(&self, run_id: String) -> u64 {
+        self.slots
+            .lock()
+            .unwrap()
+            .external
+            .get(&run_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The limit the engine's own downloads share now, KB/s (0 = none).
+    pub fn engine_speed_limit(&self) -> u64 {
+        self.core.global_speed_limit()
+    }
+
+    /// The external run ended (finished, failed or stopped): its slot and its speed share go back.
+    pub fn release_external_slot(&self, run_id: String) {
+        let removed = {
+            let mut slots = self.slots.lock().unwrap();
+            let removed = slots.external.remove(&run_id).is_some();
+            self.apply_engine_limit(&slots);
+            removed
+        };
+        if removed {
+            self.start_waiting();
+        }
+    }
+}
+
+impl AndroidDownloadEngine {
+    fn start_or_wait(&self, job_id: String, front: bool) -> Result<(), DownloadForgeError> {
         let mut active = self.active_jobs.lock().unwrap();
         if active.contains_key(&job_id) {
             return Err(DownloadForgeError::AlreadyRunning);
@@ -418,7 +595,29 @@ impl AndroidDownloadEngine {
         };
 
         if rec.status == "complete" {
+            self.slots.lock().unwrap().waiting.retain(|j| j != &job_id);
             return Err(DownloadForgeError::InvalidState);
+        }
+
+        {
+            let mut slots = self.slots.lock().unwrap();
+            if !self.slot_free(active.len(), &slots) {
+                let already = slots.waiting.contains(&job_id);
+                if !already {
+                    if front {
+                        slots.waiting.push_front(job_id.clone());
+                    } else {
+                        slots.waiting.push_back(job_id.clone());
+                    }
+                }
+                drop(slots);
+                drop(active);
+                if !already {
+                    self.report(&rec, "queued");
+                }
+                return Ok(());
+            }
+            slots.waiting.retain(|j| j != &job_id);
         }
 
         let cancel_token = CancellationToken::new();
@@ -438,6 +637,7 @@ impl AndroidDownloadEngine {
         let listeners = Arc::clone(&self.listeners);
         let live_bytes = Arc::clone(&self.live_bytes);
         let active_jobs = Arc::clone(&self.active_jobs);
+        let me = self.me.clone();
         let jid = job_id.clone();
         let fname = rec.filename.clone();
 
@@ -545,11 +745,19 @@ impl AndroidDownloadEngine {
                     }
                 }
             }
+
+            // Its slot is free: the next waiting job starts.
+            if let Some(engine) = me.upgrade() {
+                engine.start_waiting();
+            }
         });
 
         Ok(())
     }
+}
 
+#[uniffi::export]
+impl AndroidDownloadEngine {
     /// Pauses an active download.
     pub fn pause_download(&self, job_id: String) -> Result<(), DownloadForgeError> {
         let active = self.active_jobs.lock().unwrap();
@@ -557,6 +765,28 @@ impl AndroidDownloadEngine {
             job.stop_mode.store(1, Ordering::SeqCst); // 1 = pause
             job.cancel_token.cancel();
             return Ok(());
+        }
+
+        // A job waiting for a slot leaves the line and says so.
+        let was_waiting = {
+            let mut slots = self.slots.lock().unwrap();
+            let before = slots.waiting.len();
+            slots.waiting.retain(|j| j != &job_id);
+            slots.waiting.len() != before
+        };
+        drop(active);
+        if was_waiting {
+            let rec = self
+                .storage
+                .lock()
+                .unwrap()
+                .get_download(&job_id)
+                .ok()
+                .flatten();
+            if let Some(rec) = rec {
+                self.report(&rec, "paused");
+                return Ok(());
+            }
         }
 
         // If not running, mark paused in database directly
@@ -583,6 +813,7 @@ impl AndroidDownloadEngine {
         job_id: String,
         delete_file: bool,
     ) -> Result<(), DownloadForgeError> {
+        self.slots.lock().unwrap().waiting.retain(|j| j != &job_id);
         // Cancel if active
         if let Some(job) = self.active_jobs.lock().unwrap().remove(&job_id) {
             job.stop_mode.store(2, Ordering::SeqCst);
@@ -701,9 +932,12 @@ impl AndroidDownloadEngine {
         })
     }
 
-    /// Sets global bandwidth throttle limit in KB/s (0 = unlimited).
+    /// Sets the speed limit for all downloads together in KB/s (0 = unlimited). Videos already
+    /// running keep their share; the engine's downloads get the rest at once.
     pub fn set_global_speed_limit(&self, kbps: u64) {
-        self.core.set_global_speed_limit(kbps);
+        self.speed_limit.store(kbps, Ordering::SeqCst);
+        let slots = self.slots.lock().unwrap();
+        self.apply_engine_limit(&slots);
     }
 
     /// Sets per-job bandwidth throttle limit in KB/s (0 = unlimited).

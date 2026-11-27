@@ -64,6 +64,7 @@ data class SettingsUi(
     val speedInNotification: Boolean,
     val soundWhenFinished: Boolean,
     val updatingExtractor: Boolean,
+    val maxParallel: Int = com.downloadforge.app.storage.AppSettings.DEFAULT_MAX_PARALLEL,
 )
 
 class SettingsActions(
@@ -71,6 +72,7 @@ class SettingsActions(
     val onDynamicColour: (Boolean) -> Unit = {},
     val onConnections: (Int) -> Unit = {},
     val onSpeedLimit: (Long) -> Unit = {},
+    val onMaxParallel: (Int) -> Unit = {},
     val onFolder: (String) -> Unit = {},
     val onSortIntoFolders: (Boolean) -> Unit = {},
     val onSpeedInNotification: (Boolean) -> Unit = {},
@@ -79,7 +81,7 @@ class SettingsActions(
     val onUpdateExtractor: () -> Unit = {},
 )
 
-private enum class Edit { CONNECTIONS, SPEED, FOLDER }
+private enum class Edit { CONNECTIONS, PARALLEL, SPEED, FOLDER }
 
 /**
  * Board "MobSettings". Its "Wi-Fi only" and "Resume after reboot" rows are not shown: the engine
@@ -129,6 +131,8 @@ fun SettingsScreen(ui: SettingsUi, actions: SettingsActions, modifier: Modifier 
         Group {
             SettingRow(stringResource(R.string.connections_per_download), onClick = { editing = Edit.CONNECTIONS }) { SettingValue(ui.connections.toString()) }
             CardDivider()
+            SettingRow(stringResource(R.string.parallel_downloads), onClick = { editing = Edit.PARALLEL }) { SettingValue(ui.maxParallel.toString()) }
+            CardDivider()
             SettingRow(stringResource(R.string.speed_limit), onClick = { editing = Edit.SPEED }) {
                 SettingValue(if (ui.speedLimitKbps > 0) stringResource(R.string.speed_kbps, ui.speedLimitKbps.toInt()) else stringResource(R.string.speed_off))
             }
@@ -172,6 +176,12 @@ fun SettingsScreen(ui: SettingsUi, actions: SettingsActions, modifier: Modifier 
         Edit.CONNECTIONS -> NumberDialog(stringResource(R.string.connections_per_download), ui.connections.toLong(), null, { editing = null }) {
             actions.onConnections(it.toInt().coerceIn(1, 32))
         }
+        Edit.PARALLEL -> NumberDialog(
+            stringResource(R.string.parallel_downloads), ui.maxParallel.toLong(),
+            stringResource(R.string.parallel_downloads_hint, com.downloadforge.app.storage.AppSettings.MAX_PARALLEL), { editing = null }
+        ) {
+            actions.onMaxParallel(it.toInt().coerceIn(1, com.downloadforge.app.storage.AppSettings.MAX_PARALLEL))
+        }
         Edit.SPEED -> NumberDialog(stringResource(R.string.speed_limit), ui.speedLimitKbps, stringResource(R.string.speed_limit_hint), { editing = null }) {
             actions.onSpeedLimit(it)
         }
@@ -197,7 +207,8 @@ private fun NumberDialog(title: String, value: Long, hint: String?, onDismiss: (
         text = {
             OutlinedTextField(
                 value = text, onValueChange = { text = it.filter(Char::isDigit).take(7) }, singleLine = true,
-                label = hint?.let { { Text(it) } },
+                // Under the field, not as its label: a long hint ran over the outline (2026-11-27).
+                supportingText = hint?.let { { Text(it) } },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 textStyle = androidx.compose.ui.text.TextStyle(textAlign = TextAlign.Start),
                 modifier = Modifier.testTag("number-field")

@@ -47,6 +47,8 @@ class DownloadForgeApplication : Application() {
         // The speed limit is a saved setting now (Phase 13), so it survives a restart.
         val limit = com.downloadforge.app.storage.AppSettings.get(this).speedLimitKbps.value
         if (limit > 0) engine.setGlobalSpeedLimit(limit.toULong())
+        // How many downloads run at once; the rest wait as queued (user request 2026-11-27).
+        engine.setMaxParallelDownloads(com.downloadforge.app.storage.AppSettings.get(this).maxParallel.value.toUInt())
 
         createNotificationChannels()
 

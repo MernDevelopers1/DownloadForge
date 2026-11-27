@@ -78,4 +78,13 @@ class PlaylistBatchTest {
         assertEquals(1, full.downloaded)
         assertEquals(2, full.skipped)
     }
+
+    // A pending entry the user cancelled from the list is skipped, never handed over.
+    @Test
+    fun cancelledEntriesAreSkipped() {
+        val seen = mutableListOf<String>()
+        val summary = PlaylistBatch.run(batch(), 0, process = { seen += it.url; true }, save = { _, _ -> }, cancelled = { it == 2 })
+        assertEquals(listOf("https://www.youtube.com/watch?v=a"), seen)
+        assertEquals(PlaylistBatch.Summary(1, 2), summary)
+    }
 }

@@ -40,10 +40,14 @@ data class DownloadRow(
     val speedBytes: Long,
     /** "255 / 412 MB" while unfinished, the total once done or queued ("2.1 GB"). */
     val sizeText: String,
+    /** The running/paused line: "61% · 255 / 412 MB", "40%" (yt-dlp, size not known yet), "5 MB". */
+    val progressText: String,
     val speedText: String,
     val timeLeft: String?,
     val error: String?,
     val segments: List<AndroidSegment>,
+    /** A playlist entry not handed over yet: it waits its turn, no engine job or yt-dlp run exists. */
+    val pending: Boolean = false,
 ) {
     /** The saved share of a failed download, or null when nothing was saved. */
     val savedPercent: Int? get() = percent.takeIf { it > 0 }
@@ -74,13 +78,23 @@ object DownloadRows {
         val fraction = when {
             kind == RowKind.DONE -> 1f
             total > 0 -> (done.toDouble() / total).toFloat().coerceIn(0f, 1f)
-            else -> 0f
+            // A yt-dlp run before yt-dlp printed the size: only its percentage is known.
+            else -> ((live?.percent ?: 0.0) / 100.0).toFloat().coerceIn(0f, 1f)
         }
         val ytdlpRun = job.id.startsWith(YtDlpRuns.PREFIX)
-        val sizeText = if (ytdlpRun) "${floor(fraction * 100).toInt()}%" else when (kind) {
-            RowKind.DONE -> Units.size(if (total > 0) total else done)
-            RowKind.QUEUED -> if (total > 0) Units.size(total) else ""
+        val pending = job.id.startsWith(PlaylistPending.PREFIX)
+        val percent = floor(fraction * 100).toInt()
+        val percentOnly = total <= 0 && fraction > 0f
+        val sizeText = when {
+            percentOnly -> "$percent%"
+            kind == RowKind.DONE -> Units.size(if (total > 0) total else done)
+            kind == RowKind.QUEUED -> if (total > 0) Units.size(total) else ""
             else -> Units.pair(done, total)
+        }
+        val progressText = when {
+            percentOnly -> "$percent%"
+            total > 0 -> "$percent% · " + Units.pair(done, total)
+            else -> Units.size(done)
         }
         return DownloadRow(
             id = job.id,
@@ -91,23 +105,27 @@ object DownloadRows {
             directory = job.directory,
             finalPath = job.finalPath?.ifBlank { null },
             kind = kind,
-            action = if (ytdlpRun) RowAction.STOP else when (kind) {
+            action = if (ytdlpRun || pending) RowAction.STOP else when (kind) {
                 RowKind.RUNNING -> RowAction.PAUSE
                 RowKind.QUEUED, RowKind.PAUSED -> RowAction.START
                 RowKind.DONE -> RowAction.OPEN
                 RowKind.FAILED -> RowAction.RETRY
             },
             fraction = fraction,
-            percent = floor(fraction * 100).toInt(),
+            percent = percent,
             blocks = blocks(fraction, kind == RowKind.RUNNING),
             downloadedBytes = done,
             totalBytes = total,
             speedBytes = speed,
             sizeText = sizeText,
-            speedText = if (ytdlpRun) "yt-dlp" else Units.speed(speed),
+            progressText = progressText,
+            // A yt-dlp run's speed comes from yt-dlp's own output (user report 2026-11-27); until it
+            // prints one, the row says what is downloading it.
+            speedText = if (ytdlpRun && speed <= 0) "yt-dlp" else Units.speed(speed),
             timeLeft = if (total > 0) Units.timeLeft(total - done, speed) else null,
             error = if (kind == RowKind.FAILED) cleanError(live?.errorMessage ?: job.errorMessage) else null,
             segments = live?.segments ?: emptyList(),
+            pending = pending,
         )
     }
 
@@ -249,17 +267,98 @@ data class LinkPreview(val name: String, val ext: String, val host: String, val 
     }
 }
 
-/** A yt-dlp download in WorkManager (video sites): it has no engine job, so it gets a row here. */
-data class YtDlpRun(val workId: String, val url: String, val title: String?, val percent: Int)
+/**
+ * A yt-dlp download in WorkManager (video sites): it has no engine job, so it gets a row here.
+ * [speedBytes] is yt-dlp's own speed; [waiting] means it waits for a free parallel-download slot.
+ */
+data class YtDlpRun(
+    val workId: String,
+    val url: String,
+    val title: String?,
+    val percent: Int,
+    val speedBytes: Long = 0,
+    val waiting: Boolean = false,
+    /** The size yt-dlp printed for the stream it is downloading; 0 until it prints one. */
+    val totalBytes: Long = 0,
+)
 
 object YtDlpRuns {
     const val PREFIX = "ytdlp-run:"
 
-    /** Rows the list builder understands: total 100 and the percentage as the done part. */
+    private fun status(r: YtDlpRun) = if (r.waiting) "queued" else "downloading"
+
+    private fun name(r: YtDlpRun) = r.title?.ifBlank { null } ?: DownloadRows.host(r.url).ifBlank { r.url }
+
+    /** Rows the list builder understands; the percentage itself travels in [progress]. */
     fun summaries(runs: List<YtDlpRun>): List<AndroidJobSummary> = runs.map { r ->
+        val total = r.totalBytes.coerceAtLeast(0L)
         AndroidJobSummary(
-            PREFIX + r.workId, r.url, r.title?.ifBlank { null } ?: DownloadRows.host(r.url).ifBlank { r.url },
-            "", null, 100uL, r.percent.coerceIn(0, 100).toULong(), "downloading", "Video", null, null, false
+            PREFIX + r.workId, r.url, name(r),
+            "", null, total.toULong(), (total * r.percent.coerceIn(0, 100) / 100).toULong(), status(r), "Video", null, null, false
         )
     }
+
+    /** Live progress for each run, in the engine's shape, so its row and the total-speed card get its speed. */
+    fun progress(runs: List<YtDlpRun>): Map<String, AndroidJobProgress> = runs.associate { r ->
+        val pct = r.percent.coerceIn(0, 100)
+        val total = r.totalBytes.coerceAtLeast(0L)
+        PREFIX + r.workId to AndroidJobProgress(
+            PREFIX + r.workId, status(r), total.toULong(), (total * pct / 100).toULong(),
+            if (r.waiting) 0uL else r.speedBytes.coerceAtLeast(0L).toULong(),
+            pct.toDouble(), name(r), null, null, null, emptyList()
+        )
+    }
+
+    private val sizePattern = Regex("""\bof\s+~?\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?)(i?)B\b""")
+
+    /** The stream size in a yt-dlp progress line ("of ~ 45.67MiB"), in bytes; null without one. */
+    fun sizeOf(line: String): Long? = sizePattern.find(line)?.let(::bytes)
+
+    private val speedPattern = Regex("""\bat\s+([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?)(i?)B/s""")
+
+    /**
+     * The speed in a yt-dlp progress line ("[download]  23.5% of 45.67MiB at 2.34MiB/s ETA 00:15"),
+     * in bytes per second; null when the line has none ("Unknown B/s", other output).
+     */
+    fun speedOf(line: String): Long? = speedPattern.find(line)?.let(::bytes)
+
+    /** "2.34" "M" "i" to bytes: binary with "i" (yt-dlp's MiB), decimal without (MB). */
+    private fun bytes(m: MatchResult): Long? {
+        val value = m.groupValues[1].toDoubleOrNull() ?: return null
+        val prefix = m.groupValues[2]
+        val base = if (m.groupValues[3] == "i") 1024.0 else 1000.0
+        // indexOf("") is 0, so plain "B" needs its own case.
+        val power = if (prefix.isEmpty()) 0 else "KMGT".indexOf(prefix) + 1
+        return (value * base.pow(power)).toLong()
+    }
+}
+
+/**
+ * The entries of a running playlist batch that are not handed over yet (user request 2026-11-27):
+ * the whole playlist shows at once, each entry as a pending row until its turn comes.
+ */
+object PlaylistPending {
+    const val PREFIX = "playlist-pending:"
+
+    fun id(file: String, index: Int) = "$PREFIX$file#$index"
+
+    /** The batch file name and entry index of a pending row's id; null for other ids. */
+    fun parse(id: String): Pair<String, Int>? {
+        if (!id.startsWith(PREFIX)) return null
+        val rest = id.removePrefix(PREFIX)
+        val file = rest.substringBeforeLast('#', "")
+        val index = rest.substringAfterLast('#').toIntOrNull() ?: return null
+        return if (file.isEmpty()) null else file to index
+    }
+
+    /** Entries from [cursor] on, without unavailable or [cancelled] ones, as queued rows. */
+    fun summaries(
+        file: String, batch: com.downloadforge.app.extractor.PlaylistBatch, cursor: Int, cancelled: Set<Int>,
+    ): List<AndroidJobSummary> = batch.items.withIndex()
+        .filter { (i, item) -> i >= cursor && item.skipReason == null && i !in cancelled }
+        .map { (i, item) ->
+            AndroidJobSummary(
+                id(file, i), item.url, item.name, batch.directory, null, 0uL, 0uL, "queued", "Video", null, null, batch.publicOnly
+            )
+        }
 }

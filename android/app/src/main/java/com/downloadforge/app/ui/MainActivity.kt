@@ -235,8 +235,16 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
     val c = LocalDfColours.current
     val engineDownloads by viewModel.downloads.collectAsState()
     val ytdlpRuns by viewModel.ytdlpRuns.collectAsState()
-    val downloads = remember(engineDownloads, ytdlpRuns) { ytdlpRuns + engineDownloads }
-    val progress by viewModel.activeProgress.collectAsState()
+    val playlistPending by viewModel.playlistPending.collectAsState()
+    // Running videos first, then the engine's unfinished jobs, the playlist entries still to come,
+    // and the finished ones (user request 2026-11-27: the whole playlist shows at once).
+    val downloads = remember(engineDownloads, ytdlpRuns, playlistPending) {
+        val (finished, open) = engineDownloads.partition { it.status == "complete" }
+        ytdlpRuns + open + playlistPending + finished
+    }
+    val engineProgress by viewModel.activeProgress.collectAsState()
+    val ytdlpProgress by viewModel.ytdlpProgress.collectAsState()
+    val progress = remember(engineProgress, ytdlpProgress) { engineProgress + ytdlpProgress }
     val tab by viewModel.selectedTab.collectAsState()
     val query by viewModel.query.collectAsState()
     val searching by viewModel.searching.collectAsState()
@@ -448,6 +456,7 @@ private fun SettingsPage(viewModel: DownloadViewModel, modifier: Modifier) {
         dynamicColour = s.dynamicColour.collectAsState().value,
         connections = viewModel.defaultConnections.collectAsState().value,
         speedLimitKbps = s.speedLimitKbps.collectAsState().value,
+        maxParallel = s.maxParallel.collectAsState().value,
         folder = viewModel.downloadDirectory.collectAsState().value,
         sortIntoFolders = s.sortIntoFolders.collectAsState().value,
         speedInNotification = s.showSpeedInNotification.collectAsState().value,
@@ -461,6 +470,7 @@ private fun SettingsPage(viewModel: DownloadViewModel, modifier: Modifier) {
             onDynamicColour = s::setDynamicColour,
             onConnections = viewModel::setDefaultConnections,
             onSpeedLimit = viewModel::setSpeedLimit,
+            onMaxParallel = viewModel::setMaxParallel,
             onFolder = viewModel::setDownloadDirectory,
             onSortIntoFolders = s::setSortIntoFolders,
             onSpeedInNotification = s::setShowSpeedInNotification,

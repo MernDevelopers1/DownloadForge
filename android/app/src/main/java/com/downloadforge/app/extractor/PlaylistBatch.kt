@@ -52,17 +52,19 @@ data class PlaylistBatch(
          * Runs entries from [from] (0-based) on. [process] hands one entry over and returns false
          * when it was skipped (no matching quality, lookup failed); [save] stores the index of the
          * next entry and the counts so far after each one, before the next starts. [done] is what a
-         * run before a restart counted, so the summary covers the whole batch.
+         * run before a restart counted, so the summary covers the whole batch. An entry the user
+         * [cancelled] from the list (by its 0-based index) is skipped without being handed over.
          */
         fun run(
             batch: PlaylistBatch, from: Int, done: Summary = Summary(0, 0),
             process: (Item) -> Boolean, save: (Int, Summary) -> Unit,
+            cancelled: (Int) -> Boolean = { false },
         ): Summary {
             var downloaded = done.downloaded
             var skipped = done.skipped
             for (i in from until batch.items.size) {
                 val item = batch.items[i]
-                if (item.skipReason != null) skipped++
+                if (item.skipReason != null || cancelled(i)) skipped++
                 else if (process(item)) downloaded++
                 else skipped++
                 save(i + 1, Summary(downloaded, skipped))

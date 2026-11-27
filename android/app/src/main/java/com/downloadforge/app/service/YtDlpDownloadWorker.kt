@@ -34,14 +34,35 @@ import java.util.concurrent.TimeUnit
 class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParameters) :
     CoroutineWorker(appContext, params) {
 
+    /**
+     * Takes a parallel-download slot first (user request 2026-11-27): with every slot in use the
+     * run goes back to WorkManager and tries again 10 s later, so a waiting video holds no
+     * notification and no worker; the list shows it as queued from its tags.
+     */
     override suspend fun doWork(): Result {
         val url = inputData.getString(KEY_URL) ?: return Result.failure()
+        val engine = DownloadForgeApplication.instance.engine
+        val slot = id.toString()
+        if (!engine.acquireExternalSlot(slot)) return Result.retry()
+        return try {
+            // Its share of the speed limit, fixed for this run (user report 2026-11-27: videos
+            // ignored the limit). 0 = no limit.
+            download(url, engine.externalSpeedLimit(slot).toLong())
+        } finally {
+            engine.releaseExternalSlot(slot)
+        }
+    }
+
+    private suspend fun download(url: String, limitKbps: Long): Result {
         val notifyId = NOTIFICATION_BASE + (id.hashCode() and 0xFFF)
         setForeground(foregroundInfo(notifyId, "Downloading with yt-dlp…", 0))
         // The list shows this run as a row (user report 2026-11-25): WorkManager hands the screen
         // only progress data, not the input, so the link and title travel with the percentage.
         val title = inputData.getString(KEY_TITLE) ?: inputData.getString(KEY_NAME)
-        fun publish(pct: Int) = setProgressAsync(workDataOf(KEY_URL to url, KEY_TITLE to title, KEY_PERCENT to pct))
+        // The speed travels too, so the row and the total-speed card move (user report 2026-11-27).
+        fun publish(pct: Int, speed: Long = 0L, total: Long = 0L) = setProgressAsync(
+            workDataOf(KEY_URL to url, KEY_TITLE to title, KEY_PERCENT to pct, KEY_SPEED to speed, KEY_TOTAL to total)
+        )
         publish(0)
         // A playlist entry names its file ("001 - Title") and folder; other downloads use the default.
         val dir = inputData.getString(KEY_DIR)?.let { File(it).apply { mkdirs() } }
@@ -62,10 +83,13 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             addOption("--print", "after_move:filepath")
             addOption("--no-simulate")
             addOption("--progress")
+            if (limitKbps > 0) addOption("--limit-rate", "${limitKbps}K")
             MediaExtractor.cookiesOption(this)
         }
         val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         var lastPct = -1
+        var lastPublish = 0L
+        var lastTotal = 0L
         return try {
             // Debug builds only: a marker file forces TikTok's 403 so the reviewer can exercise
             // the WebView fallback on a device (P12F-5 acceptance: "with the 403 forced first").
@@ -74,12 +98,19 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
                 com.downloadforge.app.extractor.TikTokMedia.isTikTokUrl(url)
             ) throw IllegalStateException("ERROR: [TikTok] HTTP Error 403: Forbidden (forced for testing)")
             val response = withContext(Dispatchers.IO) {
-                YoutubeDL.getInstance().execute(request, processId) { progress, eta, _ ->
+                YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
                     val pct = progress.toInt().coerceIn(0, 100)
-                    if (pct != lastPct) {
+                    val speed = com.downloadforge.app.ui.model.YtDlpRuns.speedOf(line) ?: 0L
+                    // The size of the stream being downloaded (video, then audio), for "40 / 100 MB".
+                    com.downloadforge.app.ui.model.YtDlpRuns.sizeOf(line)?.let { lastTotal = it }
+                    // Every new percent, and once a second between them so a slow video's speed still moves.
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (pct != lastPct || now - lastPublish >= PUBLISH_EVERY_MS) {
                         lastPct = pct
-                        publish(pct)
-                        nm.notify(notifyId, notification("Downloading with yt-dlp… ${pct}% (${eta}s left)", pct))
+                        lastPublish = now
+                        publish(pct, speed, lastTotal)
+                        val rate = if (speed > 0) " · " + com.downloadforge.app.ui.model.Units.speed(speed) else ""
+                        nm.notify(notifyId, notification("Downloading with yt-dlp… ${pct}%$rate (${eta}s left)", pct))
                     }
                 }
             }
@@ -163,6 +194,11 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         const val KEY_ERROR = "error"
         const val KEY_TITLE = "title"
         const val KEY_PERCENT = "percent"
+        const val KEY_SPEED = "speed"
+        const val KEY_TOTAL = "total"
+        private const val TAG_URL = "ytdlp-url:"
+        private const val TAG_TITLE = "ytdlp-title:"
+        private const val PUBLISH_EVERY_MS = 1000L
         const val TAG = "downloadforge_ytdlp"
         private const val NOTIFICATION_BASE = 12000
         private const val HISTORY = "ytdlp_history"
@@ -200,6 +236,22 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             prefs.edit().putString(FAILED_HISTORY, list.joinToString("\n")).apply()
         }
 
+        /**
+         * The list row of a yt-dlp run that has not finished: running with its progress, or
+         * waiting (enqueued, retrying for a slot) with the link and title from its tags.
+         */
+        fun runOf(info: androidx.work.WorkInfo): com.downloadforge.app.ui.model.YtDlpRun? {
+            val p = info.progress
+            val url = p.getString(KEY_URL) ?: info.tags.firstOrNull { it.startsWith(TAG_URL) }?.removePrefix(TAG_URL) ?: return null
+            val title = p.getString(KEY_TITLE) ?: info.tags.firstOrNull { it.startsWith(TAG_TITLE) }?.removePrefix(TAG_TITLE)
+            return com.downloadforge.app.ui.model.YtDlpRun(
+                info.id.toString(), url, title, p.getInt(KEY_PERCENT, 0),
+                speedBytes = p.getLong(KEY_SPEED, 0L),
+                waiting = info.state != androidx.work.WorkInfo.State.RUNNING,
+                totalBytes = p.getLong(KEY_TOTAL, 0L),
+            )
+        }
+
         fun enqueue(
             context: Context, url: String, height: Int? = null, format: String? = null, label: String? = null,
             directory: String? = null, name: String? = null, title: String? = null,
@@ -216,7 +268,12 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             val request = OneTimeWorkRequestBuilder<YtDlpDownloadWorker>()
                 .setInputData(data)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                // A run waiting for a parallel-download slot asks again every 10 s.
+                .setBackoffCriteria(androidx.work.BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
                 .addTag(TAG)
+                // WorkManager shows a waiting run's tags but not its input: the list reads them.
+                .addTag(TAG_URL + url)
+                .apply { title?.ifBlank { null }?.let { addTag(TAG_TITLE + it) } }
                 .build()
             // One run per link and quality: sharing the same link twice does not download it twice,
             // but the same video in another quality is a separate download.

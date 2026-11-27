@@ -189,9 +189,13 @@ fun TotalSpeedCard(totals: Totals, modifier: Modifier = Modifier) {
 /** The mono line under a name: sizes and speed, "Queued · 2.1 GB", "Saved to Downloads · 142 MB". */
 @Composable
 fun rowMeta(row: DownloadRow): String = when (row.kind) {
-    RowKind.RUNNING -> stringResource(R.string.meta_running, row.sizeText, row.speedText)
-    RowKind.QUEUED -> if (row.sizeText.isEmpty()) stringResource(R.string.meta_queued_only) else stringResource(R.string.meta_queued, row.sizeText)
-    RowKind.PAUSED -> stringResource(R.string.meta_paused, row.sizeText)
+    RowKind.RUNNING -> stringResource(R.string.meta_running, row.progressText, row.speedText)
+    RowKind.QUEUED -> when {
+        row.pending -> stringResource(R.string.meta_pending)
+        row.sizeText.isEmpty() -> stringResource(R.string.meta_queued_only)
+        else -> stringResource(R.string.meta_queued, row.sizeText)
+    }
+    RowKind.PAUSED -> stringResource(R.string.meta_paused, row.progressText)
     RowKind.DONE -> stringResource(R.string.meta_done, folderLabel(row.directory), row.sizeText)
     RowKind.FAILED -> failureText(row)
 }
