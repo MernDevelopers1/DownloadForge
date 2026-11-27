@@ -81,6 +81,7 @@ import com.downloadforge.app.ui.components.DfLogo
 import com.downloadforge.app.ui.model.DownloadRow
 import com.downloadforge.app.ui.model.DownloadRows
 import com.downloadforge.app.ui.model.RowAction
+import com.downloadforge.app.ui.model.Selection
 import com.downloadforge.app.ui.screens.AddDownloadContent
 import com.downloadforge.app.ui.screens.DetailActions
 import com.downloadforge.app.ui.screens.DetailScreen
@@ -255,6 +256,10 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
     var addOpen by rememberSaveable { mutableStateOf(false) }
     var addPaste by rememberSaveable { mutableStateOf(false) }
     var deleteRow by remember { mutableStateOf<DownloadRow?>(null) }
+    // Multi-select (user request 2026-11-27): ids of the picked rows; rows that disappear drop out.
+    var selection by rememberSaveable(stateSaver = SelectionSaver) { mutableStateOf(emptySet<String>()) }
+    val picked = Selection.rows(rows, selection)
+    var deleteMany by remember { mutableStateOf<List<DownloadRow>?>(null) }
 
     LaunchedEffect(request) {
         val r = request ?: return@LaunchedEffect
@@ -273,7 +278,19 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
     val listActions = DownloadsActions(
         onTab = viewModel::setTab, onQuery = viewModel::setQuery, onSearch = viewModel::setSearching,
         onOpenRow = { detailId = it.id }, onRowAction = ::rowAction, onRemove = { deleteRow = it },
+        onSelect = { selection = it },
+        onStartSelected = {
+            Selection.targets(rows, selection).start.forEach { if (it.action == RowAction.RETRY) viewModel.retry(it.id) else viewModel.startDownload(it.id) }
+            selection = emptySet()
+        },
+        onPauseSelected = {
+            Selection.targets(rows, selection).pause.forEach { viewModel.pauseDownload(it.id) }
+            selection = emptySet()
+        },
+        onDeleteSelected = { deleteMany = Selection.targets(rows, selection).delete },
     )
+    // Back leaves selection mode before it leaves the screen.
+    BackHandler(enabled = picked.isNotEmpty() && screen == Screen.DOWNLOADS) { selection = emptySet() }
 
     // The open detail: live progress while running, else the engine's last snapshot (connections).
     val summary = downloads.find { it.id == detailId }
@@ -344,7 +361,7 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
                     Screen.DOWNLOADS -> {
                         DownloadsScreen(
                             rows, tab, query, searching, listActions,
-                            Modifier.weight(0.45f).fillMaxHeight(), selectedId = detailId, showLogo = false
+                            Modifier.weight(0.45f).fillMaxHeight(), selectedId = detailId, showLogo = false, selection = selection
                         )
                         VerticalDivider(color = c.border)
                         Box(Modifier.weight(0.55f).fillMaxHeight().testTag("detail-pane")) {
@@ -384,7 +401,8 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
                     }
                 },
                 floatingActionButton = {
-                    if (screen == Screen.DOWNLOADS) {
+                    // While rows are selected, the selection bar takes the bottom of the list.
+                    if (screen == Screen.DOWNLOADS && picked.isEmpty()) {
                         ExtendedFloatingActionButton(
                             onClick = { addOpen = true; addPaste = false },
                             containerColor = c.primary, contentColor = c.onPrimary,
@@ -397,7 +415,7 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
             ) { padding ->
                 val m = Modifier.padding(padding)
                 when (screen) {
-                    Screen.DOWNLOADS -> DownloadsScreen(rows, tab, query, searching, listActions, m.statusBarsPadding())
+                    Screen.DOWNLOADS -> DownloadsScreen(rows, tab, query, searching, listActions, m.statusBarsPadding(), selection = selection)
                     Screen.QUEUES -> queuesContent(m.statusBarsPadding())
                     Screen.SETTINGS -> settingsContent(m.statusBarsPadding())
                 }
@@ -423,6 +441,15 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
                     addOpen = false
                 }
             )
+        }
+    }
+
+    deleteMany?.let { many ->
+        DeleteManyDialog(many.size, onDismiss = { deleteMany = null }) { alsoFiles ->
+            many.forEach { viewModel.removeDownload(it.id, deleteFile = alsoFiles) }
+            if (many.any { it.id == detailId }) detailId = null
+            selection = emptySet()
+            deleteMany = null
         }
     }
 
@@ -479,6 +506,27 @@ private fun SettingsPage(viewModel: DownloadViewModel, modifier: Modifier) {
             onUpdateExtractor = viewModel::updateExtractor,
         ),
         modifier
+    )
+}
+
+/** Saves the multi-select across rotation and process death. */
+private val SelectionSaver = androidx.compose.runtime.saveable.Saver<Set<String>, ArrayList<String>>(
+    save = { ArrayList(it) }, restore = { it.toSet() }
+)
+
+@Composable
+private fun DeleteManyDialog(count: Int, onDismiss: () -> Unit, onDelete: (alsoFiles: Boolean) -> Unit) {
+    val c = LocalDfColours.current
+    var alsoFiles by remember { mutableStateOf(true) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.delete_many_title, count)) },
+        text = { CheckRow(stringResource(R.string.delete_also_files), alsoFiles, { alsoFiles = it }) },
+        confirmButton = {
+            TextButton(onClick = { onDelete(alsoFiles) }) { Text(stringResource(R.string.action_delete), color = c.dangerText, fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
+        modifier = Modifier.testTag("delete-many-dialog")
     )
 }
 

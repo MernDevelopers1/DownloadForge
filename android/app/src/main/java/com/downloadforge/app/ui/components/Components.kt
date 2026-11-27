@@ -92,6 +92,10 @@ object DfIcons {
     val Bell = icon("bell", "M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 20a2 2 0 0 0 4 0", stroke = true)
     val Retry = icon("retry", "M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7", stroke = true)
 
+    // Multi-select on the Downloads list.
+    val SelectAll = icon("select-all", "M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM8 12l3 3 5-6", stroke = true)
+    val Trash = icon("trash", "M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13M10 11v5M14 11v5", stroke = true)
+
     // Accounts screen.
     val Shield = icon("shield", "M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6zM8.5 12l2.5 2.5 4.5-5", stroke = true)
     val Lock = icon("lock", "M8 11V8a4 4 0 0 1 8 0v3M6 11h12v9H6z", stroke = true)

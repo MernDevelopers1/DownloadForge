@@ -85,6 +85,13 @@
     <string name="status_failed">Failed</string>
     <string name="delete_title">Delete %1$s?</string>
     <string name="delete_also_file">Also delete the file</string>
+    <string name="delete_many_title">Delete %1$d downloads?</string>
+    <string name="delete_also_files">Also delete the files</string>
+    <string name="selection_count">%1$d selected</string>
+    <string name="selection_clear">Clear selection</string>
+    <string name="selection_all">Select all</string>
+    <string name="selection_none">Deselect all</string>
+    <string name="selection_select">Select</string>
 
     <!-- Queues (board MobQueues) -->
     <string name="queues_title">Queues</string>

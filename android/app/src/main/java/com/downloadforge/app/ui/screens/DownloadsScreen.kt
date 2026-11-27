@@ -1,6 +1,20 @@
 package com.downloadforge.app.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
+import com.downloadforge.app.ui.model.Selection
+import com.downloadforge.app.ui.model.SelectionTargets
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -70,6 +84,11 @@ class DownloadsActions(
     val onOpenRow: (DownloadRow) -> Unit = {},
     val onRowAction: (DownloadRow) -> Unit = {},
     val onRemove: (DownloadRow) -> Unit = {},
+    /** Multi-select: the new set of selected ids (long-press starts it, taps add and remove). */
+    val onSelect: (Set<String>) -> Unit = {},
+    val onStartSelected: () -> Unit = {},
+    val onPauseSelected: () -> Unit = {},
+    val onDeleteSelected: () -> Unit = {},
 )
 
 /** Board "MobDownloads": header, total-speed card, filter chips, one card per download. */
@@ -83,12 +102,21 @@ fun DownloadsScreen(
     modifier: Modifier = Modifier,
     selectedId: String? = null,
     showLogo: Boolean = true,
+    selection: Set<String> = emptySet(),
 ) {
     val c = LocalDfColours.current
     val shown = DownloadRows.filter(rows, tab, if (searching) query else "")
     val totals = DownloadRows.totals(rows)
+    val picked = Selection.rows(rows, selection)
+    val selecting = picked.isNotEmpty()
+    // In selection mode a tap adds or removes the row; otherwise it opens it. A long-press always selects.
+    val tap: (DownloadRow) -> Unit = { row -> if (selecting) actions.onSelect(Selection.toggle(selection, row.id)) else actions.onOpenRow(row) }
+    val longPress: (DownloadRow) -> Unit = { row -> actions.onSelect(Selection.toggle(selection, row.id)) }
     Column(modifier.fillMaxSize().background(c.background).testTag("downloads-screen")) {
-        Row(
+        if (selecting) {
+            SelectionHeader(picked.size, allShownPicked = shown.isNotEmpty() && shown.all { it.id in selection },
+                onClear = { actions.onSelect(emptySet()) }, onToggleAll = { actions.onSelect(Selection.toggleAll(selection, shown)) })
+        } else Row(
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -146,15 +174,104 @@ fun DownloadsScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(shown, key = { it.id }) { row ->
+                    val check = if (selecting) row.id in selection else null
                     if (row.kind == RowKind.FAILED) {
-                        FailedCard(row, onRetry = { actions.onRowAction(row) }, onRemove = { actions.onRemove(row) }, onOpen = { actions.onOpenRow(row) })
+                        FailedCard(row, onRetry = { actions.onRowAction(row) }, onRemove = { actions.onRemove(row) }, onOpen = { tap(row) },
+                            checked = check, onLongPress = { longPress(row) })
                     } else {
-                        DownloadCard(row, selected = row.id == selectedId, onOpen = { actions.onOpenRow(row) }, onAction = { actions.onRowAction(row) })
+                        DownloadCard(row, selected = check ?: (row.id == selectedId), onOpen = { tap(row) }, onAction = { actions.onRowAction(row) },
+                            checked = check, onLongPress = { longPress(row) })
                     }
                 }
             }
         }
+        if (selecting) SelectionBar(Selection.targets(rows, selection), actions)
     }
+}
+
+/** Replaces the title while rows are selected: clear, "3 selected", select all. */
+@Composable
+private fun SelectionHeader(count: Int, allShownPicked: Boolean, onClear: () -> Unit, onToggleAll: () -> Unit) {
+    val c = LocalDfColours.current
+    Row(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 8.dp).testTag("selection-header"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        RoundIconButton(DfIcons.Close, stringResource(R.string.selection_clear), onClear)
+        Spacer(Modifier.width(12.dp))
+        Text(
+            stringResource(R.string.selection_count, count), fontSize = 22.sp, fontWeight = FontWeight.Bold, color = c.text,
+            modifier = Modifier.weight(1f).semantics { heading(); liveRegion = LiveRegionMode.Polite }
+        )
+        RoundIconButton(
+            DfIcons.SelectAll, stringResource(if (allShownPicked) R.string.selection_none else R.string.selection_all), onToggleAll,
+            modifier = Modifier.testTag("select-all")
+        )
+    }
+}
+
+/** The actions for the selected rows; each shows how many rows it will act on. */
+@Composable
+private fun SelectionBar(targets: SelectionTargets, actions: DownloadsActions) {
+    val c = LocalDfColours.current
+    Row(
+        Modifier.fillMaxWidth().background(c.backgroundDeep).padding(horizontal = 8.dp, vertical = 6.dp).testTag("selection-bar"),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        SelectionAction(DfIcons.Play, stringResource(R.string.action_start), targets.start.size, c.text, actions.onStartSelected, "selection-start")
+        SelectionAction(DfIcons.Pause, stringResource(R.string.action_pause), targets.pause.size, c.text, actions.onPauseSelected, "selection-pause")
+        SelectionAction(DfIcons.Trash, stringResource(R.string.action_delete), targets.delete.size, c.dangerText, actions.onDeleteSelected, "selection-delete")
+    }
+}
+
+@Composable
+private fun RowScope.SelectionAction(icon: ImageVector, label: String, count: Int, colour: Color, onClick: () -> Unit, tag: String) {
+    val c = LocalDfColours.current
+    val enabled = count > 0
+    val tint = if (enabled) colour else c.muted.copy(alpha = 0.5f)
+    Column(
+        Modifier.weight(1f).heightIn(min = 56.dp).clip(DfControlShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(vertical = 6.dp).testTag(tag),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.height(4.dp))
+        Text(if (enabled) "$label ($count)" else label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = tint)
+    }
+}
+
+/** In selection mode the file badge becomes a check box: filled when the row is picked. */
+@Composable
+private fun BadgeOrCheck(row: DownloadRow, checked: Boolean?) {
+    val c = LocalDfColours.current
+    if (checked == null) {
+        ExtBadge(row.ext)
+    } else {
+        Box(
+            Modifier.size(40.dp).clip(DfControlShape)
+                .background(if (checked) c.primary else c.raised)
+                .border(1.5.dp, if (checked) c.primary else c.muted, DfControlShape),
+            contentAlignment = Alignment.Center
+        ) {
+            if (checked) Icon(DfIcons.Done, contentDescription = null, tint = c.onPrimary, modifier = Modifier.size(22.dp))
+        }
+    }
+}
+
+/** Tap and long-press, plus what TalkBack says: "selected"/"not selected" while selecting. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun Modifier.rowGestures(checked: Boolean?, onOpen: () -> Unit, onLongPress: () -> Unit): Modifier {
+    val haptics = LocalHapticFeedback.current
+    val selectLabel = stringResource(R.string.selection_select)
+    return this
+        .combinedClickable(
+            onClick = onOpen,
+            onLongClickLabel = selectLabel,
+            onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); onLongPress() },
+        )
+        .then(if (checked != null) Modifier.semantics { selected = checked } else Modifier)
 }
 
 @Composable
@@ -211,18 +328,21 @@ fun failureText(row: DownloadRow): String {
 fun folderLabel(directory: String): String = DownloadRows.folderName(directory) ?: stringResource(R.string.folder_downloads)
 
 @Composable
-fun DownloadCard(row: DownloadRow, selected: Boolean, onOpen: () -> Unit, onAction: () -> Unit) {
+fun DownloadCard(
+    row: DownloadRow, selected: Boolean, onOpen: () -> Unit, onAction: () -> Unit,
+    checked: Boolean? = null, onLongPress: () -> Unit = {},
+) {
     val c = LocalDfColours.current
     Column(
         Modifier.fillMaxWidth().clip(DfCardShape)
             .background(if (selected) c.selection else c.surface)
             .border(1.dp, if (selected) c.primary else c.border, DfCardShape)
-            .clickable(onClick = onOpen)
+            .rowGestures(checked, onOpen, onLongPress)
             .padding(14.dp)
             .testTag("row-${row.id}")
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            ExtBadge(row.ext)
+            BadgeOrCheck(row, checked)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(row.name, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -236,7 +356,8 @@ fun DownloadCard(row: DownloadRow, selected: Boolean, onOpen: () -> Unit, onActi
                 RowAction.RETRY -> DfIcons.Retry to R.string.action_retry
                 RowAction.STOP -> DfIcons.Close to R.string.action_cancel
             }
-            RoundIconButton(icon, "${stringResource(label)} ${row.name}", onAction)
+            // While selecting, the bar below acts on the rows; the row's own button is hidden.
+            if (checked == null) RoundIconButton(icon, "${stringResource(label)} ${row.name}", onAction)
         }
         Spacer(Modifier.height(12.dp))
         SegmentBar(row.blocks)
@@ -245,25 +366,31 @@ fun DownloadCard(row: DownloadRow, selected: Boolean, onOpen: () -> Unit, onActi
 
 /** Board "MobEmpty": the failed download stays on top in the warning colours. */
 @Composable
-fun FailedCard(row: DownloadRow, onRetry: () -> Unit, onRemove: () -> Unit, onOpen: () -> Unit) {
+fun FailedCard(
+    row: DownloadRow, onRetry: () -> Unit, onRemove: () -> Unit, onOpen: () -> Unit,
+    checked: Boolean? = null, onLongPress: () -> Unit = {},
+) {
     val c = LocalDfColours.current
     Column(
-        Modifier.fillMaxWidth().clip(DfCardShape).background(c.warningBg)
-            .border(1.dp, c.warningText, DfCardShape).clickable(onClick = onOpen).padding(14.dp)
+        Modifier.fillMaxWidth().clip(DfCardShape).background(if (checked == true) c.selection else c.warningBg)
+            .border(1.dp, if (checked == true) c.primary else c.warningText, DfCardShape)
+            .rowGestures(checked, onOpen, onLongPress).padding(14.dp)
             .testTag("failed-${row.id}")
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            ExtBadge(row.ext)
+            BadgeOrCheck(row, checked)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(row.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(rowMeta(row), fontSize = 12.sp, color = c.warningText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(rowMeta(row), fontSize = 12.sp, color = if (checked == true) c.text else c.warningText, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
-        Spacer(Modifier.height(12.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PrimaryButton(stringResource(R.string.action_retry), onRetry, Modifier.weight(1f))
-            SecondaryButton(stringResource(R.string.action_remove), onRemove, Modifier.weight(1f))
+        if (checked == null) {
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrimaryButton(stringResource(R.string.action_retry), onRetry, Modifier.weight(1f))
+                SecondaryButton(stringResource(R.string.action_remove), onRemove, Modifier.weight(1f))
+            }
         }
     }
 }
