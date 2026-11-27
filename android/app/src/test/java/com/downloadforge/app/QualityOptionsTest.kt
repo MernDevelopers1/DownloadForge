@@ -128,6 +128,17 @@ class QualityOptionsTest {
         assertEquals("1 KB", QualityOptions.humanSize(1))
     }
 
+    // User report 2026-11-25: a playlist entry handed to the engine was saved as
+    // "034 - Purani Jeans - Ali Haider _pakipop.com_" with no extension, so no app could open it.
+    @Test
+    fun aGivenNameGetsTheFormatsExtension() {
+        val o = QualityOptions.build(listOf(f("18", 640, 360), f("140", null, null, v = "none", ext = "m4a")))
+        assertEquals("034 - Purani Jeans - Ali Haider _pakipop.com_.m4a", QualityOptions.withExtension("034 - Purani Jeans - Ali Haider _pakipop.com_", o[1]))
+        assertEquals("001 - Clip.mp4", QualityOptions.withExtension("001 - Clip", o[0]))
+        assertEquals("song.M4A", QualityOptions.withExtension("song.M4A", o[1]))
+        assertEquals("Clip [360p].mp4", QualityOptions.withExtension("Clip [360p].mp4", o[0]))
+    }
+
     @Test
     fun fileNamesCarryTheQuality() {
         val o = QualityOptions.build(listOf(f("18", 640, 360), f("140", null, null, v = "none", ext = "m4a")))

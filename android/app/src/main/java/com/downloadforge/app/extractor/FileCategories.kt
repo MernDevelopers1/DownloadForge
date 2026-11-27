@@ -21,8 +21,16 @@ object FileCategories {
         return byExtension[ext] ?: "General"
     }
 
+    /** Settings > "Sort into category folders" (Phase 13); the app points it at the setting. */
+    @Volatile
+    var enabled: () -> Boolean = { true }
+
+    /** [base]/[folder] while sorting is on, else [base]. */
+    fun typeDir(base: String, folder: String): String = if (enabled()) java.io.File(base, folder).path else base
+
     /** [base]/<type folder> for a file called [filename], or for [url]'s last path segment. */
     fun dirFor(base: String, filename: String?, url: String?): String {
+        if (!enabled()) return base
         val name = filename?.ifBlank { null }
             ?: url?.substringBefore('?')?.substringBefore('#')?.substringAfterLast('/')
             ?: ""

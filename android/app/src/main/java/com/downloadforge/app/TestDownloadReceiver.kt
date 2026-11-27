@@ -41,7 +41,7 @@ class TestDownloadReceiver : BroadcastReceiver() {
             }
             "com.downloadforge.app.TEST_SCHEDULE" -> {
                 val delaySeconds = intent.getLongExtra("delay_seconds", 5L)
-                DownloadScheduleWorker.schedule(context, delaySeconds)
+                DownloadScheduleWorker.enqueue(context, delaySeconds)
                 Log.i("TestReceiver", "Scheduled DownloadScheduleWorker with delay $delaySeconds s")
             }
         }

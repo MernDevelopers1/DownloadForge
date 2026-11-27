@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.downloadforge.app.DownloadForgeApplication
@@ -36,7 +37,7 @@ class DownloadForegroundService : Service(), AndroidDownloadListener {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // startForegroundService() requires startForeground() within seconds, whatever happens
         // next; waiting for the first progress event crashed the app (Phase 10 review, on a phone).
-        goForeground(buildNotification(null))
+        goForeground(buildNotification(activeJobs.values.toList().ifEmpty { null }))
 
         val action = intent?.action
         val jobId = intent?.getStringExtra(EXTRA_JOB_ID)
@@ -88,7 +89,7 @@ class DownloadForegroundService : Service(), AndroidDownloadListener {
 
     private fun placeholder(id: String) = AndroidJobProgress(
         jobId = id, status = "downloading", totalBytes = 0uL, downloadedBytes = 0uL,
-        speedBytesPerSec = 0uL, percent = 0.0, filename = "Starting download…",
+        speedBytesPerSec = 0uL, percent = 0.0, filename = getString(com.downloadforge.app.R.string.notif_preparing),
         finalPath = null, errorCode = null, errorMessage = null, segments = emptyList()
     )
 
@@ -140,67 +141,59 @@ class DownloadForegroundService : Service(), AndroidDownloadListener {
     }
 
     private fun updateNotification() {
-        val job = activeJobs.values.firstOrNull() ?: return
+        if (activeJobs.isEmpty()) return
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        manager.notify(NOTIFICATION_ID, buildNotification(job))
+        manager.notify(NOTIFICATION_ID, buildNotification(activeJobs.values.toList()))
     }
 
-    private fun buildNotification(job: AndroidJobProgress?): Notification {
-        if (job == null) {
-            return NotificationCompat.Builder(this, DownloadForgeApplication.CHANNEL_DOWNLOADS)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle("DownloadForge")
-                .setContentText("Preparing downloads…")
+    /**
+     * Board "MobNotification": the total speed (or the file when "Show speed in notification" is
+     * off), the fastest file with its percentage, a progress bar, and Pause all | Cancel | Open.
+     */
+    private fun buildNotification(jobs: List<AndroidJobProgress>?): Notification {
+        val accent = com.downloadforge.app.ui.theme.DfLightColours.primary.toArgb()
+        val openPending = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val summary = jobs?.let { NotificationModel.progress(it) }
+        val builder = NotificationCompat.Builder(this, DownloadForgeApplication.CHANNEL_DOWNLOADS)
+            .setSmallIcon(com.downloadforge.app.R.drawable.ic_stat_download)
+            .setColor(accent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openPending)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+        if (summary == null) {
+            return builder.setContentTitle(getString(com.downloadforge.app.R.string.app_name))
+                .setContentText(getString(com.downloadforge.app.R.string.notif_preparing))
                 .setProgress(0, 0, true)
-                .setOngoing(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
                 .build()
         }
-        val totalMb = job.totalBytes.toLong().toDouble() / (1024 * 1024)
-        val downloadedMb = job.downloadedBytes.toLong().toDouble() / (1024 * 1024)
-        val speedKb = (job.speedBytesPerSec / 1024uL).toLong()
+        val showSpeed = com.downloadforge.app.storage.AppSettings.get(this).showSpeedInNotification.value
+        val title = if (showSpeed) summary.speedText else summary.name
+        val text = getString(com.downloadforge.app.R.string.notif_file_percent, if (showSpeed) summary.name else summary.sizeText, summary.percent)
+        if (summary.count > 1) builder.setSubText(getString(com.downloadforge.app.R.string.notif_n_downloads, summary.count))
 
-        val contentText = if (totalMb > 0) {
-            String.format("%.1f / %.1f MB (%.1f%%) • %d KB/s", downloadedMb, totalMb, job.percent, speedKb)
-        } else {
-            String.format("%.1f MB • %d KB/s", downloadedMb, speedKb)
-        }
-
-        val openIntent = Intent(this, MainActivity::class.java)
-        val pendingOpen = PendingIntent.getActivity(
-            this, 0, openIntent,
+        val pauseAll = PendingIntent.getBroadcast(
+            this, 1, ControlReceiver.pauseAllIntent(this),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
-        val pauseIntent = Intent(this, DownloadForegroundService::class.java).apply {
-            action = ACTION_PAUSE
-            putExtra(EXTRA_JOB_ID, job.jobId)
-        }
-        val pendingPause = PendingIntent.getService(
-            this, 1, pauseIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         val cancelIntent = Intent(this, DownloadForegroundService::class.java).apply {
             action = ACTION_CANCEL
-            putExtra(EXTRA_JOB_ID, job.jobId)
+            putExtra(EXTRA_JOB_ID, summary.jobId)
         }
         val pendingCancel = PendingIntent.getService(
             this, 2, cancelIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
-        val isIndeterminate = job.totalBytes == 0uL
-        return NotificationCompat.Builder(this, DownloadForgeApplication.CHANNEL_DOWNLOADS)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(job.filename)
-            .setContentText(contentText)
-            .setProgress(100, job.percent.toInt(), isIndeterminate)
-            .setOngoing(true)
-            .setContentIntent(pendingOpen)
-            .addAction(android.R.drawable.ic_media_pause, "Pause", pendingPause)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", pendingCancel)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+        return builder
+            .setContentTitle(title)
+            .setContentText(text)
+            .setProgress(100, summary.percent, summary.indeterminate)
+            .addAction(0, getString(com.downloadforge.app.R.string.notif_pause_all), pauseAll)
+            .addAction(0, getString(com.downloadforge.app.R.string.action_cancel), pendingCancel)
+            .addAction(0, getString(com.downloadforge.app.R.string.action_open), openPending)
             .build()
     }
 

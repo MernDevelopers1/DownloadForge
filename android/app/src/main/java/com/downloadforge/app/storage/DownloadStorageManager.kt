@@ -17,7 +17,6 @@ object DownloadStorageManager {
     private const val PREFS_NAME = "downloadforge_settings"
     private const val KEY_DOWNLOAD_DIR = "custom_download_dir"
     private const val KEY_DEFAULT_CONNS = "default_connections"
-    private const val KEY_SCHEDULE_DELAY_MINS = "schedule_delay_mins"
 
     /**
      * Returns the target directory for writing downloads directly.
@@ -68,18 +67,6 @@ object DownloadStorageManager {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putInt(KEY_DEFAULT_CONNS, connections.coerceIn(1, 32))
-            .apply()
-    }
-
-    fun getScheduleDelayMinutes(context: Context): Int {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getInt(KEY_SCHEDULE_DELAY_MINS, 15)
-    }
-
-    fun setScheduleDelayMinutes(context: Context, minutes: Int) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putInt(KEY_SCHEDULE_DELAY_MINS, minutes.coerceAtLeast(1))
             .apply()
     }
 
