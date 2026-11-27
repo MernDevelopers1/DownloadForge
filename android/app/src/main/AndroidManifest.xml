@@ -46,7 +46,7 @@
         <activity
             android:name=".CookieLoginActivity"
             android:exported="false"
-            android:label="Sign in to sites" />
+            android:label="@string/accounts_title" />
 
         <service
             android:name=".service.DownloadForegroundService"

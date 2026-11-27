@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Accounts screen and its sign-in browser (CookieLoginActivity). -->
+<resources>
+    <string name="accounts_title">Accounts</string>
+    <string name="accounts_hero_title">Sign in once, download more</string>
+    <string name="accounts_hero_body">Private posts, stories and videos that ask you to sign in download like any other link.</string>
+    <string name="accounts_count">%1$d of %2$d signed in</string>
+    <string name="accounts_none">Not signed in yet</string>
+    <string name="accounts_sites">SITES</string>
+    <string name="accounts_signed_in">Signed in</string>
+    <string name="accounts_sign_in">Sign in</string>
+    <string name="accounts_open_site">Open %1$s</string>
+    <string name="accounts_sign_out">Sign out</string>
+    <string name="accounts_more">More options for %1$s</string>
+    <string name="accounts_sign_out_all">Sign out of all sites</string>
+    <string name="accounts_privacy_title">Stays on this phone</string>
+    <string name="accounts_privacy">Sessions are kept in a private file that only the video downloader reads. Nothing is sent anywhere else.</string>
+    <string name="accounts_back">Back</string>
+    <string name="accounts_saved">Signed-in sessions saved for downloads</string>
+    <string name="accounts_saved_none">No signed-in session found</string>
+    <string name="accounts_signed_out_all">Signed out of all sites</string>
+    <string name="accounts_signed_out">Signed out of %1$s</string>
+    <string name="accounts_sign_out_partial">%1$s still has a session. Use Sign out of all sites.</string>
+
+    <string name="site_instagram_blurb">Private posts, stories and reels</string>
+    <string name="site_tiktok_blurb">Age-restricted and private videos</string>
+    <string name="site_facebook_blurb">Group videos and private posts</string>
+    <string name="site_youtube_blurb">Age checks and bot checks</string>
+    <string name="site_x_blurb">Videos from protected accounts</string>
+
+    <string name="signin_title">Sign in to %1$s</string>
+    <string name="signin_hint">Sign in as you usually do. DownloadForge notices when you are in.</string>
+    <string name="signin_success">Signed in to %1$s</string>
+    <string name="signin_success_body">Downloads can now use this session.</string>
+    <string name="signin_done">Done</string>
+    <string name="signin_close">Close</string>
+    <string name="signin_reload">Reload</string>
+    <string name="signin_secure">Secure connection</string>
+    <string name="signin_not_secure">Not secure</string>
+</resources>

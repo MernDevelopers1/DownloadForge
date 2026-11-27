@@ -91,6 +91,16 @@ object DfIcons {
     val Close = icon("close", "M6 6l12 12M18 6L6 18", stroke = true)
     val Bell = icon("bell", "M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 20a2 2 0 0 0 4 0", stroke = true)
     val Retry = icon("retry", "M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7", stroke = true)
+
+    // Accounts screen.
+    val Shield = icon("shield", "M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6zM8.5 12l2.5 2.5 4.5-5", stroke = true)
+    val Lock = icon("lock", "M8 11V8a4 4 0 0 1 8 0v3M6 11h12v9H6z", stroke = true)
+    val Chevron = icon("chevron", "M9 6l6 6-6 6", stroke = true)
+    val More = icon("more", "M12 5h.01M12 12h.01M12 19h.01", stroke = true, width = 3f)
+
+    // Sign-in site glyphs: plain shapes on the brand-coloured tiles, not the sites' logos.
+    val Camera = icon("camera", "M8 3.5h8a4.5 4.5 0 0 1 4.5 4.5v8a4.5 4.5 0 0 1-4.5 4.5H8A4.5 4.5 0 0 1 3.5 16V8A4.5 4.5 0 0 1 8 3.5zM15.5 12a3.5 3.5 0 1 1-7 0a3.5 3.5 0 1 1 7 0zM17 7h.01", stroke = true)
+    val Note = icon("note", "M14 3.5v11a3.5 3.5 0 1 1-3.5-3.5M14 3.5c.6 2.6 2.4 4.4 5 5", stroke = true, width = 2.4f)
 }
 
 @Composable

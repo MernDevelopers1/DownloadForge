@@ -69,3 +69,17 @@ val DfLightColours = DfColours(
 
 const val DF_RADIUS_CONTROL_DP = 12
 const val DF_RADIUS_CARD_DP = 16
+
+/** Sign-in site tile colours: the same in both themes (tokens.json "brand"). */
+object DfBrand {
+    val onBrand = Color(0xFFFFFFFF)
+    val facebook = Color(0xFF1877F2)
+    val instagramStart = Color(0xFFF58529)
+    val instagramMid = Color(0xFFDD2A7B)
+    val instagramEnd = Color(0xFF8134AF)
+    val youtube = Color(0xFFFF0000)
+    val tiktok = Color(0xFF111111)
+    val tiktokCyan = Color(0xFF25F4EE)
+    val tiktokPink = Color(0xFFFE2C55)
+    val x = Color(0xFF000000)
+}

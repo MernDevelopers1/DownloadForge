@@ -164,7 +164,22 @@ def android(tokens, themes) -> str:
         out += [")", ""]
     out += [f"const val DF_RADIUS_CONTROL_DP = {tokens['radius']['control']}",
             f"const val DF_RADIUS_CARD_DP = {tokens['radius']['card']}", ""]
+    brand = brand_colours(tokens)
+    if brand:
+        out += ["/** Sign-in site tile colours: the same in both themes (tokens.json \"brand\"). */",
+                "object DfBrand {"]
+        out += [f"    val {k} = Color(0xFF{v[1:]})" for k, v in brand.items()]
+        out += ["}", ""]
     return "\n".join(out)
+
+
+def brand_colours(tokens) -> dict:
+    """The theme-independent "brand" group: #RRGGBB values, "$comment" keys skipped."""
+    brand = {k: v for k, v in tokens.get("brand", {}).items() if not k.startswith("$")}
+    for k, v in brand.items():
+        if not (isinstance(v, str) and len(v) == 7 and v[0] == "#" and all(c in "0123456789abcdefABCDEF" for c in v[1:])):
+            raise SystemExit(f"brand.{k}: expected #RRGGBB, got {v!r}")
+    return {k: v.upper() for k, v in brand.items()}
 
 
 def snake(k: str) -> str:
