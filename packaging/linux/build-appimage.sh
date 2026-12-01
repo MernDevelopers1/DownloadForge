@@ -57,6 +57,10 @@ source "${SCRIPT_DIR}/lib.sh"
 df_install_icons "${PROJECT_ROOT}" "${APP_DIR}"
 cp "${PROJECT_ROOT}/assets/branding/hicolor/256x256/downloadforge.png" "${APP_DIR}/downloadforge.png"
 
+# The browser extension. The AppImage mount moves on every start, so the app copies this folder
+# to the user's data folder before telling the user to "Load unpacked" it.
+df_install_extension "${PROJECT_ROOT}" "${APP_DIR}"
+
 # 4. Copy Release Binaries & Libraries (with torrent feature enabled)
 cd "${PROJECT_ROOT}"
 cargo build --release -p download-bridge -p download-ffi --features download-ffi/torrent

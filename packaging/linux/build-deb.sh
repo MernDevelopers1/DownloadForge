@@ -61,6 +61,9 @@ chmod 644 "${TEMP_STAGING}/usr/share/applications/downloadforge.desktop"
 # App icons: every generated hicolor size and the scalable SVG (Phase 13, P13-1).
 df_install_icons "${PROJECT_ROOT}" "${TEMP_STAGING}"
 
+# The browser extension for "Load unpacked" (/usr/share/downloadforge/extension).
+df_install_extension "${PROJECT_ROOT}" "${TEMP_STAGING}"
+
 # Ensure permissions on control directory and files (dpkg-deb requires 0755)
 chmod 755 "${TEMP_STAGING}/DEBIAN"
 chmod 755 "${TEMP_STAGING}/DEBIAN/postinst"
