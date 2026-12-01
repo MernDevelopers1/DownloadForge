@@ -21,6 +21,8 @@
 #include "DownloadCompleteDialog.h"
 #include "NoticeDialog.h"
 #include "AboutDialog.h"
+#include "BrowserIntegration.h"
+#include "ExtensionSetupDialog.h"
 #include <QResizeEvent>
 #include <QStackedWidget>
 #include "DiskCard.h"
@@ -447,6 +449,7 @@ void MainWindow::createMenus()
     downloadsMenu->addAction("Stop Q&ueue", this, &MainWindow::onStopQueue);
 
     auto *helpMenu = menuBar->addMenu("&Help");
+    helpMenu->addAction("Install &Browser Extension...", this, &MainWindow::onInstallExtension);
     helpMenu->addAction("Check for &Updates...", this, &MainWindow::onCheckForUpdates);
     helpMenu->addAction("&About DownloadForge...", this, [this]() {
         AboutDialog dlg(this); // board "About": the real version, not [VERSION]
@@ -1606,9 +1609,7 @@ QWidget* MainWindow::buildEmptyState(QWidget* parent)
     connect(add, &QPushButton::clicked, this, &MainWindow::onAddUrl);
     auto *ext = new QPushButton(tr("Install browser extension"), page);
     ext->setObjectName(QStringLiteral("btnInstallExtension"));
-    connect(ext, &QPushButton::clicked, this, []() {
-        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/%1#browser-extension").arg(UpdateChecker::repository())));
-    });
+    connect(ext, &QPushButton::clicked, this, &MainWindow::onInstallExtension);
     buttons->addWidget(add);
     buttons->addWidget(ext);
     buttons->addStretch(1);
@@ -2175,6 +2176,21 @@ void MainWindow::onPlaylistResolved(int statusCode, const QString& resultJson, c
             .arg(dlg.playlistTitle())
             .arg(dlg.selectedCount()), 5000);
     }
+}
+
+void MainWindow::onInstallExtension()
+{
+    // A packaged install has the bridge next to the app: (re)write the per-user host manifests
+    // with the canonical extension IDs. A development build is left to
+    // bridge/register-linux-hosts.sh, which registers the native-host.sh wrapper instead.
+#if defined(Q_OS_WIN)
+    const QString bridge = QCoreApplication::applicationDirPath() + QStringLiteral("/downloadforge-bridge.exe");
+#else
+    const QString bridge = QCoreApplication::applicationDirPath() + QStringLiteral("/downloadforge-bridge");
+#endif
+    const bool repaired = QFileInfo(bridge).isFile() && BrowserIntegration::repair(bridge);
+    ExtensionSetupDialog dlg(BrowserIntegration::extensionDir(), repaired || BrowserIntegration::isRegistered(), this);
+    dlg.exec();
 }
 
 void MainWindow::onCheckForUpdates()

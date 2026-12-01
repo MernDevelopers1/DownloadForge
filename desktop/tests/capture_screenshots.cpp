@@ -37,6 +37,7 @@
 #include "PowerActionCountdownDialog.h"
 #include "TestHttpServer.h"
 #include "AboutDialog.h"
+#include "ExtensionSetupDialog.h"
 #include "DownloadsTableView.h"
 #include "NoticeDialog.h"
 #include <QMenu>
@@ -189,6 +190,12 @@ int main(int argc, char* argv[])
         g_suffix = pass == 0 ? QStringLiteral("_dark") : QStringLiteral("_light");
         pump(300);
         ok &= save(&win, outDir, "p13_empty_state.png");
+        // "Install browser extension" (the empty state's second button), as a .deb installs it.
+        ExtensionSetupDialog ext(QStringLiteral("/usr/share/downloadforge/extension"), true, &win);
+        ext.show();
+        pump(200);
+        ok &= save(&ext, outDir, "p13_extension_setup.png");
+        ext.close();
     }
     for (int pass = 0; pass < 2; ++pass) {
         applyAppTheme(app, pass == 0 ? Appearance::Dark : Appearance::Light);

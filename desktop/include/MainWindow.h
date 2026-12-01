@@ -93,6 +93,8 @@ private slots:
     void onStartQueue();
     void onStopQueue();
     void onCheckForUpdates();
+    // "Install browser extension": registers the browser connection and shows the add steps.
+    void onInstallExtension();
 
     void onCategorySelected(const QString& category);
     void onDownloadDoubleClicked(const QString& jobId);
