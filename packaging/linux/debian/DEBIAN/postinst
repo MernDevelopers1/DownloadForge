@@ -45,8 +45,8 @@ cat << 'EOF' > "$FIREFOX_NATIVE_DIR/com.downloadforge.nativehost.json" 2>/dev/nu
   "path": "/usr/bin/downloadforge-bridge",
   "type": "stdio",
   "allowed_extensions": [
-    "downloadforge@native.idm",
-    "awesome-downloader@example.com"
+    "downloadforge@native.local",
+    "awesome-downloader@morluto.local"
   ]
 }
 EOF

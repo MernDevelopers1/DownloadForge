@@ -41,6 +41,7 @@
 #include "DialogParts.h"
 #include "NoticeDialog.h"
 #include "AboutDialog.h"
+#include "ExtensionSetupDialog.h"
 #include <QStorageInfo>
 #include "DownloadRowDelegate.h"
 #include <QTreeWidgetItem>
@@ -1780,6 +1781,95 @@ private slots:
         QCOMPARE(root["name"].toString(), QString("com.downloadforge.nativehost"));
         QCOMPARE(root["type"].toString(), QString("stdio"));
         QVERIFY(root["allowed_origins"].toArray().size() >= 2);
+    }
+
+    // "Install browser extension": the unpacked extension is found next to the app in every
+    // layout it ships in (Windows installer, .deb/AppImage, development build).
+    void extensionDirFoundInEveryLayout()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        auto makeExt = [](const QString& dir) {
+            QVERIFY(QDir().mkpath(dir + "/chrome"));
+            QFile f(dir + "/chrome/manifest.json");
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{}");
+        };
+        const QString win = tmp.filePath("win");
+        makeExt(win + "/extension");
+        QCOMPARE(BrowserIntegration::findExtensionDir(win), QDir::cleanPath(win + "/extension"));
+
+        const QString deb = tmp.filePath("deb/usr");
+        QVERIFY(QDir().mkpath(deb + "/bin"));
+        makeExt(deb + "/share/downloadforge/extension");
+        QCOMPARE(BrowserIntegration::findExtensionDir(deb + "/bin"), QDir::cleanPath(deb + "/share/downloadforge/extension"));
+
+        const QString dev = tmp.filePath("dev");
+        QVERIFY(QDir().mkpath(dev + "/desktop/build"));
+        makeExt(dev + "/extension/dist");
+        QCOMPARE(BrowserIntegration::findExtensionDir(dev + "/desktop/build"), QDir::cleanPath(dev + "/extension/dist"));
+
+        // A folder without the Chrome build is not an extension folder.
+        QVERIFY(QDir().mkpath(tmp.filePath("empty/extension/firefox")));
+        QVERIFY(BrowserIntegration::findExtensionDir(tmp.filePath("empty")).isEmpty());
+    }
+
+    // An AppImage's mount moves on every start, so the extension is copied to a stable folder,
+    // and the copy follows the shipped files when they change (an update).
+    void extensionCopyFollowsTheShippedFiles()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString bundled = tmp.filePath("bundled");
+        const QString stable = tmp.filePath("stable");
+        auto write = [](const QString& path, const QByteArray& data) {
+            QVERIFY(QDir().mkpath(QFileInfo(path).absolutePath()));
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(data);
+        };
+        write(bundled + "/chrome/manifest.json", "{\"version\":\"1\"}");
+        write(bundled + "/chrome/background.js", "v1");
+        write(bundled + "/firefox/manifest.json", "{}");
+        // Read-only like the files on the AppImage mount.
+        QFile::setPermissions(bundled + "/chrome/background.js", QFileDevice::ReadOwner);
+
+        QCOMPARE(BrowserIntegration::syncExtensionCopy(bundled, stable), QDir::cleanPath(stable));
+        auto read = [](const QString& path) { QFile f(path); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); };
+        QCOMPARE(read(stable + "/chrome/background.js"), QByteArray("v1"));
+        QCOMPARE(read(stable + "/firefox/manifest.json"), QByteArray("{}"));
+
+        // Same version number, changed script: the copy is still refreshed.
+        QFile::setPermissions(bundled + "/chrome/background.js", QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        write(bundled + "/chrome/background.js", "v2");
+        write(stable + "/stale.js", "old");
+        QCOMPARE(BrowserIntegration::syncExtensionCopy(bundled, stable), QDir::cleanPath(stable));
+        QCOMPARE(read(stable + "/chrome/background.js"), QByteArray("v2"));
+        QVERIFY(!QFile::exists(stable + "/stale.js"));
+    }
+
+    // The dialog shows the folder to load and the Firefox manifest, both copyable; without a
+    // shipped extension it says how to get one instead.
+    void extensionSetupDialogShowsThePaths()
+    {
+        const QString dir = QDir::cleanPath(QDir::tempPath() + "/df-ext");
+        ExtensionSetupDialog dlg(dir, true, nullptr);
+        auto* chrome = dlg.findChild<QLineEdit*>("edtChromeFolder");
+        QVERIFY(chrome);
+        QVERIFY(chrome->isReadOnly());
+        QCOMPARE(chrome->text(), QDir::toNativeSeparators(dir + "/chrome"));
+        QCOMPARE(dlg.findChild<QLineEdit*>("edtFirefoxManifest")->text(),
+                 QDir::toNativeSeparators(dir + "/firefox/manifest.json"));
+        QVERIFY(dlg.findChild<QPushButton*>("btnOpenFolder"));
+        QCOMPARE(dlg.findChild<QLabel*>("lblConnection")->property("dfNote").toString(), QString("success"));
+
+        dlg.findChild<QPushButton*>("btnCopyChromeFolder")->click();
+        QCOMPARE(QGuiApplication::clipboard()->text(), QDir::toNativeSeparators(dir + "/chrome"));
+
+        ExtensionSetupDialog missing(QString(), false, nullptr);
+        QVERIFY(!missing.findChild<QLineEdit*>("edtChromeFolder"));
+        QVERIFY(missing.findChild<QLabel*>("lblMissing"));
+        QCOMPARE(missing.findChild<QLabel*>("lblConnection")->property("dfNote").toString(), QString("warning"));
     }
 
     void browserIntegrationAllowedIdsMatchCanonicalJson()

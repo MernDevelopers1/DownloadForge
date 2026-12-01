@@ -47,5 +47,22 @@ done
 check "scalable icon installed" '[ -s "${icons}/usr/share/icons/hicolor/scalable/apps/downloadforge.svg" ]'
 rm -rf "${icons}"
 
+# 5. The browser extension ships unpacked at a fixed path, for Chrome "Load unpacked" and
+#    Firefox "Load Temporary Add-on". The Chrome build keeps the "key" (the fixed, allowed ID).
+if command -v node >/dev/null 2>&1; then
+    ext="$(mktemp -d)"
+    ( df_install_extension "${LINUX}/../.." "${ext}" ) >/dev/null 2>&1; rc=$?
+    check "extension installed (was ${rc})" '[ "${rc}" -eq 0 ]'
+    base="${ext}/usr/share/downloadforge/extension"
+    check "chrome build has the manifest key" 'grep -q "\"key\"" "${base}/chrome/manifest.json"'
+    check "chrome build has its service worker" '[ -s "${base}/chrome/background.js" ]'
+    check "firefox build has the gecko ID" 'grep -q "downloadforge@native.local" "${base}/firefox/manifest.json"'
+    check "no test files shipped" '[ -z "$(find "${base}" -name "*.test.cjs")" ]'
+    check "install guide shipped" 'grep -q "/usr/share/downloadforge/extension/chrome" "${base}/INSTALL-EXTENSION.txt"'
+    rm -rf "${ext}"
+else
+    echo "SKIP extension: node not found"
+fi
+
 [ "${fails}" -eq 0 ] || { echo "${fails} packaging check(s) failed"; exit 1; }
 echo "all packaging checks passed"

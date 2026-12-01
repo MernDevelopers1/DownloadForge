@@ -2,7 +2,9 @@
 #include "AppPaths.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -229,10 +231,89 @@ bool isRegistered()
     return reg.contains(QStringLiteral("."));
 #else
     const QString home = QDir::homePath();
-    return QFile::exists(home + "/.config/google-chrome/NativeMessagingHosts/com.downloadforge.nativehost.json") ||
+    // The .deb registers system-wide (postinst); the app and the dev script per user.
+    return QFile::exists(QStringLiteral("/etc/opt/chrome/native-messaging-hosts/com.downloadforge.nativehost.json")) ||
+           QFile::exists(QStringLiteral("/usr/lib/mozilla/native-messaging-hosts/com.downloadforge.nativehost.json")) ||
+           QFile::exists(home + "/.config/google-chrome/NativeMessagingHosts/com.downloadforge.nativehost.json") ||
            QFile::exists(home + "/.mozilla/native-messaging-hosts/com.downloadforge.nativehost.json") ||
            QFile::exists(AppPaths::dataDir() + "/NativeMessaging/com.downloadforge.nativehost.json");
 #endif
+}
+
+namespace {
+
+// SHA-256 over every file's relative path and contents (the extension is ~300 KB).
+QByteArray treeHash(const QString& root)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    QStringList files;
+    QDirIterator it(root, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+    while (it.hasNext()) files.append(QDir(root).relativeFilePath(it.next()));
+    files.sort();
+    for (const QString& rel : files) {
+        QFile f(root + "/" + rel);
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        hash.addData(rel.toUtf8());
+        hash.addData(QByteArrayView("\0", 1));
+        hash.addData(f.readAll());
+    }
+    return files.isEmpty() ? QByteArray() : hash.result();
+}
+
+bool copyTree(const QString& from, const QString& to)
+{
+    if (!QDir().mkpath(to)) return false;
+    const QDir src(from);
+    for (const QFileInfo& fi : src.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden)) {
+        const QString target = to + "/" + fi.fileName();
+        if (fi.isDir()) {
+            if (!copyTree(fi.absoluteFilePath(), target)) return false;
+        } else if (!QFile::copy(fi.absoluteFilePath(), target)) {
+            return false;
+        } else {
+            // Files from a read-only mount (AppImage) keep their read-only mode; the next refresh
+            // must be able to replace them.
+            QFile::setPermissions(target, QFile::permissions(target) | QFileDevice::WriteOwner);
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+QString findExtensionDir(const QString& appDir)
+{
+    const QStringList candidates = {
+        appDir + "/extension",
+        appDir + "/../share/downloadforge/extension",
+        appDir + "/../../extension/dist",
+    };
+    for (const QString& c : candidates) {
+        if (QFileInfo(c + "/chrome/manifest.json").isFile()) {
+            return QDir::cleanPath(QFileInfo(c).absoluteFilePath());
+        }
+    }
+    return {};
+}
+
+QString syncExtensionCopy(const QString& bundled, const QString& stable)
+{
+    const QByteArray mine = treeHash(stable);
+    if (!mine.isEmpty() && mine == treeHash(bundled)) return QDir::cleanPath(stable);
+    QDir(stable).removeRecursively();
+    if (!copyTree(bundled, stable)) return {};
+    return QDir::cleanPath(stable);
+}
+
+QString extensionDir()
+{
+    const QString bundled = findExtensionDir(QCoreApplication::applicationDirPath());
+    if (bundled.isEmpty()) return {};
+    // $APPIMAGE is set by the AppImage runtime; its mount point changes on every start.
+    if (qEnvironmentVariableIsSet("APPIMAGE")) {
+        return syncExtensionCopy(bundled, AppPaths::dataDir() + "/browser-extension");
+    }
+    return bundled;
 }
 
 } // namespace BrowserIntegration

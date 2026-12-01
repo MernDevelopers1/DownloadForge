@@ -36,3 +36,24 @@ df_install_icons() {
     done
     install -D -m 644 "${root}/assets/branding/app-logo.svg" "${dest}/usr/share/icons/hicolor/scalable/apps/downloadforge.svg"
 }
+
+# Builds the browser extension (extension/build.mjs) and installs the unpacked Chrome and Firefox
+# folders plus the install guide into <dest>/usr/share/downloadforge/extension. "Load unpacked"
+# needs a folder that stays put; the app's "Install browser extension" dialog points there.
+# The Chrome build keeps the manifest "key", so it gets the ID the native host allows.
+df_install_extension() {
+    local root="$1" dest="$2"
+    local out="${dest}/usr/share/downloadforge/extension"
+    if ! command -v node >/dev/null 2>&1; then
+        echo "error: Node.js is needed to build the browser extension (extension/build.mjs)." >&2
+        exit 3
+    fi
+    node "${root}/extension/build.mjs" --no-zip >/dev/null
+    rm -rf "${out}"
+    mkdir -p "${out}"
+    cp -r "${root}/extension/dist/chrome" "${out}/chrome"
+    cp -r "${root}/extension/dist/firefox" "${out}/firefox"
+    install -m 644 "${root}/packaging/linux/INSTALL-EXTENSION.txt" "${out}/INSTALL-EXTENSION.txt"
+    find "${out}" -type d -exec chmod 755 {} +
+    find "${out}" -type f -exec chmod 644 {} +
+}

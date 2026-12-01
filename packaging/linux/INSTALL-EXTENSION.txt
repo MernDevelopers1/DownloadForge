@@ -1,0 +1,33 @@
+DownloadForge browser extension
+===============================
+
+The package already connected DownloadForge to Chrome, Chromium, Edge, Brave and Firefox.
+You only need to add the extension to your browser once. In DownloadForge, the
+"Install browser extension" button (or Help > Install Browser Extension) shows these
+steps with buttons to copy the folder path.
+
+Chrome, Chromium, Edge or Brave
+-------------------------------
+1. Open the extensions page:
+     Chrome / Chromium:  chrome://extensions
+     Edge:               edge://extensions
+     Brave:              brave://extensions
+2. Turn on "Developer mode" (top right in Chrome and Brave, left side in Edge).
+3. Click "Load unpacked" and choose this folder:
+     /usr/share/downloadforge/extension/chrome
+   (In the folder picker, press Ctrl+L and paste the path.)
+4. The extension ID shown must be:  dbnjkkbpijeedjeobakkomeninodanfi
+5. Click the DownloadForge toolbar icon: the popup should say "Connected to DownloadForge".
+
+The extension stays installed after the browser restarts. Package updates replace the
+files in this folder; the browser picks them up when it restarts (or press the reload
+icon on the extension's card).
+
+Firefox
+-------
+Release Firefox only keeps extensions signed by Mozilla. Until a signed add-on is
+available, you can load it for the current session:
+1. Open about:debugging#/runtime/this-firefox
+2. Click "Load Temporary Add-on..." and choose:
+     /usr/share/downloadforge/extension/firefox/manifest.json
+Firefox removes a temporary add-on when it closes.

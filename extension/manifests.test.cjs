@@ -84,6 +84,15 @@ test('allowed-ids.json is single source of truth and synced with bridge configs'
   assert.ok(nsi.includes('!include "allowed_ids.nsh"'), 'installer.nsi must include allowed_ids.nsh');
   assert.ok(nsi.includes('${ALLOWED_ORIGINS_JSON}'), 'installer.nsi must use ALLOWED_ORIGINS_JSON');
   assert.ok(nsi.includes('${ALLOWED_EXTENSIONS_JSON}'), 'installer.nsi must use ALLOWED_EXTENSIONS_JSON');
+
+  // The Debian postinst writes the system-wide host manifests. It once listed made-up Firefox
+  // IDs (downloadforge@native.idm), so Firefox could never reach the installed bridge.
+  const postinst = fs.readFileSync(path.join(__dirname, '../packaging/linux/debian/DEBIAN/postinst'), 'utf8');
+  const debOrigins = postinst.match(/"allowed_origins": \[([^\]]*)\]/);
+  const debExtensions = postinst.match(/"allowed_extensions": \[([^\]]*)\]/);
+  const originIds = text => [...text.matchAll(/chrome-extension:\/\/([a-p]{32})\//g)].map(m => m[1]);
+  assert.equal(sorted(originIds(debOrigins[1])), sorted(allowed.chromium), 'postinst Chromium IDs drifted');
+  assert.equal(sorted(quoted(debExtensions[1])), sorted(allowed.firefox), 'postinst Firefox IDs drifted');
 });
 
 // P7-8: the adapter registry loads before the adapters that register with it and before
