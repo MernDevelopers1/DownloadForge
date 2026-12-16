@@ -9,7 +9,9 @@
 ; ==============================================================================
 
 !define PRODUCT_NAME "DownloadForge"
-!define PRODUCT_VERSION "0.1.0"
+!ifndef PRODUCT_VERSION
+  !define PRODUCT_VERSION "0.1.0"
+!endif
 !define PRODUCT_PUBLISHER "DownloadForge Native Team"
 !define PRODUCT_WEB_SITE "https://github.com/downloadforge/downloadforge"
 !define PRODUCT_DIR_REGKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\downloadforge.exe"

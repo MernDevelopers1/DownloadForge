@@ -9,7 +9,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PACKAGE_NAME="downloadforge"
-PACKAGE_VERSION="0.1.0"
+PACKAGE_VERSION="${PACKAGE_VERSION:-0.1.0}"
+PACKAGE_VERSION="${PACKAGE_VERSION#v}"
 ARCH="amd64"
 DIST_DIR="${PROJECT_ROOT}/packaging/dist"
 
@@ -79,6 +80,7 @@ if ! grep -q "libqt6widgets6" <<<"${SHLIB_DEPENDS}"; then
     echo "error: could not compute the Qt 6 dependencies (dpkg-shlibdeps: '${SHLIB_DEPENDS}')" >&2
     exit 1
 fi
+sed -i "s/^Version:.*/Version: ${PACKAGE_VERSION}/" "${TEMP_STAGING}/DEBIAN/control"
 sed -i "/^Depends:/d; /^Recommends:/d" "${TEMP_STAGING}/DEBIAN/control"
 sed -i "/^Architecture:/a Depends: ${SHLIB_DEPENDS}, ffmpeg" "${TEMP_STAGING}/DEBIAN/control"
 INSTALLED_SIZE=$(du -sk "${TEMP_STAGING}" | awk '{print $1}')

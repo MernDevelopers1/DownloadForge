@@ -28,6 +28,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 APP_DIR="${PROJECT_ROOT}/packaging/linux/appimage/AppDir"
 DIST_DIR="${PROJECT_ROOT}/packaging/dist"
+PACKAGE_VERSION="${PACKAGE_VERSION:-0.1.0}"
+PACKAGE_VERSION="${PACKAGE_VERSION#v}"
 
 echo "=========================================================="
 echo " Preparing AppImage Bundle Directory"
@@ -84,8 +86,8 @@ if [ "${PORTABLE}" -eq 0 ]; then
     appimagetool "${APP_DIR}" "${DIST_DIR}/DownloadForge-x86_64.AppImage"
     echo "Created: ${DIST_DIR}/DownloadForge-x86_64.AppImage"
 else
-    tar -czf "${DIST_DIR}/DownloadForge-0.1.0-linux-x86_64-portable.tar.gz" -C "${APP_DIR}" .
-    echo "Created portable bundle (not an AppImage; needs Qt 6 installed): ${DIST_DIR}/DownloadForge-0.1.0-linux-x86_64-portable.tar.gz"
+    tar -czf "${DIST_DIR}/DownloadForge-${PACKAGE_VERSION}-linux-x86_64-portable.tar.gz" -C "${APP_DIR}" .
+    echo "Created portable bundle (not an AppImage; needs Qt 6 installed): ${DIST_DIR}/DownloadForge-${PACKAGE_VERSION}-linux-x86_64-portable.tar.gz"
 fi
 
 echo "=========================================================="

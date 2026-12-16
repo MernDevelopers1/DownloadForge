@@ -40,6 +40,11 @@ jobs:
 
       - name: Build the .deb and portable tarball
         run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            export PACKAGE_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            export PACKAGE_VERSION="0.1.0"
+          fi
           ./packaging/linux/build-deb.sh
           ./packaging/linux/build-appimage.sh --portable
 
@@ -203,20 +208,22 @@ jobs:
       - name: Build the installer
         shell: pwsh
         run: |
+          $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME -replace '^v', '' } else { '0.1.0' }
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
           if (-not $makensis) { $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
           if (-not (Test-Path $makensis)) {
             choco install nsis -y --no-progress
             $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
           }
-          & $makensis /DRUST_OUT=..\..\target\release /DDESKTOP_OUT=..\dist\win64 packaging\windows\installer.nsi
+          & $makensis /DPRODUCT_VERSION=$ver /DRUST_OUT=..\..\target\release /DDESKTOP_OUT=..\dist\win64 packaging\windows\installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
       - name: Portable zip
         shell: pwsh
         run: |
+          $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME -replace '^v', '' } else { '0.1.0' }
           Copy-Item -Recurse assets packaging/dist/win64/assets
-          Compress-Archive -Path packaging/dist/win64/* -DestinationPath packaging/dist/DownloadForge-0.1.0-windows-x64-portable.zip
+          Compress-Archive -Path packaging/dist/win64/* -DestinationPath "packaging/dist/DownloadForge-$ver-windows-x64-portable.zip"
 
       - uses: actions/upload-artifact@v7
         with:
