@@ -38,8 +38,10 @@ jobs:
             -DDF_RUST_PROFILE=release -DDF_RUST_FEATURES=download-ffi/torrent
           cmake --build desktop/build --target downloadforge-desktop
 
-      - name: Build the .deb
-        run: ./packaging/linux/build-deb.sh
+      - name: Build the .deb and portable tarball
+        run: |
+          ./packaging/linux/build-deb.sh
+          ./packaging/linux/build-appimage.sh --portable
 
       - name: Check the .deb
         run: |
@@ -49,7 +51,28 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: downloadforge-linux-deb
-          path: packaging/dist/*.deb
+          path: |
+            packaging/dist/*.deb
+            packaging/dist/DownloadForge-*-linux-*-portable.tar.gz
+          if-no-files-found: error
+
+  extension:
+    name: Browser Extensions (Chrome, Edge, Firefox)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build browser extension zips
+        run: node extension/build.mjs
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: downloadforge-extensions
+          path: extension/dist/downloadforge-*.zip
           if-no-files-found: error
 
   apk:
@@ -206,11 +229,13 @@ jobs:
   release:
     name: Attach to the GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ deb, apk, exe ]
+    needs: [ deb, apk, exe, extension ]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           path: release-dist
@@ -222,7 +247,23 @@ jobs:
           find . -type f -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Generate release-manifest.json for the Vercel Next.js website
+        run: |
+          python3 scripts/build-release-manifest.py \
+            --dist release-dist \
+            --version "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --out release-dist/release-manifest.json
+          cat release-dist/release-manifest.json
+
       - uses: softprops/action-gh-release@v3
         with:
           files: release-dist/**
           generate_release_notes: true
+
+      - name: Revalidate Vercel Next.js website release cache
+        if: ${{ secrets.VERCEL_SITE_URL != '' && secrets.VERCEL_REVALIDATE_SECRET != '' }}
+        run: |
+          curl --fail --silent --show-error -X POST \
+            -H "x-revalidate-secret: ${{ secrets.VERCEL_REVALIDATE_SECRET }}" \
+            "${{ secrets.VERCEL_SITE_URL }}/api/revalidate"

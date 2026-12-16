@@ -145,4 +145,25 @@ Pre-formatted store listing descriptions, category tags, permissions justificati
 - **Firefox Add-ons (AMO):** [`docs/store-listings/firefox-amo.md`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/docs/store-listings/firefox-amo.md)
 - **Microsoft Edge Add-ons:** [`docs/store-listings/edge-addons.md`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/docs/store-listings/edge-addons.md)
 
+---
+
+## 6. Vercel Next.js Website Auto-Sync (`website/`)
+
+The public download website lives in `website/` and links directly to GitHub Releases without committing installer binaries to Git or Vercel.
+
+1. **Vercel Project Setup (one-time):**
+   - Import `MernDevelopers1/DownloadForge` in Vercel.
+   - Set **Root Directory** to `website`.
+   - Set **Ignored Build Step** to `git diff HEAD^ HEAD --quiet .` so Rust/C++/Android commits do not trigger unnecessary website rebuilds.
+   - Add Vercel Environment Variables:
+     - `GITHUB_OWNER=MernDevelopers1`
+     - `GITHUB_REPO=DownloadForge`
+     - `GITHUB_TOKEN` (optional read-only PAT to raise GitHub API quota from 60 to 5,000 req/hr)
+     - `VERCEL_REVALIDATE_SECRET` (random 32-byte hex string)
+2. **GitHub Actions Secrets (one-time):**
+   - `VERCEL_SITE_URL`: your deployed site URL (e.g. `https://downloadforge.vercel.app`)
+   - `VERCEL_REVALIDATE_SECRET`: the exact same secret configured in Vercel
+3. **Automatic Release Sync:**
+   - Pushing `git tag v0.2.0 && git push origin v0.2.0` runs `.github/workflows/packages.yml`, attaches all installers + `SHA256SUMS` + `release-manifest.json` to the GitHub Release, and calls `POST $VERCEL_SITE_URL/api/revalidate` so the website serves the new installers within seconds.
+
 

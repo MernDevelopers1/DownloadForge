@@ -1,0 +1,162 @@
+@import "tailwindcss";
+@import "../styles/tokens.css";
+
+/* ============================================================================
+ * Three-Layer Design Token Architecture
+ * Layer 1 (Primitive): --df-* generated from downloadforge/design/tokens.json
+ * Layer 2 (Semantic):  --surface-*, --text-*, --accent-*, --status-*
+ * Layer 3 (Component): --cta-*, --card-*, --segment-*
+ * ============================================================================ */
+
+@theme inline {
+  --color-canvas: var(--df-background);
+  --color-canvas-deep: var(--df-background-deep);
+  --color-surface: var(--df-surface);
+  --color-raised: var(--df-raised);
+  --color-border: var(--df-border);
+  --color-selection: var(--df-selection);
+  --color-fg: var(--df-text);
+  --color-muted: var(--df-muted);
+  --color-primary: var(--df-primary);
+  --color-on-primary: var(--df-on-primary);
+  --color-secondary: var(--df-secondary);
+  --color-active: var(--df-active);
+  --color-hero: var(--df-hero);
+  --color-success: var(--df-success-text);
+  --color-success-bg: var(--df-success-bg);
+  --color-warning: var(--df-warning-text);
+  --color-warning-bg: var(--df-warning-bg);
+  --color-danger: var(--df-danger-text);
+
+  --radius-control: var(--df-radius-control);
+  --radius-card: var(--df-radius-card);
+  --radius-window: var(--df-radius-window);
+
+  --font-sans: var(--font-google-sans), var(--df-font-text);
+  --font-mono: var(--font-source-code), var(--df-font-mono);
+}
+
+:root {
+  /* Layer 2: Semantic tokens */
+  --surface-canvas: var(--df-background);
+  --surface-deep: var(--df-background-deep);
+  --surface-card: var(--df-surface);
+  --surface-raised: var(--df-raised);
+  --border-subtle: var(--df-border);
+  --text-primary: var(--df-text);
+  --text-muted: var(--df-muted);
+  --accent-primary: var(--df-primary);
+  --accent-active: var(--df-active);
+  --accent-on-primary: var(--df-on-primary);
+
+  /* Layer 3: Component tokens */
+  --cta-download-bg: var(--accent-primary);
+  --cta-download-fg: var(--accent-on-primary);
+  --cta-download-shadow: 0 12px 32px -8px color-mix(in srgb, var(--df-primary) 55%, transparent);
+  --card-shadow: 0 1px 0 0 color-mix(in srgb, var(--df-text) 4%, transparent) inset,
+                 0 16px 40px -24px rgba(0, 0, 0, 0.45);
+  --segment-track: var(--df-background-deep);
+  --segment-fill-a: var(--df-primary);
+  --segment-fill-b: var(--df-active);
+  --segment-fill-done: var(--df-success-text);
+}
+
+html {
+  scroll-behavior: smooth;
+  color-scheme: dark light;
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+}
+
+body {
+  background-color: var(--surface-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
+}
+
+/* Theme-reactive screenshot visibility (zero hydration flash) */
+.df-img-light {
+  display: none;
+}
+
+.df-img-dark {
+  display: block;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .df-img-light {
+    display: block;
+  }
+  :root:not([data-theme="dark"]) .df-img-dark {
+    display: none;
+  }
+}
+
+:root[data-theme="light"] .df-img-light {
+  display: block;
+}
+
+:root[data-theme="light"] .df-img-dark {
+  display: none;
+}
+
+/* Subtle architectural grid backdrop for Hero */
+.df-hero-grid {
+  background-image:
+    radial-gradient(
+      65% 55% at 50% 0%,
+      color-mix(in srgb, var(--df-primary) 18%, transparent),
+      transparent 72%
+    ),
+    linear-gradient(
+      to right,
+      color-mix(in srgb, var(--df-border) 38%, transparent) 1px,
+      transparent 1px
+    ),
+    linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--df-border) 38%, transparent) 1px,
+      transparent 1px
+    );
+  background-size: 100% 100%, 48px 48px, 48px 48px;
+  background-position: top center, center top, center top;
+}
+
+.df-card {
+  background-color: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--df-radius-card);
+  box-shadow: var(--card-shadow);
+}
+
+.df-cta-primary {
+  background-color: var(--cta-download-bg);
+  color: var(--cta-download-fg);
+  border-radius: var(--df-radius-control);
+  box-shadow: var(--cta-download-shadow);
+  transition: transform 140ms ease, filter 140ms ease, box-shadow 140ms ease;
+}
+
+.df-cta-primary:hover {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.df-cta-primary:active {
+  filter: brightness(0.94);
+  transform: translateY(0);
+}
+
+.df-cta-primary:focus-visible {
+  outline: 2px solid var(--accent-active);
+  outline-offset: 3px;
+}
