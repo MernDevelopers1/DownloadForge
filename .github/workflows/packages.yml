@@ -262,8 +262,14 @@ jobs:
           generate_release_notes: true
 
       - name: Revalidate Vercel Next.js website release cache
-        if: ${{ secrets.VERCEL_SITE_URL != '' && secrets.VERCEL_REVALIDATE_SECRET != '' }}
+        env:
+          VERCEL_SITE_URL: ${{ secrets.VERCEL_SITE_URL }}
+          VERCEL_REVALIDATE_SECRET: ${{ secrets.VERCEL_REVALIDATE_SECRET }}
         run: |
-          curl --fail --silent --show-error -X POST \
-            -H "x-revalidate-secret: ${{ secrets.VERCEL_REVALIDATE_SECRET }}" \
-            "${{ secrets.VERCEL_SITE_URL }}/api/revalidate"
+          if [ -n "$VERCEL_SITE_URL" ] && [ -n "$VERCEL_REVALIDATE_SECRET" ]; then
+            curl --fail --silent --show-error -X POST \
+              -H "x-revalidate-secret: $VERCEL_REVALIDATE_SECRET" \
+              "${VERCEL_SITE_URL%/}/api/revalidate"
+          else
+            echo "Skipping Vercel revalidation (VERCEL_SITE_URL or VERCEL_REVALIDATE_SECRET not set)."
+          fi
