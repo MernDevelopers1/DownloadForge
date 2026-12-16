@@ -139,13 +139,15 @@ object DownloadRouter {
         }
     }
 
-    /** Null when Instagram gave nothing usable; the caller then reports yt-dlp's own error. */
+    /** Null when Instagram gave nothing usable; the caller then falls through to yt-dlp. */
     private fun instagramItems(url: String, directory: String, connections: UInt, isPublicOnly: Boolean): Outcome? {
         val post = try {
             InstagramMedia.fetchPost(url, MediaExtractor.cookiesFile)
         } catch (e: Exception) {
-            android.util.Log.w("DFExtract", "Instagram media info failed: ${e.message}")
-            if (RoutingRules.needsLogin(e.message)) return Outcome.Failed(MediaExtractor.friendlyErrorFor(e.message))
+            // Do not short-circuit on 302/401/403 from /api/v1/media/<id>/info/:
+            // Instagram frequently refuses that endpoint for public reels or stale WebView cookies
+            // even when yt-dlp's GraphQL/embed extractor succeeds. Fall through to MediaExtractor.
+            android.util.Log.w("DFExtract", "Instagram media info failed, falling back to yt-dlp: ${e.message}")
             return null
         } ?: return null
         // One video: the user picks its size. Photos and carousels: every item, largest size.
