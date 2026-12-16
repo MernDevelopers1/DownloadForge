@@ -40,20 +40,38 @@ object MediaExtractor {
     /** cookies.txt written by the sign-in screen; passed to yt-dlp when present. */
     @Volatile var cookiesFile: java.io.File? = null
 
+    private fun hasCookies(): Boolean {
+        val f = cookiesFile
+        return f != null && f.exists() && f.length() > 40
+    }
+
     fun cookiesOption(request: YoutubeDLRequest) {
         val f = cookiesFile
         if (f != null && f.exists() && f.length() > 40) request.addOption("--cookies", f.absolutePath)
     }
     @Volatile private var updatedThisProcess = false
 
-    /** Extracts; if yt-dlp says the site changed (stale extractor), updates yt-dlp once and retries. */
+    /**
+     * Extracts formats via yt-dlp.
+     * - If a cookies.txt session is rejected on a public video (e.g. expired/checkpointed Instagram
+     *   cookie), retries once without --cookies so public reels still download.
+     * - If yt-dlp says the site changed (stale extractor), updates yt-dlp once and retries.
+     */
     fun probe(url: String, context: Context? = null): Probe? {
-        probeOnce(url)?.let { return it }
+        val usedCookies = hasCookies()
+        probeOnce(url, useCookies = usedCookies)?.let { return it }
+        val firstErr = lastError.orEmpty()
+        if (usedCookies && (RoutingRules.needsLogin(firstErr) || Regex("HTTP Error (401|403)").containsMatchIn(firstErr))) {
+            probeOnce(url, useCookies = false)?.let { return it }
+            // Preserve the first login error if cookieless also failed (genuinely private post)
+            if (RoutingRules.needsLogin(firstErr)) lastError = firstErr
+        }
         val err = lastError.orEmpty()
         if (context != null && !updatedThisProcess && Regex("Unable to extract|older than|nsig|signature", RegexOption.IGNORE_CASE).containsMatchIn(err)) {
             updatedThisProcess = true
             kotlinx.coroutines.runBlocking { updateExtractor(context) }
-            return probeOnce(url)
+            probeOnce(url, useCookies = usedCookies)?.let { return it }
+            if (usedCookies) probeOnce(url, useCookies = false)?.let { return it }
         }
         return null
     }
@@ -82,7 +100,7 @@ object MediaExtractor {
             YoutubeDL.getInstance().execute(request, id).out
         }
 
-    private fun probeOnce(url: String): Probe? {
+    private fun probeOnce(url: String, useCookies: Boolean = true): Probe? {
         lastError = null
         return try {
             val request = YoutubeDLRequest(url).apply {
@@ -91,7 +109,7 @@ object MediaExtractor {
                 addOption("-f", "bv*+ba/b")
                 addOption("--dump-single-json")
                 addOption("--socket-timeout", LookupTimeout.SOCKET_TIMEOUT_S.toString())
-                cookiesOption(this)
+                if (useCookies) cookiesOption(this)
             }
             // Raw JSON: the typed VideoInfo drops the per-format `cookies` that TikTok's CDN needs.
             val root = org.json.JSONObject(executeBounded(request, LookupTimeout.PROBE_LIMIT_MS).trim())
