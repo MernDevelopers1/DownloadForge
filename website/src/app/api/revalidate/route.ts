@@ -15,10 +15,10 @@ function safeCompare(a: string, b: string): boolean {
  * Immediately purges the cached release manifest so visitors get the new installers in seconds.
  */
 export async function POST(request: Request) {
-  const expected = process.env.VERCEL_REVALIDATE_SECRET;
+  const expected = process.env.REVALIDATE_SECRET || process.env.VERCEL_REVALIDATE_SECRET;
   if (!expected) {
     return NextResponse.json(
-      { ok: false, error: "VERCEL_REVALIDATE_SECRET is not configured on the server." },
+      { ok: false, error: "REVALIDATE_SECRET is not configured on the server." },
       { status: 503 },
     );
   }

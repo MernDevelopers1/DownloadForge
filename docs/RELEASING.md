@@ -159,10 +159,10 @@ The public download website lives in `website/` and links directly to GitHub Rel
      - `GITHUB_OWNER=MernDevelopers1`
      - `GITHUB_REPO=DownloadForge`
      - `GITHUB_TOKEN` (optional read-only PAT to raise GitHub API quota from 60 to 5,000 req/hr)
-     - `VERCEL_REVALIDATE_SECRET` (random 32-byte hex string)
+     - `REVALIDATE_SECRET` (random 32-byte hex string)
 2. **GitHub Actions Secrets (one-time):**
    - `VERCEL_SITE_URL`: your deployed site URL (e.g. `https://downloadforge.vercel.app`)
-   - `VERCEL_REVALIDATE_SECRET`: the exact same secret configured in Vercel
+   - `REVALIDATE_SECRET`: the exact same secret configured in Vercel
 3. **Automatic Release Sync:**
    - Pushing `git tag v0.2.0 && git push origin v0.2.0` runs `.github/workflows/packages.yml`, attaches all installers + `SHA256SUMS` + `release-manifest.json` to the GitHub Release, and calls `POST $VERCEL_SITE_URL/api/revalidate` so the website serves the new installers within seconds.
 
