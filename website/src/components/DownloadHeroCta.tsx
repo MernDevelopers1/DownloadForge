@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Info,
   Monitor,
   ShieldCheck,
   Smartphone,
@@ -217,6 +218,16 @@ export function DownloadHeroCta({
           All platforms & checksums ↓
         </Link>
       </div>
+
+      {rec.badgeIcon === "windows" && (
+        <p className="inline-flex items-start gap-1.5 text-xs leading-relaxed text-muted">
+          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-active" />
+          <span>
+            Windows SmartScreen prompt? Click <strong className="text-fg">More info</strong> →{" "}
+            <strong className="text-fg">Run anyway</strong> (open-source build, SHA-256 verified).
+          </span>
+        </p>
+      )}
     </div>
   );
 }

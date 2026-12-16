@@ -12,7 +12,7 @@ import {
   Smartphone,
 } from "lucide-react";
 import { detectSystemFromHeaders } from "@/lib/os-detect";
-import { getLatestRelease } from "@/lib/releases";
+import { formatDownloadCount, getLatestRelease } from "@/lib/releases";
 import { DownloadHeroCta } from "@/components/DownloadHeroCta";
 import { SegmentVisualizerDemo } from "@/components/SegmentVisualizerDemo";
 import { PlatformMatrix } from "@/components/PlatformMatrix";
@@ -77,9 +77,17 @@ export default async function HomePage() {
       <section className="df-hero-grid border-b border-border/70">
         <div className="mx-auto grid max-w-6xl items-center gap-10 px-4 py-14 sm:px-6 lg:grid-cols-12 lg:py-20">
           <div className="lg:col-span-6">
-            <div className="inline-flex items-center gap-2 rounded-full border border-border bg-surface/90 px-3 py-1 text-xs font-medium text-muted">
+            <div className="inline-flex flex-wrap items-center gap-2 rounded-full border border-border bg-surface/90 px-3 py-1 text-xs font-medium text-muted">
               <span className="h-2 w-2 rounded-full bg-success" />
               <span className="font-mono text-fg">{release.version}</span>
+              {release.totalDownloads > 0 && (
+                <>
+                  <span>•</span>
+                  <span className="font-mono text-fg">
+                    {formatDownloadCount(release.totalDownloads)}
+                  </span>
+                </>
+              )}
               <span>•</span>
               <span>
                 Detected:{" "}

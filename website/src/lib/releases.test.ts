@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { classifyGitHubRelease, formatBytes, parseSha256Sums } from "./releases";
+import {
+  classifyGitHubRelease,
+  formatBytes,
+  formatDownloadCount,
+  parseSha256Sums,
+} from "./releases";
 
 describe("release manifest parsing", () => {
   it("parses SHA256SUMS with relative paths and binary markers", () => {
@@ -31,16 +36,19 @@ describe("release manifest parsing", () => {
             name: "DownloadForge-Setup-0.2.0-x64.exe",
             browser_download_url: "https://example.test/setup.exe",
             size: 50_000_000,
+            download_count: 120,
           },
           {
             name: "DownloadForge-0.2.0-windows-x64-portable.zip",
             browser_download_url: "https://example.test/win-portable.zip",
             size: 52_000_000,
+            download_count: 35,
           },
           {
             name: "downloadforge_0.2.0_amd64.deb",
             browser_download_url: "https://example.test/app.deb",
             size: 14_000_000,
+            download_count: 80,
           },
           {
             name: "app-arm64-v8a-debug.apk",
@@ -61,6 +69,7 @@ describe("release manifest parsing", () => {
             name: "SHA256SUMS",
             browser_download_url: "https://example.test/SHA256SUMS",
             size: 512,
+            download_count: 999,
           },
         ],
       },
@@ -73,11 +82,20 @@ describe("release manifest parsing", () => {
     expect(manifest.assets.android.arm64?.name).toBe("app-arm64-v8a-release.apk");
     expect(manifest.assets.extension.chrome?.name).toBe("downloadforge-chrome.zip");
     expect(manifest.checksumsUrl).toBe("https://example.test/SHA256SUMS");
+    // Excludes metadata files (SHA256SUMS) from download count
+    expect(manifest.totalDownloads).toBe(235);
   });
 
   it("formats byte sizes cleanly", () => {
     expect(formatBytes(null)).toBe("Latest build");
     expect(formatBytes(512)).toBe("512 B");
     expect(formatBytes(14_680_064)).toBe("14.0 MB");
+  });
+
+  it("formats download counts cleanly", () => {
+    expect(formatDownloadCount(0)).toBe("0 downloads");
+    expect(formatDownloadCount(1)).toBe("1 download");
+    expect(formatDownloadCount(420)).toBe("420 downloads");
+    expect(formatDownloadCount(1250)).toBe("1.3K downloads");
   });
 });

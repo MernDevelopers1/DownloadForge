@@ -6,12 +6,18 @@ import {
   Copy,
   Download,
   Globe,
+  Info,
   Monitor,
   ShieldCheck,
   Smartphone,
   Terminal,
 } from "lucide-react";
-import { formatBytes, type ReleaseAsset, type ReleaseManifest } from "@/lib/releases";
+import {
+  formatBytes,
+  formatDownloadCount,
+  type ReleaseAsset,
+  type ReleaseManifest,
+} from "@/lib/releases";
 
 type TabId = "windows" | "linux" | "android" | "extension";
 
@@ -22,6 +28,7 @@ interface DownloadCardProps {
   asset: ReleaseAsset | null;
   primary?: boolean;
   cliSnippet?: string;
+  note?: string;
 }
 
 function DownloadItemCard({
@@ -31,6 +38,7 @@ function DownloadItemCard({
   asset,
   primary,
   cliSnippet,
+  note,
 }: DownloadCardProps) {
   const [copiedHash, setCopiedHash] = useState(false);
   const [copiedCli, setCopiedCli] = useState(false);
@@ -97,6 +105,13 @@ function DownloadItemCard({
             </button>
           </div>
         )}
+
+        {note && (
+          <p className="mt-3 flex items-start gap-1.5 rounded-lg border border-border/70 bg-surface/60 px-3 py-2 text-[11px] leading-relaxed text-muted">
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-active" />
+            <span>{note}</span>
+          </p>
+        )}
       </div>
 
       <a
@@ -138,8 +153,13 @@ export function PlatformMatrix({
         <div>
           <h3 className="text-xl font-semibold text-fg">All Platforms & Installers</h3>
           <p className="mt-1 text-sm text-muted">
-            Release <span className="font-mono text-fg">{release.version}</span> • Built automatically
-            from source via GitHub Actions
+            Release <span className="font-mono text-fg">{release.version}</span>
+            {release.totalDownloads > 0 && (
+              <>
+                {" "}• <span className="font-mono text-fg">{formatDownloadCount(release.totalDownloads)}</span>
+              </>
+            )}{" "}
+            • Built automatically from source via GitHub Actions
           </p>
         </div>
 
@@ -174,6 +194,7 @@ export function PlatformMatrix({
               href={link("windows")}
               asset={release.assets.windows.installer}
               primary
+              note="SmartScreen prompt? Click More info → Run anyway (unsigned open-source build; verify with SHA-256 above)."
             />
             <DownloadItemCard
               title="Windows x64 Portable (.zip)"

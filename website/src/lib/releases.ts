@@ -12,6 +12,7 @@ export interface ReleaseManifest {
   notes: string;
   isFallback: boolean;
   checksumsUrl: string | null;
+  totalDownloads: number;
   assets: {
     windows: {
       installer: ReleaseAsset | null;
@@ -47,6 +48,7 @@ interface GitHubAsset {
   name: string;
   browser_download_url: string;
   size: number;
+  download_count?: number;
 }
 
 interface GitHubRelease {
@@ -127,6 +129,9 @@ export function classifyGitHubRelease(
     find(/x86_64-debug\.apk$/i);
 
   const checksumAsset = find(/^SHA256SUMS(\.txt)?$/i);
+  const totalDownloads = list
+    .filter((a) => !/^(SHA256SUMS(\.txt)?|release-manifest\.json)$/i.test(a.name))
+    .reduce((sum, a) => sum + (typeof a.download_count === "number" ? a.download_count : 0), 0);
 
   return {
     version: release.tag_name,
@@ -135,6 +140,7 @@ export function classifyGitHubRelease(
     notes: release.body ?? "",
     isFallback: false,
     checksumsUrl: checksumAsset?.browser_download_url ?? null,
+    totalDownloads,
     assets: {
       windows: {
         installer: toAsset(find(/DownloadForge-Setup-.*\.exe$/i) ?? find(/\.exe$/i), sums),
@@ -166,6 +172,7 @@ export function createFallbackManifest(): ReleaseManifest {
     notes: "DownloadForge installers are built automatically by GitHub Actions on every v* release tag.",
     isFallback: true,
     checksumsUrl: null,
+    totalDownloads: 0,
     assets: {
       windows: {
         installer: {
@@ -250,9 +257,11 @@ export async function getLatestRelease(): Promise<ReleaseManifest> {
         if (mRes.ok) {
           const parsed = (await mRes.json()) as Partial<ReleaseManifest>;
           if (parsed.version && parsed.assets) {
+            const classified = classifyGitHubRelease(release);
             return {
-              ...classifyGitHubRelease(release),
+              ...classified,
               ...parsed,
+              totalDownloads: classified.totalDownloads,
               releaseUrl: release.html_url,
               notes: release.body ?? parsed.notes ?? "",
               isFallback: false,
@@ -325,4 +334,16 @@ export function formatBytes(bytes: number | null): string {
     unitIndex++;
   }
   return `${value.toFixed(value >= 100 || unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
+}
+
+export function formatDownloadCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return "0 downloads";
+  if (count === 1) return "1 download";
+  if (count < 1000) return `${count.toLocaleString("en-US")} downloads`;
+  if (count < 1_000_000) {
+    const k = count / 1000;
+    return `${k >= 100 ? Math.round(k) : k.toFixed(1).replace(/\.0$/, "")}K downloads`;
+  }
+  const m = count / 1_000_000;
+  return `${m.toFixed(1).replace(/\.0$/, "")}M downloads`;
 }
