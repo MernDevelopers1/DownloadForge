@@ -237,7 +237,7 @@ export async function getLatestRelease(): Promise<ReleaseManifest> {
   try {
     const res = await fetch(apiUrl, {
       headers: githubHeaders(),
-      next: { revalidate: 3600, tags: [RELEASE_CACHE_TAG] },
+      next: { revalidate: 300, tags: [RELEASE_CACHE_TAG] },
     });
 
     if (!res.ok) {
@@ -252,7 +252,7 @@ export async function getLatestRelease(): Promise<ReleaseManifest> {
       try {
         const mRes = await fetch(manifestAsset.browser_download_url, {
           headers: { "User-Agent": "DownloadForge-Website/1.0" },
-          next: { revalidate: 3600, tags: [RELEASE_CACHE_TAG] },
+          next: { revalidate: 300, tags: [RELEASE_CACHE_TAG] },
         });
         if (mRes.ok) {
           const parsed = (await mRes.json()) as Partial<ReleaseManifest>;
@@ -280,7 +280,7 @@ export async function getLatestRelease(): Promise<ReleaseManifest> {
       try {
         const sRes = await fetch(sumsAsset.browser_download_url, {
           headers: { "User-Agent": "DownloadForge-Website/1.0" },
-          next: { revalidate: 3600, tags: [RELEASE_CACHE_TAG] },
+          next: { revalidate: 300, tags: [RELEASE_CACHE_TAG] },
         });
         if (sRes.ok) {
           const parsedSums = parseSha256Sums(await sRes.text());
@@ -304,7 +304,7 @@ export async function getChangelog(limit = 15): Promise<ChangelogEntry[]> {
   try {
     const res = await fetch(apiUrl, {
       headers: githubHeaders(),
-      next: { revalidate: 3600, tags: [RELEASE_CACHE_TAG] },
+      next: { revalidate: 300, tags: [RELEASE_CACHE_TAG] },
     });
     if (!res.ok) return [];
     const list = (await res.json()) as GitHubRelease[];
