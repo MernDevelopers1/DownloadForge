@@ -3,13 +3,13 @@
 > **Document Version:** 1.0.0  
 > **Workspace:** `/run/media/.../IDM CLONE IN NATIVE/downloadforge/`  
 > **Target Audience:** Core Developer (with MERN Stack context & analogies)  
-> **Status Summary (2026-11-25, Phase 13):** Phases 0–12, 12F and 12F-b merged; Phase 13 (design system and redesign) merged for the desktop and the extension (`main` = `ea02e12`) and done for Android on `phase-13-android` (merge after the user's check; translations dropped by the user). Phase 13 report: [PHASE_13_REPORT.md](docs/reviews/PHASE_13_REPORT.md). Earlier state below: verified 2026-11-20, after the Phase 12F-b review. Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
+> **Status Summary (2026-11-25, Phase 13):** Phases 0–12, 12F and 12F-b merged; Phase 13 (design system and redesign) merged for the desktop and the extension (`main` = `ea02e12`) and done for Android on `phase-13-android` (merge after the user's check; translations dropped by the user). Phase 13 report: [PHASE_13_REPORT.md](docs/reviews/PHASE_13_REPORT.md). Earlier state below: verified 2026-11-20, after the Phase 12F-b review. Plan: [Master Implementation Plan](docs/planning/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](docs/planning/DownloadForge_Gap_Analysis_Report.md).
 
 ---
 
 ## 0. Verified Status (source of truth)
 
-> This section replaces the claims further below wherever they disagree. Plan: [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md).
+> This section replaces the claims further below wherever they disagree. Plan: [Master Implementation Plan](docs/planning/DownloadForge_Master_Implementation_Plan.md). Audit: [Gap Analysis Report](docs/planning/DownloadForge_Gap_Analysis_Report.md).
 
 ### Test suites (real output)
 
@@ -563,7 +563,7 @@ The immediate objective is stabilizing the current production build (real-time s
 ---
 
 ## Related documents
-- [Documentation Index](../DOCS/INDEX.md): the map of every project document
-- [Master Implementation Plan](../DOCS/DownloadForge_Master_Implementation_Plan.md): the active phase-by-phase plan
-- [Gap Analysis Report](../DOCS/DownloadForge_Gap_Analysis_Report.md): verified status and known bugs
+- [Documentation Index](docs/planning/INDEX.md): the map of every project document
+- [Master Implementation Plan](docs/planning/DownloadForge_Master_Implementation_Plan.md): the active phase-by-phase plan
+- [Gap Analysis Report](docs/planning/DownloadForge_Gap_Analysis_Report.md): verified status and known bugs
 - ⚠️ Several claims above are not reflected in the code; see Gap Report §6. The roadmap in §9 has been superseded by the Master Implementation Plan.

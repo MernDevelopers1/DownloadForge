@@ -25,6 +25,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Verify portable agent files
+        run: python3 scripts/setup-project-skills.py
+
       - name: Free disk space on the runner
         run: |
           df -h /

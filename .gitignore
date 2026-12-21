@@ -99,7 +99,12 @@ bridge/sabr.mjs
 
 # --- Generated knowledge graph and local agent files ---
 graphify-out/
-.agents
+/.agents/*
+!/.agents/skills/
+/.codex/
+/.mcp.json
+.venv/
+credentials.json
 .claude/settings.local.json
 
 # --- Editors and OS ---

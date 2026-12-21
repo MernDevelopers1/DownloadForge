@@ -1,1 +1,2 @@
 graphify-out/graph.json merge=graphify
+scripts/setup-project-skills.sh text eol=lf

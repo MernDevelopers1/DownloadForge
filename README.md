@@ -9,6 +9,12 @@ An original download manager in the spirit of IDM, for Linux, Windows and Androi
 
 Every screen follows one design system: `design/tokens.json` is the only place a colour is defined, and `design/generate-tokens.py` writes the desktop, extension and Android themes from it. Dark, Light and System are available everywhere.
 
+## Coding agents and new machines
+
+Open this folder as the project root. [AGENTS.md](AGENTS.md) links to all 33 bundled skills.
+Run `python3 scripts/setup-project-skills.py` on Linux or `py -3 scripts/setup-project-skills.py` on Windows to check the files offline.
+The [setup guide](docs/agent-setup.md) covers Graphify, build dependencies and verification.
+
 ## Screenshots
 
 | Desktop, Dark | Desktop, Light |
