@@ -71,7 +71,7 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         val processId = id.toString()
         val request = YoutubeDLRequest(url).apply {
             addOption("--no-playlist")
-            // Prefer H.264 + AAC up to best height, merge to MP4 with FFmpeg (P12-0)
+            // Keep the user-selected height when joining separate video and audio tracks.
             val h = inputData.getInt(KEY_HEIGHT, 0).takeIf { it > 0 }
             addOption("-f", inputData.getString(KEY_FORMAT) ?: com.downloadforge.app.extractor.RoutingRules.preferredFormat(h))
             addOption("--merge-output-format", "mp4")
@@ -97,24 +97,37 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
                 File(appContext.filesDir, "force_tiktok_403").exists() &&
                 com.downloadforge.app.extractor.TikTokMedia.isTikTokUrl(url)
             ) throw IllegalStateException("ERROR: [TikTok] HTTP Error 403: Forbidden (forced for testing)")
-            val response = withContext(Dispatchers.IO) {
-                YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
-                    val pct = progress.toInt().coerceIn(0, 100)
-                    val speed = com.downloadforge.app.ui.model.YtDlpRuns.speedOf(line) ?: 0L
-                    // The size of the stream being downloaded (video, then audio), for "40 / 100 MB".
-                    com.downloadforge.app.ui.model.YtDlpRuns.sizeOf(line)?.let { lastTotal = it }
-                    // Every new percent, and once a second between them so a slow video's speed still moves.
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    if (pct != lastPct || now - lastPublish >= PUBLISH_EVERY_MS) {
-                        lastPct = pct
-                        lastPublish = now
-                        publish(pct, speed, lastTotal)
-                        val rate = if (speed > 0) " · " + com.downloadforge.app.ui.model.Units.speed(speed) else ""
-                        nm.notify(notifyId, notification("Downloading with yt-dlp… ${pct}%$rate (${eta}s left)", pct))
+            val path = if (inputData.getBoolean(KEY_EXTRACT_AUDIO, false)) {
+                withContext(Dispatchers.IO) {
+                    val source = AudioTrackExport.resolve(appContext, processId, url)
+                    AudioTrackExport.save(appContext, source, dir, fixedName ?: title ?: "Audio", limitKbps) { pct, total ->
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            publish(pct, 0L, total)
+                            nm.notify(notifyId, notification("Saving audio $pct%", pct))
+                        }
+                    }.absolutePath
+                }
+            } else {
+                val response = withContext(Dispatchers.IO) {
+                    YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
+                        val pct = progress.toInt().coerceIn(0, 100)
+                        val speed = com.downloadforge.app.ui.model.YtDlpRuns.speedOf(line) ?: 0L
+                        // The size of the stream being downloaded (video, then audio), for "40 / 100 MB".
+                        com.downloadforge.app.ui.model.YtDlpRuns.sizeOf(line)?.let { lastTotal = it }
+                        // Every new percent, and once a second between them so a slow video's speed still moves.
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (pct != lastPct || now - lastPublish >= PUBLISH_EVERY_MS) {
+                            lastPct = pct
+                            lastPublish = now
+                            publish(pct, speed, lastTotal)
+                            val rate = if (speed > 0) " · " + com.downloadforge.app.ui.model.Units.speed(speed) else ""
+                            nm.notify(notifyId, notification("Downloading with yt-dlp… ${pct}%$rate (${eta}s left)", pct))
+                        }
                     }
                 }
+                response.out.lines().map { it.trim() }.lastOrNull { it.startsWith("/") && File(it).exists() }
             }
-            val path = response.out.lines().map { it.trim() }.lastOrNull { it.startsWith("/") && File(it).exists() }
             if (path == null) {
                 recordFailure(appContext, processId, url, inputData.getString(KEY_TITLE) ?: inputData.getString(KEY_LABEL), "yt-dlp finished without a file")
                 done(nm, notifyId, "Download failed", "yt-dlp finished without a file")
@@ -129,15 +142,16 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             if (isStopped) YoutubeDL.getInstance().destroyProcessById(processId)
             // F-5 (2026-11-14): TikTok refused yt-dlp's download. Read the post in the in-app WebView
             // and let the engine download the same quality with the browser's cookies.
-            if (com.downloadforge.app.extractor.TikTokMedia.fallbackApplies(url, e.message)) {
+            if (!inputData.getBoolean(KEY_EXTRACT_AUDIO, false) && com.downloadforge.app.extractor.TikTokMedia.fallbackApplies(url, e.message)) {
                 val handedOver = tikTokWebViewFallback(url, dir.absolutePath, fixedName)
                 if (handedOver != null) {
                     done(nm, notifyId, "Continued in the in-app browser", handedOver)
                     return Result.success()
                 }
             }
-            val msg = MediaExtractor.friendlyErrorFor(e.message)
-            android.util.Log.e("YtDlpWorker", "yt-dlp download failed for $url: ${e.message}")
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            val msg = if (inputData.getBoolean(KEY_EXTRACT_AUDIO, false)) "Could not save the audio track" else MediaExtractor.friendlyErrorFor(e.message)
+            android.util.Log.e("YtDlpWorker", "Media download failed (${e.javaClass.simpleName})")
             recordFailure(appContext, processId, url, inputData.getString(KEY_TITLE) ?: inputData.getString(KEY_LABEL), msg)
             done(nm, notifyId, "Download failed", msg)
             Result.failure(workDataOf(KEY_ERROR to msg))
@@ -185,6 +199,7 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
 
     companion object {
         const val KEY_URL = "url"
+        private const val KEY_EXTRACT_AUDIO = "extract_audio"
         const val KEY_HEIGHT = "height"
         const val KEY_FORMAT = "format"
         const val KEY_LABEL = "label"
@@ -255,10 +270,13 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         fun enqueue(
             context: Context, url: String, height: Int? = null, format: String? = null, label: String? = null,
             directory: String? = null, name: String? = null, title: String? = null,
+            audioSource: com.downloadforge.app.extractor.QualityOptions.Format? = null,
         ) {
+            val extractAudio = audioSource != null
             val data = workDataOf(
                 KEY_URL to url,
                 KEY_HEIGHT to (height ?: 0),
+                KEY_EXTRACT_AUDIO to extractAudio,
                 KEY_FORMAT to format,
                 KEY_LABEL to label,
                 KEY_DIR to directory,
@@ -275,10 +293,11 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
                 .addTag(TAG_URL + url)
                 .apply { title?.ifBlank { null }?.let { addTag(TAG_TITLE + it) } }
                 .build()
+            if (audioSource != null) AudioTrackExport.remember(request.id.toString(), audioSource)
             // One run per link and quality: sharing the same link twice does not download it twice,
             // but the same video in another quality is a separate download.
             WorkManager.getInstance(context)
-                .enqueueUniqueWork("ytdlp:${height ?: 0}:${format.orEmpty()}:$url", ExistingWorkPolicy.KEEP, request)
+                .enqueueUniqueWork("ytdlp:${if (extractAudio) "audio" else height ?: 0}:${format.orEmpty()}:$url", ExistingWorkPolicy.KEEP, request)
         }
 
         private fun recordHistory(context: Context, path: String) {
