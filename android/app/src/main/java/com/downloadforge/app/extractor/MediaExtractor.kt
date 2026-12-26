@@ -17,7 +17,9 @@ object MediaExtractor {
         "instagram.com",
         "facebook.com",
         "fb.watch",
-        "tiktok.com"
+        "tiktok.com",
+        "x.com",
+        "twitter.com"
     )
 
     fun isSupportedVideoUrl(url: String): Boolean {
@@ -67,6 +69,13 @@ object MediaExtractor {
             if (RoutingRules.needsLogin(firstErr)) lastError = firstErr
         }
         val err = lastError.orEmpty()
+        if (BrowserLinks.videoPage(url)?.startsWith("https://x.com/") == true &&
+            !RoutingRules.needsLogin(err) && !RoutingRules.isNetworkError(err) &&
+            !Regex("401|403|429|protected|private", RegexOption.IGNORE_CASE).containsMatchIn(err)) {
+            // Public posts can be available via yt-dlp's documented syndication
+            // API even when the default lookup reports a missing endpoint.
+            probeOnce(url, useCookies = false, syndication = true)?.let { return it }
+        }
         if (context != null && !updatedThisProcess && Regex("Unable to extract|older than|nsig|signature", RegexOption.IGNORE_CASE).containsMatchIn(err)) {
             updatedThisProcess = true
             kotlinx.coroutines.runBlocking { updateExtractor(context) }
@@ -100,11 +109,12 @@ object MediaExtractor {
             YoutubeDL.getInstance().execute(request, id).out
         }
 
-    private fun probeOnce(url: String, useCookies: Boolean = true): Probe? {
+    private fun probeOnce(url: String, useCookies: Boolean = true, syndication: Boolean = false): Probe? {
         lastError = null
         return try {
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
+                if (syndication) addOption("--extractor-args", "twitter:api=syndication")
                 // Only lists the formats; the user picks one. (A selector that matches nothing would fail here.)
                 addOption("-f", "bv*+ba/b")
                 addOption("--dump-single-json")
@@ -126,12 +136,12 @@ object MediaExtractor {
                         .joinToString(" ") { k -> "$k=" + (if (o.isNull(k)) "null" else o.opt(k)) })
                 }
             }
-            val options = QualityOptions.build(formats)
+            val options = QualityOptions.forPage(url, formats)
             if (options.isEmpty()) { lastError = "ERROR: no downloadable format"; return null }
             Probe(url, title, options)
         } catch (e: Exception) {
             lastError = e.message
-            android.util.Log.e("DFExtract", "yt-dlp failed for $url: ${e.message}", e)
+            android.util.Log.e("DFExtract", "yt-dlp failed (${e.javaClass.simpleName})")
             null
         }
     }
@@ -169,7 +179,7 @@ object MediaExtractor {
             PlaylistOptions.Playlist(plId, title, webUrl, entries)
         } catch (e: Exception) {
             lastError = e.message
-            android.util.Log.e("DFExtract", "yt-dlp playlist probe failed for $url: ${e.message}", e)
+            android.util.Log.e("DFExtract", "yt-dlp playlist probe failed (${e.javaClass.simpleName})")
             null
         }
     }

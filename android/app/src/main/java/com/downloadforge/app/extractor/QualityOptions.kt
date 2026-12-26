@@ -31,8 +31,10 @@ object QualityOptions {
         /** yt-dlp writes "none" for a missing track; an absent codec means "unknown", i.e. probably both. */
         val hasVideo get() = vcodec != "none" && !audioOnlyHint && !(vcodec == null && ext in AUDIO_EXTS)
         val hasAudio get() = acodec != "none"
-        /** The engine downloads plain HTTP(S) and HLS; anything else (DASH fragments, SABR…) goes to yt-dlp. */
+        /** A selectable rendition can still be a playlist. It needs a stream worker. */
         val engineCanDownload get() = protocol.isEmpty() || protocol in setOf("https", "http", "m3u8", "m3u8_native")
+        val isPlaylist get() = protocol.startsWith("m3u8", ignoreCase = true) ||
+            runCatching { BrowserLinks.manifest(url) }.getOrDefault(false)
         /** The short side, which is what people call "720p" (a 720×1280 reel is 720p). */
         val shortSide: Int? get() = if (width != null && height != null && width > 0 && height > 0) minOf(width, height) else height
     }
@@ -44,9 +46,25 @@ object QualityOptions {
         val direct: Format? = null,
         val mergeHeight: Int? = null,
         val audioOnly: Boolean = false,
+        val audioSource: Format? = null,
     )
 
     private val AUDIO_EXTS = setOf("m4a", "mp3", "aac", "opus", "ogg", "oga", "flac", "wav")
+
+    // Prefer a small combined file when the player supplies no standalone audio file.
+    fun forPage(url: String, formats: List<Format>): List<Option> {
+        val options = build(formats)
+        val page = BrowserLinks.videoPage(url) ?: return options
+        if (!page.startsWith("https://x.com/") && !page.startsWith("https://www.tiktok.com/")) return options
+        if (options.any { it.audioOnly && it.direct?.isPlaylist == false }) return options
+        val source = options.mapNotNull { it.direct }.filter {
+            it.hasVideo && it.hasAudio && !it.isPlaylist && it.ext == "mp4" &&
+                (it.acodec == null || it.acodec == "aac" || it.acodec.startsWith("mp4a"))
+        }.minByOrNull { it.shortSide ?: Int.MAX_VALUE } ?: return options
+        return options.filterNot { it.audioOnly } + Option(
+            "Audio only", "M4A from a temporary video download", null, audioOnly = true, audioSource = source
+        )
+    }
 
     fun build(formats: List<Format>): List<Option> {
         val usable = formats.filter { it.url.isNotBlank() && it.ext != "mhtml" && (it.hasVideo || it.hasAudio) }
@@ -62,14 +80,14 @@ object QualityOptions {
         val rows = mutableListOf<Pair<Int, Option>>()
         // With a height: one row per short side ("1080p"), whatever the codecs and containers.
         for ((side, group) in videos.filter { it.shortSide != null }.groupBy { it.shortSide!! }) {
-            val label = "${side}p" + fpsSuffix(group)
+            val label = "${side}p"
             val direct = group.filter { it.hasAudio && it.engineCanDownload }.maxWithOrNull(directOrder)
             val option = if (direct != null) {
-                Option(label, describe(direct.ext, direct.sizeBytes, merged = false), direct.sizeBytes, direct = direct)
+                Option(label + fpsSuffix(direct), describe(direct.ext, direct.sizeBytes, merged = false), direct.sizeBytes, direct = direct)
             } else if (bestAudio != null || group.any { it.hasAudio }) {
                 val video = group.maxWithOrNull(directOrder)!!
                 val size = if (video.hasAudio) video.sizeBytes else sum(video.sizeBytes, bestAudio?.sizeBytes)
-                Option(label, describe("mp4", size, merged = true), size, mergeHeight = group.maxOf { it.height ?: side })
+                Option(label, describe("mp4", size, merged = true), size, mergeHeight = video.height ?: side)
             } else {
                 continue // a silent video-only stream with no audio to merge is not a useful choice
             }
@@ -104,8 +122,8 @@ object QualityOptions {
         { it.tbr ?: 0.0 },
     )
 
-    private fun fpsSuffix(group: List<Format>): String {
-        val fps = group.mapNotNull { it.fps }.maxOrNull() ?: return ""
+    private fun fpsSuffix(format: Format): String {
+        val fps = format.fps ?: return ""
         return if (fps > 31) fps.toInt().toString() else ""
     }
 
@@ -137,13 +155,13 @@ object QualityOptions {
 
     /** "Title [720p].mp4"; "Title.m4a" for audio. */
     fun fileName(title: String, option: Option): String {
-        val ext = option.direct?.ext?.ifBlank { null } ?: "mp4"
+        val ext = option.direct?.ext?.ifBlank { null } ?: if (option.audioOnly) "m4a" else "mp4"
         return if (option.audioOnly) "$title.$ext" else "$title [${option.label}].$ext"
     }
 
     /** [name] ending in the chosen format's extension (a playlist entry's "001 - Title" has none). */
     fun withExtension(name: String, option: Option): String {
-        val ext = option.direct?.ext?.ifBlank { null } ?: "mp4"
+        val ext = option.direct?.ext?.ifBlank { null } ?: if (option.audioOnly) "m4a" else "mp4"
         return if (name.endsWith(".$ext", ignoreCase = true)) name else "$name.$ext"
     }
 

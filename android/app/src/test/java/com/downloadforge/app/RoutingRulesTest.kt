@@ -75,9 +75,9 @@ class RoutingRulesTest {
     }
 
     @Test
-    fun formatsPreferH264AndAACAndSupportHeightBounds() {
+    fun explicitQualityKeepsItsHeightAndIncludesAudio() {
         assertEquals("bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba/b", RoutingRules.preferredFormat(null))
-        assertEquals("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b", RoutingRules.preferredFormat(1080))
-        assertEquals("bv*[height<=360][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=360]+ba/b[height<=360]/bv*+ba/b", RoutingRules.preferredFormat(360))
+        assertEquals("bv[height=1080][vcodec^=avc1]+ba[ext=m4a]/bv[height=1080]+ba/b[height=1080]", RoutingRules.preferredFormat(1080))
+        assertEquals("bv[height=360][vcodec^=avc1]+ba[ext=m4a]/bv[height=360]+ba/b[height=360]", RoutingRules.preferredFormat(360))
     }
 }

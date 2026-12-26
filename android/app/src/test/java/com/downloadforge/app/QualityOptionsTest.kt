@@ -106,7 +106,18 @@ class QualityOptionsTest {
     }
 
     @Test
-    fun hlsIsDirectButDashFragmentsAndSilentVideoAreNot() {
+    fun audioPlaylistsAreAssembledInsteadOfSavedAsMediaFiles() {
+        val hls = f("audio-128", null, null, v = "none", ext = "m4a", protocol = "m3u8_native")
+        val row = QualityOptions.build(listOf(hls)).single()
+        assertTrue(row.audioOnly)
+        assertTrue(row.direct!!.isPlaylist)
+        assertEquals("audio-128/ba[ext=m4a]/ba", QualityOptions.fallbackFormat(row))
+        assertTrue(hls.copy(protocol = "https", url = "https://video.example/audio.m3u8?x=1").isPlaylist)
+        assertTrue(!hls.copy(protocol = "https", url = "https://video.example/audio.m4a").isPlaylist)
+    }
+
+    @Test
+    fun hlsKeepsItsFormatIdButRequiresTheStreamWorker() {
         val o = QualityOptions.build(listOf(
             f("hls-720", 1280, 720, protocol = "m3u8_native"),
             f("dash-480", 854, 480, protocol = "http_dash_segments"),
@@ -115,8 +126,32 @@ class QualityOptionsTest {
         // 1080 has no audio anywhere to merge with → no row; 480 only as DASH → yt-dlp merge row.
         assertEquals(listOf("720p", "480p"), o.map { it.label })
         assertEquals("hls-720", o[0].direct!!.id)
+        assertTrue(o[0].direct!!.isPlaylist)
         assertNull(o[1].direct)
         assertEquals(480, o[1].mergeHeight)
+    }
+
+    @Test
+    fun displayMatchesTheSelectedFileRatherThanAnUnusedVariant() {
+        val options = QualityOptions.build(listOf(
+            f("direct", 1280, 720, fps = 30.0),
+            f("silent", 1280, 720, a = "none", fps = 60.0)
+        ))
+        assertEquals("720p", options.single().label)
+        assertEquals("direct", options.single().direct?.id)
+    }
+
+    @Test
+    fun xAudioUsesTheWorkerWhenOnlyAMuxedFileOrAPlaylistIsAvailable() {
+        val video = f("mp4", 1280, 720)
+        val audio = f("hls", null, null, v = "none", ext = "m4a", protocol = "m3u8_native")
+        for (formats in listOf(listOf(video), listOf(video, audio))) {
+            val option = QualityOptions.forPage("https://x.com/nasa/status/1234", formats).last()
+            assertTrue(option.audioOnly)
+            assertNull(option.direct)
+            assertEquals(video, option.audioSource)
+            assertEquals("clip.m4a", QualityOptions.fileName("clip", option))
+        }
     }
 
     @Test
@@ -190,5 +225,15 @@ class QualityOptionsTest {
         ))
         assertNull(o.first().direct)
         assertNull(QualityOptions.fallbackFormat(o.first())) // the merge path passes the height itself
+    }
+
+    @Test fun tiktokPrefersDirectAudioThenSmallCombinedMp4() {
+        val url = "https://www.tiktok.com/@nasa/video/1234567890123456789"
+        val small = f("small", 540, 960)
+        val videos = listOf(f("large", 1080, 1920), small)
+        assertEquals(small, QualityOptions.forPage(url, videos).last().audioSource)
+        val audio = f("aac", null, null, v = "none", ext = "m4a")
+        assertEquals(audio, QualityOptions.forPage(url, videos + audio).last().direct)
+        assertTrue(QualityOptions.forPage(url, listOf(small.copy(acodec = "opus"))).none { it.audioOnly })
     }
 }
