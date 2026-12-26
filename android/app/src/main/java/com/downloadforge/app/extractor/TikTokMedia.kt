@@ -251,6 +251,12 @@ object TikTokMedia {
         }
     }
 
+    /** Reject recommendations and redirects to another post. */
+    internal fun matchesPost(url: String, post: VideoPost): Boolean {
+        val page = BrowserLinks.videoPage(url) ?: return false
+        return isTikTokUrl(page) && page.substringAfterLast('/') == post.id
+    }
+
     /**
      * Fallback probe using the platform in-app WebView on Android.
      */
@@ -280,8 +286,11 @@ object TikTokMedia {
                 handler.postDelayed(timeoutRunnable, 15000)
 
                 continuation.invokeOnCancellation {
-                    handler.removeCallbacks(timeoutRunnable)
-                    cleanup()
+                    handler.post {
+                        finished = true
+                        handler.removeCallbacks(timeoutRunnable)
+                        cleanup()
+                    }
                 }
 
                 try {
@@ -290,6 +299,9 @@ object TikTokMedia {
                     val settings = view.settings
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     settings.userAgentString = WEBVIEW_USER_AGENT
 
                     view.webViewClient = object : WebViewClient() {
@@ -299,30 +311,34 @@ object TikTokMedia {
                             return scheme != "http" && scheme != "https"
                         }
                         override fun onPageFinished(v: WebView?, pageUrl: String?) {
-                            android.util.Log.i("DFTikTok", "WebView page finished: $pageUrl")
                             if (finished) return
                             val js = "(function(){ return document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__')?.textContent || document.getElementById('SIGI_STATE')?.textContent || ''; })();"
-                            if (pageUrl?.startsWith("http") != true) return
+                            if (pageUrl == null || !isTikTokUrl(pageUrl) || !pageUrl.startsWith("https://")) return
                             lateinit var poll: Runnable
-                            poll = Runnable { view.evaluateJavascript(js) { result ->
-                                android.util.Log.i("DFTikTok", "WebView data length: ${result?.length ?: -1}")
-                                if (finished) return@evaluateJavascript
-                                if (result == null || result == "null" || result.length <= 20) {
-                                    handler.postDelayed(poll, 1000)
-                                    return@evaluateJavascript
-                                }
-                                if (result != null && result != "null" && result.length > 20) {
+                            poll = Runnable {
+                                if (finished || view.url != pageUrl) return@Runnable
+                                view.evaluateJavascript(js) { result ->
+                                    if (finished || view.url != pageUrl) return@evaluateJavascript
+                                    if (result == null || result == "null" || result.length <= 20) {
+                                        handler.postDelayed(poll, 1000)
+                                        return@evaluateJavascript
+                                    }
                                     finished = true
                                     handler.removeCallbacks(timeoutRunnable)
-                                    val cookie = CookieManager.getInstance().getCookie(pageUrl ?: url)
-                                    val post = parseWebViewResult(result, cookie)
-                                    if (post == null && (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-                                        try { java.io.File(context.filesDir, "tiktok_webview_debug.txt").writeText(result) } catch (_: Exception) {}
+                                    val post = parseWebViewResult(result, null)?.takeIf {
+                                        matchesPost(BrowserLinks.videoPage(url) ?: pageUrl, it)
                                     }
-                                    android.util.Log.i("DFTikTok", "WebView parse: ${post?.formats?.size ?: "failed"}")
                                     cleanup()
                                     if (post != null) {
-                                        val options = QualityOptions.build(toQualityFormats(post))
+                                        val formats = toQualityFormats(post).mapNotNull { format ->
+                                            val target = BrowserLinks.networkUrl(format.url) ?: return@mapNotNull null
+                                            if (!target.startsWith("https://")) return@mapNotNull null
+                                            // Ask Android only for cookies scoped to the actual playback URL.
+                                            val cookie = if (isTikTokUrl(target)) CookieManager.getInstance().getCookie(target) else null
+                                            if (cookie.isNullOrBlank()) format else format.copy(headersJson =
+                                                org.json.JSONObject(format.headersJson!!).put("Cookie", cookie).toString())
+                                        }
+                                        val options = QualityOptions.forPage(url, formats)
                                         if (options.isNotEmpty() && continuation.isActive) {
                                             continuation.resume(Probe(url, post.title, options))
                                             return@evaluateJavascript
@@ -330,7 +346,7 @@ object TikTokMedia {
                                     }
                                     if (continuation.isActive) continuation.resume(null)
                                 }
-                            } }
+                            }
                             handler.post(poll)
                         }
                     }

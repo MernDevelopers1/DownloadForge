@@ -91,6 +91,9 @@ class TikTokMediaTest {
         assertEquals(42.5, post.duration!!, 0.01)
         assertEquals(2, post.formats.size)
 
+        assertTrue(TikTokMedia.matchesPost("https://www.tiktok.com/@nasa/video/7706264639297850637", post))
+        assertTrue(!TikTokMedia.matchesPost("https://www.tiktok.com/@nasa/video/123", post))
+        assertTrue(!TikTokMedia.matchesPost("https://x.com/nasa/status/7706264639297850637", post))
         val formats = TikTokMedia.toQualityFormats(post)
         assertEquals(2, formats.size)
 
