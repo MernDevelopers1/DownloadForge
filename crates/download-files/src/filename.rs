@@ -126,6 +126,10 @@ pub fn extension_from_mime(mime: &str) -> Option<&'static str> {
         "audio/wav" | "audio/x-wav" => Some("wav"),
         "audio/flac" => Some("flac"),
         "application/pdf" => Some("pdf"),
+        "application/vnd.microsoft.portable-executable"
+        | "application/x-msdownload"
+        | "application/x-msdos-program" => Some("exe"),
+        "application/x-msi" => Some("msi"),
         "application/zip" | "application/x-zip-compressed" => Some("zip"),
         "application/gzip" | "application/x-gzip" => Some("gz"),
         "application/x-tar" => Some("tar"),
@@ -174,8 +178,8 @@ pub fn limit_filename_len(name: &str, max_len: usize) -> String {
 }
 
 /// Resolves the canonical download filename in priority order:
-/// 1. `Content-Disposition` header (`filename*` before `filename`)
-/// 2. User-suggested non-empty filename
+/// 1. Explicit user or browser filename
+/// 2. `Content-Disposition` header (`filename*` before `filename`)
 /// 3. Final URL path after redirects
 /// 4. Fallback extension from MIME type if candidate lacks an extension
 /// 5. Enforce 180-character maximum length
@@ -231,6 +235,24 @@ pub fn resolve_download_filename(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installer_mime_only_supplies_a_missing_extension() {
+        let url = "https://cdn.example/download";
+        let mime = Some("application/vnd.microsoft.portable-executable");
+        assert_eq!(
+            resolve_download_filename("", None, url, mime),
+            "download.exe"
+        );
+        assert_eq!(
+            resolve_download_filename("setup.zip", None, url, mime),
+            "setup.zip"
+        );
+        assert_eq!(
+            resolve_download_filename("", None, url, Some("application/octet-stream")),
+            "download"
+        );
+    }
 
     #[test]
     fn test_rfc5987_parsing() {

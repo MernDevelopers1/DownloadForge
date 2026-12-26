@@ -47,7 +47,15 @@ fn send_desktop_notification(title: &str, message: &str) {
 #[cfg(not(target_os = "linux"))]
 fn send_desktop_notification(_title: &str, _message: &str) {}
 
-fn media_filename(filename: Option<&str>, url: &str) -> String {
+fn handoff_filename(filename: Option<&str>, url: &str, is_media: bool) -> String {
+    if !is_media {
+        // Empty lets the engine read the attachment name after redirects.
+        return filename
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_filename)
+            .unwrap_or_default();
+    }
     let raw = match filename {
         Some(name) if !name.is_empty() => sanitize_filename(name),
         _ => {
@@ -166,13 +174,23 @@ async fn handle(request: NativeRequest) -> NativeResponse {
             }
 
             let job_id = Uuid::new_v4().to_string();
-            let clean_name = media_filename(
+            let is_media = is_sabr
+                || is_dash_manifest
+                || audio_url.is_some()
+                || url
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .ends_with(".m3u8");
+            let clean_name = handoff_filename(
                 filename.as_deref(),
                 if url.is_empty() {
                     base_url.as_deref().unwrap_or("video.mp4")
                 } else {
                     &url
                 },
+                is_media,
             );
             let mut headers = request_headers.unwrap_or_default();
             if let Some(r) = referer.filter(|r| !r.is_empty()) {
@@ -180,8 +198,6 @@ async fn handle(request: NativeRequest) -> NativeResponse {
                     headers.insert("Referer".to_string(), r);
                 }
             }
-            let is_media =
-                is_sabr || is_dash_manifest || audio_url.is_some() || url.contains(".m3u8");
             // Only a filename is forwarded; the desktop app alone decides where files are saved.
             let payload = serde_json::json!({
                 "action": "download",
@@ -202,10 +218,12 @@ async fn handle(request: NativeRequest) -> NativeResponse {
                     "Could not reach the DownloadForge desktop application.",
                 );
             }
-            send_desktop_notification(
-                "DownloadForge",
-                &format!("Download added to DownloadForge:\n{}", clean_name),
-            );
+            let notice = if clean_name.is_empty() {
+                "Download added to DownloadForge".to_owned()
+            } else {
+                format!("Download added to DownloadForge:\n{clean_name}")
+            };
+            send_desktop_notification("DownloadForge", &notice);
             NativeResponse::success_download(job_id, clean_name)
         }
         NativeRequest::BatchLinks { links, .. } => {
@@ -295,17 +313,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filenames_are_sanitized_and_never_paths() {
+    fn unnamed_file_defers_to_the_server_instead_of_forcing_a_video_name() {
         assert_eq!(
-            media_filename(Some("../../etc/passwd"), "https://x/y"),
-            "passwd.mp4"
+            handoff_filename(None, "https://cdn.example.com/opaque-id", false),
+            ""
         );
         assert_eq!(
-            media_filename(None, "https://cdn.example.com/a/clip.m3u8?token=1"),
+            handoff_filename(Some(""), "https://cdn.example.com/download", false),
+            ""
+        );
+        assert_eq!(
+            handoff_filename(Some("Setup.exe"), "https://x/y", false),
+            "Setup.exe"
+        );
+        assert_eq!(
+            handoff_filename(Some("clip"), "https://x/y", true),
+            "clip.mp4"
+        );
+    }
+
+    #[test]
+    fn filenames_are_sanitized_and_never_paths() {
+        assert_eq!(
+            handoff_filename(Some("../../etc/passwd"), "https://x/y", false),
+            "passwd"
+        );
+        assert_eq!(
+            handoff_filename(None, "https://cdn.example.com/a/clip.m3u8?token=1", true),
             "clip.mp4"
         );
         assert_eq!(
-            media_filename(Some("report.pdf"), "https://x/y"),
+            handoff_filename(Some("report.pdf"), "https://x/y", false),
             "report.pdf"
         );
     }

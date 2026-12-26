@@ -3526,10 +3526,12 @@ pub unsafe extern "C" fn df_download_add_with_headers(
             url: url_str.to_string(),
             // No name given: leave it empty so the engine resolves it from Content-Disposition,
             // the final URL or the MIME type (P3-3). HLS playlists keep their `.mp4` naming.
-            filename: if filename_str.trim().is_empty() && !is_hls_url(url_str) {
+            filename: if is_hls_url(url_str) {
+                media_filename(filename_str, url_str)
+            } else if filename_str.trim().is_empty() {
                 String::new()
             } else {
-                media_filename(filename_str, url_str)
+                download_files::sanitize_filename(filename_str)
             },
             dir: PathBuf::from(dest_dir_str),
             connections: connections.max(1) as usize,

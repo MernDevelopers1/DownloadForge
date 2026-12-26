@@ -423,8 +423,17 @@ async fn test_bridge_forwards_a_playlist_request_to_the_desktop() {
     .await;
     assert_eq!(refused["ok"], false, "{refused}");
 
+    #[cfg(unix)]
     let sock = dir.join("desktop.sock");
+    #[cfg(unix)]
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    #[cfg(windows)]
+    let sock = format!(r"\\.\pipe\df-bridge-pl-{}", std::process::id());
+    #[cfg(windows)]
+    let listener = tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&sock)
+        .unwrap();
     let info = dir.join("ipc.json");
     std::fs::write(
         &info,
@@ -451,10 +460,20 @@ async fn test_bridge_forwards_a_playlist_request_to_the_desktop() {
         .unwrap();
     stdin.write_all(msg.as_bytes()).await.unwrap();
     stdin.flush().await.unwrap();
-    let (conn, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+    let timeout = std::time::Duration::from_secs(10);
+    #[cfg(unix)]
+    let (conn, _) = tokio::time::timeout(timeout, listener.accept())
         .await
         .expect("the bridge never contacted the desktop")
         .unwrap();
+    #[cfg(windows)]
+    let conn = {
+        tokio::time::timeout(timeout, listener.connect())
+            .await
+            .expect("the bridge never contacted the desktop")
+            .unwrap();
+        listener
+    };
     let mut line = String::new();
     tokio::io::BufReader::new(conn)
         .read_line(&mut line)
