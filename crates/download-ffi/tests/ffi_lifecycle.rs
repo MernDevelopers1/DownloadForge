@@ -694,13 +694,10 @@ fn test_storage_failure_surfaces_via_api() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o444)).unwrap();
-    }
-
+    // A directory at the DB path reliably prevents SQLite opening a file,
+    // including on Windows and when a Unix test runner has elevated privileges.
     let parts_dir = base.join("unwritable_parts");
+    std::fs::create_dir_all(parts_dir.join("downloads.db")).unwrap();
     let c_parts = CString::new(parts_dir.to_str().unwrap()).unwrap();
 
     let handle = unsafe { df_engine_create(c_parts.as_ptr()) };
@@ -718,11 +715,6 @@ fn test_storage_failure_surfaces_via_api() {
 
     unsafe { df_engine_destroy(handle) };
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777));
-    }
     let _ = std::fs::remove_dir_all(&base);
 }
 

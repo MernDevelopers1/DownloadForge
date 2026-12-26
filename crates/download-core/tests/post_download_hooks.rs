@@ -7,6 +7,7 @@ use download_core::hooks::PostDownloadConfig;
 use download_files::checksum::{ChecksumAlgorithm, ExpectedChecksum};
 use download_testkit::{fixture, Faults, MockServer};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,6 +26,7 @@ fn scratch() -> PathBuf {
 }
 
 /// A fake scanner that appends every argument it receives, one per line.
+#[cfg(unix)]
 fn fake_scanner(dir: &Path) -> (PathBuf, PathBuf) {
     let log = dir.join("av_scan.log");
     let script = dir.join("fake av.sh");
@@ -40,6 +42,30 @@ fn fake_scanner(dir: &Path) -> (PathBuf, PathBuf) {
     perms.set_mode(0o755);
     fs::set_permissions(&script, perms).unwrap();
     (script, log)
+}
+
+#[cfg(windows)]
+fn fake_scanner(dir: &Path) -> (PathBuf, PathBuf) {
+    // Exercise CreateProcess with a native executable, without cmd.exe parsing the path.
+    let source = dir.join("scanner.rs");
+    let exe = dir.join("fake av.exe");
+    fs::write(
+        &source,
+        r#"fn main() {
+            let log = std::env::current_exe().unwrap().with_file_name("av_scan.log");
+            let args: String = std::env::args().skip(1).map(|a| format!("ARG:{a}\n")).collect();
+            std::fs::write(log, args).unwrap();
+        }"#,
+    )
+    .unwrap();
+    assert!(std::process::Command::new("rustc")
+        .arg(source)
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    (exe, dir.join("av_scan.log"))
 }
 
 fn engine_with_scanner(dir: &Path, script: &Path) -> DownloadEngine {

@@ -10,12 +10,12 @@ class FileCategoriesTest {
 
     @Test
     fun filesGoToTheirTypeFolder() {
-        assertEquals("$base/Video", FileCategories.dirFor(base, "Clip [720p].mp4", null))
-        assertEquals("$base/Music", FileCategories.dirFor(base, "Song.m4a", null))
-        assertEquals("$base/Documents", FileCategories.dirFor(base, "report.PDF", null))
-        assertEquals("$base/Compressed", FileCategories.dirFor(base, "backup.tar.gz", null))
-        assertEquals("$base/Programs", FileCategories.dirFor(base, "app-release.apk", null))
-        assertEquals("$base/General", FileCategories.dirFor(base, "photo.jpg", null))
+        assertEquals(java.io.File(base, "Video").path, FileCategories.dirFor(base, "Clip [720p].mp4", null))
+        assertEquals(java.io.File(base, "Music").path, FileCategories.dirFor(base, "Song.m4a", null))
+        assertEquals(java.io.File(base, "Documents").path, FileCategories.dirFor(base, "report.PDF", null))
+        assertEquals(java.io.File(base, "Compressed").path, FileCategories.dirFor(base, "backup.tar.gz", null))
+        assertEquals(java.io.File(base, "Programs").path, FileCategories.dirFor(base, "app-release.apk", null))
+        assertEquals(java.io.File(base, "General").path, FileCategories.dirFor(base, "photo.jpg", null))
     }
 
     @Test
@@ -28,13 +28,13 @@ class FileCategoriesTest {
         } finally {
             FileCategories.enabled = { true }
         }
-        assertEquals("$base/Video", FileCategories.typeDir(base, "Video"))
+        assertEquals(java.io.File(base, "Video").path, FileCategories.typeDir(base, "Video"))
     }
 
     @Test
     fun withoutANameTheUrlDecides() {
-        assertEquals("$base/Compressed", FileCategories.dirFor(base, null, "https://cdn.example/files/tool.zip?token=1"))
-        assertEquals("$base/General", FileCategories.dirFor(base, null, "https://example.com/download?id=3"))
-        assertEquals("$base/General", FileCategories.dirFor(base, "Ep. 1 Pilot", null))
+        assertEquals(java.io.File(base, "Compressed").path, FileCategories.dirFor(base, null, "https://cdn.example/files/tool.zip?token=1"))
+        assertEquals(java.io.File(base, "General").path, FileCategories.dirFor(base, null, "https://example.com/download?id=3"))
+        assertEquals(java.io.File(base, "General").path, FileCategories.dirFor(base, "Ep. 1 Pilot", null))
     }
 }
