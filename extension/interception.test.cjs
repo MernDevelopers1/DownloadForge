@@ -84,6 +84,9 @@ test('interception rules evaluate correctly: monitored ext, size, excluded sites
 
   // 5. File size smaller than min_size_bytes -> false
   assert.equal(context.shouldIntercept({ url: 'https://cdn.com/archive.zip', fileSize: 500 }, rules, false), false);
+  for (const [fileSize, totalBytes, expected] of [[-1, 500, false], [-1, 1024, true], [-1, -1, true]]) {
+    assert.equal(context.shouldIntercept({ url: 'https://cdn.com/file.zip', fileSize, totalBytes }, rules), expected);
+  }
 
   // 6. Excluded site (exact or wildcard) -> false
   assert.equal(context.shouldIntercept({ url: 'https://example.org/archive.zip', fileSize: 2048 }, rules, false), false);
@@ -137,7 +140,7 @@ test('Alt-click reported by the content script hands the next download back to t
   const sender = { id: 'extension-id', tab: { id: 7 } };
   const reply = await new Promise(resolve => { if (events.message({ action: 'bypassNext' }, sender, resolve) !== true) resolve(undefined); });
   assert.equal(reply.ok, true);
-  const item = { id: 9, url: 'https://cdn.com/file.zip', filename: 'file.zip' };
+  const item = { id: 9, tabId: 7, url: 'https://cdn.com/file.zip', filename: 'file.zip' };
   downloads.set(9, item);
   await events.download(item);
   assert.deepEqual(downloadCalls, []);
@@ -147,6 +150,32 @@ test('Alt-click reported by the content script hands the next download back to t
   downloads.set(10, next);
   await events.download(next);
   assert.ok(downloadCalls.some(([act, id]) => act === 'pause' && id === 10));
+});
+
+test('without tab metadata only the Alt-clicked link bypasses interception', async () => {
+  const { events, downloads, downloadCalls } = loadBackground();
+  const sender = { id: 'extension-id', tab: { id: 7 } };
+  const url = 'https://cdn.com/file.zip';
+  await new Promise(resolve => events.message({ action: 'bypassNext', url }, sender, resolve));
+  for (const [id, target] of [[1, 'https://other.com/a.zip'], [2, url]]) {
+    const item = { id, url: target, filename: 'file.zip' };
+    downloads.set(id, item);
+    await events.download(item);
+  }
+  assert.deepEqual(downloadCalls.filter(([act]) => act === 'pause').map(([, id]) => id), [1]);
+});
+
+test('a different tab cannot consume a pending Alt-click', async () => {
+  const { events, downloads, downloadCalls } = loadBackground();
+  const sender = { id: 'extension-id', tab: { id: 7 } };
+  const url = 'https://cdn.com/file.zip';
+  await new Promise(resolve => events.message({ action: 'bypassNext', url }, sender, resolve));
+  for (const [id, tabId] of [[1, 8], [2, 7], [3, 7]]) {
+    const item = { id, tabId, url, filename: 'file.zip' };
+    downloads.set(id, item);
+    await events.download(item);
+  }
+  assert.deepEqual(downloadCalls.filter(([act]) => act === 'pause').map(([, id]) => id), [1, 3]);
 });
 
 // P6 review: a native host that predates the protocol (no protocolVersion in its reply) is a
@@ -200,6 +229,62 @@ test('only extension-less downloads with no usable type are probed, and the prob
   assert.deepEqual(probes, [['https://cdn.com/download?id=99', 'HEAD']]);
   assert.ok(downloadCalls.some(([act, id]) => act === 'cancel' && id === 13));
   assert.equal(nativeRequests.filter(r => r.action === 'download').length, 1);
+  assert.equal(nativeRequests.find(r => r.action === 'download').filename, 'report-2026.zip');
+});
+
+test('GitHub release asset keeps its attachment name through the native handoff', async () => {
+  const fetch = async () => ({ok:true, headers:new Map([
+    ['content-type', 'application/octet-stream'],
+    ['content-disposition', 'attachment; filename=Git-2.56.1.2-64-bit.exe']
+  ])});
+  const {events,nativeRequests} = loadBackground(null,{fetch});
+  const finalUrl = 'https://release-assets.githubusercontent.com/assets/opaque-id';
+  await events.download({id:41,url:'https://github.com/git-for-windows/git/releases/download/version/Git-2.56.1.2-64-bit.exe',
+    finalUrl, mime:'application/octet-stream', filename:'',fileSize:5000});
+  const sent = nativeRequests.find(r => r.action === 'download');
+  assert.equal(sent.url,finalUrl);
+  assert.equal(sent.filename,'Git-2.56.1.2-64-bit.exe');
+});
+
+test('opaque installer names prefer UTF-8 disposition and preserve browser Save As', async () => {
+  const fetch = async () => ({ok:true, headers:new Map([
+    ['content-disposition', "attachment; filename=fallback.exe; filename*=UTF-8''ChatGPT%20Setup.exe"]
+  ])});
+  const {events,nativeRequests} = loadBackground(null,{fetch});
+  const item = {id:42,url:'https://cdn.example/download',mime:'application/octet-stream',fileSize:5000};
+  await events.download(item);
+  await events.download({...item,id:43,filename:'C:\\Downloads\\Chosen.exe'});
+  assert.deepEqual(nativeRequests.filter(r=>r.action==='download').map(r=>r.filename),['ChatGPT Setup.exe','Chosen.exe']);
+});
+
+test('a signed redirect declining HEAD retains the installer name and respects exclusions', async () => {
+  const {events,nativeRequests} = loadBackground(null,{fetch:async()=>({ok:false})});
+  const item = {id:44,url:'https://cdn.example/ChatGPTSetup.exe',finalUrl:'https://assets.example/opaque-id',
+    filename:'',mime:'application/octet-stream',fileSize:5000};
+  await events.download(item);
+  await events.download({...item,id:45,url:'https://example.org/Excluded.exe'});
+  await events.download({...item,id:46,mime:'text/html'});
+  assert.deepEqual(nativeRequests.filter(r=>r.action==='download').map(r=>r.filename),['ChatGPTSetup.exe']);
+});
+
+test('Microsoft installer rejecting HEAD uses a bounded GET and the full response size', async () => {
+  const calls = [];
+  let cancelled = false;
+  const fetch = async (_, options) => {
+    calls.push([options.method, options.credentials, options.headers?.Range]);
+    if (options.method === 'HEAD') return {ok:false,status:405};
+    return {ok:true,status:206,body:{async cancel(){cancelled=true;}},headers:new Map([
+      ['content-type','application/octet-stream'], ['content-length','1'],
+      ['content-range','bytes 0-0/204800'],
+      ['content-disposition', 'attachment; filename="ChatGPT Installer.exe"; filename*=UTF-8\'\'ChatGPT%20Installer.exe']
+    ])};
+  };
+  const {events,nativeRequests} = loadBackground(null,{fetch});
+  await events.download({id:47,url:'https://get.microsoft.com/installer/download/9PLM9XGG6VKS',
+    filename:'',mime:'application/octet-stream'});
+  assert.deepEqual(calls,[['HEAD','omit',undefined],['GET','omit','bytes=0-0']]);
+  assert.ok(cancelled);
+  assert.equal(nativeRequests.find(r=>r.action==='download').filename,'ChatGPT Installer.exe');
 });
 
 test('downloads.onCreated calls downloads.erase and attaches navigator.userAgent (O-4)', async () => {

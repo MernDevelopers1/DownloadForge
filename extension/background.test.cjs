@@ -110,6 +110,14 @@ test('without a captured stream request every quality is still offered and sent 
  assert.equal(sent.sabr.videoItag,137);
  assert.equal(sent.sabr.requestBody,undefined);
 });
+test('simultaneous Save As filenames get independent handoffs', async () => {
+ const h = harness();
+ const url = 'https://example.com/file.bin';
+ const files = ['first.bin', 'second.bin'];
+ await Promise.all(files.map((filename, id) =>
+   h.events.download(h.createDownload({id: id + 1, url, filename}))));
+ assert.deepEqual(h.nativeRequests.map(request => request.filename).sort(), files);
+});
 test('duplicate browser downloads share one native handoff',async()=>{
  const h=harness();
  const first=h.createDownload({id:1,url:'https://example.com/file.bin',filename:'C:\\Downloads\\file.bin'}),second=h.createDownload({id:2,url:first.url,filename:first.filename});

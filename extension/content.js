@@ -665,7 +665,8 @@
   document.addEventListener('click', event => {
     // isTrusted: a page script cannot fake an Alt-click to keep its downloads away from DownloadForge.
     if (event.altKey && event.isTrusted) {
-      send({action: 'bypassNext'}).catch(() => {});
+      const url = event.target?.closest?.('a[href]')?.href?.split('#')[0];
+      send({action: 'bypassNext', url}).catch(() => {});
     }
   }, {capture: true, signal: listeners.signal});
   scan();

@@ -1,7 +1,25 @@
 let cachedRules = null;
 let lastRulesFetch = 0;
 // A trusted Alt-click reported by the page; it exempts only the next download, within 3 s.
-let altBypassUntil = 0;
+const altBypasses = new Map();
+
+function consumeAltClick(item) {
+  const now = Date.now();
+  const knownTab = Number.isInteger(item.tabId) && item.tabId >= 0;
+  for (const [tab, click] of altBypasses) {
+    if (click.until <= now) {
+      altBypasses.delete(tab);
+      continue;
+    }
+    if (knownTab && tab !== item.tabId) continue;
+    // Chromium may omit tabId. In that case require the original link URL.
+    if (!knownTab && !click.url) continue;
+    if (click.url && click.url !== item.url && click.url !== item.finalUrl) continue;
+    altBypasses.delete(tab);
+    return true;
+  }
+  return false;
+}
 
 function parseRules(raw) {
   if (!raw || typeof raw !== 'object') {
@@ -95,6 +113,7 @@ const MIME_TO_EXT = {
   'application/x-xz': 'XZ',
   'application/x-iso9660-image': 'ISO',
   'application/x-msdownload': 'EXE',
+  'application/x-msdos-program': 'EXE',
   'application/vnd.microsoft.portable-executable': 'EXE',
   'application/x-msi': 'MSI',
   'application/pdf': 'PDF',
@@ -149,7 +168,7 @@ function shouldIntercept(item, rules, isAltBypass = false) {
   }
 
   // Check minimum file size if known (> 0)
-  const size = item.fileSize || item.totalBytes || 0;
+  const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
   if (size > 0 && rules.min_size_bytes > 0 && size < rules.min_size_bytes) {
     return false;
   }
@@ -586,7 +605,13 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
       return nativeSend({action: 'playlist', url, headers});
     }
     if (message.action === 'bypassNext') {
-      altBypassUntil = Date.now() + 3000;
+      const tab = sender.tab?.id;
+      if (!Number.isInteger(tab) || tab < 0) return {ok: false};
+      const now = Date.now();
+      for (const [id, click] of altBypasses) {
+        if (click.until <= now) altBypasses.delete(id);
+      }
+      altBypasses.set(tab, {until: now + 3000, url: message.url || null});
       return {ok: true};
     }
     throw new Error('Unsupported extension request.');
@@ -595,8 +620,21 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
   return true;
 });
 const pendingHandoffs=new Map();
+// An opaque redirect may carry the only usable filename in Content-Disposition.
+// Never pass a server-supplied directory to the native host.
+function attachmentName(header) {
+  const encoded = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)/i.exec(header || '');
+  const plain = /(?:^|;)\s*filename\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(header || '');
+  let name = plain?.[1] || plain?.[2] || '';
+  if (encoded) {
+    try { name = decodeURIComponent(encoded[1].trim()) || name; } catch {}
+  }
+  const leaf = name.split(/[\\/]/).pop().trim();
+  return /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(leaf) || /^\.+$/.test(leaf) ? '' : leaf;
+}
+
 function sharedHandoff(url,item){
-  const key=JSON.stringify([item.tabId,item.referrer||'',url]);
+  const key=JSON.stringify([item.tabId,item.referrer||'',url,item.filename||'']);
   let pending=pendingHandoffs.get(key);if(pending)return pending;
   const userAgent = (typeof navigator !== 'undefined' ? navigator.userAgent : '');
   pending=enqueue({url,filename:item.filename?.split(/[\\/]/).pop(),referer:item.referrer,userAgent},item.tabId).finally(()=>pendingHandoffs.delete(key));
@@ -604,11 +642,12 @@ function sharedHandoff(url,item){
 }
 api.downloads.onCreated.addListener(async item => {
   const url=item.finalUrl||item.url;
+  let handoff = item;
+  let probeAnswered = false;
   let paused=false,accepted=false;
   try {
     if (!httpUrl(url) || item.state==='complete') return;
-    const isAltBypass = Date.now() < altBypassUntil;
-    if (isAltBypass) altBypassUntil = 0;
+    const isAltBypass = consumeAltClick(item);
     const rules = await getRules();
     let should = shouldIntercept(item, rules, isAltBypass);
     if (!should && rules?.browser_integration && !isAltBypass && needsTypeProbe(item, url)) {
@@ -616,16 +655,24 @@ api.downloads.onCreated.addListener(async item => {
         const urlObj = new URL(url);
         const isExcluded = rules.excluded_sites?.some(site => matchHostPattern(urlObj.hostname, site));
         if (!isExcluded && typeof fetch === 'function') {
-          const probeRes = await fetch(url, { method: 'HEAD', credentials: 'omit' }).catch(() => null);
+          let probeRes = await fetch(url, { method: 'HEAD', credentials: 'omit' }).catch(() => null);
+          // Some installer endpoints only publish their filename on GET. Request
+          // one byte, then stop the response even if the server ignored Range.
+          if (probeRes?.status === 405 || probeRes?.status === 501) {
+            probeRes = await fetch(url, {
+              method: 'GET', credentials: 'omit', headers: { Range: 'bytes=0-0' }
+            }).catch(() => null);
+            if (probeRes?.body) await probeRes.body.cancel().catch(() => {});
+          }
           if (probeRes && probeRes.ok) {
+            probeAnswered = true;
             const ct = probeRes.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
             const cd = probeRes.headers.get('content-disposition');
-            const cl = parseInt(probeRes.headers.get('content-length') || '0', 10);
-            let probeFilename = '';
-            if (cd) {
-              const cdMatch = cd.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
-              if (cdMatch) probeFilename = cdMatch[1];
-            }
+            const size = probeRes.status === 206
+              ? probeRes.headers.get('content-range')?.split('/').pop()
+              : probeRes.headers.get('content-length');
+            const cl = parseInt(size || '0', 10);
+            const probeFilename = attachmentName(cd);
             const probedItem = {
               ...item,
               filename: probeFilename || item.filename,
@@ -633,9 +680,26 @@ api.downloads.onCreated.addListener(async item => {
               fileSize: cl || item.fileSize || item.totalBytes
             };
             should = shouldIntercept(probedItem, rules, isAltBypass);
+            if (should) handoff = probedItem;
           }
         }
       } catch {}
+    }
+    // Some signed asset links reject HEAD. A redirect from an explicit file URL
+    // still carries its original basename. Keep the final URL for the transfer.
+    if (!should && !probeAnswered && !isAltBypass && !item.filename && item.url && item.url !== url &&
+        needsTypeProbe(item, url) && httpUrl(item.url)) {
+      const original = new URL(item.url);
+      if (!rules?.excluded_sites?.some(site => matchHostPattern(original.hostname, site))) {
+        const leaf = original.pathname.split('/').pop();
+        if (/\.[a-z0-9]+$/i.test(leaf)) {
+          const named = {...item, filename: leaf};
+          if (shouldIntercept(named, rules, false)) {
+            handoff = named;
+            should = true;
+          }
+        }
+      }
     }
     if (!should) {
       // Bypassed: keep in browser, never touch or cancel it
@@ -643,7 +707,7 @@ api.downloads.onCreated.addListener(async item => {
     }
     // IDM's observed ownership model: pause during handoff, resume on failure.
     await api.downloads.pause(item.id); paused=true;
-    await sharedHandoff(url,item);accepted=true;
+    await sharedHandoff(url,handoff);accepted=true;
     await api.downloads.cancel(item.id);
     if (typeof api.downloads.erase === 'function') {
       await api.downloads.erase({ id: item.id }).catch(() => {});
