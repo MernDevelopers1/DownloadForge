@@ -308,6 +308,7 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
         DetailActions(
             onBack = { detailId = null },
             onPause = { viewModel.pauseDownload(row.id) },
+            onStop = { rowAction(row) },
             onStart = { viewModel.startDownload(row.id) },
             onRetry = { viewModel.retry(row.id) },
             onOpen = { DownloadStorageManager.openFile(context, row.file()) },

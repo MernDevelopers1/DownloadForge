@@ -169,6 +169,17 @@ class ScreensTest {
     }
 
     @Test
+    fun nonResumableVideoOffersStopInsteadOfPause() {
+        var stopped = false
+        val video = rows.first { it.id == "a" }.copy(action = com.downloadforge.app.ui.model.RowAction.STOP)
+        show { DetailScreen(video, DetailActions(onStop = { stopped = true })) }
+        rule.onNodeWithText("Pause").assertDoesNotExist()
+        rule.onNodeWithText("Stopping cancels this video download. You cannot resume it.").assertIsDisplayed()
+        rule.onNodeWithText("Stop").performClick()
+        rule.runOnIdle { check(stopped) }
+    }
+
+    @Test
     fun detailScreenShowsOneCellPerConnection() {
         var paused = false
         show { DetailScreen(rows.first { it.id == "a" }, DetailActions(onPause = { paused = true })) }

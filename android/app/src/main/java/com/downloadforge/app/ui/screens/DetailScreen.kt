@@ -51,6 +51,7 @@ import com.downloadforge.app.ui.components.SegmentBar
 import com.downloadforge.app.ui.model.DownloadRow
 import com.downloadforge.app.ui.model.DownloadRows
 import com.downloadforge.app.ui.model.RowKind
+import com.downloadforge.app.ui.model.RowAction
 import com.downloadforge.app.ui.model.Units
 import com.downloadforge.app.ui.theme.DfMono
 import com.downloadforge.app.ui.theme.LocalDfColours
@@ -58,6 +59,7 @@ import com.downloadforge.app.ui.theme.LocalDfColours
 class DetailActions(
     val onBack: () -> Unit = {},
     val onPause: () -> Unit = {},
+    val onStop: () -> Unit = {},
     val onStart: () -> Unit = {},
     val onRetry: () -> Unit = {},
     val onOpen: () -> Unit = {},
@@ -138,8 +140,21 @@ fun DetailScreen(row: DownloadRow, actions: DetailActions, modifier: Modifier = 
             }
             Spacer(Modifier.height(8.dp))
         }
+        if (row.action == RowAction.STOP) {
+            Text(
+                stringResource(if (row.pending) R.string.cancel_playlist_item_hint else R.string.stop_video_hint),
+                color = c.warningText,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+        }
         Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            when (row.kind) {
+            if (row.action == RowAction.STOP) {
+                DangerButton(
+                    stringResource(if (row.pending) R.string.action_cancel else R.string.action_stop),
+                    actions.onStop,
+                    Modifier.weight(1f)
+                )
+            } else when (row.kind) {
                 RowKind.RUNNING -> {
                     DangerButton(stringResource(R.string.action_cancel), actions.onDelete, Modifier.weight(1f))
                     PrimaryButton(stringResource(R.string.action_pause), actions.onPause, Modifier.weight(1.4f))

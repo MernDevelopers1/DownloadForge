@@ -42,6 +42,9 @@
     <string name="action_retry">Retry</string>
     <string name="action_remove">Remove</string>
     <string name="action_cancel">Cancel</string>
+    <string name="action_stop">Stop</string>
+    <string name="stop_video_hint">Stopping cancels this video download. You cannot resume it.</string>
+    <string name="cancel_playlist_item_hint">Cancel removes this item from the pending playlist.</string>
     <string name="action_delete">Delete</string>
     <string name="action_copy_link">Copy link</string>
     <string name="link_copied">Link copied</string>
