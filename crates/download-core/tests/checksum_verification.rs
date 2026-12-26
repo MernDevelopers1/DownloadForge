@@ -8,6 +8,40 @@ use tokio_util::sync::CancellationToken;
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
+#[tokio::test]
+async fn failed_overwrite_keeps_the_previous_file() {
+    let dir = scratch();
+    let engine = DownloadEngine::new(dir.join("parts")).unwrap();
+    let server = MockServer::start(fixture(8192), Faults::default()).await;
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let original = out.join("old.bin");
+    std::fs::write(&original, b"original").unwrap();
+    let job = engine
+        .prepare_job("replace", &server.url, "old.bin", out, 1)
+        .await
+        .unwrap();
+    engine
+        .set_job_file_exists_policy(&job.id, Some(download_files::FileExistsPolicy::Overwrite))
+        .await;
+    engine
+        .set_job_checksum(
+            &job.id,
+            ExpectedChecksum::new(ChecksumAlgorithm::Sha256, &"0".repeat(64)),
+        )
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel::<ProgressEvent>(100);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let error = engine
+        .start_download(&job.id, CancellationToken::new(), tx)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "CHECKSUM_MISMATCH");
+    assert_eq!(std::fs::read(original).unwrap(), b"original");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn scratch() -> std::path::PathBuf {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("df-checksum-{}-{}", std::process::id(), n));

@@ -1079,16 +1079,34 @@ impl DownloadEngine {
             .send(Self::event(job, chunker, DownloadStatus::Assembling, 0, 0))
             .await;
 
-        let dest_path = resolve_destination_path(
-            &job.directory,
-            &job.filename,
-            job.file_exists_policy
-                .unwrap_or_else(|| self.file_exists_policy()),
-        )
-        .await?;
-        if let Some(parent) = dest_path.parent() {
+        let policy = job
+            .file_exists_policy
+            .unwrap_or_else(|| self.file_exists_policy());
+        let final_path = resolve_destination_path(&job.directory, &job.filename, policy).await?;
+        if let Some(parent) = final_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+
+        // A checksum failure must discard only the new bytes. Stage overwrites
+        // on the destination volume, so publishing requires a single rename.
+        let staging = if matches!(policy, FileExistsPolicy::Overwrite) {
+            let parent = job.directory.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    tempfile::Builder::new()
+                        .prefix(".df-replace-")
+                        .tempdir_in(parent)
+                })
+                .await
+                .map_err(std::io::Error::other)??,
+            )
+        } else {
+            None
+        };
+        let dest_path = match &staging {
+            Some(dir) => dir.path().join("verified-output"),
+            None => final_path.clone(),
+        };
 
         let written = if self.file_manager.data_part_path(&job.id).exists() {
             self.file_manager
@@ -1134,6 +1152,10 @@ impl DownloadEngine {
                 });
             }
         }
+        if staging.is_some() {
+            tokio::fs::rename(&dest_path, &final_path).await?;
+        }
+        let dest_path = final_path;
         self.file_manager.cleanup_job_parts(&job.id).await?;
 
         // Commit Complete to the database first: if that fails the job is Error, and it must
