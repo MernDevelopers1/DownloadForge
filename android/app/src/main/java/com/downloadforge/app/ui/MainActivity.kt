@@ -103,7 +103,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 
-enum class Screen { DOWNLOADS, QUEUES, SETTINGS }
+enum class Screen { DOWNLOADS, BROWSER, QUEUES, SETTINGS }
 
 /** A request from outside the screen: the widget, a notification, a share. */
 data class NavRequest(val add: Boolean = false, val paste: Boolean = false, val detailId: String? = null)
@@ -327,6 +327,19 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
         QueuesScreen(rows, schedule, viewModel::setSchedule, viewModel::startAll, viewModel::pauseAll, m)
     }
 
+    // Keep tab history only in memory, never in saved instance state.
+    val tabs = remember { com.downloadforge.app.ui.screens.BrowserTabs() }
+    val browserContent: @Composable (Modifier) -> Unit = { modifier ->
+        com.downloadforge.app.ui.screens.BrowserWorkspace(
+            modifier, tabs, onPage = {},
+            onExit = { screen = Screen.DOWNLOADS },
+            onMedia = { url ->
+                viewModel.addDownload(url, null, viewModel.defaultConnections.value, true, true, browserMedia = true)
+            },
+            onFile = viewModel::downloadBrowserFile
+        )
+    }
+
     BoxWithConstraints(Modifier.fillMaxSize().background(c.background)) {
         if (maxWidth >= 600.dp) {
             // Board "MobTablet": rail, list, detail side by side.
@@ -375,6 +388,7 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
                             }
                         }
                     }
+                    Screen.BROWSER -> browserContent(Modifier.weight(1f))
                     Screen.QUEUES -> queuesContent(Modifier.weight(1f))
                     Screen.SETTINGS -> settingsContent(Modifier.weight(1f))
                 }
@@ -386,18 +400,20 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
             Scaffold(
                 containerColor = c.background,
                 bottomBar = {
-                    val nav = navRoles(c)
-                    NavigationBar(containerColor = nav.container, modifier = Modifier.testTag("nav-bar")) {
-                        for (s in Screen.entries) {
-                            NavigationBarItem(
-                                selected = s == screen, onClick = { screen = s },
-                                icon = { Icon(navIcon(s), contentDescription = null) },
-                                label = { Text(stringResource(navLabel(s))) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = nav.selectedIcon, selectedTextColor = nav.selectedLabel, indicatorColor = nav.indicator,
-                                    unselectedIconColor = nav.unselected, unselectedTextColor = nav.unselected
+                    if (screen != Screen.BROWSER || tabs.current.url == null) {
+                        val nav = navRoles(c)
+                        NavigationBar(containerColor = nav.container, modifier = Modifier.testTag("nav-bar")) {
+                            for (s in Screen.entries) {
+                                NavigationBarItem(
+                                    selected = s == screen, onClick = { screen = s },
+                                    icon = { Icon(navIcon(s), contentDescription = null) },
+                                    label = { Text(stringResource(navLabel(s))) },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = nav.selectedIcon, selectedTextColor = nav.selectedLabel, indicatorColor = nav.indicator,
+                                        unselectedIconColor = nav.unselected, unselectedTextColor = nav.unselected
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 },
@@ -417,6 +433,7 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
                 val m = Modifier.padding(padding)
                 when (screen) {
                     Screen.DOWNLOADS -> DownloadsScreen(rows, tab, query, searching, listActions, m.statusBarsPadding(), selection = selection)
+                    Screen.BROWSER -> browserContent(m)
                     Screen.QUEUES -> queuesContent(m.statusBarsPadding())
                     Screen.SETTINGS -> settingsContent(m.statusBarsPadding())
                 }
@@ -460,17 +477,23 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
         deleteRow = null
     } }
 
-    Prompts(viewModel)
+    Prompts(viewModel) { url ->
+        tabs.open(url)
+        detailId = null
+        screen = Screen.BROWSER
+    }
 }
 
 private fun navIcon(s: Screen) = when (s) {
     Screen.DOWNLOADS -> DfIcons.Download
+    Screen.BROWSER -> DfIcons.Browser
     Screen.QUEUES -> DfIcons.Queues
     Screen.SETTINGS -> DfIcons.Settings
 }
 
 private fun navLabel(s: Screen) = when (s) {
     Screen.DOWNLOADS -> R.string.nav_downloads
+    Screen.BROWSER -> R.string.nav_browser
     Screen.QUEUES -> R.string.nav_queues
     Screen.SETTINGS -> R.string.nav_settings
 }
@@ -549,9 +572,10 @@ private fun DeleteDialog(row: DownloadRow, onDismiss: () -> Unit, onDelete: (als
 
 /** The lookup spinner, the quality and playlist choices, duplicates, info and errors. */
 @Composable
-private fun Prompts(viewModel: DownloadViewModel) {
+private fun Prompts(viewModel: DownloadViewModel, openBrowser: (String) -> Unit) {
     val c = LocalDfColours.current
     val errorMessage by viewModel.errorMessage.collectAsState()
+    val browserFallback by viewModel.browserFallback.collectAsState()
     val infoMessage by viewModel.infoMessage.collectAsState()
     val qualityPrompt by viewModel.qualityPrompt.collectAsState()
     val playlistPrompt by viewModel.playlistPrompt.collectAsState()
@@ -593,16 +617,16 @@ private fun Prompts(viewModel: DownloadViewModel) {
         AlertDialog(
             onDismissRequest = { viewModel.clearDuplicatePrompt() },
             title = { Text(prompt.title, fontWeight = FontWeight.Bold) },
-            text = { Text("The file \"${prompt.existingFiles.firstOrNull().orEmpty()}\" already exists. Would you like to overwrite it, or save a numbered copy?") },
+            text = { Text("The file \"${prompt.existingFiles.firstOrNull().orEmpty()}\" already exists. Replace each existing file after its download succeeds, or keep numbered copies?") },
             confirmButton = {
-                TextButton(onClick = { prompt.onOverwrite(); viewModel.clearDuplicatePrompt() }) {
+                TextButton(onClick = { viewModel.confirmDuplicate(overwrite = true) }) {
                     Text("Overwrite", color = c.dangerText, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 Row {
                     TextButton(onClick = { viewModel.clearDuplicatePrompt() }) { Text(stringResource(R.string.action_cancel)) }
-                    TextButton(onClick = { prompt.onRename(); viewModel.clearDuplicatePrompt() }) { Text("Keep both", fontWeight = FontWeight.Bold) }
+                    TextButton(onClick = { viewModel.confirmDuplicate(overwrite = false) }) { Text("Keep both", fontWeight = FontWeight.Bold) }
                 }
             }
         )
@@ -620,6 +644,13 @@ private fun Prompts(viewModel: DownloadViewModel) {
             onDismissRequest = { viewModel.clearError() },
             title = { Text(stringResource(R.string.app_name), color = c.warningText) },
             text = { Text(error) },
+            dismissButton = {
+                browserFallback?.let { url ->
+                    TextButton(onClick = { viewModel.clearError(); openBrowser(url) }) {
+                        Text(stringResource(R.string.browser_open))
+                    }
+                }
+            },
             confirmButton = { TextButton(onClick = { viewModel.clearError() }) { Text(stringResource(R.string.ok)) } }
         )
     }

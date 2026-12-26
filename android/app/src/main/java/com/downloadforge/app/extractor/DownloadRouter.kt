@@ -27,15 +27,14 @@ object DownloadRouter {
             val jobId: String get() = jobIds.first()
         }
         class YtDlp(url: String) : Outcome("Downloading with yt-dlp (see the notification)")
-        class Failed(message: String) : Outcome(message)
+        class Failed(message: String, val browserUrl: String? = null) : Outcome(message)
         /** The app never picks a quality itself: the caller shows [probe]'s options, then calls [download]. */
         class Choose(val probe: Probe) : Outcome("Choose a quality")
         class ChoosePlaylist(val playlist: PlaylistOptions.Playlist) : Outcome("Choose playlist options")
         class DuplicatePrompt(
             val title: String,
             val existingFiles: List<String>,
-            val onOverwrite: () -> Unit,
-            val onRename: () -> Unit
+            val prepare: (Boolean) -> EngineJob
         ) : Outcome("File already exists")
     }
 
@@ -46,8 +45,18 @@ object DownloadRouter {
         directory: String,
         connections: UInt,
         isPublicOnly: Boolean,
+        browserMedia: Boolean = false,
     ): Outcome {
         val engine = DownloadForgeApplication.instance.engine
+        if (BrowserLinks.installerPage(url)) {
+            return Outcome.Failed(
+                "This is a software download page. Choose the Windows installer link on the page.",
+                if (browserMedia) null else url
+            )
+        }
+        if (browserMedia && BrowserLinks.manifest(url)) {
+            return Outcome.Failed("Open the video page instead of the stream playlist.")
+        }
         if (RoutingRules.isDirectFile(url)) {
             val id = engine.addDownloadWithHeaders(url, filename, FileCategories.dirFor(directory, filename, url), connections, isPublicOnly, null)
             return Outcome.EngineJob(id, filename ?: url.substringAfterLast('/').substringBefore('?'))
@@ -60,8 +69,10 @@ object DownloadRouter {
         // Instagram: the app's own request first (www.instagram.com covers videos, photos and
         // carousels). yt-dlp's signed-in requests go to i.instagram.com, which some networks do not
         // resolve (the user's phone, 2026-11-13); it stays the fallback.
-        if (InstagramMedia.shortcode(url) != null) {
-            instagramItems(url, directory, connections, isPublicOnly)?.let { return it }
+        val mediaUrl = InstagramMedia.resolveShare(url)
+        val instagram = InstagramMedia.shortcode(mediaUrl) != null
+        if (instagram) {
+            instagramItems(mediaUrl, directory, connections, isPublicOnly)?.let { return it }
         }
         if (PlaylistOptions.isPlaylistUrl(url)) {
             val pl = MediaExtractor.probePlaylist(url)
@@ -73,14 +84,26 @@ object DownloadRouter {
                 return Outcome.Failed(NETWORK_FAILED)
             }
         }
-        val probe = MediaExtractor.probe(url, context)
+        // For an open TikTok post the player lists the exact renditions available
+        // to WebView. A separate extractor can return expired or unusable URLs.
+        val browserTikTok = browserMedia && TikTokMedia.isTikTokUrl(url) && BrowserLinks.videoPage(url) != null
+        if (browserTikTok) TikTokMedia.probeWithWebView(context, url)?.let { return Outcome.Choose(it) }
+        val probe = MediaExtractor.probe(mediaUrl, context)
         if (probe == null) {
             val err = MediaExtractor.lastError
+            val post = InstagramMedia.browserPost(mediaUrl)
+            if (post != null) {
+                return Outcome.Failed(
+                    "Instagram did not return downloadable media. Open the post in Browser, " +
+                        "sign in if needed, then play the video and tap Find media. For a photo, press and hold it.",
+                    if (browserMedia) null else post
+                )
+            }
             if (RoutingRules.isNetworkError(err)) {
                 return Outcome.Failed(NETWORK_FAILED)
             }
             // P12F-5 (F-5): TikTok in-app WebView fallback on 403/429
-            if (TikTokMedia.isTikTokUrl(url)) {
+            if (!browserTikTok && TikTokMedia.isTikTokUrl(url)) {
                 val fallbackProbe = TikTokMedia.probeWithWebView(context, url)
                 if (fallbackProbe != null) {
                     return Outcome.Choose(fallbackProbe)
@@ -88,7 +111,7 @@ object DownloadRouter {
             }
             return when {
                 RoutingRules.needsLogin(err) -> Outcome.Failed(MediaExtractor.friendlyErrorFor(err))
-                RoutingRules.unsupportedSite(err) && !MediaExtractor.isSupportedVideoUrl(url) -> {
+                !browserMedia && RoutingRules.unsupportedSite(err) && !MediaExtractor.isSupportedVideoUrl(url) -> {
                     val id = engine.addDownloadWithHeaders(url, filename, FileCategories.dirFor(directory, filename, url), connections, isPublicOnly, null)
                     Outcome.EngineJob(id, filename ?: url)
                 }
@@ -114,10 +137,16 @@ object DownloadRouter {
         val direct = option.direct
         // IDM-style folders: a single video goes to Video (Music for audio only).
         val mediaDir = if (sortByType) FileCategories.typeDir(directory, if (option.audioOnly) "Music" else "Video") else directory
-        if (direct == null) {
-            // A playlist entry passes its numbered name and the playlist's folder.
+        if (direct == null || direct.isPlaylist) {
+            // A playlist is an index, not an audio/video file. Give yt-dlp the
+            // original page and selected format so it assembles the segments.
+            val selector = if (direct == null) null else requireNotNull(QualityOptions.fallbackFormat(option)) {
+                "Cannot identify the selected stream"
+            }
             YtDlpDownloadWorker.enqueue(
-                context, probe.url, height = option.mergeHeight, label = option.label,
+                context, probe.url, height = option.mergeHeight ?: direct?.height,
+                format = selector, label = if (option.audioOnly) null else option.label,
+                audioSource = option.audioSource,
                 directory = mediaDir, name = filename, title = filename ?: probe.title
             )
             return Outcome.YtDlp(probe.url)
@@ -140,16 +169,26 @@ object DownloadRouter {
     }
 
     /** Null when Instagram gave nothing usable; the caller then falls through to yt-dlp. */
-    private fun instagramItems(url: String, directory: String, connections: UInt, isPublicOnly: Boolean): Outcome? {
-        val post = try {
-            InstagramMedia.fetchPost(url, MediaExtractor.cookiesFile)
+    internal fun lookupInstagramPost(url: String): InstagramMedia.Post? {
+        if (InstagramMedia.shortcode(url) == null) return null
+        // Use the current in-app session for this exact endpoint only. Never export
+        // the browser cookie jar to a post, its redirect targets or CDN hosts.
+        val session = runCatching {
+            android.webkit.CookieManager.getInstance().getCookie("https://www.instagram.com/")
+        }.getOrNull()?.takeIf { it.split(';').any { part -> part.trimStart().startsWith("sessionid=") } }
+        return try {
+            InstagramMedia.fetchPost(url, MediaExtractor.cookiesFile, session)
         } catch (e: Exception) {
             // Do not short-circuit on 302/401/403 from /api/v1/media/<id>/info/:
             // Instagram frequently refuses that endpoint for public reels or stale WebView cookies
             // even when yt-dlp's GraphQL/embed extractor succeeds. Fall through to MediaExtractor.
-            android.util.Log.w("DFExtract", "Instagram media info failed, falling back to yt-dlp: ${e.message}")
+            android.util.Log.w("DFExtract", "Instagram media info failed, falling back to yt-dlp (${e.javaClass.simpleName})")
             return null
-        } ?: return null
+        }
+    }
+
+    private fun instagramItems(url: String, directory: String, connections: UInt, isPublicOnly: Boolean): Outcome? {
+        val post = lookupInstagramPost(url) ?: return null
         // One video: the user picks its size. Photos and carousels: every item, largest size.
         InstagramMedia.videoFormats(post)?.let { formats ->
             val options = QualityOptions.build(formats)
@@ -158,33 +197,38 @@ object DownloadRouter {
         val items = InstagramMedia.items(post)
         if (items.isEmpty()) return null
 
-        // P12F-5 (F-7): Do not create duplicate (1) files without asking the user
-        val existing = items.filter { java.io.File(FileCategories.dirFor(directory, it.filename, null), it.filename).exists() }
-        if (existing.isNotEmpty()) {
-            return Outcome.DuplicatePrompt(
-                title = "File Already Exists",
-                existingFiles = existing.map { it.filename },
-                onOverwrite = {
-                    val engine = DownloadForgeApplication.instance.engine
-                    val headers = InstagramMedia.downloadHeadersJson()
-                    for (item in items) {
-                        val f = java.io.File(FileCategories.dirFor(directory, item.filename, null), item.filename)
-                        if (f.exists()) f.delete()
-                    }
-                    items.forEach { engine.addDownloadWithHeaders(it.url, it.filename, FileCategories.dirFor(directory, it.filename, null), connections, isPublicOnly, headers) }
-                },
-                onRename = {
-                    val engine = DownloadForgeApplication.instance.engine
-                    val headers = InstagramMedia.downloadHeadersJson()
-                    items.forEach { engine.addDownloadWithHeaders(it.url, it.filename, FileCategories.dirFor(directory, it.filename, null), connections, isPublicOnly, headers) }
+        val existing = items.filter {
+            java.io.File(FileCategories.dirFor(directory, it.filename, null), it.filename).exists()
+        }.map { it.filename }.toSet()
+
+        fun prepare(overwrite: Boolean): Outcome.EngineJob {
+            val engine = DownloadForgeApplication.instance.engine
+            val headers = InstagramMedia.downloadHeadersJson()
+            val ids = mutableListOf<String>()
+            try {
+                // Prepare the entire selection before starting anything. The engine
+                // replaces each confirmed file only after validating its new bytes.
+                for (item in items) {
+                    val dir = FileCategories.dirFor(directory, item.filename, null)
+                    val id = engine.addDownloadWithHeaders(item.url, item.filename, dir, connections, isPublicOnly, headers)
+                    ids.add(id)
+                    if (overwrite && item.filename in existing) engine.overwriteOnCompletion(id)
                 }
-            )
+            } catch (failure: Exception) {
+                for (id in ids) {
+                    try {
+                        engine.removeDownload(id, false)
+                    } catch (cleanup: Exception) {
+                        failure.addSuppressed(cleanup)
+                    }
+                }
+                throw failure
+            }
+            val name = if (items.size == 1) items[0].filename else "${items.size} items from this post"
+            return Outcome.EngineJob(ids, name)
         }
 
-        val engine = DownloadForgeApplication.instance.engine
-        val headers = InstagramMedia.downloadHeadersJson()
-        val ids = items.map { engine.addDownloadWithHeaders(it.url, it.filename, FileCategories.dirFor(directory, it.filename, null), connections, isPublicOnly, headers) }
-        val name = if (items.size == 1) items[0].filename else "${items.size} items from this post"
-        return Outcome.EngineJob(ids, name)
+        return if (existing.isEmpty()) prepare(false)
+        else Outcome.DuplicatePrompt("File Already Exists", existing.toList(), ::prepare)
     }
 }

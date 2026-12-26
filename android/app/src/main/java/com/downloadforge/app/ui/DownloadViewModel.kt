@@ -59,6 +59,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+    private val _browserFallback = MutableStateFlow<String?>(null)
+    val browserFallback = _browserFallback.asStateFlow()
 
     private val _infoMessage = MutableStateFlow<String?>(null)
     val infoMessage: StateFlow<String?> = _infoMessage.asStateFlow()
@@ -77,14 +79,27 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     data class DuplicatePromptState(
         val title: String,
         val existingFiles: List<String>,
-        val onOverwrite: () -> Unit,
-        val onRename: () -> Unit
+        val prepare: (Boolean) -> com.downloadforge.app.extractor.DownloadRouter.Outcome.EngineJob,
+        val startImmediately: Boolean
     )
     private val _duplicatePrompt = MutableStateFlow<DuplicatePromptState?>(null)
     val duplicatePrompt: StateFlow<DuplicatePromptState?> = _duplicatePrompt.asStateFlow()
 
     fun clearDuplicatePrompt() {
         _duplicatePrompt.value = null
+    }
+
+    fun confirmDuplicate(overwrite: Boolean) {
+        val prompt = _duplicatePrompt.value ?: return
+        if (!_duplicatePrompt.compareAndSet(prompt, null)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                handleOutcome(prompt.prepare(overwrite), prompt.startImmediately)
+            } catch (e: Exception) {
+                _errorMessage.value = e.message ?: "Failed to prepare downloads"
+                refresh()
+            }
+        }
     }
 
     data class PlaylistPrompt(
@@ -210,6 +225,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun clearError() {
         _errorMessage.value = null
+        _browserFallback.value = null
     }
 
     fun clearInfo() {
@@ -345,19 +361,41 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    /** Browser downloads can be extensionless. Never pass their credentials to the extractor. */
+    fun downloadBrowserFile(url: String, name: String, userAgent: String, cookie: String?) {
+        val headers = org.json.JSONObject().put("User-Agent", userAgent)
+        if (!cookie.isNullOrBlank()) headers.put("Cookie", cookie)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val base = DownloadStorageManager.getDownloadDirectory(getApplication()).absolutePath
+                val dir = com.downloadforge.app.extractor.FileCategories.dirFor(base, name, url)
+                val id = engine.addDownloadWithHeaders(
+                    url, name, dir, defaultConnections.value.toUInt(), true, headers.toString()
+                )
+                startDownload(id)
+                _infoMessage.value = "Added to Downloads: $name"
+            } catch (_: uniffi.download_jni.DownloadForgeException.PolicyBlocked) {
+                _errorMessage.value = "Only public web downloads are supported."
+            } catch (_: Exception) {
+                _errorMessage.value = "Could not start this file. Sign in if required and try the original link again."
+            }
+        }
+    }
+
     fun addDownload(
         url: String,
         filename: String?,
         connections: Int,
         isPublicOnly: Boolean,
-        startImmediately: Boolean
+        startImmediately: Boolean,
+        browserMedia: Boolean = false
     ) {
         val destDir = DownloadStorageManager.getDownloadDirectory(getApplication()).absolutePath
         viewModelScope.launch(Dispatchers.IO) {
             _lookingUp.value = url
             try {
                 val outcome = com.downloadforge.app.extractor.DownloadRouter.route(
-                    getApplication(), url, filename?.ifBlank { null }, destDir, connections.toUInt(), isPublicOnly
+                    getApplication(), url, filename?.ifBlank { null }, destDir, connections.toUInt(), isPublicOnly, browserMedia
                 )
                 if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.Choose) {
                     _qualityPrompt.value = QualityPrompt(outcome.probe, filename?.ifBlank { null }, connections, isPublicOnly, startImmediately)
@@ -369,7 +407,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                         _playlistPrompt.value = prompt
                     }
                 } else if (outcome is com.downloadforge.app.extractor.DownloadRouter.Outcome.DuplicatePrompt) {
-                    _duplicatePrompt.value = DuplicatePromptState(outcome.title, outcome.existingFiles, outcome.onOverwrite, outcome.onRename)
+                    _duplicatePrompt.value = DuplicatePromptState(outcome.title, outcome.existingFiles, outcome.prepare, startImmediately)
                 } else {
                     handleOutcome(outcome, startImmediately)
                 }
@@ -443,7 +481,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         val jobIds = (outcome as? com.downloadforge.app.extractor.DownloadRouter.Outcome.EngineJob)?.jobIds
         if (jobIds == null) {
             when (outcome) {
-                is com.downloadforge.app.extractor.DownloadRouter.Outcome.Failed -> _errorMessage.value = outcome.message
+                is com.downloadforge.app.extractor.DownloadRouter.Outcome.Failed -> {
+                    _browserFallback.value = outcome.browserUrl
+                    _errorMessage.value = outcome.message
+                }
                 // No "Downloading with yt-dlp" popup (user request 2026-11-25): the run is a row in the list.
                 is com.downloadforge.app.extractor.DownloadRouter.Outcome.YtDlp -> refresh()
                 else -> _infoMessage.value = outcome.message
