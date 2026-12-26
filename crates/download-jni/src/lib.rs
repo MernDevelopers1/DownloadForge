@@ -422,14 +422,8 @@ impl AndroidDownloadEngine {
                 .map_err(|e| DownloadForgeError::PolicyBlocked(e.to_string()))?;
         }
 
-        let clean_filename = filename.filter(|s| !s.is_empty()).unwrap_or_else(|| {
-            parsed_url
-                .path_segments()
-                .and_then(|mut s| s.next_back())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("download.bin")
-                .to_string()
-        });
+        // The engine resolves missing names from the final response before the URL.
+        let clean_filename = filename.unwrap_or_default();
 
         let job_id = Uuid::new_v4().to_string();
         let conn = if connections == 0 {
@@ -449,52 +443,55 @@ impl AndroidDownloadEngine {
             None
         };
 
-        let auth_for_record = auth.clone();
-        // Prepare job in core engine
+        // Preparation already persists the probed job. Wait for that writer
+        // before returning the ID so it cannot overwrite a subsequent pause.
         let core = self.core.clone();
-        let id_str = job_id.clone();
-        let url_str = url.clone();
-        let fname_str = clean_filename.clone();
+        let id = job_id.clone();
         self.block_on(async move {
-            core.prepare_job_with_auth(&id_str, &url_str, &fname_str, dir_path, conn, auth)
+            core.prepare_job_with_auth(&id, &url, &clean_filename, dir_path, conn, auth)
                 .await
-        })
-        .map_err(|e| DownloadForgeError::Engine(format!("Engine prepare: {e}")))?;
-
-        let rec = DownloadRecord {
-            id: job_id.clone(),
-            kind: DownloadKind::Plain,
-            parent_id: None,
-            url: url.clone(),
-            filename: clean_filename,
-            directory,
-            category: "General".to_string(),
-            connections: conn as u32,
-            total_bytes: None,
-            status: "queued".to_string(),
-            validator: None,
-            ranges: true,
-            // D2: only non-secret headers are stored; Cookie/Authorization live for this start only.
-            safe_headers_json: download_core::persist::extract_safe_headers_and_public_only(
-                auth_for_record.as_ref(),
-            )
-            .0,
-            public_only: is_public_only,
-            error_code: None,
-            error_message: None,
-            final_path: None,
-            created_at: iso8601_now(),
-            updated_at: iso8601_now(),
-            completed_at: None,
-            speed_limit: 0,
-            file_exists_policy: None,
-            queue_name: None,
-        };
-
-        let storage = self.storage.lock().unwrap();
-        let _ = storage.upsert_download(&rec);
+                .map_err(|e| DownloadForgeError::Engine(format!("Engine prepare: {e}")))?;
+            let store = core.store().ok_or_else(|| {
+                DownloadForgeError::Storage("Missing Android job store".to_string())
+            })?;
+            store.flush().await;
+            if let Some(error) = store.get_job_error(&id) {
+                return Err(DownloadForgeError::Storage(error));
+            }
+            Ok::<(), DownloadForgeError>(())
+        })?;
 
         Ok(job_id)
+    }
+
+    /// Record explicit overwrite consent for one queued job only.
+    pub fn overwrite_on_completion(&self, job_id: String) -> Result<(), DownloadForgeError> {
+        let active = self.active_jobs.lock().unwrap();
+        if active.contains_key(&job_id) {
+            return Err(DownloadForgeError::AlreadyRunning);
+        }
+        {
+            let storage = self.storage.lock().unwrap();
+            let record = storage
+                .get_download(&job_id)
+                .map_err(|e| DownloadForgeError::Storage(e.to_string()))?
+                .ok_or_else(|| DownloadForgeError::NotFound(job_id.clone()))?;
+            if record.status != "queued" {
+                return Err(DownloadForgeError::InvalidState);
+            }
+            storage
+                .set_job_overrides(&job_id, None, Some("overwrite"), None)
+                .map_err(|e| DownloadForgeError::Storage(e.to_string()))?;
+        }
+        let core = self.core.clone();
+        let id = job_id.clone();
+        if !self.block_on(async move {
+            core.set_job_file_exists_policy(&id, Some(download_files::FileExistsPolicy::Overwrite))
+                .await
+        }) {
+            return Err(DownloadForgeError::NotFound(job_id));
+        }
+        Ok(())
     }
 
     /// Starts or resumes a download job. When the parallel-download limit is reached the job
@@ -829,6 +826,18 @@ impl AndroidDownloadEngine {
             }
         };
 
+        // A planned destination is not an owned file. Only completion records
+        // the actual output path (which may have been renamed on collision).
+        if delete_file {
+            if let Some(path) = rec.final_path.as_deref().filter(|p| !p.is_empty()) {
+                if let Err(error) = std::fs::remove_file(Path::new(path)) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        return Err(DownloadForgeError::Storage(error.to_string()));
+                    }
+                }
+            }
+        }
+
         let core = self.core.clone();
         let jid = job_id.clone();
         let _ = self.block_on(async move { core.remove_job(&jid).await });
@@ -837,21 +846,6 @@ impl AndroidDownloadEngine {
         let job_parts_dir = self.parts_dir.join(&job_id);
         if job_parts_dir.exists() {
             let _ = std::fs::remove_dir_all(&job_parts_dir);
-        }
-
-        // Delete output file if requested
-        if delete_file {
-            if let Some(final_path) = rec.final_path.as_ref() {
-                let p = Path::new(final_path);
-                if p.exists() {
-                    let _ = std::fs::remove_file(p);
-                }
-            } else {
-                let default_dest = Path::new(&rec.directory).join(&rec.filename);
-                if default_dest.exists() {
-                    let _ = std::fs::remove_file(default_dest);
-                }
-            }
         }
 
         // Delete from database
@@ -914,16 +908,33 @@ impl AndroidDownloadEngine {
 
     /// Gets current progress snapshot for a specific job.
     pub fn get_job_progress(&self, job_id: String) -> Option<AndroidJobProgress> {
-        let storage = self.storage.lock().unwrap();
-        let rec = storage.get_download(&job_id).ok().flatten()?;
+        let rec = self.storage.lock().unwrap().get_download(&job_id).ok()??;
+        let total = rec.total_bytes.unwrap_or(0);
+        let complete = rec.status == "complete";
+        let downloaded = if complete {
+            total
+        } else {
+            let live = self.live_bytes.lock().unwrap().get(&job_id).copied();
+            live.unwrap_or_else(|| {
+                let core = self.core.clone();
+                self.block_on(async move { downloaded_of(&core, &job_id).await })
+                    .unwrap_or(0)
+            })
+        };
 
         Some(AndroidJobProgress {
             job_id: rec.id,
             status: rec.status,
-            total_bytes: rec.total_bytes.unwrap_or(0),
-            downloaded_bytes: 0,
+            total_bytes: total,
+            downloaded_bytes: downloaded,
             speed_bytes_per_sec: 0,
-            percent: 0.0,
+            percent: if complete {
+                100.0
+            } else if total > 0 {
+                (downloaded as f64 / total as f64 * 100.0).min(100.0)
+            } else {
+                0.0
+            },
             filename: rec.filename,
             final_path: rec.final_path,
             error_code: rec.error_code,

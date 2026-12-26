@@ -36,6 +36,31 @@ fn fixture(size: usize) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unnamed_android_job_honours_attachment_filename() {
+    let server = MockServer::start(
+        fixture(4096),
+        Faults {
+            content_disposition: Some("attachment; filename=Git-Setup.exe".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.to_str().unwrap().to_owned();
+    let engine = AndroidDownloadEngine::new(path.clone()).unwrap();
+    engine
+        .add_download(server.url.clone(), None, path, 2, false)
+        .unwrap();
+    assert_eq!(
+        engine.list_downloads().unwrap()[0].filename,
+        "Git-Setup.exe"
+    );
+    drop(engine);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_android_download_lifecycle_and_events() {
     let body = fixture(256 * 1024);
     let expected_hash = to_hex(&Sha256::digest(&body));
@@ -80,6 +105,11 @@ async fn test_android_download_lifecycle_and_events() {
     assert_eq!(list[0].filename, "android_file.bin");
     assert_eq!(list[0].status, "queued");
 
+    let original = out_dir.join("android_file.bin");
+    std::fs::write(&original, b"old content").unwrap();
+    engine.overwrite_on_completion(job_id.clone()).unwrap();
+    assert_eq!(std::fs::read(&original).unwrap(), b"old content");
+
     engine
         .start_download(job_id.clone())
         .expect("start download");
@@ -99,6 +129,21 @@ async fn test_android_download_lifecycle_and_events() {
     assert!(final_path.exists());
     let downloaded_bytes = std::fs::read(&final_path).unwrap();
     assert_eq!(to_hex(&Sha256::digest(&downloaded_bytes)), expected_hash);
+    let detail = engine.get_job_progress(job_id.clone()).unwrap();
+    assert_eq!(detail.status, "complete");
+    assert_eq!(detail.downloaded_bytes, downloaded_bytes.len() as u64);
+    assert_eq!(detail.total_bytes, detail.downloaded_bytes);
+    assert_eq!(detail.percent, 100.0);
+    assert_eq!(
+        engine.list_downloads().unwrap()[0].downloaded_bytes,
+        detail.downloaded_bytes
+    );
+
+    let other = tmp_dir.join("android_file.bin");
+    std::fs::write(&other, b"other folder").unwrap();
+    engine.remove_download(job_id, true).unwrap();
+    assert!(!final_path.exists());
+    assert_eq!(std::fs::read(other).unwrap(), b"other folder");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -195,6 +240,29 @@ async fn test_android_pause_resume_and_remove() {
     assert!(list.is_empty(), "job should be removed from database");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_unstarted_job_preserves_unrelated_destination() {
+    let server = MockServer::start(fixture(1024), Faults::default()).await;
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let engine = AndroidDownloadEngine::new(root.to_str().unwrap().into()).unwrap();
+    let id = engine
+        .add_download(
+            server.url.clone(),
+            Some("archive.zip".into()),
+            root.to_str().unwrap().into(),
+            1,
+            false,
+        )
+        .unwrap();
+    let other = root.join("archive.zip");
+    std::fs::write(&other, b"unrelated").unwrap();
+    engine.remove_download(id, true).unwrap();
+    assert_eq!(std::fs::read(other).unwrap(), b"unrelated");
+    assert!(engine.list_downloads().unwrap().is_empty());
+    drop(engine);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 fn listener() -> (Box<TestListener>, Arc<AtomicBool>, Arc<AtomicBool>) {
