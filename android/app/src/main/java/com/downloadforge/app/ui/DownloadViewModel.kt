@@ -496,10 +496,13 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 return
             }
             val job = _downloads.value.find { it.id == jobId }
-            if (deleteFile && job != null) {
-                DownloadStorageManager.deletePublicDownload(getApplication(), job.filename)
-            }
+            // JNI owns deletion. Never reconstruct an output from today's default folder.
             engine.removeDownload(jobId, deleteFile)
+            if (deleteFile) {
+                job?.finalPath?.takeIf { it.isNotBlank() }?.let { path ->
+                    DownloadStorageManager.refreshDeletedPath(getApplication(), java.io.File(path))
+                }
+            }
             val current = _activeProgress.value.toMutableMap()
             current.remove(jobId)
             _activeProgress.value = current

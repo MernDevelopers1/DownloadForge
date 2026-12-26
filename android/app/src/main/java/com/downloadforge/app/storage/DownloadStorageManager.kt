@@ -122,31 +122,18 @@ object DownloadStorageManager {
         }
     }
 
-    /**
-     * Deletes the public file and its MediaStore index by filename when "remove with file" is chosen.
-     */
-    fun deletePublicDownload(context: Context, fileName: String) {
-        val dir = getDownloadDirectory(context)
-        val file = File(dir, fileName)
-        deletePublicDownload(context, file)
+    // Refresh only the deleted path. A display name can match files in many folders.
+    fun refreshDeletedPath(context: Context, file: File) {
+        if (!file.exists()) {
+            MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), null, null)
+        }
     }
 
-    /**
-     * Deletes the public file and its MediaStore index when "remove with file" is chosen.
-     */
     fun deletePublicDownload(context: Context, file: File) {
-        if (file.exists()) {
-            file.delete()
+        if (!file.delete() && file.exists()) {
+            throw java.io.IOException("Could not delete the saved download")
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                val resolver = context.contentResolver
-                val uri = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
-                val selectionArgs = arrayOf(file.name)
-                resolver.delete(uri, selection, selectionArgs)
-            } catch (_: Exception) {}
-        }
+        refreshDeletedPath(context, file)
     }
 
     /**
