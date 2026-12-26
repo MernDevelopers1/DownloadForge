@@ -29,9 +29,60 @@ object InstagramMedia {
         val host = uri.host?.lowercase() ?: return null
         if (host != "instagram.com" && !host.endsWith(".instagram.com")) return null
         val parts = (uri.path ?: return null).split('/').filter { it.isNotEmpty() }
+        if (parts.firstOrNull() == "share") return null
         val i = parts.indexOfFirst { it == "p" || it == "reel" || it == "reels" || it == "tv" }
         val code = parts.getOrNull(i + 1)?.takeIf { i >= 0 } ?: return null
         return code.takeIf { c -> c.isNotEmpty() && c.all { it in ALPHABET } }
+    }
+
+    private fun trustedPage(uri: URI): Boolean =
+        uri.scheme.equals("https", true) && uri.host?.lowercase() in
+            setOf("instagram.com", "www.instagram.com", "m.instagram.com") &&
+            uri.userInfo == null && uri.port in setOf(-1, 443)
+
+    fun browserPost(url: String): String? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        if (!trustedPage(uri) || (shortcode(url) == null && !uri.path.startsWith("/share/"))) return null
+        return url.substringBefore('?').substringBefore('#')
+    }
+
+    /** Only an actual post is a media lookup target. Never pass a login redirect,
+     * a profile, or a full tracking query from the browser to the extractor. */
+    fun lookupPost(url: String): String? {
+        val post = browserPost(url) ?: return null
+        if (shortcode(post) == null) return null
+        val path = URI(post).rawPath
+        if (!Regex("""/(?:[a-zA-Z0-9._]+/)?(?:reels?|p|tv)/[a-zA-Z0-9_-]+/?""").matches(path)) return null
+        return post
+    }
+
+    /** Shared links contain an opaque redirect token, not the post shortcode. */
+    fun resolveShare(url: String, location: (URI) -> String? = ::redirect): String {
+        var current = runCatching { URI(url) }.getOrNull() ?: return url
+        if (!trustedPage(current) || !current.path.startsWith("/share/")) return url
+        val visited = mutableSetOf<URI>()
+        repeat(4) {
+            if (!visited.add(current)) return url
+            val next = runCatching { location(current)?.let { current.resolve(it) } }.getOrNull() ?: return url
+            if (!trustedPage(next)) return url
+            if (shortcode(next.toString()) != null) return next.toString()
+            if (!next.path.startsWith("/share/")) return url
+            current = next
+        }
+        return url
+    }
+
+    private fun redirect(uri: URI): String? {
+        val conn = uri.toURL().openConnection() as HttpURLConnection
+        return try {
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 5000
+            conn.readTimeout = 5000
+            conn.setRequestProperty("User-Agent", USER_AGENT)
+            if (conn.responseCode in setOf(301, 302, 303, 307, 308)) conn.getHeaderField("Location") else null
+        } finally {
+            conn.disconnect()
+        }
     }
 
     /** Instagram's numeric media id: the shortcode read as base-64 with the URL-safe alphabet. */
@@ -65,9 +116,10 @@ object InstagramMedia {
     /** "name=value; …" for instagram.com from a Netscape cookies.txt. */
     fun cookieHeader(cookiesTxt: String): String =
         cookiesTxt.lineSequence()
+            .map { it.removePrefix("#HttpOnly_") }
             .filter { it.isNotBlank() && !it.startsWith("#") }
             .map { it.split('\t') }
-            .filter { it.size >= 7 && it[0].trimStart('.').let { d -> d == "instagram.com" || d.endsWith(".instagram.com") } }
+            .filter { it.size >= 7 && it[0].trimStart('.').lowercase() in setOf("instagram.com", "www.instagram.com") }
             .joinToString("; ") { "${it[5]}=${it[6]}" }
 
     /** Headers the engine sends to Instagram's CDN for the queued items. */
@@ -101,9 +153,10 @@ object InstagramMedia {
     fun title(post: Post): String = fileName(post.user, post.shortcode, 0, 1, "x").removeSuffix(".x")
 
     /** The post's items. Throws with a readable message when Instagram refuses (not signed in, private post). */
-    fun fetchPost(postUrl: String, cookiesFile: File?): Post? {
+    fun fetchPost(postUrl: String, cookiesFile: File?, browserSession: String? = null): Post? {
         val code = shortcode(postUrl) ?: return null
-        val cookies = cookiesFile?.takeIf { it.exists() }?.readText()?.let(::cookieHeader).orEmpty()
+        val cookies = browserSession?.takeIf { it.isNotBlank() }
+            ?: cookiesFile?.takeIf { it.exists() }?.readText()?.let(::cookieHeader).orEmpty()
         val conn = URL("https://www.instagram.com/api/v1/media/${mediaId(code)}/info/").openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = 15_000

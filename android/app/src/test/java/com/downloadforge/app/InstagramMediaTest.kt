@@ -8,6 +8,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InstagramMediaTest {
+    @Test fun lookupOnlyTargetsRealPostPages() {
+        val reel = "https://www.instagram.com/reel/Chunk8-jurw/"
+        assertEquals(reel, InstagramMedia.lookupPost(reel + "?igsh=example#clip"))
+        val post = "https://instagram.com/creator/p/abc_123/"
+        assertEquals(post, InstagramMedia.lookupPost(post))
+        for (url in listOf(
+            "https://www.instagram.com/accounts/login/?next=/reel/example/",
+            "https://www.instagram.com/reels/",
+            "https://www.instagram.com/p/abc/comments/",
+            "https://www.instagram.com.example.org/reel/abc/",
+            "https://www.instagram.com/share/reel/abc/",
+            "http://www.instagram.com/reel/abc/"
+        )) assertEquals(null, InstagramMedia.lookupPost(url))
+    }
+
+    @Test fun shareTokensAreResolvedBeforeMediaLookup() {
+        val share = "https://www.instagram.com/share/reel/ShareToken/?igsh=x"
+        assertNull(InstagramMedia.shortcode(share))
+        assertEquals("https://www.instagram.com/share/reel/ShareToken/", InstagramMedia.browserPost(share))
+        assertNull(InstagramMedia.browserPost("https://other.test/reel/ShareToken/"))
+        assertNull(InstagramMedia.browserPost("https://user@instagram.com/reel/ShareToken/"))
+        assertNull(InstagramMedia.browserPost("https://www.instagram.com/accounts/login/"))
+        val post = InstagramMedia.resolveShare(share) { "/reel/RealCode/?igsh=x" }
+        assertEquals("RealCode", InstagramMedia.shortcode(post))
+        assertEquals(share, InstagramMedia.resolveShare(share) { share })
+        assertEquals(share, InstagramMedia.resolveShare(share) { "https://example.org/p/Code/" })
+        assertEquals(share, InstagramMedia.resolveShare(share) { "/accounts/login/" })
+        assertEquals(post, InstagramMedia.resolveShare(post) { error("not a share") })
+    }
+
+    @Test fun httpOnlySessionRowsAreNotMistakenForComments() {
+        val row = "#HttpOnly_.instagram.com\tTRUE\t/\tTRUE\t2000000000\tsessionid\tfixture"
+        assertEquals("sessionid=fixture", InstagramMedia.cookieHeader(row))
+        assertEquals("", InstagramMedia.cookieHeader(row.replace(".instagram.com", "other.instagram.com")))
+    }
+
     @Test
     fun shortcodeIsReadFromEveryPostLinkShape() {
         assertEquals("De0d6zjze-2", InstagramMedia.shortcode("https://www.instagram.com/p/De0d6zjze-2/?obrf=MWU0MHk0MXhxMmc3Zg=="))
