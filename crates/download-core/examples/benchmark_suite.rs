@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
 fn get_cpu_time() -> Duration {
     unsafe {
         let mut r = std::mem::zeroed::<libc::rusage>();
@@ -27,6 +28,44 @@ fn get_cpu_time() -> Duration {
     }
 }
 
+#[cfg(windows)]
+fn get_cpu_time() -> Duration {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: the pseudo-handle is valid for this process and outputs are distinct.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+}
+
+#[cfg(windows)]
+fn get_rss_bytes() -> usize {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of_val(&counters) as u32;
+    // SAFETY: the buffer has the exact size passed to GetProcessMemoryInfo.
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    counters.WorkingSetSize
+}
+
+#[cfg(not(windows))]
 fn get_rss_bytes() -> usize {
     #[cfg(target_os = "linux")]
     {
