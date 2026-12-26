@@ -58,7 +58,7 @@ android {
             }
         }
         debug {
-            applicationIdSuffix = ".debug"
+            applicationIdSuffix = if (providers.gradleProperty("publicMediaQa").orNull == "true") ".debug.publicqa" else ".debug"
             isDebuggable = true
         }
     }

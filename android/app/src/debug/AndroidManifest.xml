@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".TestDownloadReceiver"
+            android:permission="android.permission.DUMP"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.downloadforge.app.TEST_DOWNLOAD" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

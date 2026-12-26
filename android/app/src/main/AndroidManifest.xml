@@ -87,14 +87,6 @@
                 android:resource="@xml/widget_actions_info" />
         </receiver>
 
-        <receiver
-            android:name=".TestDownloadReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.downloadforge.app.TEST_DOWNLOAD" />
-            </intent-filter>
-        </receiver>
-
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

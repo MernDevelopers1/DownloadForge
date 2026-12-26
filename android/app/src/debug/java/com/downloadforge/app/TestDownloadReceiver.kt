@@ -30,12 +30,12 @@ class TestDownloadReceiver : BroadcastReceiver() {
                         )
                         if (autoStart) {
                             DownloadForegroundService.start(context, jobId)
-                            Log.i("TestReceiver", "Started test download job $jobId for $url")
+                            Log.i("TestReceiver", "Started test download job $jobId")
                         } else {
-                            Log.i("TestReceiver", "Enqueued test download job $jobId for $url (autoStart=false)")
+                            Log.i("TestReceiver", "Enqueued test download job $jobId (autoStart=false)")
                         }
                     } catch (e: Exception) {
-                        Log.e("TestReceiver", "Failed to process test download: ${e.message}", e)
+                        Log.e("TestReceiver", "Failed to process test download (${e.javaClass.simpleName})")
                     }
                 }.start()
             }
@@ -47,4 +47,3 @@ class TestDownloadReceiver : BroadcastReceiver() {
         }
     }
 }
-
