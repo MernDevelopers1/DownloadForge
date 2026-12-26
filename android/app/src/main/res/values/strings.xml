@@ -5,6 +5,22 @@
 
     <!-- Navigation -->
     <string name="nav_downloads">Downloads</string>
+    <string name="nav_browser">Browser</string>
+    <string name="browser_address">Search or enter address</string>
+    <string name="browser_go">Go</string>
+    <string name="browser_clear">Clear address</string>
+    <string name="browser_open">Open in browser</string>
+    <string name="browser_back">Back</string>
+    <string name="browser_forward">Forward</string>
+    <string name="browser_reload">Reload</string>
+    <string name="browser_media">Find media</string>
+    <string name="browser_more">Check page for more</string>
+    <string name="browser_download">Download file?</string>
+    <string name="browser_filename">File name</string>
+    <string name="browser_save">Download</string>
+    <string name="browser_unsupported">This is not a direct file. Try Find media on the original page.</string>
+    <string name="browser_invalid">Enter a public website address or a search.</string>
+    <string name="browser_load_error">This page could not load. Check the address or try again.</string>
     <string name="nav_queues">Queues</string>
     <string name="nav_settings">Settings</string>
 

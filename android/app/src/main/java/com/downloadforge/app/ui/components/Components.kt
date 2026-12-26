@@ -79,6 +79,10 @@ object DfIcons {
         }.build()
 
     val Download = icon("download", "M12 4v11M7 11l5 5 5-5M5 20h14", stroke = true)
+    val Chat = icon("chat", "M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-8l-5 3v-3H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2M8 9h8M8 13h5", stroke = true)
+    val Home = icon("home", "M3 11l9-8 9 8M5 9v11h5v-6h4v6h5V9", stroke = true)
+    val Browser = icon("browser", "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M3 12h18M12 3C6 9 6 15 12 21C18 15 18 9 12 3", stroke = true)
+    val Forward = icon("forward", "M9 6l6 6-6 6", stroke = true)
     val Queues = icon("queues", "M4 7h16M4 12h16M4 17h10", stroke = true)
     val Settings = icon("settings", "M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3", stroke = true)
     val Search = icon("search", "M18 11a7 7 0 1 1-14 0a7 7 0 1 1 14 0zM20 20l-4-4", stroke = true)
