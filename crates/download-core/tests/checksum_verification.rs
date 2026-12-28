@@ -27,7 +27,7 @@ async fn failed_overwrite_keeps_the_previous_file() {
     engine
         .set_job_checksum(
             &job.id,
-            ExpectedChecksum::new(ChecksumAlgorithm::Sha256, &"0".repeat(64)),
+            ExpectedChecksum::new(ChecksumAlgorithm::Sha256, "0".repeat(64)),
         )
         .await
         .unwrap();
