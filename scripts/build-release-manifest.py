@@ -77,15 +77,11 @@ def main() -> int:
             },
             "android": {
                 "arm64": make_asset(
-                    find(r"arm64-v8a-release\.apk$")
-                    or find(r"arm64-v8a-release-unsigned\.apk$")
-                    or find(r"arm64-v8a-debug\.apk$"),
+                    find(r"(?:^|-)arm64-v8a-release\.apk$"),
                     base_url,
                 ),
                 "x64": make_asset(
-                    find(r"x86_64-release\.apk$")
-                    or find(r"x86_64-release-unsigned\.apk$")
-                    or find(r"x86_64-debug\.apk$"),
+                    find(r"(?:^|-)x86_64-release\.apk$"),
                     base_url,
                 ),
             },

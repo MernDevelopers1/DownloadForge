@@ -7,6 +7,19 @@ import {
 } from "./releases";
 
 describe("release manifest parsing", () => {
+  it("never offers debug or unsigned APKs when release builds are missing", () => {
+    const release = classifyGitHubRelease({
+      tag_name: "v1", name: "v1", published_at: "", html_url: "", body: "",
+      prerelease: false, draft: false,
+      assets: ["arm64-v8a", "x86_64"].flatMap(abi =>
+        ["release-unsigned", "debug"].map(kind => ({
+          name: `app-${abi}-${kind}.apk`, browser_download_url: "https://example.test/app.apk",
+          size: 123, download_count: 0,
+        }))),
+    }, new Map());
+    expect(release.assets.android).toEqual({ arm64: null, x64: null });
+  });
+
   it("parses SHA256SUMS with relative paths and binary markers", () => {
     const raw = [
       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  downloadforge_0.2.0_amd64.deb",

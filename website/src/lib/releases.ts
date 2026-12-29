@@ -118,15 +118,9 @@ export function classifyGitHubRelease(
   const list = release.assets ?? [];
   const find = (re: RegExp) => list.find((a) => re.test(a.name));
 
-  // Prefer signed release APK over unsigned or debug APK
-  const androidArm64 =
-    find(/arm64-v8a-release\.apk$/i) ??
-    find(/arm64-v8a-release-unsigned\.apk$/i) ??
-    find(/arm64-v8a-debug\.apk$/i);
-  const androidX64 =
-    find(/x86_64-release\.apk$/i) ??
-    find(/x86_64-release-unsigned\.apk$/i) ??
-    find(/x86_64-debug\.apk$/i);
+  // The release pipeline names unsigned and debug artifacts separately.
+  const androidArm64 = find(/(?:^|-)arm64-v8a-release\.apk$/i);
+  const androidX64 = find(/(?:^|-)x86_64-release\.apk$/i);
 
   const checksumAsset = find(/^SHA256SUMS(\.txt)?$/i);
   const totalDownloads = list
@@ -174,53 +168,10 @@ export function createFallbackManifest(): ReleaseManifest {
     checksumsUrl: null,
     totalDownloads: 0,
     assets: {
-      windows: {
-        installer: {
-          name: "DownloadForge-Setup-0.1.0-x64.exe",
-          url: releasesUrl,
-          size: null,
-          sha256: null,
-        },
-        portable: {
-          name: "DownloadForge-0.1.0-windows-x64-portable.zip",
-          url: releasesUrl,
-          size: null,
-          sha256: null,
-        },
-      },
-      linux: {
-        deb: {
-          name: "downloadforge_0.1.0_amd64.deb",
-          url: releasesUrl,
-          size: null,
-          sha256: null,
-        },
-        portable: {
-          name: "DownloadForge-0.1.0-linux-x86_64-portable.tar.gz",
-          url: releasesUrl,
-          size: null,
-          sha256: null,
-        },
-      },
-      android: {
-        arm64: {
-          name: "app-arm64-v8a-release.apk",
-          url: releasesUrl,
-          size: null,
-          sha256: null,
-        },
-        x64: {
-          name: "app-x86_64-release.apk",
-          url: releasesUrl,
-          size: null,
-          sha256: null,
-        },
-      },
-      extension: {
-        chrome: { name: "downloadforge-chrome.zip", url: releasesUrl, size: null, sha256: null },
-        edge: { name: "downloadforge-edge.zip", url: releasesUrl, size: null, sha256: null },
-        firefox: { name: "downloadforge-firefox.zip", url: releasesUrl, size: null, sha256: null },
-      },
+      windows: { installer: null, portable: null },
+      linux: { deb: null, portable: null },
+      android: { arm64: null, x64: null },
+      extension: { chrome: null, edge: null, firefox: null },
     },
   };
 }
@@ -257,10 +208,19 @@ export async function getLatestRelease(): Promise<ReleaseManifest> {
         if (mRes.ok) {
           const parsed = (await mRes.json()) as Partial<ReleaseManifest>;
           if (parsed.version && parsed.assets) {
-            const classified = classifyGitHubRelease(release);
+            // Older manifests may reference debug APKs or assets no longer attached.
+            const hashes = new Map<string, string>();
+            for (const group of Object.values(parsed.assets)) {
+              for (const file of Object.values(group) as (ReleaseAsset | null)[]) {
+                if (file?.sha256) hashes.set(file.name, file.sha256);
+              }
+            }
+            const classified = classifyGitHubRelease(release, hashes);
             return {
               ...classified,
               ...parsed,
+              assets: classified.assets,
+              checksumsUrl: classified.checksumsUrl,
               totalDownloads: classified.totalDownloads,
               releaseUrl: release.html_url,
               notes: release.body ?? parsed.notes ?? "",
