@@ -75,7 +75,7 @@ export default async function RootLayout({
       <body className="min-h-screen bg-canvas text-fg antialiased">
         <Navbar version={release.version} />
         <main>{children}</main>
-        <Footer version={release.version} />
+        <Footer release={release} />
       </body>
     </html>
   );

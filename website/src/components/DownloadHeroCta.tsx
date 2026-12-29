@@ -37,19 +37,21 @@ interface PrimaryRecommendation {
   badgeIcon: "windows" | "linux" | "android";
 }
 
-function getRecommendation(
+export function getRecommendation(
   system: DetectedSystem,
   release: ReleaseManifest,
-): PrimaryRecommendation {
+): PrimaryRecommendation | null {
+  if (!system.isSupported || release.isFallback || system.platform === "unknown") return null;
   if (system.platform === "linux") {
     const deb = release.assets.linux.deb;
+    if (!deb) return null;
     return {
       buttonLabel: "Download for Linux (.deb)",
       subLabel: "Ubuntu 24.04+ / Debian x86_64 • Native Qt 6 + Rust Engine",
-      downloadHref: release.isFallback ? release.releaseUrl : "/download/linux-deb",
+      downloadHref: "/download/linux-deb",
       asset: deb,
       secondaryLabel: "Portable .tar.gz",
-      secondaryHref: release.isFallback ? release.releaseUrl : "/download/linux-portable",
+      secondaryHref: release.assets.linux.portable ? "/download/linux-portable" : null,
       badgeIcon: "linux",
     };
   }
@@ -57,20 +59,19 @@ function getRecommendation(
   if (system.platform === "android") {
     const isX64 = system.arch === "x64";
     const apk = isX64 ? release.assets.android.x64 : release.assets.android.arm64;
+    if (!apk) return null;
     return {
       buttonLabel: isX64 ? "Download for Android (x86_64)" : "Download for Android (.apk)",
       subLabel: isX64
         ? "Android x86_64 • Kotlin Compose + Rust UniFFI"
         : "Android ARM64-v8a • Kotlin Compose + Rust UniFFI",
-      downloadHref: release.isFallback
-        ? release.releaseUrl
-        : isX64
+      downloadHref: isX64
           ? "/download/android-x64"
           : "/download/android-arm64",
       asset: apk,
       secondaryLabel: isX64 ? "ARM64-v8a APK" : "x86_64 APK",
-      secondaryHref: release.isFallback
-        ? release.releaseUrl
+      secondaryHref: !(isX64 ? release.assets.android.arm64 : release.assets.android.x64)
+        ? null
         : isX64
           ? "/download/android-arm64"
           : "/download/android-x64",
@@ -80,13 +81,14 @@ function getRecommendation(
 
   // Default & Windows
   const exe = release.assets.windows.installer;
+  if (!exe) return null;
   return {
     buttonLabel: "Download for Windows (64-bit)",
     subLabel: "Windows 10/11 x64 • Bundles Qt 6, FFmpeg, yt-dlp & Browser Bridge",
-    downloadHref: release.isFallback ? release.releaseUrl : "/download/windows",
+    downloadHref: "/download/windows",
     asset: exe,
     secondaryLabel: "Portable .zip",
-    secondaryHref: release.isFallback ? release.releaseUrl : "/download/windows-portable",
+    secondaryHref: release.assets.windows.portable ? "/download/windows-portable" : null,
     badgeIcon: "windows",
   };
 }
@@ -129,6 +131,16 @@ export function DownloadHeroCta({
   }, []);
 
   const rec = getRecommendation(system, release);
+  if (!rec) {
+    return (
+      <div className="space-y-3">
+        <p>No matching release is available for {system.label}.</p>
+        <Link href={release.isFallback ? release.releaseUrl : "/downloads"} className="text-active">
+          {release.isFallback ? "Check GitHub releases" : "View available builds"}
+        </Link>
+      </div>
+    );
+  }
   const sha = rec.asset?.sha256 ?? null;
 
   async function copySha() {
@@ -144,13 +156,6 @@ export function DownloadHeroCta({
 
   return (
     <div className="space-y-4">
-      {!system.isSupported && (
-        <div className="rounded-[var(--df-radius-control)] border border-warning/35 bg-warning-bg px-4 py-3 text-sm text-warning">
-          <strong>{system.label}</strong> native installers are planned for a future release.
-          You can still grab Windows, Linux, or Android builds below, or follow progress on GitHub.
-        </div>
-      )}
-
       <div className="flex flex-wrap items-center gap-3">
         <a
           href={rec.downloadHref}
@@ -206,8 +211,8 @@ export function DownloadHeroCta({
           </button>
         ) : (
           <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-canvas-deep px-2.5 py-1 font-mono text-[11px] text-muted">
-            <ShieldCheck className="h-3.5 w-3.5 text-success" />
-            <span>SHA256SUMS published with every GitHub Release</span>
+            <Info className="h-3.5 w-3.5" />
+            <span>Checksum unavailable for this build</span>
           </span>
         )}
 
@@ -223,8 +228,7 @@ export function DownloadHeroCta({
         <p className="inline-flex items-start gap-1.5 text-xs leading-relaxed text-muted">
           <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-active" />
           <span>
-            Windows SmartScreen prompt? Click <strong className="text-fg">More info</strong> →{" "}
-            <strong className="text-fg">Run anyway</strong> (open-source build, SHA-256 verified).
+            Check the installer source and compare its SHA-256 with the published checksum before running it.
           </span>
         </p>
       )}

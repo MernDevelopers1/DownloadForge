@@ -1,7 +1,8 @@
 import Link from "next/link";
-import { getRepoConfig } from "@/lib/releases";
+import { getRepoConfig, type ReleaseManifest } from "@/lib/releases";
 
-export function Footer({ version }: { version: string }) {
+export function Footer({ release }: { release: ReleaseManifest }) {
+  const { version, assets } = release;
   const { repoUrl, releasesUrl } = getRepoConfig();
 
   return (
@@ -28,21 +29,15 @@ export function Footer({ version }: { version: string }) {
         <div>
           <h4 className="text-xs font-semibold uppercase tracking-wider text-fg">Downloads</h4>
           <ul className="mt-3 space-y-2 text-sm text-muted">
-            <li>
-              <Link href="/download/windows" className="hover:text-fg">
-                Windows Setup (.exe)
-              </Link>
-            </li>
-            <li>
-              <Link href="/download/linux-deb" className="hover:text-fg">
-                Ubuntu / Debian (.deb)
-              </Link>
-            </li>
-            <li>
-              <Link href="/download/android-arm64" className="hover:text-fg">
-                Android ARM64 (.apk)
-              </Link>
-            </li>
+            {assets.windows.installer && (
+              <li><Link href="/download/windows" className="hover:text-fg">Windows Setup (.exe)</Link></li>
+            )}
+            {assets.linux.deb && (
+              <li><Link href="/download/linux-deb" className="hover:text-fg">Ubuntu / Debian x64 (.deb)</Link></li>
+            )}
+            {assets.android.arm64 && (
+              <li><Link href="/download/android-arm64" className="hover:text-fg">Android ARM64 (.apk)</Link></li>
+            )}
             <li>
               <Link href="/downloads" className="hover:text-fg">
                 All Platforms & Checksums

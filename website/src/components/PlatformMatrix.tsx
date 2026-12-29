@@ -58,6 +58,15 @@ function DownloadItemCard({
     }
   }
 
+  if (!asset) {
+    return (
+      <div className="rounded-[var(--df-radius-card)] border border-border p-5">
+        <h4 className="font-semibold">{title}</h4>
+        <p className="text-muted">Unavailable in this release</p>
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col justify-between rounded-[var(--df-radius-card)] border border-border bg-canvas-deep p-5">
       <div>
@@ -87,7 +96,7 @@ function DownloadItemCard({
                 <span>{copiedHash ? "Copied SHA-256" : `SHA-256: ${asset.sha256.slice(0, 8)}…`}</span>
               </button>
             ) : (
-              <span>Verified via SHA256SUMS</span>
+              <span>Checksum unavailable</span>
             )}
           </div>
         </div>
@@ -137,6 +146,9 @@ export function PlatformMatrix({
   release: ReleaseManifest;
 }) {
   const [tab, setTab] = useState<TabId>(defaultTab);
+  const checksums = release.checksumsUrl
+    ? { name: "SHA256SUMS", url: release.checksumsUrl, size: null, sha256: null }
+    : null;
   const link = (slug: string) =>
     release.isFallback ? release.releaseUrl : `/download/${slug}`;
 
@@ -194,7 +206,7 @@ export function PlatformMatrix({
               href={link("windows")}
               asset={release.assets.windows.installer}
               primary
-              note="SmartScreen prompt? Click More info → Run anyway (unsigned open-source build; verify with SHA-256 above)."
+              note="Check the installer source and compare its SHA-256 with the published checksum before running it."
             />
             <DownloadItemCard
               title="Windows x64 Portable (.zip)"
@@ -206,12 +218,7 @@ export function PlatformMatrix({
               title="SHA256SUMS Verification"
               subtitle="Full cryptographic checksum manifest generated directly by GitHub Actions during release packaging."
               href={link("checksums")}
-              asset={{
-                name: "SHA256SUMS",
-                url: release.checksumsUrl ?? release.releaseUrl,
-                size: null,
-                sha256: null,
-              }}
+              asset={checksums}
               cliSnippet="certutil -hashfile DownloadForge-Setup-*.exe SHA256"
             />
           </>
@@ -224,7 +231,6 @@ export function PlatformMatrix({
               subtitle="Native amd64 package for Ubuntu 24.04+ & Debian. Registers .desktop launcher & browser bridge."
               href={link("linux-deb")}
               asset={release.assets.linux.deb}
-              primary
               cliSnippet={`sudo apt install ./${release.assets.linux.deb?.name ?? "downloadforge_amd64.deb"}`}
             />
             <DownloadItemCard
@@ -238,12 +244,7 @@ export function PlatformMatrix({
               title="SHA256SUMS Verification"
               subtitle="Verify downloaded packages locally before installing."
               href={link("checksums")}
-              asset={{
-                name: "SHA256SUMS",
-                url: release.checksumsUrl ?? release.releaseUrl,
-                size: null,
-                sha256: null,
-              }}
+              asset={checksums}
               cliSnippet="sha256sum -c SHA256SUMS --ignore-missing"
             />
           </>
@@ -268,12 +269,7 @@ export function PlatformMatrix({
               title="SHA256SUMS Verification"
               subtitle="Verify APK integrity prior to sideloading."
               href={link("checksums")}
-              asset={{
-                name: "SHA256SUMS",
-                url: release.checksumsUrl ?? release.releaseUrl,
-                size: null,
-                sha256: null,
-              }}
+              asset={checksums}
             />
           </>
         )}
