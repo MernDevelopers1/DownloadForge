@@ -13,6 +13,15 @@ function makeHeaders(map: Record<string, string>) {
 }
 
 describe("OS auto-detection", () => {
+  it("does not recommend Linux x64 binaries on ARM", () => {
+    for (const result of [
+      detectSystemFromHeaders(makeHeaders({"sec-ch-ua-platform":"Linux", "sec-ch-ua-arch":"arm"})),
+      detectSystemFromUserAgent("Mozilla/5.0 (X11; Linux aarch64)"),
+      buildSystemFromClientHints("Linux", "arm64", ""),
+    ]) {
+      expect(result.isSupported).toBe(false);
+    }
+  });
   it("detects Windows 11 x64 from Client Hints", () => {
     const res = detectSystemFromHeaders(
       makeHeaders({

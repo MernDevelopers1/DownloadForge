@@ -46,8 +46,8 @@ function buildResult(platform: PlatformId, arch: ArchId): DetectedSystem {
       return {
         platform: "linux",
         arch: arch === "unknown" ? "x64" : arch,
-        label: "Linux",
-        isSupported: true,
+        label: arch === "arm64" ? "Linux ARM64" : "Linux",
+        isSupported: arch !== "arm64",
         recommendedTab: "linux",
       };
     case "android":
