@@ -7713,7 +7713,7 @@ mod tests {
         let v_ptr = df_version();
         assert!(!v_ptr.is_null());
         let version_str = unsafe { CStr::from_ptr(v_ptr).to_str().unwrap() };
-        assert_eq!(version_str, "0.1.0");
+        assert_eq!(version_str, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
