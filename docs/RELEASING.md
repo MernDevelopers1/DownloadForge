@@ -4,30 +4,30 @@ This document outlines the end-to-end checklist and release workflow for Downloa
 
 ---
 
-## 0. Packages from GitHub Actions (the normal way, 2026-11-20)
+## 0. Prepare the next version
 
-Every push to `main` runs `.github/workflows/packages.yml`, which builds all three packages:
+Use Python 3.11 or newer, Git and Rust. Start with clean version files and an up-to-date
+local tag list. Run from the repository root. The example assumes v0.2.0 and Android 1.1.0
+are the current release.
 
-| Job | Runner | Output (artifact) |
-|---|---|---|
-| `deb` | Ubuntu 24.04 | `downloadforge-linux-deb`: `downloadforge_0.1.0_amd64.deb` (Ubuntu 24.04 or newer) |
-| `apk` | Ubuntu 24.04 | `downloadforge-android-apk`: release APKs (signed when the secrets below exist, else `*-release-unsigned.apk`) + debug APKs |
-| `exe` | Windows Server 2022 (MSVC, Qt 6.8.3 via `jurplel/install-qt-action`, NSIS) | `downloadforge-windows-exe`: `DownloadForge-Setup-0.1.0-x64.exe` + portable zip |
+```sh
+git fetch origin --tags
+python scripts/release.py check
+python scripts/release.py bump --version 0.2.1 --android 1.1.1
+python scripts/release.py check --tag v0.2.1
+git diff --check
+git diff -- Cargo.toml Cargo.lock desktop/CMakeLists.txt extension/manifest.json extension/manifest.firefox.json packaging/windows/installer.nsi android/app/build.gradle.kts
+```
 
-Download them from the run's page (Actions → Packages → the run → Artifacts). A `v*` tag also
-creates a GitHub Release with all files and `SHA256SUMS`. The run can also be started by hand
-(Actions → Packages → Run workflow). `ci.yml` keeps running the tests on every push.
+The helper increases Android versionCode, updates the workspace, CMake, NSIS and extension
+versions, refreshes the lockfile offline and runs the FFI version test. Fetch dependencies
+with `cargo fetch --locked` first if needed. It restores the version files on failure.
+Review the diff and commit the intended changes. The helper leaves Git history and tags alone.
 
-One-time setup on GitHub:
-1. Repository → Settings → Actions → General: allow actions (including third-party actions
-   `dtolnay/rust-toolchain`, `jurplel/install-qt-action`, `softprops/action-gh-release`) and give
-   the workflow token "Read and write permissions" (needed for releases on a tag).
-2. Optional, for installable release APKs: Settings → Secrets and variables → Actions → add
-   `ANDROID_KEYSTORE_BASE64` (`base64 -w0 release.keystore`), `ANDROID_KEYSTORE_PASSWORD`,
-   `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`. Keep the keystore itself out of git and use the
-   same key for every release.
-
----
+GitHub Actions builds installers, portable packages, both Android ABIs and browser ZIPs
+on main. A version tag requires CI on that exact commit and all package jobs to pass
+before publication. Main builds may contain unsigned and debug APKs. Tagged builds require
+the four signing secrets below and the existing certificate. Never commit the signing key.
 
 ## 1. Pre-Flight Verification
 
@@ -37,17 +37,23 @@ Before creating a release tag or building distribution artifacts:
    ```bash
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
+   cargo test --locked --workspace
    cargo test -p download-ffi --features torrent --test torrent_ffi
    (cd extension && npm test)
    (cd desktop/build && ctest --output-on-failure)
-   (cd android && ./gradlew testDebugUnitTest)
+   node --test tests/android-media.test.cjs
+   python3 -m unittest discover -s scripts -p 'test_release*.py'
+   npm --prefix website test
+   npm --prefix website run typecheck
+   npm --prefix website run build
+   ./packaging/android/build-apk.sh
+   (cd android && ./gradlew testDebugUnitTest lintDebug assembleDebugAndroidTest)
    ```
 
 2. **Security & Licensing Gates:**
    ```bash
    cargo deny check
-   cargo audit --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0293
+   cargo audit --ignore RUSTSEC-2026-0293
    ```
 
 3. **Check Contracts:**
@@ -69,8 +75,8 @@ Execute packaging scripts to produce release assets in `packaging/dist/`:
    ./packaging/linux/build-appimage.sh --portable
    ```
    Outputs:
-   - `downloadforge_0.1.0_amd64.deb` (built on Ubuntu 26.04 it needs glibc >= 2.39, i.e. Ubuntu 24.04+)
-   - `DownloadForge-0.1.0-linux-x86_64-portable.tar.gz`: a portable bundle **without** the Qt
+   - `downloadforge_0.2.0_amd64.deb` (built on Ubuntu 24.04 it needs glibc >= 2.39, i.e. Ubuntu 24.04+)
+   - `DownloadForge-0.2.0-linux-x86_64-portable.tar.gz`: a portable bundle **without** the Qt
      libraries, **not** an AppImage. Without `--portable` the script exits 3 unless `appimagetool`
      is installed; a real AppImage (with `linuxdeploy` to bundle Qt) is Phase 12F work.
    - `build-deb.sh` builds from an isolated temporary staging tree, keeping `packaging/linux/debian/DEBIAN/control`
@@ -83,8 +89,8 @@ Execute packaging scripts to produce release assets in `packaging/dist/`:
    makensis packaging/windows/installer.nsi
    ```
    Outputs:
-   - `DownloadForge-0.1.0-windows-x64-portable.zip`
-   - `DownloadForge-Setup-0.1.0-x64.exe`
+   - `DownloadForge-0.2.0-windows-x64-portable.zip`
+   - `DownloadForge-Setup-0.2.0-x64.exe`
 
 3. **Android APKs:**
    ```bash
@@ -120,30 +126,61 @@ Execute packaging scripts to produce release assets in `packaging/dist/`:
 
    **Desktop update feed:** the update checker reads the GitHub Releases API of
    `MernDevelopers1/DownloadForge` over HTTPS and accepts only release pages of that repository.
-   The feed is **not signed**; a signature check is Phase 12F work.
+   Review the remaining ringbuf advisory exception in `deny.toml` at every release.
+   A checksum verifies integrity. It does not authenticate the update feed.
 
-2. **Generate SHA256SUMS:**
-   ```bash
-   cd packaging/dist
-   sha256sum * > SHA256SUMS
+2. **Local packaging rehearsal**
+
+   Collect the expected nine production files from the package jobs into a directory
+   named `artifacts`. Run the following for a matching version using a fresh output directory.
+   The APK signing check runs separately on the build runner before artifact upload.
+
+   ```sh
+   python3 scripts/release.py prepare --source artifacts --dist release-dist --tag v0.2.1
+   (cd release-dist && sha256sum --check --strict SHA256SUMS)
    ```
 
----
+## 4. Publish and verify
 
-## 4. GitHub Release Publication
+Push the reviewed branch and wait for CI and Packages on that commit. After approval,
+tag that exact commit. Use an unused version and confirm the branch and remote first.
 
-1. Publish a new GitHub Release with tag `v<version>` (e.g. `v0.1.0`).
-2. Attach the generated `.deb`, `.tar.gz` (portable bundle), `.exe`, `.zip`, the **signed** `.apk`, and `SHA256SUMS`.
-3. Include links to `NOTICES.md` for GPL-3.0 FFmpeg source code offers and `PRIVACY.md`.
+```sh
+git push origin main
+git fetch origin main
+git rev-parse HEAD origin/main
+# Continue only when both hashes match the reviewed green commit.
+git tag -a v0.2.1 -m "DownloadForge 0.2.1"
+git push origin v0.2.1
+# After the release job completes
+python scripts/release.py site --tag v0.2.1
+```
 
----
+The tag workflow publishes nine production packages, `release-manifest.json` and
+`SHA256SUMS`. It generates notes from the previous stable tag and checks all ten
+public redirects after revalidation. Check the release page, Android signing identity,
+[notices](../NOTICES.md), [privacy policy](../PRIVACY.md) and upgrade behavior before announcing.
+
+### Recovery
+
+- If a check fails before publication, inspect the failing step. Retry transient runner
+  failures on the same commit. Ship source changes under a fresh version.
+- If a digest differs, stop distribution and check the artifact against the trusted build.
+  Never replace a published asset or move a public tag in place.
+- If a release breaks upgrades, mark it as a prerelease and restore the last verified
+  stable release as latest. Refresh the website cache and verify its previous redirects
+  using the corresponding checkout. For a website-only regression, roll Vercel back to
+  the last working deployment.
+- Revert or fix the regression on main, keep the Android signing key and use a higher
+  versionCode than every shipped build. Verify the corrected upgrade with existing data
+  and publish a new patch. Avoid uninstalling the Android app during rollback testing.
 
 ## 5. WebExtension Store Listings
 
 Pre-formatted store listing descriptions, category tags, permissions justifications, and privacy links:
-- **Chrome Web Store:** [`docs/store-listings/chrome-web-store.md`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/docs/store-listings/chrome-web-store.md)
-- **Firefox Add-ons (AMO):** [`docs/store-listings/firefox-amo.md`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/docs/store-listings/firefox-amo.md)
-- **Microsoft Edge Add-ons:** [`docs/store-listings/edge-addons.md`](file:///run/media/mern-developer/7027e68a-3cba-440a-959e-c945759fc2a7/Projects/IDM%20CLONE%20IN%20NATIVE/downloadforge/docs/store-listings/edge-addons.md)
+- **Chrome Web Store:** [`docs/store-listings/chrome-web-store.md`](store-listings/chrome-web-store.md)
+- **Firefox Add-ons (AMO):** [`docs/store-listings/firefox-amo.md`](store-listings/firefox-amo.md)
+- **Microsoft Edge Add-ons:** [`docs/store-listings/edge-addons.md`](store-listings/edge-addons.md)
 
 ---
 
@@ -161,9 +198,8 @@ The public download website lives in `website/` and links directly to GitHub Rel
      - `GITHUB_TOKEN` (optional read-only PAT to raise GitHub API quota from 60 to 5,000 req/hr)
      - `REVALIDATE_SECRET` (random 32-byte hex string)
 2. **GitHub Actions Secrets (one-time):**
-   - `VERCEL_SITE_URL`: your deployed site URL (e.g. `https://downloadforge.vercel.app`)
+   - `VERCEL_SITE_URL`: your deployed site URL (e.g. `https://download-forge.vercel.app`)
    - `REVALIDATE_SECRET`: the exact same secret configured in Vercel
-3. **Automatic Release Sync:**
-   - Pushing `git tag v0.2.0 && git push origin v0.2.0` runs `.github/workflows/packages.yml`, attaches all installers + `SHA256SUMS` + `release-manifest.json` to the GitHub Release, and calls `POST $VERCEL_SITE_URL/api/revalidate` so the website serves the new installers within seconds.
-
-
+3. **Automatic release sync** runs after GitHub publication. If revalidation fails, check
+   the site URL and matching secrets privately. Retry the cache refresh and the read-only
+   site check before considering another release.

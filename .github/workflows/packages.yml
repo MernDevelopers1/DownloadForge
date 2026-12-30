@@ -17,6 +17,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   deb:
     name: Linux .deb
     # Ubuntu 24.04: the .deb then needs glibc >= 2.39 / Qt 6.4+, i.e. Ubuntu 24.04 or newer.
@@ -43,7 +49,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             export PACKAGE_VERSION="${GITHUB_REF_NAME#v}"
           else
-            export PACKAGE_VERSION="0.1.0"
+            export PACKAGE_VERSION="$(python3 scripts/release.py version)"
           fi
           ./packaging/linux/build-deb.sh
           ./packaging/linux/build-appimage.sh --portable
@@ -51,7 +57,13 @@ jobs:
       - name: Check the .deb
         run: |
           dpkg-deb -I packaging/dist/*.deb
-          dpkg-deb -c packaging/dist/*.deb | grep -E "usr/bin/downloadforge$|libdownload_ffi.so"
+          dpkg-deb -x packaging/dist/*.deb "$RUNNER_TEMP/install"
+          test -x "$RUNNER_TEMP/install/usr/bin/downloadforge"
+          test -f "$RUNNER_TEMP/install/usr/lib/libdownload_ffi.so"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/install/usr/lib"
+          QT_QPA_PLATFORM=offscreen "$RUNNER_TEMP/install/usr/bin/downloadforge" --version | grep -F "$(python3 scripts/release.py version)"
+          tar -tzf packaging/dist/*.tar.gz > "$RUNNER_TEMP/portable.files"
+          grep -q '/downloadforge-desktop$' "$RUNNER_TEMP/portable.files"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -118,7 +130,16 @@ jobs:
           ./packaging/android/build-apk.sh --release
           rm -f "$RUNNER_TEMP/release.keystore"
 
+      - name: Verify production signing identity, package and architectures
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          for abi in arm64-v8a x86_64; do
+            python3 scripts/release.py apk --tools "$tools" --source "android/app/build/outputs/apk/release/app-$abi-release.apk"
+          done
+
       - name: Build the debug APKs
+        if: "!startsWith(github.ref, 'refs/tags/v')"
         run: cd android && ./gradlew --no-watch-fs assembleDebug
 
       - uses: actions/upload-artifact@v7
@@ -208,7 +229,7 @@ jobs:
       - name: Build the installer
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME -replace '^v', '' } else { '0.1.0' }
+          $ver = python scripts/release.py version
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
           if (-not $makensis) { $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
           if (-not (Test-Path $makensis)) {
@@ -218,10 +239,27 @@ jobs:
           & $makensis /DPRODUCT_VERSION=$ver /DRUST_OUT=..\..\target\release /DDESKTOP_OUT=..\dist\win64 packaging\windows\installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
+      - name: Verify installation on the disposable Windows runner
+        shell: pwsh
+        run: |
+          $setup = (Get-Item packaging/dist/DownloadForge-Setup-*.exe).FullName
+          $dest = Join-Path $env:RUNNER_TEMP "df-smoke"
+          foreach ($attempt in 1..2) {
+            $process = Start-Process -FilePath $setup -ArgumentList "/S /D=$dest" -WindowStyle Hidden -PassThru -Wait
+            if ($process.ExitCode) { throw "Installer failed" }
+            foreach ($name in "downloadforge.exe", "download_ffi.dll", "downloadforge-bridge.exe", "extension/chrome/manifest.json") {
+              if (!(Test-Path -LiteralPath "$dest/$name")) { throw "Missing installed file $name" }
+            }
+            foreach ($suffix in ".json", ".firefox.json") {
+              $hostInfo = Get-Content -Raw -LiteralPath "$dest/com.downloadforge.nativehost$suffix" | ConvertFrom-Json
+              if ($hostInfo.path -ne "downloadforge-bridge.exe") { throw "Invalid host path" }
+            }
+          }
+
       - name: Portable zip
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME -replace '^v', '' } else { '0.1.0' }
+          $ver = python scripts/release.py version
           Copy-Item -Recurse assets packaging/dist/win64/assets
           Compress-Archive -Path packaging/dist/win64/* -DestinationPath "packaging/dist/DownloadForge-$ver-windows-x64-portable.zip"
 
@@ -236,37 +274,30 @@ jobs:
   release:
     name: Attach to the GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ deb, apk, exe, extension ]
+    needs: [ verify, deb, apk, exe, extension ]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
-
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
-          path: release-dist
-          merge-multiple: true
+          path: artifacts
+          pattern: downloadforge-*
 
-      - name: SHA256SUMS
+      - name: Verify packages, generate manifest and check digests
         run: |
-          cd release-dist
-          find . -type f -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS
-          cat SHA256SUMS
-
-      - name: Generate release-manifest.json for the Vercel Next.js website
-        run: |
-          python3 scripts/build-release-manifest.py \
-            --dist release-dist \
-            --version "${{ github.ref_name }}" \
-            --repo "${{ github.repository }}" \
-            --out release-dist/release-manifest.json
-          cat release-dist/release-manifest.json
+          python3 scripts/release.py prepare
+          (cd release-dist && sha256sum --check --strict SHA256SUMS)
+          python3 scripts/release_notes.py > release-notes.md
 
       - uses: softprops/action-gh-release@v3
         with:
           files: release-dist/**
-          generate_release_notes: true
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
 
       - name: Revalidate Vercel Next.js website release cache
         env:
@@ -280,3 +311,8 @@ jobs:
           else
             echo "Skipping Vercel revalidation (VERCEL_SITE_URL or REVALIDATE_SECRET not set)."
           fi
+
+      - name: Verify public downloads after cache refresh
+        env:
+          SITE: ${{ secrets.VERCEL_SITE_URL }}
+        run: python3 scripts/release.py site --site "${SITE:-https://download-forge.vercel.app}"

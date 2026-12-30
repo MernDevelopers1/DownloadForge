@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [ main, "phase-**" ]
   pull_request:
@@ -10,6 +11,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  website:
+    name: Release metadata and website
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: python3 scripts/release.py check
+      - run: python3 -m unittest discover -s scripts -p "test_release*.py"
+      - run: npm ci --prefix website
+      - run: npm --prefix website test
+      - run: npm --prefix website run typecheck
+      - run: npm --prefix website run build
+
   rust-check:
     name: Rust (Linux) - Format, Clippy, Tests & Audit
     runs-on: ubuntu-latest
@@ -53,7 +69,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests (cargo test)
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --locked --workspace --no-fail-fast
 
       - name: Run torrent feature test
         run: |
@@ -63,13 +79,13 @@ jobs:
 
       - name: Install and run cargo deny
         run: |
-          cargo install --locked cargo-deny || true
+          cargo install --locked cargo-deny
           cargo deny check
 
       - name: Install and run cargo audit
         run: |
-          cargo install --locked cargo-audit || true
-          cargo audit --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0293
+          cargo install --locked cargo-audit
+          cargo audit --ignore RUSTSEC-2026-0293
 
   windows-cross-check:
     name: Rust (Windows Cross-Compile Check)
@@ -132,6 +148,9 @@ jobs:
           cd extension
           npm test
 
+      - name: Verify Android browser detection fixtures
+        run: node --test tests/android-media.test.cjs
+
       - name: Build extension packages
         run: node extension/build.mjs
 
@@ -169,6 +188,6 @@ jobs:
       - name: Run Android unit tests
         run: |
           cd android
-          ./gradlew --no-watch-fs testDebugUnitTest
+          ./gradlew --no-watch-fs testDebugUnitTest lintDebug
 
   # Packages (.deb, .apk, Setup .exe) and releases: .github/workflows/packages.yml
