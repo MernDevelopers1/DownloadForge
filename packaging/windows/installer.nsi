@@ -10,10 +10,10 @@
 
 !define PRODUCT_NAME "DownloadForge"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.0"
+  !define PRODUCT_VERSION "0.2.0"
 !endif
 !define PRODUCT_PUBLISHER "DownloadForge Native Team"
-!define PRODUCT_WEB_SITE "https://github.com/downloadforge/downloadforge"
+!define PRODUCT_WEB_SITE "https://github.com/MernDevelopers1/DownloadForge"
 !define PRODUCT_DIR_REGKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\downloadforge.exe"
 !define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
 !define PRODUCT_UNINST_ROOT_KEY "HKCU"
@@ -100,13 +100,13 @@ Section "MainSection" SEC01
   WriteRegStr HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.json"
   WriteRegStr HKCU "Software\Mozilla\NativeMessagingHosts\com.downloadforge.nativehost" "" "$INSTDIR\com.downloadforge.nativehost.firefox.json"
 
-  ; Generate Host Manifests with correct absolute path and allowed IDs from allowed_ids.nsh
+  ; Resolve beside the manifest. An unescaped absolute Windows path is invalid JSON.
   FileOpen $0 "$INSTDIR\com.downloadforge.nativehost.json" w
-  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_origins":[${ALLOWED_ORIGINS_JSON}]}'
+  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"downloadforge-bridge.exe","type":"stdio","allowed_origins":[${ALLOWED_ORIGINS_JSON}]}'
   FileClose $0
 
   FileOpen $0 "$INSTDIR\com.downloadforge.nativehost.firefox.json" w
-  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"$INSTDIR\\downloadforge-bridge.exe","type":"stdio","allowed_extensions":[${ALLOWED_EXTENSIONS_JSON}]}'
+  FileWrite $0 '{"name":"com.downloadforge.nativehost","description":"DownloadForge Native Messaging Host","path":"downloadforge-bridge.exe","type":"stdio","allowed_extensions":[${ALLOWED_EXTENSIONS_JSON}]}'
   FileClose $0
 
 SectionEnd

@@ -28,7 +28,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 APP_DIR="${PROJECT_ROOT}/packaging/linux/appimage/AppDir"
 DIST_DIR="${PROJECT_ROOT}/packaging/dist"
-PACKAGE_VERSION="${PACKAGE_VERSION:-0.1.0}"
+PACKAGE_VERSION="${PACKAGE_VERSION:-$(python3 "$PROJECT_ROOT/scripts/release.py" version)}"
 PACKAGE_VERSION="${PACKAGE_VERSION#v}"
 
 echo "=========================================================="
