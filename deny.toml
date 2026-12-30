@@ -5,15 +5,11 @@ no-default-features = false
 
 [advisories]
 ignore = [
-    "RUSTSEC-2026-0459", # libsqlite3-sys via rusqlite 0.32
-    "RUSTSEC-2026-0194", # quick-xml quadratic runtime
-    "RUSTSEC-2026-0195", # quick-xml NsReader DoS
     "RUSTSEC-2026-0293", # ringbuf
     "RUSTSEC-2026-0374", # basic-toml unmaintained
     "RUSTSEC-2026-0371", # zbus_names unmaintained
     "RUSTSEC-2026-0370", # zvariant unmaintained
     "RUSTSEC-2026-0372", # zvariant_derive unmaintained
-    "RUSTSEC-2026-0486", # rustix unsound xattr
     "RUSTSEC-2026-0543", # chrono unmaintained (only via m3u8-rs; no known vulnerability)
 ]
 

@@ -30,8 +30,12 @@ uuid = { workspace = true }
 tracing = { workspace = true }
 tokio-util = { workspace = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+librqbit.workspace = true
+
 [dev-dependencies]
 download-testkit = { path = "../download-testkit" }
+librqbit.workspace = true
 sha2 = { workspace = true }
 
 [features]

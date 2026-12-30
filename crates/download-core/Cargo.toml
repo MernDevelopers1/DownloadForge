@@ -23,7 +23,7 @@ async-trait = "0.1"
 tempfile = "3.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "5.19.2", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 download-testkit = { path = "../download-testkit" }

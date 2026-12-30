@@ -111,7 +111,7 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
 
     let base = Url::parse(base_url).map_err(|e| format!("Invalid base URL: {}", e))?;
     let mut reader = Reader::from_str(xml_str);
-    reader.config_mut().trim_text(true);
+    let mut base_text = String::new();
 
     let mut video_representations = Vec::new();
     let mut audio_representations = Vec::new();
@@ -298,6 +298,7 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
                         });
                     }
                     "BaseURL" => {
+                        base_text.clear();
                         current_text_target = Some(if current_rep.is_some() {
                             TextTarget::Rep
                         } else if in_adapt {
@@ -453,28 +454,42 @@ pub fn parse_mpd(xml_str: &str, base_url: &str) -> Result<DashManifest, String> 
                     _ => {}
                 }
             }
-            Ok(Event::Text(ref e)) => {
-                let text = e.unescape().map_err(|err| err.to_string())?.to_string();
-                if let Some(ref target) = current_text_target {
-                    match target {
-                        TextTarget::Mpd => mpd_base_url = Some(text),
-                        TextTarget::Period => period_base_url = Some(text),
-                        TextTarget::Adaptation => {
-                            current_adapt_base_url = Some(text);
-                        }
-                        TextTarget::Rep => {
-                            if let Some(ref mut rep) = current_rep {
-                                rep.base_url = Some(text);
-                            }
-                        }
-                    }
+            Ok(Event::Text(ref e)) if current_text_target.is_some() => {
+                base_text.push_str(&e.xml10_content().map_err(|err| err.to_string())?);
+            }
+            Ok(Event::CData(ref e)) if current_text_target.is_some() => {
+                base_text.push_str(&e.decode().map_err(|err| err.to_string())?);
+            }
+            Ok(Event::GeneralRef(ref e)) if current_text_target.is_some() => {
+                if let Some(ch) = e.resolve_char_ref().map_err(|err| err.to_string())? {
+                    base_text.push(ch);
+                } else {
+                    let name = e.decode().map_err(|err| err.to_string())?;
+                    base_text.push_str(
+                        quick_xml::escape::resolve_xml_entity(&name)
+                            .ok_or("Unknown XML entity in BaseURL")?,
+                    );
                 }
             }
             Ok(Event::End(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 match name.as_str() {
                     "BaseURL" => {
-                        current_text_target = None;
+                        let text = base_text.trim().to_owned();
+                        if let Some(target) =
+                            current_text_target.take().filter(|_| !text.is_empty())
+                        {
+                            match target {
+                                TextTarget::Mpd => mpd_base_url = Some(text),
+                                TextTarget::Period => period_base_url = Some(text),
+                                TextTarget::Adaptation => current_adapt_base_url = Some(text),
+                                TextTarget::Rep => {
+                                    if let Some(rep) = &mut current_rep {
+                                        rep.base_url = Some(text);
+                                    }
+                                }
+                            }
+                        }
                     }
                     "SegmentTemplate" => {
                         if let Some(tmpl) = current_template.take() {
@@ -726,7 +741,7 @@ fn parse_attrs(e: &quick_xml::events::BytesStart) -> Result<HashMap<String, Stri
         let a = attr.map_err(|err| err.to_string())?;
         let key = String::from_utf8_lossy(a.key.as_ref()).to_string();
         let val = a
-            .unescape_value()
+            .normalized_value(quick_xml::XmlVersion::default())
             .map_err(|err| err.to_string())?
             .to_string();
         map.insert(key, val);
@@ -809,6 +824,24 @@ mod review_tests {
     }
 
     // ---- Phase 7 independent review: each failed before its fix. ----
+
+    #[test]
+    fn base_url_preserves_split_query_and_entity_references() {
+        let xml = r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period>
+        <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1">
+        <BaseURL> movie.mp4?a=1&amp;b=&#50;<![CDATA[&c=3]]> </BaseURL>
+        </Representation></AdaptationSet></Period></MPD>"#;
+        let m = parse_mpd(xml, "https://example.test/x.mpd").unwrap();
+        assert_eq!(
+            m.video_representations[0].segments[0].url,
+            "https://example.test/movie.mp4?a=1&b=2&c=3"
+        );
+        assert!(parse_mpd(
+            &xml.replace("&amp;", "&unknown;"),
+            "https://example.test/x.mpd"
+        )
+        .is_err());
+    }
 
     /// BaseURL at every level (MPD > Period > AdaptationSet > Representation) applies to
     /// template, SegmentList and init URLs (they resolved against the MPD URL).
