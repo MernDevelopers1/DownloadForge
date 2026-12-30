@@ -1,6 +1,7 @@
 #include "downloadforge.h"
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstddef>
 #include <cstring>
@@ -10,11 +11,12 @@
 #include <string>
 #include <thread>
 
-// CHECK() is compiled out in release builds; these checks must always run.
+// Standard assertions may be compiled out in release builds. These checks must always run.
 #define CHECK(cond) do { if (!(cond)) { std::cerr << "CHECK failed: " #cond " at line " << __LINE__ << std::endl; std::exit(1); } } while (0)
 
 struct CallbackLog {
     std::mutex mu;
+    std::condition_variable changed;
     int events = 0;
     int error_events = 0;
     std::string last_error_code;
@@ -26,6 +28,7 @@ static void test_progress_callback(const df_progress_data_t* data, void* user_da
     log->events++;
     if (data->status == DF_STATUS_ERROR) {
         log->error_events++;
+        log->changed.notify_all();
         // ABI v2: error details are delivered with the event.
         if (data->error_code) log->last_error_code = data->error_code;
     }
@@ -42,20 +45,22 @@ int main() {
     // 1. Verify Version export
     const char* version = df_version();
     CHECK(version != nullptr);
-    CHECK(std::strcmp(version, "0.1.0") == 0);
+    CHECK(std::strcmp(version, DF_EXPECTED_VERSION) == 0);
     std::cout << "[Test C-ABI] Core Version: " << version << " (Verified)" << std::endl;
     CHECK(df_abi_version() == DF_ABI_VERSION);
     CHECK(DF_ABI_VERSION == 13);
 
     // 2. Verify Engine Lifecycle
-    const auto parts_dir = (std::filesystem::temp_directory_path() / "df_test_parts").string();
-    std::filesystem::remove_all(parts_dir);
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto scratch = std::filesystem::temp_directory_path() / ("df_abi_" + suffix);
+    CHECK(std::filesystem::create_directory(scratch));
+    const auto parts_dir = (scratch / "parts").string();
     df_engine_handle_t engine = df_engine_create(parts_dir.c_str());
     CHECK(engine != nullptr);
     std::cout << "[Test C-ABI] Engine instance created successfully." << std::endl;
 
     char storage_err[256] = {0};
-    int32_t storage_rc = df_engine_storage_error(engine, storage_err, sizeof(storage_rc));
+    int32_t storage_rc = df_engine_storage_error(engine, storage_err, sizeof(storage_err));
     CHECK(storage_rc >= 0);
     std::cout << "[Test C-ABI] Storage status check verified (rc=" << storage_rc << ")." << std::endl;
 
@@ -151,13 +156,10 @@ int main() {
                          std::filesystem::temp_directory_path().string().c_str(), 4, job_id, sizeof(job_id));
     CHECK(rc == DF_OK);
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(200));
-    for (int i = 0; i < 300; ++i) {
-        { std::lock_guard<std::mutex> lock(log.mu); if (log.error_events > 0) break; }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
     {
-        std::lock_guard<std::mutex> lock(log.mu);
-        CHECK(log.error_events > 0);
+        // Windows retries refused TCP connections before the engine's own retries.
+        std::unique_lock<std::mutex> lock(log.mu);
+        CHECK(log.changed.wait_for(lock, std::chrono::seconds(45), [&] { return log.error_events > 0; }));
         CHECK(log.last_error_code.rfind("NET_", 0) == 0);
         std::cout << "[Test C-ABI] Probe failure reported asynchronously: " << log.last_error_code << std::endl;
     }
@@ -285,6 +287,9 @@ int main() {
 
     // 8. Verify Destroy (like app.close() or server.close())
     df_engine_destroy(engine);
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(scratch, cleanup_error);
+    CHECK(!cleanup_error);
     std::cout << "[Test C-ABI] Engine destroyed cleanly." << std::endl;
 
     std::cout << "[Test C-ABI] All C-ABI integration tests PASSED!" << std::endl;
