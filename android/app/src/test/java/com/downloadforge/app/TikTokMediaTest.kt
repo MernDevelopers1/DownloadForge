@@ -20,6 +20,12 @@ class TikTokMediaTest {
         assertFalse(TikTokMedia.isTikTokUrl("https://www.instagram.com/p/De0d6zjze-2/"))
         assertFalse(TikTokMedia.isTikTokUrl("https://youtube.com/watch?v=123"))
         assertFalse(TikTokMedia.isTikTokUrl("not a url"))
+        assertTrue(TikTokMedia.trustedPage("https://vm.tiktok.com/example"))
+        assertFalse(TikTokMedia.trustedPage("http://tiktok.com"))
+        assertFalse(TikTokMedia.trustedPage("https://tiktok.com.example.org"))
+        assertFalse(TikTokMedia.trustedPage("https://example.org@www.tiktok.com"))
+        assertFalse(TikTokMedia.trustedPage("https://www.tiktok.com:8080"))
+        assertFalse(TikTokMedia.trustedPage("intent://www.tiktok.com"))
     }
 
     // Fixture recorded from TikTok video @nasa/video/7706264639297850637

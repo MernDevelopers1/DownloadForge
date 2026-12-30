@@ -178,18 +178,44 @@ object InstagramMedia {
             }
             val root = org.json.JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
             val post = root.optJSONArray("items")?.optJSONObject(0) ?: return null
+            val returnedCode = post.optString("code").ifEmpty { post.optString("shortcode") }
+            if (returnedCode.isNotEmpty() && returnedCode != code) return null
             val user = post.optJSONObject("user")?.optString("username").orEmpty()
             val medias = post.optJSONArray("carousel_media")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
                 ?: listOf(post)
-            return Post(user, code, medias.mapNotNull { m ->
+            return Post(user, code, medias.map { m ->
                 val videos = m.optJSONArray("video_versions")?.let { candidatesOf(it) }.orEmpty()
-                if (videos.isNotEmpty()) Media(true, videos)
-                else m.optJSONObject("image_versions2")?.optJSONArray("candidates")?.let { candidatesOf(it) }
-                    ?.takeIf { it.isNotEmpty() }?.let { Media(false, it) }
+                val direct = Candidate(m.optString("video_url"), m.optInt("original_width"), m.optInt("original_height"))
+                val photos = m.optJSONObject("image_versions2")?.optJSONArray("candidates")?.let { candidatesOf(it) }
+                val isVideo = m.optInt("media_type") == 2 || m.optBoolean("is_video")
+                // Do not silently replace a Reel with its cover or renumber a partial carousel.
+                selectMedia(isVideo, videos, direct, photos.orEmpty()) ?: return null
             })
         } finally {
             conn.disconnect()
         }
+    }
+
+    internal fun selectMedia(
+        video: Boolean, versions: List<Candidate>, direct: Candidate, photos: List<Candidate>
+    ): Media? {
+        fun cdn(url: String): URI? {
+            val uri = runCatching { URI(url) }.getOrNull() ?: return null
+            val host = uri.host?.lowercase() ?: return null
+            if (!host.endsWith(".cdninstagram.com") && !host.endsWith(".fbcdn.net")) return null
+            return uri.takeIf { it.scheme == "https" && it.rawUserInfo == null && it.port in setOf(-1, 443) }
+        }
+        if (!video && versions.isEmpty() && direct.url.isBlank()) {
+            val images = photos.filter { cdn(it.url) != null }
+            return images.takeIf { it.isNotEmpty() }?.let { Media(false, it) }
+        }
+        val videos = (versions + direct).filter { candidate ->
+            val uri = cdn(candidate.url) ?: return@filter false
+            uri.path.endsWith(".mp4", true) && uri.query.orEmpty().split('&').none {
+                it.substringBefore('=').lowercase() in setOf("bytestart", "byteend", "range")
+            }
+        }.distinctBy { it.url }
+        return videos.takeIf { it.isNotEmpty() }?.let { Media(true, it) }
     }
 
     private fun candidatesOf(a: org.json.JSONArray): List<Candidate> =

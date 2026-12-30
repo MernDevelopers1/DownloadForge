@@ -8,6 +8,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InstagramMediaTest {
+    @Test fun progressiveVideoNeverFallsBackToACoverOrByteRange() {
+        val image = Candidate("https://s.cdninstagram.com/cover.jpg", 1080, 1920)
+        val clip = Candidate("https://video.fbcdn.net/reel.mp4?fixture=1", 1080, 1920)
+        val empty = Candidate("", 0, 0)
+        fun choose(direct: Candidate) = InstagramMedia.selectMedia(true, emptyList(), direct, listOf(image))
+        assertEquals(listOf(clip), choose(clip)?.candidates)
+        assertNull(choose(empty))
+        assertNull(choose(clip.copy(url = clip.url + "&bytestart=0")))
+        assertNull(choose(clip.copy(url = "https://video.fbcdn.net.invalid/reel.mp4")))
+        assertEquals(false, InstagramMedia.selectMedia(false, emptyList(), empty, listOf(image))?.isVideo)
+    }
+
     @Test fun lookupOnlyTargetsRealPostPages() {
         val reel = "https://www.instagram.com/reel/Chunk8-jurw/"
         assertEquals(reel, InstagramMedia.lookupPost(reel + "?igsh=example#clip"))

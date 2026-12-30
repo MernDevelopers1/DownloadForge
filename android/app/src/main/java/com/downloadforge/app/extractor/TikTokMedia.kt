@@ -62,6 +62,12 @@ object TikTokMedia {
     fun sameQuality(options: List<QualityOptions.Option>, chosenLabel: String?): QualityOptions.Option? =
         chosenLabel?.let { label -> options.firstOrNull { it.direct != null && it.label == label } }
 
+    internal fun trustedPage(url: String): Boolean {
+        if (!isTikTokUrl(url)) return false
+        val uri = URI(url)
+        return uri.scheme.equals("https", true) && uri.rawUserInfo == null && uri.port in setOf(-1, 443)
+    }
+
     fun isTikTokUrl(url: String): Boolean {
         val uri = try { URI(url) } catch (_: Exception) { return false }
         val host = uri.host?.lowercase() ?: return false
@@ -261,6 +267,7 @@ object TikTokMedia {
      * Fallback probe using the platform in-app WebView on Android.
      */
     suspend fun probeWithWebView(context: Context, url: String): Probe? {
+        if (!trustedPage(url)) return null
         return withContext(Dispatchers.Main) {
             suspendCancellableCoroutine { continuation ->
                 var webView: WebView? = null
@@ -307,13 +314,12 @@ object TikTokMedia {
                     view.webViewClient = object : WebViewClient() {
                         // TikTok's mobile page tries to open its app (snssdk1233://): stay on the page.
                         override fun shouldOverrideUrlLoading(v: WebView?, request: android.webkit.WebResourceRequest?): Boolean {
-                            val scheme = request?.url?.scheme?.lowercase()
-                            return scheme != "http" && scheme != "https"
+                            return !trustedPage(request?.url?.toString() ?: return true)
                         }
                         override fun onPageFinished(v: WebView?, pageUrl: String?) {
                             if (finished) return
                             val js = "(function(){ return document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__')?.textContent || document.getElementById('SIGI_STATE')?.textContent || ''; })();"
-                            if (pageUrl == null || !isTikTokUrl(pageUrl) || !pageUrl.startsWith("https://")) return
+                            if (pageUrl == null || !trustedPage(pageUrl)) return
                             lateinit var poll: Runnable
                             poll = Runnable {
                                 if (finished || view.url != pageUrl) return@Runnable

@@ -14,6 +14,21 @@ class QualityOptionsTest {
     ) = Format(id, "https://cdn.example.com/$id", ext, protocol, w, h, fps, note, v, a, size, tbr)
 
     @Test
+    fun highResolutionChoicesKeepAudioAndExactPortraitHeight() {
+        val tracks = listOf(
+            f("a", null, null, v = "none", ext = "m4a", size = 100),
+            f("hd", 1920, 1080, a = "none", size = 1000),
+            f("qhd", 2560, 1440, a = "none", size = 2000),
+            f("vertical4k", 2160, 3840, a = "none", size = 4000)
+        )
+        val choices = QualityOptions.build(tracks)
+        assertEquals(listOf("2160p", "1440p", "1080p", "Audio only"), choices.map { it.label })
+        assertEquals(listOf(3840, 1440, 1080), choices.take(3).map { it.mergeHeight })
+        assertEquals(listOf(4100L, 2100L, 1100L), choices.take(3).map { it.sizeBytes })
+        assertTrue(QualityOptions.build(tracks.drop(1)).isEmpty())
+    }
+
+    @Test
     fun youtubeShapeOneRowPerResolutionHdIsMergedLowIsDirect() {
         val formats = listOf(
             f("sb0", 48, 27, v = "none", a = "none", ext = "mhtml", protocol = "mhtml"),

@@ -63,7 +63,8 @@ private const val POST_FILES = """
         let remaining = 120000, bytes = 8000000;
         for (const node of document.querySelectorAll('script[type="application/json"]')) {
             const text = node.textContent;
-            if (!text.includes('"video_versions"') || (!text.includes(code) && !text.includes(id))) continue;
+            if ((!text.includes('"video_versions"') && !text.includes('"video_url"')) ||
+                (!text.includes(code) && !text.includes(id))) continue;
             bytes -= text.length;
             if (bytes < 0 || remaining <= 0) break;
             const stack = [];
@@ -71,16 +72,23 @@ private const val POST_FILES = """
             while (stack.length && remaining-- > 0) {
                 const item = stack.pop();
                 if (item === null || typeof item !== 'object') continue;
-                if (Array.isArray(item.video_versions)) {
-                    const matches = item.code === code || item.shortcode === code ||
+                if (Array.isArray(item.video_versions) || typeof item.video_url === 'string') {
+                    // A Reel can use the GraphQL video_url shape instead of video_versions.
+                    // An explicit shortcode takes precedence over less specific numeric IDs.
+                    const key = item.code || item.shortcode;
+                    const matches = key ? key === code :
                         item.pk === id || (typeof item.id === 'string' && item.id.split('_')[0] === id);
                     if (!matches || item.is_video_encrypted || item.is_drm_protected) continue;
-                    for (const file of item.video_versions.slice(0, 20)) {
+                    const variants = Array.isArray(item.video_versions) ? item.video_versions.slice(0, 20) : [];
+                    if (typeof item.video_url === 'string') variants.push({
+                        url:item.video_url, width:item.dimensions?.width, height:item.dimensions?.height
+                    });
+                    for (const file of variants) {
                         if (!file || typeof file.url !== 'string' || file.url.length > 16384 ||
                             urls.has(file.url) || clips.length >= 20) continue;
                         let url;
                         try { url = new URL(file.url); } catch { continue; }
-                        if (url.protocol !== 'https:' || !/[.](cdninstagram[.]com|fbcdn[.]net)$/i.test(url.hostname) ||
+                        if (url.protocol !== 'https:' || url.username || url.password || url.port || !/[.](cdninstagram[.]com|fbcdn[.]net)$/i.test(url.hostname) ||
                             !/[.]mp4$/i.test(url.pathname) || url.searchParams.has('bytestart') ||
                             url.searchParams.has('byteend')) continue;
                         urls.add(file.url);
@@ -126,7 +134,8 @@ private const val SCAN = """(() => {
         // Social players often render a full-size gesture layer above the video.
         // A modal covering the player is different: don't put a button over it.
         const px = right-24+x, py = t+Math.min(24,(b-t)/2)+y;
-        const hit = document.elementFromPoint(px,py);
+        const root = el.getRootNode();
+        const hit = (root.elementFromPoint ? root : document).elementFromPoint(px,py);
         if (!hit || el.closest('[hidden],[aria-hidden="true"]')) return;
         const modal = hit.closest('dialog,[role="dialog"],[aria-modal="true"]');
         if (modal && !modal.contains(el)) return;
@@ -152,8 +161,18 @@ private const val SCAN = """(() => {
         }
         players.push([kind,l/w,t/h,right/w,b/h,ids,links.filter(a=>a.length<=512),stream]);
     }
+    // Bound work on long feeds. Open shadow trees can contain the real player
+    // even when the document only exposes a custom element.
+    const roots = [document];
+    let budget = 1200;
+    for (let i=0; i<roots.length && budget>0 && roots.length<12; i++) {
+        const walker = document.createTreeWalker(roots[i], NodeFilter.SHOW_ELEMENT);
+        for (let el; budget-- > 0 && roots.length<12 && (el = walker.nextNode());) {
+            if (el.shadowRoot) roots.push(el.shadowRoot);
+        }
+    }
     let visited = 0;
-    for (const el of document.querySelectorAll("video, audio, iframe[src]")) {
+    for (const root of roots) for (const el of root.querySelectorAll("video, audio, iframe[src]")) {
         if (++visited > 120) break;
         if (el.tagName === "IFRAME") {
             if (/^https:\/\/(www\.)?youtube\.com\/embed\//i.test(el.src)) anchor(el,"FRAME",[],false);
@@ -165,7 +184,8 @@ private const val SCAN = """(() => {
         const side = Math.min(el.videoWidth, el.videoHeight) || el.videoHeight;
         const ids = [add(current, kind, side)];
         for (const source of el.querySelectorAll("source")) {
-            ids.push(add(source.src, kind, source.src === current ? side : 0));
+            const quality = Number.parseInt(source.getAttribute("data-height") || source.getAttribute("label"), 10);
+            ids.push(add(source.src, kind, source.src === current && side ? side : quality || 0));
             if (ids.length >= 20) break;
         }
         anchor(el, kind, ids.filter(Number.isInteger), /^blob:/i.test(current));
