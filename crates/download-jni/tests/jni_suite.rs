@@ -238,6 +238,13 @@ async fn test_android_pause_resume_and_remove() {
         .expect("remove download");
     let list = engine.list_downloads().unwrap();
     assert!(list.is_empty(), "job should be removed from database");
+    drop(engine);
+    let reopened = AndroidDownloadEngine::new(tmp_dir.to_str().unwrap().to_string()).unwrap();
+    assert!(
+        reopened.list_downloads().unwrap().is_empty(),
+        "removed job must stay deleted after restart"
+    );
+    drop(reopened);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -724,6 +731,37 @@ async fn external_runs_share_the_parallel_slots() {
     // The slot is free again for the next video.
     assert!(engine.acquire_external_slot("ytdlp-2".into()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_all_drains_the_queue_before_a_slot_is_released() {
+    let server = MockServer::start(fixture(4096), Faults::default()).await;
+    let (engine, tmp, out) = temp_engine("df_android_pause_all");
+    engine.set_max_parallel_downloads(1);
+    assert!(engine.acquire_external_slot("occupied".into()));
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let id = engine
+            .add_download(
+                server.url.clone(),
+                Some(format!("file{i}")),
+                out.clone(),
+                1,
+                false,
+            )
+            .unwrap();
+        engine.start_download(id.clone()).unwrap();
+        ids.push(id);
+    }
+    assert_eq!(engine.pause_all_downloads(), 4);
+    engine.release_external_slot("occupied".into());
+    assert_eq!(engine.running_downloads(), 0);
+    assert_eq!(engine.pause_all_downloads(), 0);
+    for id in ids {
+        assert_eq!(status_of(&engine, &id), "paused");
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(tmp);
 }
 
 /// A waiting job that is paused or removed leaves the line; raising the limit starts the rest

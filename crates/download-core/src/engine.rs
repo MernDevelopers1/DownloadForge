@@ -798,6 +798,8 @@ impl DownloadEngine {
         self.file_manager.cleanup_job_parts(job_id).await?;
         if let Some(store) = &self.store {
             store.delete(job_id.to_string());
+            // The caller can immediately list jobs through another SQLite connection.
+            store.flush().await;
         }
         Ok(existed)
     }

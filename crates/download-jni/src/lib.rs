@@ -6,12 +6,15 @@
 
 uniffi::setup_scaffolding!();
 
+#[cfg(any(target_os = "android", test))]
+mod torrent;
+
 use download_api::ErrorCode;
 use download_core::engine::{DownloadEngine, ProgressEvent};
 use download_core::persist::{iso8601_now, JobStore};
 use download_http::{HttpClient, RequestAuth};
 use download_storage::{DownloadKind, DownloadRecord, Storage};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -114,6 +117,7 @@ async fn downloaded_of(core: &DownloadEngine, id: &str) -> Option<u64> {
 }
 
 struct ActiveJob {
+    finished: CancellationToken,
     cancel_token: CancellationToken,
     stop_mode: Arc<AtomicU8>, // 0: None, 1: Pause, 2: Stop
 }
@@ -124,6 +128,7 @@ struct ActiveJob {
 /// Lock order: `active_jobs`, then this.
 #[derive(Default)]
 struct Slots {
+    removing: HashSet<String>,
     /// Jobs asked to start while every slot was taken, in the order they were asked for.
     waiting: VecDeque<String>,
     external: HashMap<String, u64>,
@@ -145,7 +150,6 @@ pub struct AndroidDownloadEngine {
     interrupted: Mutex<Vec<String>>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     handle: tokio::runtime::Handle,
-    parts_dir: PathBuf,
     /// Itself, so a job that ends can start the next waiting one.
     me: Weak<AndroidDownloadEngine>,
     /// Most downloads running at once, engine jobs and external runs together; 0 = no limit.
@@ -255,7 +259,6 @@ impl AndroidDownloadEngine {
             interrupted: Mutex::new(interrupted),
             runtime: Mutex::new(Some(runtime)),
             handle,
-            parts_dir,
             me: me.clone(),
             max_parallel: AtomicU32::new(0),
             slots: Mutex::new(Slots::default()),
@@ -287,11 +290,12 @@ impl AndroidDownloadEngine {
         loop {
             let next = {
                 let active = self.active_jobs.lock().unwrap();
-                let mut slots = self.slots.lock().unwrap();
+                let slots = self.slots.lock().unwrap();
                 if !self.slot_free(active.len(), &slots) {
                     return;
                 }
-                match slots.waiting.pop_front() {
+                // Leave the job visible to pause/remove until start_or_wait holds active_jobs.
+                match slots.waiting.front().cloned() {
                     Some(id) => id,
                     None => return,
                 }
@@ -303,7 +307,7 @@ impl AndroidDownloadEngine {
     }
 
     /// Records a job as waiting for a slot and tells the listeners, so the list says "queued".
-    fn report(&self, rec: &DownloadRecord, status: &str) {
+    fn save_status(&self, rec: &DownloadRecord, status: &str) {
         if let Ok(st) = self.storage.lock() {
             if let Ok(Some(mut r)) = st.get_download(&rec.id) {
                 r.status = status.to_string();
@@ -311,6 +315,9 @@ impl AndroidDownloadEngine {
                 let _ = st.upsert_download(&r);
             }
         }
+    }
+
+    fn notify_status(&self, rec: &DownloadRecord, status: &str) {
         let total = rec.total_bytes.unwrap_or(0);
         let downloaded = self
             .live_bytes
@@ -575,12 +582,74 @@ impl AndroidDownloadEngine {
 }
 
 impl AndroidDownloadEngine {
+    fn finish_removal(
+        &self,
+        id: &str,
+        delete_file: bool,
+        finished: Option<CancellationToken>,
+    ) -> Result<(), DownloadForgeError> {
+        // A cancelled transfer may still enqueue its last checkpoint. Never
+        // delete its parts or record until the producer has stopped writing.
+        if let Some(done) = finished {
+            self.block_on(async move {
+                tokio::time::timeout(std::time::Duration::from_secs(30), done.cancelled()).await
+            })
+            .map_err(|_| DownloadForgeError::Engine("Download is still stopping".into()))?;
+        }
+        let job_id = id.to_owned();
+        let rec = {
+            let storage = self.storage.lock().unwrap();
+            match storage.get_download(&job_id) {
+                Ok(Some(r)) => r,
+                Ok(None) => return Err(DownloadForgeError::NotFound(job_id)),
+                Err(e) => return Err(DownloadForgeError::Storage(e.to_string())),
+            }
+        };
+
+        // A planned destination is not an owned file. Only completion records
+        // the actual output path (which may have been renamed on collision).
+        if delete_file {
+            if let Some(path) = rec.final_path.as_deref().filter(|p| !p.is_empty()) {
+                if let Err(error) = std::fs::remove_file(Path::new(path)) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        return Err(DownloadForgeError::Storage(error.to_string()));
+                    }
+                }
+            }
+        }
+
+        let core = self.core.clone();
+        let jid = job_id.clone();
+        self.block_on(async move { core.remove_job(&jid).await })
+            .map_err(|e| DownloadForgeError::Storage(e.to_string()))?;
+
+        // Delete from database
+        let storage = self.storage.lock().unwrap();
+        storage
+            .delete_download(&job_id)
+            .map_err(|e| DownloadForgeError::Storage(e.to_string()))?;
+
+        Ok(())
+    }
+
     fn start_or_wait(&self, job_id: String, front: bool) -> Result<(), DownloadForgeError> {
         let mut active = self.active_jobs.lock().unwrap();
         if active.contains_key(&job_id) {
             return Err(DownloadForgeError::AlreadyRunning);
         }
 
+        {
+            let mut slots = self.slots.lock().unwrap();
+            if front {
+                if slots.waiting.front() != Some(&job_id) {
+                    return Ok(());
+                }
+                slots.waiting.pop_front();
+            }
+            if slots.removing.contains(&job_id) {
+                return Err(DownloadForgeError::InvalidState);
+            }
+        }
         // Verify record exists and is not already complete
         let rec = {
             let storage = self.storage.lock().unwrap();
@@ -608,9 +677,10 @@ impl AndroidDownloadEngine {
                     }
                 }
                 drop(slots);
-                drop(active);
                 if !already {
-                    self.report(&rec, "queued");
+                    self.save_status(&rec, "queued");
+                    drop(active);
+                    self.notify_status(&rec, "queued");
                 }
                 return Ok(());
             }
@@ -620,9 +690,11 @@ impl AndroidDownloadEngine {
         let cancel_token = CancellationToken::new();
         let stop_mode = Arc::new(AtomicU8::new(0));
 
+        let finished = CancellationToken::new();
         active.insert(
             job_id.clone(),
             ActiveJob {
+                finished: finished.clone(),
                 cancel_token: cancel_token.clone(),
                 stop_mode: Arc::clone(&stop_mode),
             },
@@ -690,7 +762,10 @@ impl AndroidDownloadEngine {
             });
 
             // Execute core download
+            // Signal before waiting for callbacks, which may call remove_download.
+            let finished = finished.drop_guard();
             let result = core.start_download(&jid, cancel_token, progress_tx).await;
+            drop(finished);
             let _ = pump_handle.await;
 
             // Remove from active map
@@ -755,6 +830,43 @@ impl AndroidDownloadEngine {
 
 #[uniffi::export]
 impl AndroidDownloadEngine {
+    /// Drain pending starts before cancelling writers so released slots cannot restart the queue.
+    /// External WorkManager jobs have stop semantics and are intentionally separate.
+    pub fn pause_all_downloads(&self) -> u32 {
+        let active = self.active_jobs.lock().unwrap();
+        let waiting = std::mem::take(&mut self.slots.lock().unwrap().waiting);
+        let mut paused = Vec::new();
+        for id in waiting {
+            let rec = self
+                .storage
+                .lock()
+                .unwrap()
+                .get_download(&id)
+                .ok()
+                .flatten();
+            if let Some(rec) = rec {
+                self.save_status(&rec, "paused");
+                paused.push(rec);
+            }
+        }
+        let mut count = paused.len() as u32;
+        for job in active.values() {
+            if job
+                .stop_mode
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                job.cancel_token.cancel();
+                count += 1;
+            }
+        }
+        drop(active);
+        for rec in paused {
+            self.notify_status(&rec, "paused");
+        }
+        count
+    }
+
     /// Pauses an active download.
     pub fn pause_download(&self, job_id: String) -> Result<(), DownloadForgeError> {
         let active = self.active_jobs.lock().unwrap();
@@ -771,7 +883,6 @@ impl AndroidDownloadEngine {
             slots.waiting.retain(|j| j != &job_id);
             slots.waiting.len() != before
         };
-        drop(active);
         if was_waiting {
             let rec = self
                 .storage
@@ -781,7 +892,9 @@ impl AndroidDownloadEngine {
                 .ok()
                 .flatten();
             if let Some(rec) = rec {
-                self.report(&rec, "paused");
+                self.save_status(&rec, "paused");
+                drop(active);
+                self.notify_status(&rec, "paused");
                 return Ok(());
             }
         }
@@ -810,51 +923,22 @@ impl AndroidDownloadEngine {
         job_id: String,
         delete_file: bool,
     ) -> Result<(), DownloadForgeError> {
-        self.slots.lock().unwrap().waiting.retain(|j| j != &job_id);
-        // Cancel if active
-        if let Some(job) = self.active_jobs.lock().unwrap().remove(&job_id) {
-            job.stop_mode.store(2, Ordering::SeqCst);
-            job.cancel_token.cancel();
-        }
-
-        let rec = {
-            let storage = self.storage.lock().unwrap();
-            match storage.get_download(&job_id) {
-                Ok(Some(r)) => r,
-                Ok(None) => return Err(DownloadForgeError::NotFound(job_id)),
-                Err(e) => return Err(DownloadForgeError::Storage(e.to_string())),
+        let finished = {
+            let active = self.active_jobs.lock().unwrap();
+            let mut slots = self.slots.lock().unwrap();
+            if !slots.removing.insert(job_id.clone()) {
+                return Err(DownloadForgeError::InvalidState);
             }
+            slots.waiting.retain(|j| j != &job_id);
+            active.get(&job_id).map(|job| {
+                job.stop_mode.store(2, Ordering::SeqCst);
+                job.cancel_token.cancel();
+                job.finished.clone()
+            })
         };
-
-        // A planned destination is not an owned file. Only completion records
-        // the actual output path (which may have been renamed on collision).
-        if delete_file {
-            if let Some(path) = rec.final_path.as_deref().filter(|p| !p.is_empty()) {
-                if let Err(error) = std::fs::remove_file(Path::new(path)) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        return Err(DownloadForgeError::Storage(error.to_string()));
-                    }
-                }
-            }
-        }
-
-        let core = self.core.clone();
-        let jid = job_id.clone();
-        let _ = self.block_on(async move { core.remove_job(&jid).await });
-
-        // Clean up partial part files from parts dir
-        let job_parts_dir = self.parts_dir.join(&job_id);
-        if job_parts_dir.exists() {
-            let _ = std::fs::remove_dir_all(&job_parts_dir);
-        }
-
-        // Delete from database
-        let storage = self.storage.lock().unwrap();
-        storage
-            .delete_download(&job_id)
-            .map_err(|e| DownloadForgeError::Storage(e.to_string()))?;
-
-        Ok(())
+        let result = self.finish_removal(&job_id, delete_file, finished);
+        self.slots.lock().unwrap().removing.remove(&job_id);
+        result
     }
 
     /// Lists all download jobs stored in the SQLite database.
