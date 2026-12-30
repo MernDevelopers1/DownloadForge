@@ -72,7 +72,7 @@ class ShareReceiverActivity : ComponentActivity() {
 
     /** "SHARED FROM CHROME": the sending app's name when Android tells us (the referrer). */
     private fun sourceAppLabel(): String? = try {
-        val pkg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) referrer?.host else null
+        val pkg = referrer?.host
         pkg?.takeIf { it != packageName }?.let { packageManager.getApplicationLabel(packageManager.getApplicationInfo(it, 0)).toString() }
     } catch (e: Exception) {
         null

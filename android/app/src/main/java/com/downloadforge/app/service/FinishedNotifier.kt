@@ -58,11 +58,7 @@ object FinishedNotifier {
             putExtra(DownloadForegroundService.EXTRA_JOB_ID, jobId)
         }
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val retry = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            PendingIntent.getForegroundService(context, NotificationModel.finishedId(jobId), retryIntent, flags)
-        } else {
-            PendingIntent.getService(context, NotificationModel.finishedId(jobId), retryIntent, flags)
-        }
+        val retry = PendingIntent.getForegroundService(context, NotificationModel.finishedId(jobId), retryIntent, flags)
         val openApp = PendingIntent.getActivity(
             context, NotificationModel.finishedId(jobId),
             Intent(context, MainActivity::class.java).putExtra(MainActivity.EXTRA_DETAIL, jobId), flags

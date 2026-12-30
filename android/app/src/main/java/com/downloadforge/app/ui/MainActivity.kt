@@ -455,7 +455,12 @@ fun DownloadForgeApp(viewModel: DownloadViewModel, request: NavRequest?, onReque
                 saveTo = shortFolder(folder, stringResource(R.string.folder_downloads)),
                 initialUrl = pasted,
                 onAdd = { url, name, conns, startNow ->
-                    viewModel.addDownload(url, name, conns, isPublicOnly = false, startImmediately = startNow)
+                    val hash = com.downloadforge.app.extractor.PublicMagnet.hash(url)
+                    if (hash != null) {
+                        com.downloadforge.app.service.YtDlpDownloadWorker.enqueueMagnet(context, hash)
+                    } else {
+                        viewModel.addDownload(url, name, conns, isPublicOnly = false, startImmediately = startNow)
+                    }
                     addOpen = false
                 }
             )
@@ -509,6 +514,7 @@ private fun SettingsPage(viewModel: DownloadViewModel, modifier: Modifier) {
         speedLimitKbps = s.speedLimitKbps.collectAsState().value,
         maxParallel = s.maxParallel.collectAsState().value,
         folder = viewModel.downloadDirectory.collectAsState().value,
+        resumeAtBoot = s.resumeAtBoot.collectAsState().value,
         sortIntoFolders = s.sortIntoFolders.collectAsState().value,
         speedInNotification = s.showSpeedInNotification.collectAsState().value,
         soundWhenFinished = s.soundWhenFinished.collectAsState().value,
@@ -523,6 +529,10 @@ private fun SettingsPage(viewModel: DownloadViewModel, modifier: Modifier) {
             onSpeedLimit = viewModel::setSpeedLimit,
             onMaxParallel = viewModel::setMaxParallel,
             onFolder = viewModel::setDownloadDirectory,
+            onResumeAtBoot = { enabled ->
+                com.downloadforge.app.service.BootRecovery.setEnabled(context, enabled)
+                s.setResumeAtBoot(enabled)
+            },
             onSortIntoFolders = s::setSortIntoFolders,
             onSpeedInNotification = s::setShowSpeedInNotification,
             onSoundWhenFinished = s::setSoundWhenFinished,
@@ -544,7 +554,7 @@ private fun DeleteManyDialog(count: Int, onDismiss: () -> Unit, onDelete: (alsoF
     var alsoFiles by remember { mutableStateOf(true) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.delete_many_title, count)) },
+        title = { Text(androidx.compose.ui.res.pluralStringResource(R.plurals.delete_many_title, count, count)) },
         text = { CheckRow(stringResource(R.string.delete_also_files), alsoFiles, { alsoFiles = it }) },
         confirmButton = {
             TextButton(onClick = { onDelete(alsoFiles) }) { Text(stringResource(R.string.action_delete), color = c.dangerText, fontWeight = FontWeight.Bold) }

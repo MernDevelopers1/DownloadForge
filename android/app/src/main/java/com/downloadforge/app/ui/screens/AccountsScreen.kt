@@ -141,7 +141,7 @@ private fun Hero(signedIn: Int) {
             Text(stringResource(R.string.accounts_hero_body), fontSize = 14.sp, lineHeight = 20.sp, color = c.muted)
             Spacer(Modifier.height(14.dp))
             if (signedIn > 0) {
-                StatusChip(stringResource(R.string.accounts_count, signedIn, SignInSite.entries.size), ChipTone.SUCCESS)
+                StatusChip(androidx.compose.ui.res.pluralStringResource(R.plurals.accounts_count, signedIn, signedIn, SignInSite.entries.size), ChipTone.SUCCESS)
             } else {
                 StatusChip(stringResource(R.string.accounts_none), ChipTone.NEUTRAL)
             }

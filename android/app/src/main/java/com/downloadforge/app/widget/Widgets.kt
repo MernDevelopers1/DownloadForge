@@ -77,7 +77,7 @@ object WidgetUpdater {
 
     fun downloadsViews(context: Context, state: WidgetState, dark: Boolean): RemoteViews {
         val v = RemoteViews(context.packageName, if (dark) R.layout.widget_downloads_dark else R.layout.widget_downloads_light)
-        v.setTextViewText(R.id.header_sub, context.getString(R.string.widget_header, state.speedText, state.active))
+        v.setTextViewText(R.id.header_sub, context.resources.getQuantityString(R.plurals.widget_header, state.active, state.speedText, state.active))
         v.setOnClickPendingIntent(R.id.widget_root, openApp(context, 10, null))
         v.setOnClickPendingIntent(R.id.widget_add, openApp(context, 11, MainActivity.EXTRA_ADD))
         val ids = listOf(

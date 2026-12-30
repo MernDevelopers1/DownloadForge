@@ -73,12 +73,17 @@ class DownloadForegroundService : Service(), AndroidDownloadListener {
             }
             ACTION_CANCEL -> {
                 jobId?.let { id ->
-                    try {
-                        DownloadForgeApplication.instance.engine.removeDownload(id, true)
-                        activeJobs.remove(id)
-                        updateOrStopForeground()
-                    } catch (e: Exception) {
-                        e.printStackTrace()
+                    // Removal waits for the native writer to stop and flush. Never block main.
+                    androidx.core.content.ContextCompat.getMainExecutor(this).let { main ->
+                        java.util.concurrent.ForkJoinPool.commonPool().execute {
+                            val removed = runCatching {
+                                DownloadForgeApplication.instance.engine.removeDownload(id, false)
+                            }.isSuccess
+                            main.execute {
+                                if (removed) activeJobs.remove(id)
+                                if (listenerId != null) updateOrStopForeground()
+                            }
+                        }
                     }
                 }
             }
@@ -128,12 +133,7 @@ class DownloadForegroundService : Service(), AndroidDownloadListener {
 
     private fun updateOrStopForeground() {
         if (activeJobs.isEmpty()) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         } else {
             updateNotification()
@@ -173,7 +173,7 @@ class DownloadForegroundService : Service(), AndroidDownloadListener {
         val showSpeed = com.downloadforge.app.storage.AppSettings.get(this).showSpeedInNotification.value
         val title = if (showSpeed) summary.speedText else summary.name
         val text = getString(com.downloadforge.app.R.string.notif_file_percent, if (showSpeed) summary.name else summary.sizeText, summary.percent)
-        if (summary.count > 1) builder.setSubText(getString(com.downloadforge.app.R.string.notif_n_downloads, summary.count))
+        if (summary.count > 1) builder.setSubText(resources.getQuantityString(com.downloadforge.app.R.plurals.notif_n_downloads, summary.count, summary.count))
 
         val pauseAll = PendingIntent.getBroadcast(
             this, 1, ControlReceiver.pauseAllIntent(this),
@@ -211,11 +211,7 @@ class DownloadForegroundService : Service(), AndroidDownloadListener {
                 action = ACTION_START
                 putExtra(EXTRA_JOB_ID, jobId)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startForegroundService(intent)
         }
     }
 }

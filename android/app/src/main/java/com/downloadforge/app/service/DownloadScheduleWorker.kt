@@ -13,18 +13,23 @@ import com.downloadforge.app.DownloadForgeApplication
 import kotlinx.coroutines.delay
 import uniffi.download_jni.AndroidDownloadListener
 import uniffi.download_jni.AndroidJobProgress
-import java.util.concurrent.atomic.AtomicBoolean
 
 class DownloadScheduleWorker(
     private val appContext: Context,
     workerParams: WorkerParameters
 ) : CoroutineWorker(appContext, workerParams) {
 
+    private val recovering get() = inputData.getBoolean(BootRecovery.WORK, false)
+
     override suspend fun doWork(): Result {
+        if (recovering && !com.downloadforge.app.storage.AppSettings.get(appContext).resumeAtBoot.value) {
+            return Result.success()
+        }
         // Crucial rule for Android 12+: Never start foreground service from background worker!
         // Instead, use setForeground(ForegroundInfo) directly inside the worker.
         android.util.Log.i("ScheduleWorker", "DownloadScheduleWorker doWork started in background. Calling setForeground()...")
-        val foregroundInfo = createForegroundInfo(appContext.getString(com.downloadforge.app.R.string.notif_scheduled))
+        val message = if (recovering) com.downloadforge.app.R.string.boot_recovery else com.downloadforge.app.R.string.notif_scheduled
+        val foregroundInfo = createForegroundInfo(appContext.getString(message))
         setForeground(foregroundInfo)
         android.util.Log.i("ScheduleWorker", "setForeground() succeeded without exception.")
 
@@ -38,7 +43,10 @@ class DownloadScheduleWorker(
             return Result.failure()
         }
 
-        val candidates = jobs.filter { it.status == "queued" || it.status == "paused" }
+        // Only jobs the engine saw running at process death qualify after boot.
+        // The normal activity can consume these IDs first if the user opens the app.
+        val interrupted = if (recovering) engine.takeInterruptedDownloads().toSet() else null
+        val candidates = jobs.filter { eligibleJob(it.id, it.status, interrupted) }
         android.util.Log.i("ScheduleWorker", "Found ${candidates.size} queued/paused candidate jobs.")
         if (candidates.isEmpty()) {
             scheduleNext()
@@ -49,7 +57,7 @@ class DownloadScheduleWorker(
 
         val listener = object : AndroidDownloadListener {
             override fun onProgress(progress: AndroidJobProgress) {
-                if (progress.status != "downloading" && progress.status != "queued" && progress.status != "probing") {
+                if (progress.status !in setOf("downloading", "queued", "probing", "assembling")) {
                     synchronized(activeJobs) {
                         activeJobs.remove(progress.jobId)
                     }
@@ -101,6 +109,7 @@ class DownloadScheduleWorker(
 
     /** A repeating schedule queues its next start behind this run; a one-off one switches off. */
     private fun scheduleNext() {
+        if (recovering) return
         val settings = com.downloadforge.app.storage.AppSettings.get(appContext)
         val s = settings.schedule.value
         if (!s.enabled) return
@@ -121,14 +130,15 @@ class DownloadScheduleWorker(
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
 
+        val notificationId = if (recovering) 9002 else NOTIFICATION_ID
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(
-                NOTIFICATION_ID,
+                notificationId,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             )
         } else {
-            ForegroundInfo(NOTIFICATION_ID, notification)
+            ForegroundInfo(notificationId, notification)
         }
     }
 

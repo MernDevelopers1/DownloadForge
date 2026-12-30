@@ -111,29 +111,34 @@ fun AddDownloadContent(
                 }
             }
         }
-        CapsLabel(stringResource(R.string.label_file_name), Modifier.padding(top = 6.dp))
-        OutlinedTextField(
-            value = filename, onValueChange = { filename = it }, singleLine = true, shape = DfControlShape,
-            colors = fieldColours, modifier = Modifier.fillMaxWidth().testTag("name-field")
-        )
-        CapsLabel(stringResource(R.string.label_save_to), Modifier.padding(top = 6.dp))
-        DfCard(Modifier.fillMaxWidth()) {
-            Text(saveTo, color = c.text, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.connections), color = c.text, fontSize = 15.sp, modifier = Modifier.weight(1f))
-            RoundIconButton(DfIcons.Minus, stringResource(R.string.fewer_connections), { connections = (connections - 1).coerceAtLeast(1) })
-            Text(
-                connections.toString(), fontFamily = DfMono, fontSize = 15.sp, color = c.text,
-                modifier = Modifier.width(44.dp).testTag("connections-value"), textAlign = androidx.compose.ui.text.style.TextAlign.Center
+        val magnet = url.trim().startsWith("magnet:", true)
+        if (magnet) {
+            Text(stringResource(R.string.magnet_notice, saveTo), color = c.text, fontSize = 14.sp)
+        } else {
+            CapsLabel(stringResource(R.string.label_file_name), Modifier.padding(top = 6.dp))
+            OutlinedTextField(
+                value = filename, onValueChange = { filename = it }, singleLine = true, shape = DfControlShape,
+                colors = fieldColours, modifier = Modifier.fillMaxWidth().testTag("name-field")
             )
-            RoundIconButton(DfIcons.Plus, stringResource(R.string.more_connections), { connections = (connections + 1).coerceAtMost(32) })
+            CapsLabel(stringResource(R.string.label_save_to), Modifier.padding(top = 6.dp))
+            DfCard(Modifier.fillMaxWidth()) {
+                Text(saveTo, color = c.text, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.connections), color = c.text, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                RoundIconButton(DfIcons.Minus, stringResource(R.string.fewer_connections), { connections = (connections - 1).coerceAtLeast(1) })
+                Text(
+                    connections.toString(), fontFamily = DfMono, fontSize = 15.sp, color = c.text,
+                    modifier = Modifier.width(44.dp).testTag("connections-value"), textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                RoundIconButton(DfIcons.Plus, stringResource(R.string.more_connections), { connections = (connections + 1).coerceAtMost(32) })
+            }
+            CheckRow(stringResource(R.string.start_now), startNow, { startNow = it }, Modifier.padding(horizontal = 0.dp))
         }
-        CheckRow(stringResource(R.string.start_now), startNow, { startNow = it }, Modifier.padding(horizontal = 0.dp))
         Spacer(Modifier.height(4.dp))
         PrimaryButton(
-            stringResource(if (startNow) R.string.start_download else R.string.add_to_queue),
-            { onAdd(url.trim(), filename.trim().ifBlank { null }, connections, startNow) },
+            stringResource(if (magnet) R.string.start_magnet else if (startNow) R.string.start_download else R.string.add_to_queue),
+            { onAdd(url.trim(), if (magnet) null else filename.trim().ifBlank { null }, connections, magnet || startNow) },
             Modifier.fillMaxWidth(),
             enabled = preview?.valid == true
         )

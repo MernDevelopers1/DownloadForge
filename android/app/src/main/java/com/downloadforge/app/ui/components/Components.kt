@@ -122,7 +122,7 @@ fun DfLogo(size: Dp, modifier: Modifier = Modifier) {
 
 /** The file-type badge ("MP4", "ZIP"): mono, warning text on raised (contrast pair checked). */
 @Composable
-fun ExtBadge(ext: String, size: Dp = 40.dp, modifier: Modifier = Modifier) {
+fun ExtBadge(ext: String, modifier: Modifier = Modifier, size: Dp = 40.dp) {
     val c = LocalDfColours.current
     Box(
         modifier = modifier.size(size).clip(DfControlShape).background(c.raised).testTag("ext-badge"),

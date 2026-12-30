@@ -31,6 +31,10 @@ class AppSettings(private val prefs: SharedPreferences) {
     val soundWhenFinished: StateFlow<Boolean> = _soundWhenFinished.asStateFlow()
 
     /** IDM-style type folders (Video, Music, ...); on by default as before (2026-11-15). */
+    private val _resumeAtBoot = MutableStateFlow(prefs.getBoolean("resume_at_boot", false))
+    val resumeAtBoot: StateFlow<Boolean> = _resumeAtBoot.asStateFlow()
+    fun setResumeAtBoot(on: Boolean) = putBoolean("resume_at_boot", on, _resumeAtBoot)
+
     private val _sortIntoFolders = MutableStateFlow(prefs.getBoolean(KEY_SORT_INTO_FOLDERS, true))
     val sortIntoFolders: StateFlow<Boolean> = _sortIntoFolders.asStateFlow()
 

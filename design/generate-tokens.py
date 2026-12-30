@@ -189,9 +189,14 @@ def snake(k: str) -> str:
 
 def android_res(tokens, themes) -> str:
     out = ['<?xml version="1.0" encoding="utf-8"?>', f"<!-- {HEADER} -->", "<resources>"]
+    # RemoteViews use a subset of the full Compose palette.
+    widget = {"background", "surface", "border", "text", "muted", "primary", "active", "warningText"}
     for name in ("dark", "light"):
-        out += [f'    <color name="df_{name}_{snake(k)}">#FF{v[1:]}</color>' for k, v in themes[name].items()]
-    out += [f'    <dimen name="df_radius_{snake(k)}">{v}dp</dimen>' for k, v in tokens["radius"].items()]
+        used = widget | ({"onPrimary"} if name == "dark" else set())
+        out += [f'    <color name="df_{name}_{snake(k)}">#FF{v[1:]}</color>'
+                for k, v in themes[name].items() if k in used]
+    out += [f'    <dimen name="df_radius_{snake(k)}">{v}dp</dimen>'
+            for k, v in tokens["radius"].items() if k in {"card", "window"}]
     out += ["</resources>", ""]
     return "\n".join(out)
 

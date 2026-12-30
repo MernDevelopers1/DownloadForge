@@ -200,7 +200,7 @@ private fun SelectionHeader(count: Int, allShownPicked: Boolean, onClear: () -> 
         RoundIconButton(DfIcons.Close, stringResource(R.string.selection_clear), onClear)
         Spacer(Modifier.width(12.dp))
         Text(
-            stringResource(R.string.selection_count, count), fontSize = 22.sp, fontWeight = FontWeight.Bold, color = c.text,
+            androidx.compose.ui.res.pluralStringResource(R.plurals.selection_count, count, count), fontSize = 22.sp, fontWeight = FontWeight.Bold, color = c.text,
             modifier = Modifier.weight(1f).semantics { heading(); liveRegion = LiveRegionMode.Polite }
         )
         RoundIconButton(
@@ -297,8 +297,8 @@ fun TotalSpeedCard(totals: Totals, modifier: Modifier = Modifier) {
             )
         }
         Column(horizontalAlignment = Alignment.End) {
-            Text(stringResource(R.string.n_active, totals.active), fontFamily = DfMono, fontSize = 12.sp, color = c.text)
-            Text(stringResource(R.string.n_queued, totals.queued), fontFamily = DfMono, fontSize = 12.sp, color = c.muted)
+            Text(androidx.compose.ui.res.pluralStringResource(R.plurals.n_active, totals.active, totals.active), fontFamily = DfMono, fontSize = 12.sp, color = c.text)
+            Text(androidx.compose.ui.res.pluralStringResource(R.plurals.n_queued, totals.queued, totals.queued), fontFamily = DfMono, fontSize = 12.sp, color = c.muted)
         }
     }
 }

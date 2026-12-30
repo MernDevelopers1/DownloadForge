@@ -30,8 +30,14 @@
     <string name="search_hint">Search downloads</string>
     <string name="close_search">Close search</string>
     <string name="total_speed">TOTAL SPEED</string>
-    <string name="n_active">%1$d active</string>
-    <string name="n_queued">%1$d queued</string>
+    <plurals name="n_active">
+        <item quantity="one">%1$d active</item>
+        <item quantity="other">%1$d active</item>
+    </plurals>
+    <plurals name="n_queued">
+        <item quantity="one">%1$d queued</item>
+        <item quantity="other">%1$d queued</item>
+    </plurals>
     <string name="tab_all">All</string>
     <string name="tab_active">Active</string>
     <string name="tab_queued">Queued</string>
@@ -104,9 +110,15 @@
     <string name="status_failed">Failed</string>
     <string name="delete_title">Delete %1$s?</string>
     <string name="delete_also_file">Also delete the file</string>
-    <string name="delete_many_title">Delete %1$d downloads?</string>
+    <plurals name="delete_many_title">
+        <item quantity="one">Delete %1$d download?</item>
+        <item quantity="other">Delete %1$d downloads?</item>
+    </plurals>
     <string name="delete_also_files">Also delete the files</string>
-    <string name="selection_count">%1$d selected</string>
+    <plurals name="selection_count">
+        <item quantity="one">%1$d selected</item>
+        <item quantity="other">%1$d selected</item>
+    </plurals>
     <string name="selection_clear">Clear selection</string>
     <string name="selection_all">Select all</string>
     <string name="selection_none">Deselect all</string>
@@ -156,6 +168,10 @@
     <string name="speed_limit_hint">KB/s for all downloads together, 0 = off. Each video gets an equal share (the limit divided by Parallel downloads) so the total never goes over.</string>
     <string name="label_storage">STORAGE</string>
     <string name="save_location">Save location</string>
+    <string name="start_magnet">Start public torrent</string>
+    <string name="magnet_notice">Public magnet links only. Peers can see your IP address and receive pieces during the download. Tracker links are ignored. Files are saved under %1$s/Torrents.</string>
+    <string name="resume_at_boot">Resume interrupted file downloads after reboot</string>
+    <string name="boot_recovery">Resuming interrupted file downloads</string>
     <string name="sort_into_folders">Sort into category folders</string>
     <string name="label_notifications">NOTIFICATIONS</string>
     <string name="speed_in_notification">Show speed in notification</string>
@@ -191,7 +207,10 @@
     <string name="channel_active">Active downloads</string>
     <string name="channel_finished">Finished downloads</string>
     <string name="notif_preparing">Preparing downloads…</string>
-    <string name="notif_n_downloads">%1$d downloads</string>
+    <plurals name="notif_n_downloads">
+        <item quantity="one">%1$d download</item>
+        <item quantity="other">%1$d downloads</item>
+    </plurals>
     <string name="notif_file_percent">%1$s · %2$d%%</string>
     <string name="notif_pause_all">Pause all</string>
     <string name="notif_complete">Download complete</string>
@@ -203,7 +222,10 @@
     <!-- Widgets (board MobWidget) -->
     <string name="widget_downloads">DownloadForge downloads</string>
     <string name="widget_actions">DownloadForge quick actions</string>
-    <string name="widget_header">%1$s · %2$d active</string>
+    <plurals name="widget_header">
+        <item quantity="one">%1$s · %2$d active</item>
+        <item quantity="other">%1$s · %2$d active</item>
+    </plurals>
     <string name="widget_idle">Nothing downloading</string>
     <string name="paste_link">Paste link</string>
     <string name="pause_all">Pause all</string>

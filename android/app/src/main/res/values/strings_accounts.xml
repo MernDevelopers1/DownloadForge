@@ -4,7 +4,10 @@
     <string name="accounts_title">Accounts</string>
     <string name="accounts_hero_title">Sign in once, download more</string>
     <string name="accounts_hero_body">Private posts, stories and videos that ask you to sign in download like any other link.</string>
-    <string name="accounts_count">%1$d of %2$d signed in</string>
+    <plurals name="accounts_count">
+        <item quantity="one">%1$d of %2$d signed in</item>
+        <item quantity="other">%1$d of %2$d signed in</item>
+    </plurals>
     <string name="accounts_none">Not signed in yet</string>
     <string name="accounts_sites">SITES</string>
     <string name="accounts_signed_in">Signed in</string>

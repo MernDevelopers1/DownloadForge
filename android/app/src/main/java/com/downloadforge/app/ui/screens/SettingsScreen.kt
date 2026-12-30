@@ -64,6 +64,7 @@ data class SettingsUi(
     val speedInNotification: Boolean,
     val soundWhenFinished: Boolean,
     val updatingExtractor: Boolean,
+    val resumeAtBoot: Boolean = false,
     val maxParallel: Int = com.downloadforge.app.storage.AppSettings.DEFAULT_MAX_PARALLEL,
 )
 
@@ -77,16 +78,13 @@ class SettingsActions(
     val onSortIntoFolders: (Boolean) -> Unit = {},
     val onSpeedInNotification: (Boolean) -> Unit = {},
     val onSoundWhenFinished: (Boolean) -> Unit = {},
+    val onResumeAtBoot: (Boolean) -> Unit = {},
     val onSignIn: () -> Unit = {},
     val onUpdateExtractor: () -> Unit = {},
 )
 
 private enum class Edit { CONNECTIONS, PARALLEL, SPEED, FOLDER }
 
-/**
- * Board "MobSettings". Its "Wi-Fi only" and "Resume after reboot" rows are not shown: the engine
- * has no network rule, and interrupted downloads already resume when the app next starts.
- */
 @Composable
 fun SettingsScreen(ui: SettingsUi, actions: SettingsActions, modifier: Modifier = Modifier) {
     val c = LocalDfColours.current
@@ -144,6 +142,7 @@ fun SettingsScreen(ui: SettingsUi, actions: SettingsActions, modifier: Modifier 
                 Box(Modifier.width(170.dp), contentAlignment = Alignment.CenterEnd) { SettingValue(shortFolder(ui.folder, stringResource(R.string.folder_downloads))) }
             }
             CardDivider()
+            CheckRow(stringResource(R.string.resume_at_boot), ui.resumeAtBoot, actions.onResumeAtBoot)
             CheckRow(stringResource(R.string.sort_into_folders), ui.sortIntoFolders, actions.onSortIntoFolders)
         }
 
