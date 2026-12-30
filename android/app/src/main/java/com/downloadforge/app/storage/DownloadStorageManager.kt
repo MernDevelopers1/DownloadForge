@@ -129,6 +129,24 @@ object DownloadStorageManager {
         }
     }
 
+    private const val IDENTITIES = "completed_download_identities"
+
+    internal fun remember(context: Context, id: String, file: File) {
+        context.getSharedPreferences(IDENTITIES, Context.MODE_PRIVATE)
+            .edit().putString(id, SavedFile.identity(file)).apply()
+    }
+
+    internal fun forget(context: Context, id: String) {
+        context.getSharedPreferences(IDENTITIES, Context.MODE_PRIVATE).edit().remove(id).apply()
+    }
+
+    internal fun verifyBeforeDelete(context: Context, id: String, file: File) {
+        val saved = context.getSharedPreferences(IDENTITIES, Context.MODE_PRIVATE).getString(id, null)
+        if (file.exists() && !SavedFile.matches(file, saved)) {
+            throw java.io.IOException("File changed or ownership unknown. Remove the history entry only and use Files to delete the file.")
+        }
+    }
+
     fun deletePublicDownload(context: Context, file: File) {
         if (!file.delete() && file.exists()) {
             throw java.io.IOException("Could not delete the saved download")

@@ -59,8 +59,10 @@ class PlaylistBatchWorker(private val appContext: Context, params: WorkerParamet
                 outcome !is DownloadRouter.Outcome.Failed
             }
         }, save = { next, s ->
-            prefs.edit().putInt(cursorKey, next).putInt("$cursorKey:ok", s.downloaded)
+            // A restart must never replay a row whose cursor failed to reach disk.
+            val saved = prefs.edit().putInt(cursorKey, next).putInt("$cursorKey:ok", s.downloaded)
                 .putInt("$cursorKey:skip", s.skipped).commit()
+            check(saved) { "Could not save playlist progress" }
             // The list's pending rows follow the cursor.
             setProgressAsync(workDataOf(KEY_CURSOR to next))
         }, cancelled = { i -> i in cancelled(prefs, file.name) })
@@ -121,10 +123,11 @@ class PlaylistBatchWorker(private val appContext: Context, params: WorkerParamet
         }
 
         /** The user took a pending entry off the list: it is skipped when its turn comes. */
+        @Synchronized
         fun cancelEntry(context: Context, file: String, index: Int) {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val set = cancelled(prefs, file).map { it.toString() }.toSet() + index.toString()
-            prefs.edit().putStringSet(CANCEL_PREFIX + file, set).commit()
+            prefs.edit().putStringSet(CANCEL_PREFIX + file, set).apply()
         }
 
         /** Writes [batch] to the app's files and starts it; returns the file. */

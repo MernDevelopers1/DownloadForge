@@ -241,7 +241,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 for (path in ytdlpPaths) {
                     val file = java.io.File(path)
                     if (file.exists()) {
-                        val already = (engineJobs + list).any { it.filename == file.name || it.finalPath == file.absolutePath }
+                        val already = (engineJobs + list).any { com.downloadforge.app.storage.SavedFile.samePath(it.finalPath, file.absolutePath) }
                         if (!already) {
                             list.add(
                                 AndroidJobSummary(
@@ -253,7 +253,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                                     totalBytes = file.length().toULong(),
                                     downloadedBytes = file.length().toULong(),
                                     status = "complete",
-                                    category = "Video",
+                                    category = if (file.parentFile?.name?.startsWith("BT-") == true) "Other" else "Video",
                                     errorCode = null,
                                     errorMessage = null,
                                     isPublicOnly = false
@@ -311,7 +311,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     /** Pause every running download (queue card, notification and widget do the same). */
     fun pauseAll() {
-        com.downloadforge.app.service.DownloadControl.pauseAll(getApplication())
+        com.downloadforge.app.service.DownloadControl.pauseAll()
         _activeProgress.value = emptyMap()
         refresh()
     }
@@ -519,6 +519,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     fun removeDownload(jobId: String, deleteFile: Boolean) {
         if (jobId.startsWith(com.downloadforge.app.ui.model.YtDlpRuns.PREFIX)) return stopYtDlp(jobId)
         if (jobId.startsWith(com.downloadforge.app.ui.model.PlaylistPending.PREFIX)) return cancelPending(jobId)
+        viewModelScope.launch(Dispatchers.IO) { removeSavedJob(jobId, deleteFile) }
+    }
+
+    private fun removeSavedJob(jobId: String, deleteFile: Boolean) {
         try {
             if (jobId.startsWith("ytdlp-failed:")) {
                 val id = jobId.removePrefix("ytdlp-failed:")
@@ -530,6 +534,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 val path = jobId.removePrefix("ytdlp:")
                 val file = java.io.File(path)
                 if (deleteFile) {
+                    DownloadStorageManager.verifyBeforeDelete(getApplication(), jobId, file)
                     DownloadStorageManager.deletePublicDownload(getApplication(), file)
                 }
                 com.downloadforge.app.service.YtDlpDownloadWorker.removeHistory(getApplication(), path)
@@ -538,7 +543,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             }
             val job = _downloads.value.find { it.id == jobId }
             // JNI owns deletion. Never reconstruct an output from today's default folder.
-            engine.removeDownload(jobId, deleteFile)
+            val target = job?.finalPath?.takeIf { it.isNotBlank() && deleteFile }?.let { java.io.File(it) }
+            if (target != null) DownloadStorageManager.verifyBeforeDelete(getApplication(), jobId, target)
+            engine.removeDownload(jobId, target?.exists() == true)
+            DownloadStorageManager.forget(getApplication(), jobId)
             if (deleteFile) {
                 job?.finalPath?.takeIf { it.isNotBlank() }?.let { path ->
                     DownloadStorageManager.refreshDeletedPath(getApplication(), java.io.File(path))

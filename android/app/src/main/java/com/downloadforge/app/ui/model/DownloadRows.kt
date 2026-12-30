@@ -257,6 +257,10 @@ data class LinkPreview(val name: String, val ext: String, val host: String, val 
         fun of(text: String): LinkPreview? {
             val s = text.trim()
             if (s.isEmpty()) return null
+            if (s.startsWith("magnet:", true)) {
+                val hash = com.downloadforge.app.extractor.PublicMagnet.hash(s)
+                return LinkPreview(hash?.take(12) ?: "Invalid magnet link", "BT", "BitTorrent", hash != null)
+            }
             val uri = try { java.net.URI(s) } catch (e: Exception) { null }
             val host = uri?.host?.removePrefix("www.").orEmpty()
             val valid = uri != null && uri.scheme?.lowercase() in schemes && host.isNotEmpty()
@@ -294,7 +298,8 @@ object YtDlpRuns {
         val total = r.totalBytes.coerceAtLeast(0L)
         AndroidJobSummary(
             PREFIX + r.workId, r.url, name(r),
-            "", null, total.toULong(), (total * r.percent.coerceIn(0, 100) / 100).toULong(), status(r), "Video", null, null, false
+            "", null, total.toULong(), (total * r.percent.coerceIn(0, 100) / 100).toULong(), status(r),
+            if (r.url.startsWith("magnet:", true)) "Other" else "Video", null, null, false
         )
     }
 

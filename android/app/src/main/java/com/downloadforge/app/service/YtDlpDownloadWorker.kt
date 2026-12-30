@@ -47,9 +47,68 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
         return try {
             // Its share of the speed limit, fixed for this run (user report 2026-11-27: videos
             // ignored the limit). 0 = no limit.
-            download(url, engine.externalSpeedLimit(slot).toLong())
+            val limit = engine.externalSpeedLimit(slot).toLong()
+            val hash = inputData.getString(KEY_BT_HASH)
+            if (hash != null) downloadMagnet(hash, limit) else download(url, limit)
         } finally {
             engine.releaseExternalSlot(slot)
+        }
+    }
+
+    // Share WorkManager slots, notification and history with external media transfers.
+    // Only the explicit Add dialog can set KEY_BT_HASH. Shared intents cannot start P2P.
+    private suspend fun downloadMagnet(hash: String, limitKbps: Long): Result = withContext(Dispatchers.IO) {
+        val notifyId = NOTIFICATION_BASE + (id.hashCode() and 0xFFF)
+        val manager = appContext.getSystemService(NotificationManager::class.java)
+        val title = "Torrent " + hash.take(12)
+        val source = "magnet:?xt=urn:btih:$hash"
+        setForeground(foregroundInfo(notifyId, "Finding peers", 0))
+        try {
+            val root = DownloadStorageManager.getDownloadDirectory(appContext).canonicalFile
+            val parent = File(root, "Torrents")
+            check(parent.canonicalFile.parentFile == root)
+            check(parent.isDirectory || parent.mkdirs())
+            // Each attempt owns a fresh folder, never overwrite unrelated user files.
+            val folder = File(parent, "BT-${hash.take(12)}-${java.util.UUID.randomUUID()}")
+            check(folder.mkdir())
+            val transfer = DownloadForgeApplication.instance.engine.startPublicMagnet(
+                hash, folder.absolutePath, limitKbps.toULong()
+            )
+            try {
+                var previous = 0L
+                while (true) {
+                    val status = transfer.progress()
+                    if (status.finished) {
+                        check(!status.failed)
+                        break
+                    }
+                    val total = status.total.toLong()
+                    val bytes = status.downloaded.toLong()
+                    val pct = if (total > 0) (100.0 * bytes / total).toInt().coerceIn(0, 99) else 0
+                    setProgress(workDataOf(KEY_URL to source, KEY_TITLE to title, KEY_PERCENT to pct,
+                        KEY_TOTAL to total, KEY_SPEED to (bytes - previous).coerceAtLeast(0)))
+                    previous = bytes
+                    manager.notify(notifyId, notification(if (total > 0) "$title $pct%" else "Finding peers", pct))
+                    kotlinx.coroutines.delay(1000)
+                }
+            } finally {
+                transfer.cancel()
+                transfer.close()
+            }
+            val files = folder.walkTopDown().onEnter { it.canonicalFile == it.absoluteFile }
+                .filter { it.isFile && it.canonicalFile == it.absoluteFile }.toList()
+            check(files.isNotEmpty())
+            for (file in files) {
+                recordHistory(appContext, file.absolutePath)
+                DownloadStorageManager.registerCompletedFile(appContext, file)
+            }
+            FinishedNotifier.complete(appContext, id.toString(), files.first().absolutePath)
+            Result.success(workDataOf(KEY_PATH to files.first().absolutePath))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            done(manager, notifyId, "Torrent failed", "Check the public magnet link and available storage")
+            Result.failure(workDataOf(KEY_ERROR to "Torrent download failed"))
         }
     }
 
@@ -199,6 +258,20 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
 
     companion object {
         const val KEY_URL = "url"
+        private const val KEY_BT_HASH = "public_magnet_hash"
+
+        fun enqueueMagnet(context: Context, hash: String) {
+            require(Regex("[a-f0-9]{40}").matches(hash))
+            val source = "magnet:?xt=urn:btih:$hash"
+            val title = "Torrent " + hash.take(12)
+            val request = OneTimeWorkRequestBuilder<YtDlpDownloadWorker>()
+                .setInputData(workDataOf(KEY_URL to source, KEY_BT_HASH to hash, KEY_TITLE to title))
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setBackoffCriteria(androidx.work.BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
+                .addTag(TAG).addTag(TAG_URL + source).addTag(TAG_TITLE + title).build()
+            WorkManager.getInstance(context).enqueueUniqueWork("bt:$hash", ExistingWorkPolicy.KEEP, request)
+        }
+
         private const val KEY_EXTRACT_AUDIO = "extract_audio"
         const val KEY_HEIGHT = "height"
         const val KEY_FORMAT = "format"
@@ -300,10 +373,14 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
                 .enqueueUniqueWork("ytdlp:${if (extractAudio) "audio" else height ?: 0}:${format.orEmpty()}:$url", ExistingWorkPolicy.KEEP, request)
         }
 
+        @Synchronized
         private fun recordHistory(context: Context, path: String) {
+            if ('\n' in path || '\r' in path) return
+            DownloadStorageManager.remember(context, "ytdlp:$path", File(path))
             val prefs = context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE)
             val list = (prefs.getString(HISTORY, "") ?: "").split('\n').filter { it.isNotBlank() }.toMutableList()
             list.remove(path); list.add(0, path)
+            list.drop(200).forEach { DownloadStorageManager.forget(context, "ytdlp:$it") }
             prefs.edit().putString(HISTORY, list.take(200).joinToString("\n")).apply()
         }
 
@@ -311,7 +388,9 @@ class YtDlpDownloadWorker(private val appContext: Context, params: WorkerParamet
             (context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE).getString(HISTORY, "") ?: "")
                 .split('\n').filter { it.isNotBlank() && File(it).exists() }
 
+        @Synchronized
         fun removeHistory(context: Context, path: String) {
+            DownloadStorageManager.forget(context, "ytdlp:$path")
             val prefs = context.getSharedPreferences("downloadforge_prefs", Context.MODE_PRIVATE)
             val list = (prefs.getString(HISTORY, "") ?: "")
                 .split('\n')

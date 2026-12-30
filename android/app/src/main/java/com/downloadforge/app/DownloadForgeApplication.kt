@@ -67,23 +67,21 @@ class DownloadForgeApplication : Application() {
     }
 
     private fun createNotificationChannels() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_DOWNLOADS,
-                getString(R.string.channel_active),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                setShowBadge(false)
-            }
-            val finished = NotificationChannel(
-                CHANNEL_FINISHED,
-                getString(R.string.channel_finished),
-                NotificationManager.IMPORTANCE_DEFAULT
-            )
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.createNotificationChannel(channel)
-            manager.createNotificationChannel(finished)
+        val channel = NotificationChannel(
+            CHANNEL_DOWNLOADS,
+            getString(R.string.channel_active),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            setShowBadge(false)
         }
+        val finished = NotificationChannel(
+            CHANNEL_FINISHED,
+            getString(R.string.channel_finished),
+            NotificationManager.IMPORTANCE_DEFAULT
+        )
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(channel)
+        manager.createNotificationChannel(finished)
     }
 
     companion object {
@@ -127,6 +125,7 @@ private class AppListener(private val context: Context) : AndroidDownloadListene
         wasRunning.remove(jobId)
         val file = File(finalPath)
         if (file.exists()) {
+            com.downloadforge.app.storage.DownloadStorageManager.remember(context, jobId, file)
             com.downloadforge.app.storage.DownloadStorageManager.registerCompletedFile(context, file)
         }
         com.downloadforge.app.service.FinishedNotifier.complete(context, jobId, finalPath)

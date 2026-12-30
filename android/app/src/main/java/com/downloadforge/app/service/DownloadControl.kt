@@ -7,29 +7,14 @@ import com.downloadforge.app.DownloadForgeApplication
 
 /** Actions shared by the queue card, the notification and the widget. */
 object DownloadControl {
-    private val running = setOf("probing", "downloading", "assembling")
-
-    /** Pauses every running engine download; returns how many were paused. */
-    fun pauseAll(context: Context): Int {
-        val engine = DownloadForgeApplication.instance.engine
-        var n = 0
-        for (job in engine.listDownloads()) {
-            if (job.status !in running) continue
-            try {
-                engine.pauseDownload(job.id)
-                n++
-            } catch (e: Exception) {
-                android.util.Log.w("DownloadControl", "pause ${job.id}: ${e.message}")
-            }
-        }
-        return n
-    }
+    /** Pauses active and waiting native jobs as one operation. */
+    fun pauseAll(): Int = DownloadForgeApplication.instance.engine.pauseAllDownloads().toInt()
 }
 
 /** "Pause all" from the notification and the widget: no activity, no foreground service start. */
 class ControlReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == ACTION_PAUSE_ALL) DownloadControl.pauseAll(context)
+        if (intent.action == ACTION_PAUSE_ALL) DownloadControl.pauseAll()
     }
 
     companion object {
