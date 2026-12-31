@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "download-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "download-bridge"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "download-files",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "download-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "download-dash"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "download-api",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "download-ffi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "download-api",
  "download-core",
@@ -1175,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "download-files"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "ring",
@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "download-ftp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "download-core",
  "download-files",
@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "download-hls"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes 0.8.4",
  "bytes",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "download-http"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "download-jni"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "download-api",
  "download-core",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "download-sabr"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "download-storage"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "keyring-core",
  "rusqlite",
@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "download-testkit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "digest 0.11.3",
@@ -1326,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "download-ytdlp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
