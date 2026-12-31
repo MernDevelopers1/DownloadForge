@@ -24,6 +24,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -272,10 +273,12 @@ class ScreensTest {
     fun settingsScreenSwitchesTheAppearance() {
         var ui by mutableStateOf(SettingsUi(Appearance.DARK, false, 8, 0, "/storage/emulated/0/Download/DownloadForge", true, true, false, false))
         var sound: Boolean? = null
+        var recover: Boolean? = null
         show {
             SettingsScreen(ui, SettingsActions(
                 onAppearance = { appearance = it; ui = ui.copy(appearance = it) },
                 onSoundWhenFinished = { sound = it },
+                onResumeAtBoot = { recover = it },
             ))
         }
         rule.onNodeWithText("APPEARANCE").assertIsDisplayed()
@@ -294,8 +297,10 @@ class ScreensTest {
         rule.onNodeWithTag("theme-light").assertIsSelected()
         assertColour(DfLightColours.surface, pixel("theme-dark", 0.04f, 0.5f), "unselected card (light)")
         assertColour(DfLightColours.background, pixel("settings-screen", 0.01f, 0.01f), "light background")
-        rule.onNodeWithText("Play sound when finished").performClick()
-        assertEquals(true, sound)
+        rule.onNodeWithText("Resume interrupted file downloads after reboot").performScrollTo().assertIsDisplayed().performClick()
+        rule.runOnIdle { assertEquals(true, recover) }
+        rule.onNodeWithText("Play sound when finished").performScrollTo().assertIsDisplayed().performClick()
+        rule.runOnIdle { assertEquals(true, sound) }
     }
 
     @Test

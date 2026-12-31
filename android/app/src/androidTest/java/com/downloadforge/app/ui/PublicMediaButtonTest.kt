@@ -49,10 +49,11 @@ class PublicMediaButtonTest {
 
     private fun exercise(link: String, audio: Boolean = false) {
         assumeTrue(InstrumentationRegistry.getArguments().getString("publicNetwork") == "true")
-        val sessionTest = context.packageName == "com.downloadforge.app.debug" &&
+        val isolated = context.packageName == "com.downloadforge.app.debug.publicqa"
+        val sessionTest = (isolated || context.packageName == "com.downloadforge.app.debug") &&
             InstrumentationRegistry.getArguments().getString("publicReelsWithSession") == "true" &&
             link.startsWith("https://www.instagram.com/reel/")
-        assumeTrue(context.packageName == "com.downloadforge.app.debug.publicqa" || sessionTest)
+        assumeTrue(isolated || sessionTest)
         val lookup = AtomicReference<String>()
         val file = AtomicReference<Request>()
         val loaded = AtomicReference<String>()

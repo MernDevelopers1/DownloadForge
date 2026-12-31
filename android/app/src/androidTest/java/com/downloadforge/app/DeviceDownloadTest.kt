@@ -3,6 +3,8 @@ package com.downloadforge.app
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.downloadforge.app.storage.DownloadStorageManager
+import com.downloadforge.app.storage.SavedFile
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -12,12 +14,73 @@ import uniffi.download_jni.AndroidJobProgress
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(AndroidJUnit4::class)
 class DeviceDownloadTest {
+
+    @Test
+    fun pausedWaitingJobsStayPausedAfterTheLastSlotOpens() {
+        val app = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val url = InstrumentationRegistry.getArguments().getString("testkit_url")
+        org.junit.Assume.assumeTrue("needs a local testkit server", url != null)
+        val root = File(app.cacheDir, "queue-" + UUID.randomUUID())
+        val dir = File(root, "files")
+        check(dir.mkdirs())
+        val engine = AndroidDownloadEngine(root.absolutePath)
+        try {
+            engine.setMaxParallelDownloads(1u)
+            assertTrue(engine.acquireExternalSlot("test"))
+            val ids = (1..3).map {
+                engine.addDownload(url!!, "queued-$it.bin", dir.absolutePath, 1u, false)
+                    .also(engine::startDownload)
+            }
+            assertEquals(3u, engine.pauseAllDownloads())
+            engine.releaseExternalSlot("test")
+            assertEquals(0u, engine.runningDownloads())
+            assertEquals(ids.toSet(), engine.listDownloads().filter { it.status == "paused" }.map { it.id }.toSet())
+            assertTrue(engine.takeInterruptedDownloads().isEmpty())
+            ids.forEach { engine.removeDownload(it, false) }
+            assertTrue(engine.listDownloads().isEmpty())
+        } finally {
+            engine.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sameNamesAndReusedPathsCannotDeleteUnrelatedFiles() {
+        val app = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val id = UUID.randomUUID().toString()
+        val root = File(app.cacheDir, id)
+        val first = File(root, "one/sample.mp4")
+        val other = File(root, "two/sample.mp4")
+        try {
+            for (file in listOf(first, other)) {
+                check(file.parentFile!!.mkdirs())
+                file.writeText("first")
+            }
+            assertFalse(SavedFile.samePath(first.path, other.path))
+            DownloadStorageManager.remember(app, id, first)
+            DownloadStorageManager.verifyBeforeDelete(app, id, first)
+            val modified = first.lastModified()
+            assertTrue(first.renameTo(File(root, "previous")))
+            first.writeText("other")
+            first.setLastModified(modified)
+            for (file in listOf(first, other)) {
+                val result = runCatching { DownloadStorageManager.verifyBeforeDelete(app, id, file) }
+                assertTrue(result.exceptionOrNull() is java.io.IOException)
+            }
+            assertEquals("other", first.readText())
+            assertEquals("first", other.readText())
+        } finally {
+            DownloadStorageManager.forget(app, id)
+            root.deleteRecursively()
+        }
+    }
 
     @Test
     fun testDownloadFromTestkitMatchesSha256() {
