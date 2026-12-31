@@ -199,7 +199,9 @@ The public download website lives in `website/` and links directly to GitHub Rel
      - `REVALIDATE_SECRET` (random 32-byte hex string)
 2. **GitHub Actions Secrets (one-time):**
    - `VERCEL_SITE_URL`: your deployed site URL (e.g. `https://download-forge.vercel.app`)
-   - `REVALIDATE_SECRET`: the exact same secret configured in Vercel
+   - `REVALIDATE_SECRET` must match the secret configured in Vercel. Both the workflow
+     and website also accept `VERCEL_REVALIDATE_SECRET` when `REVALIDATE_SECRET` is unset.
+     Keep the same value on both sides. No change is needed for existing legacy setups.
 3. **Automatic release sync** runs after GitHub publication. If revalidation fails, check
    the site URL and matching secrets privately. Retry the cache refresh and the read-only
    site check before considering another release.

@@ -302,14 +302,15 @@ jobs:
       - name: Revalidate Vercel Next.js website release cache
         env:
           VERCEL_SITE_URL: ${{ secrets.VERCEL_SITE_URL }}
-          REVALIDATE_SECRET: ${{ secrets.REVALIDATE_SECRET }}
+          # Match the website's fallback for projects using the original secret name.
+          REVALIDATE_SECRET: ${{ secrets.REVALIDATE_SECRET || secrets.VERCEL_REVALIDATE_SECRET }}
         run: |
           if [ -n "$VERCEL_SITE_URL" ] && [ -n "$REVALIDATE_SECRET" ]; then
             curl --fail --silent --show-error -X POST \
               -H "x-revalidate-secret: $REVALIDATE_SECRET" \
               "${VERCEL_SITE_URL%/}/api/revalidate"
           else
-            echo "Skipping Vercel revalidation (VERCEL_SITE_URL or REVALIDATE_SECRET not set)."
+            echo "::warning::Vercel URL or revalidation secret missing. Waiting for cache expiry."
           fi
 
       - name: Verify public downloads after cache refresh
