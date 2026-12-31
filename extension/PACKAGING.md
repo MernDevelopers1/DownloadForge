@@ -20,7 +20,11 @@ Any changes to allowed extension IDs must be updated in `extension/allowed-ids.j
 
 ## Building Local Packages
 
-Run the packaging script from the extension directory:
+Run the packaging script from the extension directory. On Windows, ensure
+Python 3.11 or newer is available as `python` for ZIP creation. Linux and
+macOS use the system `zip` command. Use `node build.mjs --no-zip` to build
+only the unpacked extension folders.
+
 ```bash
 cd extension
 node build.mjs

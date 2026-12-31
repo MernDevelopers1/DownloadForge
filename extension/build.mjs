@@ -35,8 +35,12 @@ function build(target, manifestFile, { dropKey = false } = {}) {
 function packageZip(targetDir, zipName) {
   const zipPath = join(dist, zipName);
   rmSync(zipPath, { force: true });
-  // Use system zip utility with cwd in targetDir
-  execFileSync('zip', ['-qr', zipPath, '.'], { cwd: targetDir });
+  // Windows release builds already require Python. Keep the manifest at the ZIP root.
+  if (process.platform === 'win32') {
+    execFileSync('python', ['-m', 'zipfile', '-c', zipPath, ...readdirSync(targetDir)], { cwd: targetDir });
+  } else {
+    execFileSync('zip', ['-qr', zipPath, '.'], { cwd: targetDir });
+  }
   console.log(`packaged ${zipPath}`);
 }
 
