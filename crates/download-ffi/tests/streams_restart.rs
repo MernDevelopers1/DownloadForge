@@ -3,7 +3,7 @@
 
 use download_dash::MockDashServer;
 use download_ffi::*;
-use download_hls::MockHlsServer;
+use download_hls::{MockHlsOptions, MockHlsServer};
 use download_testkit::sha256_hex;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
@@ -121,16 +121,22 @@ fn hls_resumes_after_a_restart_without_refetching_finished_segments() {
         .unwrap();
     let segs = segments(30, 16 * 1024, 0x5a);
     let expected: Vec<u8> = segs.concat();
-    let srv = rt.block_on(MockHlsServer::start_with_delay(
+    // Progress notifications can lag the actual writes. Keep the second part of
+    // the stream unavailable until the first engine has shut down.
+    let (release, gate) = tokio::sync::watch::channel(false);
+    let srv = rt.block_on(MockHlsServer::start_opts(
         segs,
         None,
         false,
         None,
-        Duration::from_millis(40),
+        MockHlsOptions {
+            segment_gate: Some((10, gate)),
+            ..Default::default()
+        },
     ));
     let r = root("hls");
     let id = {
-        let (h, log) = open(&r);
+        let (h, _log) = open(&r);
         let id = add(
             h,
             df_download_add_hls,
@@ -139,12 +145,7 @@ fn hls_resumes_after_a_restart_without_refetching_finished_segments() {
             &r.join("out"),
         );
         assert_eq!(start(h, &id), DF_OK);
-        wait(
-            log,
-            &id,
-            |e| e.status == DF_STATUS_DOWNLOADING && e.downloaded >= 8 * 16 * 1024,
-            "progress",
-        );
+        wait_for_segments(&r.join("parts"), &id, 8);
         unsafe { df_engine_destroy(h) }; // the app quits mid-download
         id
     };
@@ -154,6 +155,7 @@ fn hls_resumes_after_a_restart_without_refetching_finished_segments() {
         "finished before the restart; the test proves nothing"
     );
 
+    release.send(true).unwrap();
     let (h, log) = open(&r);
     assert_eq!(start(h, &id), DF_OK, "the HLS job was not restored");
     let done = wait(log, &id, |e| e.status == DF_STATUS_COMPLETE, "complete");
@@ -207,19 +209,7 @@ fn dash_resumes_after_a_restart_without_refetching_finished_segments() {
             &r.join("out"),
         );
         assert_eq!(start(h, &id), DF_OK);
-        // Quit once 8 segments are finished on disk. Not on a progress event: the DASH
-        // progress loop writes its state file before each event, so under disk load the
-        // events lag the downloads and the whole stream could be fetched before the quit
-        // (CI, 2026-11-22: "finished before the restart").
-        let parts = r.join("parts");
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while finished_segments(&parts, &id) < 8 {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for 8 segments"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_segments(&r.join("parts"), &id, 8);
         unsafe { df_engine_destroy(h) };
         id
     };
@@ -259,6 +249,17 @@ fn own_files(parts: &Path, id: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn wait_for_segments(parts: &Path, id: &str, minimum: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while finished_segments(parts, id) < minimum {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {minimum} segments"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Segment files the stream downloaders have finished (`<id>.….seg_<n>.tmp`; a segment

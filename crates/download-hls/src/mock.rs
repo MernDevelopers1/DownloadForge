@@ -16,6 +16,8 @@ pub struct MockHlsOptions {
     /// Answer byte-range requests with the whole resource (200), as a broken CDN does.
     pub ignore_range: bool,
     pub segment_delay: std::time::Duration,
+    /// Hold numbered segments at or beyond this index until the test releases them.
+    pub segment_gate: Option<(usize, tokio::sync::watch::Receiver<bool>)>,
     /// Number of 500/503 errors to return on segments before succeeding
     pub segment_fail_first_n: usize,
     /// `Retry-After` seconds sent with those errors.
@@ -30,6 +32,7 @@ impl Default for MockHlsOptions {
             relative_uris: false,
             ignore_range: false,
             segment_delay: std::time::Duration::ZERO,
+            segment_gate: None,
             segment_fail_first_n: 0,
             segment_retry_after: None,
         }
@@ -263,6 +266,11 @@ impl MockHlsServer {
                                 if let Ok(idx) = index_str.parse::<usize>() {
                                     if idx < segs.len() {
                                         let seg_data = &segs[idx];
+                                        if let Some((first, mut gate)) = opts.segment_gate {
+                                            if idx >= first {
+                                                let _ = gate.wait_for(|open| *open).await;
+                                            }
+                                        }
                                         if !segment_delay.is_zero() {
                                             tokio::time::sleep(segment_delay).await;
                                         }
