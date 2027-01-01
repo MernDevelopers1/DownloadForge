@@ -5,6 +5,8 @@
 #include <cstring>
 
 #if defined(HAVE_QT_MULTIMEDIA)
+#include <QAudioDevice>
+#include <QMediaDevices>
 #include <QSoundEffect>
 #include <QUrl>
 #endif
@@ -92,6 +94,8 @@ void SoundManager::playCustomSound(const QString& filePath)
 void SoundManager::playWav(const QString& soundPath)
 {
 #if defined(HAVE_QT_MULTIMEDIA)
+    // Headless sessions can report completion or errors without any output device.
+    if (QMediaDevices::defaultAudioOutput().isNull()) return;
     auto *effect = new QSoundEffect(this);
     effect->setSource(QUrl::fromLocalFile(soundPath));
     connect(effect, &QSoundEffect::playingChanged, [effect]() {

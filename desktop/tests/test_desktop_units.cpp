@@ -1286,7 +1286,14 @@ private slots:
     {
         SilentServer lan;
         MainWindow win;
-        QSignalSpy spy(&win, &MainWindow::progressReceived);
+        // Rust emits progress from worker threads. Observe it on the test thread so
+        // callbacks cannot mutate a QSignalSpy while the test iterates or destroys it.
+        bool refused = false;
+        QObject observer;
+        connect(&win, &MainWindow::progressReceived, &observer,
+                [&refused](const QString&, quint64, quint64, quint64, double, int status) {
+                    if (status == DF_STATUS_ERROR) refused = true;
+                }, Qt::QueuedConnection);
 
         const QJsonObject link{{"url", lan.url("intranet.zip")}, {"filename", "intranet.zip"}};
         const auto bridge = sendAsBridge({{"action", "batch_links"}, {"links", QJsonArray{link}}});
@@ -1296,13 +1303,7 @@ private slots:
         QCOMPARE(picker->selectedLinks().size(), 1);
         picker->accept();
 
-        auto refused = [&]() {
-            for (const auto& args : spy) {
-                if (args.at(5).toInt() == DF_STATUS_ERROR) return true;
-            }
-            return false;
-        };
-        QTRY_VERIFY2_WITH_TIMEOUT(refused(), "a browser link reached a loopback host", 5000);
+        QTRY_VERIFY2_WITH_TIMEOUT(refused, "a browser link reached a loopback host", 5000);
     }
 
     // P7-7: a request with an output format (from the video panel's MP3/M4A/subtitle choices)
