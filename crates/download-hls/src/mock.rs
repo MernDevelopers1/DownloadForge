@@ -16,7 +16,8 @@ pub struct MockHlsOptions {
     /// Answer byte-range requests with the whole resource (200), as a broken CDN does.
     pub ignore_range: bool,
     pub segment_delay: std::time::Duration,
-    /// Hold numbered segments at or beyond this index until the test releases them.
+    /// Allow this many segment requests, then wait for release. Tokio may schedule
+    /// any segment first, so gating by index can block the only connection.
     pub segment_gate: Option<(usize, tokio::sync::watch::Receiver<bool>)>,
     /// Number of 500/503 errors to return on segments before succeeding
     pub segment_fail_first_n: usize,
@@ -266,8 +267,8 @@ impl MockHlsServer {
                                 if let Ok(idx) = index_str.parse::<usize>() {
                                     if idx < segs.len() {
                                         let seg_data = &segs[idx];
-                                        if let Some((first, mut gate)) = opts.segment_gate {
-                                            if idx >= first {
+                                        if let Some((limit, mut gate)) = opts.segment_gate {
+                                            if attempt >= limit {
                                                 let _ = gate.wait_for(|open| *open).await;
                                             }
                                         }
@@ -301,4 +302,30 @@ impl MockHlsServer {
             _shutdown: shutdown_tx,
         }
     }
+}
+
+#[tokio::test]
+async fn restart_gate_allows_a_late_segment_to_arrive_first() {
+    let (_release, gate) = tokio::sync::watch::channel(false);
+    let server = MockHlsServer::start_opts(
+        vec![vec![0], vec![1]],
+        None,
+        false,
+        None,
+        MockHlsOptions {
+            segment_gate: Some((1, gate)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap()
+        .get(format!("{}/seg_1.ts", server.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.bytes().await.unwrap().as_ref(), &[1]);
 }
