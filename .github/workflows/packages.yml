@@ -131,7 +131,8 @@ jobs:
           rm -f "$RUNNER_TEMP/release.keystore"
 
       - name: Verify production signing identity, package and architectures
-        if: startsWith(github.ref, 'refs/tags/v')
+        # Validate signed branch builds before tagging. Tags always require both APKs.
+        if: startsWith(github.ref, 'refs/tags/v') || hashFiles('android/app/build/outputs/apk/release/*-release.apk') != ''
         run: |
           tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
           for abi in arm64-v8a x86_64; do
@@ -291,7 +292,14 @@ jobs:
         run: |
           python3 scripts/release.py prepare
           (cd release-dist && sha256sum --check --strict SHA256SUMS)
-          python3 scripts/release_notes.py > release-notes.md
+
+      - name: Generate notes since the last published stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > "$RUNNER_TEMP/published-tags"
+          python3 scripts/release_notes.py --published-tags "$RUNNER_TEMP/published-tags" > release-notes.md
 
       - uses: softprops/action-gh-release@v3
         with:

@@ -1,4 +1,6 @@
 """Group commit subjects since the last stable release."""
+import argparse
+from pathlib import Path
 import re
 import subprocess
 from collections import defaultdict
@@ -22,9 +24,17 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True, encoding="utf8").splitlines()
 
 
+def previous_release(tags, published=None):
+    return next((tag for tag in tags if re.fullmatch(r"v\d+\.\d+\.\d+", tag)
+                 and (published is None or tag in published)), None)
+
+
 def main():
-    previous = next((tag for tag in git("tag", "--merged", "HEAD^", "--sort=-version:refname")
-                     if re.fullmatch(r"v\d+\.\d+\.\d+", tag)), None)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--published-tags", type=Path)
+    path = parser.parse_args().published_tags
+    published = set(path.read_text("utf8").splitlines()) if path else None
+    previous = previous_release(git("tag", "--merged", "HEAD^", "--sort=-version:refname"), published)
     groups = defaultdict(list)
     for line in git("log", "--no-merges", "--format=%h %s", previous + "..HEAD" if previous else "HEAD"):
         sha, _, subject = line.partition(" ")

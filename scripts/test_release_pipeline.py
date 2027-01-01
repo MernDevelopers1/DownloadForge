@@ -4,10 +4,28 @@ import tempfile
 import unittest
 import zipfile
 import release
-from release_notes import category
+from release_notes import category, previous_release
 
 
 class ReleasePipeline(unittest.TestCase):
+    def test_unpublished_tags_do_not_hide_release_notes(self):
+        tags = ["v0.2.1", "v0.2.0", "v0.1.2"]
+        self.assertEqual(previous_release(tags, {"v0.2.0", "v0.1.2"}), "v0.2.0")
+        self.assertIsNone(previous_release(tags, set()))
+
+    def test_apksigner_build_tools_34_and_37(self):
+        for label in ("Signer #1", "V2 Signer:"):
+            with self.subTest(label=label):
+                release.verify_signer(f"{label} certificate SHA-256 digest: {release.SIGNER}\n")
+
+    def test_reject_untrusted_or_ambiguous_signers(self):
+        valid = f"V2 Signer: certificate SHA-256 digest: {release.SIGNER}"
+        for report in ("", valid[:-1], valid.replace(release.SIGNER, "0" * 64),
+                       valid.replace("V2 Signer:", "Source Stamp Signer:"),
+                       valid + "\n" + valid, valid + "\nSigner #2 certificate SHA-256 digest: " + "f" * 64):
+            with self.subTest(report=report), self.assertRaises(ValueError):
+                release.verify_signer(report)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

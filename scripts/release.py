@@ -168,11 +168,20 @@ def prepare(source, dist, repo, tag):
                     encoding="ascii", newline="\n")
 
 
+def verify_signer(output):
+    # Build Tools 34 prints "Signer #1", 37 prints "V2 Signer:" for the same APK.
+    # Reject ambiguous reports, including unrecognized additional certificate lines.
+    lines = [line.strip() for line in output.splitlines() if "certificate SHA-256 digest:" in line]
+    require(len(lines) == 1, "Expected exactly one APK signing certificate")
+    match = re.fullmatch(r"(?:Signer #1|V[234] Signer:) certificate SHA-256 digest: ([0-9a-fA-F]{64})", lines[0])
+    require(match is not None, "Unrecognized apksigner certificate report")
+    require(match[1].lower() == SIGNER, "Unexpected DownloadForge signing certificate")
+
+
 def apk(path, tools):
     _, android, code = fields()
     signature = subprocess.check_output([tools / ("apksigner.bat" if os.name == "nt" else "apksigner"), "verify", "--print-certs", path], text=True)
-    signers = re.findall(r"Signer #\d+ certificate SHA-256 digest: (\w+)", signature)
-    require(signers == [SIGNER], "Unexpected DownloadForge signing certificate")
+    verify_signer(signature)
     info = subprocess.check_output([tools / ("aapt.exe" if os.name == "nt" else "aapt"), "dump", "badging", path], text=True, encoding="utf8")
     require(f"package: name='com.downloadforge.app' versionCode='{code}' versionName='{android}'" in info,
             "Package identity or version mismatch")
