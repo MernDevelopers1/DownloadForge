@@ -10,7 +10,7 @@
 
 !define PRODUCT_NAME "DownloadForge"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.2.1"
+  !define PRODUCT_VERSION "0.2.2"
 !endif
 !define PRODUCT_PUBLISHER "DownloadForge Native Team"
 !define PRODUCT_WEB_SITE "https://github.com/MernDevelopers1/DownloadForge"
